@@ -202,7 +202,8 @@ const LLM_PROVIDERS = [
   { id: "siliconflow", label: "硅基流动", base_url: "https://api.siliconflow.cn/v1", models: ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-72B-Instruct", "deepseek-ai/DeepSeek-R1"], embed: "BAAI/bge-m3" },
   { id: "ollama", label: "Ollama（本地）", base_url: "http://localhost:11434/v1", models: ["qwen2.5", "llama3.1", "deepseek-r1"], embed: "nomic-embed-text" },
   { id: "gemini", label: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", models: ["gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash"], embed: "text-embedding-004" },
-  { id: "opencode", label: "OpenCode Zen（opencode 订阅）", base_url: "https://opencode.ai/zen/v1", models: ["deepseek-v4-flash", "deepseek-v4-pro", "deepseek-v4-flash-free", "glm-5.2", "kimi-k2.7-code"], embed: "" },
+  { id: "opencode-go", label: "OpenCode Go（订阅套餐）", base_url: "https://opencode.ai/zen/go/v1", models: ["deepseek-v4-flash", "deepseek-v4-pro", "glm-5.2", "kimi-k3", "kimi-k2.7-code", "qwen3.7-plus", "minimax-m3", "grok-4.5"], embed: "" },
+  { id: "opencode", label: "OpenCode Zen（按量付费）", base_url: "https://opencode.ai/zen/v1", models: ["deepseek-v4-flash", "deepseek-v4-pro", "deepseek-v4-flash-free", "glm-5.2", "kimi-k2.7-code"], embed: "" },
   { id: "groq", label: "Groq（快）", base_url: "https://api.groq.com/openai/v1", models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"], embed: "" },
   { id: "mistral", label: "Mistral AI", base_url: "https://api.mistral.ai/v1", models: ["mistral-large-latest", "mistral-small-latest", "codestral-latest"], embed: "mistral-embed" },
   { id: "xai", label: "xAI（Grok）", base_url: "https://api.x.ai/v1", models: ["grok-2-latest", "grok-beta"], embed: "" },
@@ -210,7 +211,11 @@ const LLM_PROVIDERS = [
   { id: "together", label: "Together AI", base_url: "https://api.together.xyz/v1", models: ["meta-llama/Llama-3.3-70B-Instruct-Turbo", "deepseek-ai/DeepSeek-V3"], embed: "" },
 ];
 /* 注：Anthropic Claude 官方不提供 OpenAI 兼容端点，需第三方代理，未列入预设；
-   OpenCode Zen 的 OpenAI 兼容端点见 https://opencode.ai/docs/zen/（模型列表可查 https://opencode.ai/zen/v1/models）；
+   OpenCode Go（订阅）与 Zen（按量）是不同计费通道：
+   - Go：https://opencode.ai/zen/go/v1 —— 用订阅额度（$10/月，每 5 小时限额）
+   - Zen：https://opencode.ai/zen/v1 —— 用充值 credits
+   两者共用一个 API key，但端点不同，走错会报 Insufficient balance。
+   模型列表可查 https://opencode.ai/zen/go/v1/models；
    opencode serve（本地服务器）为自定义接口，不能作为 LLM 供应商。 */
 
 function fillProviderSelect() {
