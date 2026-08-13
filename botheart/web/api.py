@@ -77,6 +77,7 @@ class WebDeps:
     adapters: Any = None  # botheart.adapters.base.AdapterRegistry
     orchestrator: Any = None  # 编排器：await handle_text(text) -> str
     status_fn: Callable[[], dict] | None = None  # 主程序提供的服务状态（可覆盖默认值）
+    approval: Any = None  # ApprovalService：list/decide
     # 扩展字段（不在原契约清单内）：用于 PUT /api/persona 时广播
     # EVENT_PERSONA_CHANGED 事件，见交付说明「需要主开发确认的变更」。
     bus: Any = None  # botheart.core.bus.EventBus
@@ -512,6 +513,34 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         new_enabled = not bool(target.get("enabled", True))
         await deps.plugins.set_enabled(name, new_enabled)
         return {"ok": True, "name": name, "enabled": new_enabled}
+
+
+    # ------------------------------------------------------------ 审批
+
+    @api.get("/approvals")
+    async def list_approvals(
+        status: str | None = None,
+        limit: int = Query(50, ge=1, le=200),
+    ) -> list:
+        """审批记录（默认全部；status 可过滤 pending/approved/rejected/timeout）。"""
+        if deps.approval is None:
+            raise HTTPException(status_code=503, detail="审批模块未就绪")
+        return await deps.approval.list(status=status, limit=limit)
+
+    @api.post("/approvals/{approval_id}/decide")
+    async def decide_approval(
+        approval_id: str, body: dict
+    ) -> dict:
+        """批准/拒绝审批单：{"action": "approve" | "reject"}。"""
+        if deps.approval is None:
+            raise HTTPException(status_code=503, detail="审批模块未就绪")
+        action = (body or {}).get("action")
+        if action not in ("approve", "reject"):
+            raise HTTPException(status_code=422, detail="action 必须为 approve 或 reject")
+        ok = await deps.approval.decide(approval_id, action, "web面板")
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"审批单 {approval_id} 不存在或已处理")
+        return {"ok": True, "id": approval_id, "status": "approved" if action == "approve" else "rejected"}
 
     # ------------------------------------------------------------ 日志
 

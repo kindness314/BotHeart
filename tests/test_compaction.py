@@ -1,0 +1,179 @@
+"""大上下文压缩与审批闸门集成测试。"""
+import time
+
+from botheart.core.bus import EventBus
+from botheart.schemas.message import (
+    ChannelType,
+    ChatChannel,
+    ChatMessage,
+    Platform,
+    text_segment,
+)
+
+
+class StubLLM:
+    """可控回复的假 LLM（压缩/对话都返回固定内容）。"""
+
+    mock = False
+
+    def __init__(self, reply: str = "（stub 回复）"):
+        self._reply = reply
+
+    async def chat(self, messages, model=None, temperature=None):
+        return self._reply
+
+    async def stream_chat(self, messages, model=None, temperature=None):
+        yield self._reply
+
+    async def stream_chat_with_tools(self, messages, tools, model=None):
+        yield ("content", self._reply)
+
+    async def embed(self, texts):
+        return [[0.0] * 8 for _ in texts]
+
+
+def make_msg(text="你好") -> ChatMessage:
+    return ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+        sender_id="10001",
+        sender_name="小明",
+        segments=[text_segment(text)],
+        raw_text=text,
+    )
+
+
+async def make_orch(db, tmp_path, llm):
+    from botheart.agent.emotion import EmotionEngine
+    from botheart.agent.orchestrator import AgentOrchestrator
+    from botheart.agent.persona import PersonaManager
+    from botheart.adapters.base import Adapter, AdapterRegistry
+    from botheart.core.approval import ApprovalService
+    from botheart.identity import IdentityResolver
+    from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore
+    from botheart.plugins import PluginContext, PluginLoader
+    from botheart.sandbox import SandboxManager
+    from botheart.schemas.message import OutgoingMessage, PlatformProfile, extract_text
+
+    class Cap(Adapter):
+        platform = Platform.QQ
+
+        def __init__(self, bus):
+            super().__init__(bus)
+            self.sent: list[str] = []
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        async def send(self, channel, segments):
+            self.sent.append(extract_text(segments))
+            return OutgoingMessage(channel=channel, segments=segments)
+
+        async def get_profile(self):
+            return PlatformProfile(platform=Platform.QQ, bot_id="bot001", bot_name="小芯", connected=True)
+
+    bus = EventBus()
+    adapters = AdapterRegistry()
+    cap = Cap(bus)
+    adapters.register(cap)
+    store = MemoryStore(db, __import__("botheart.memory", fromlist=["VectorStore"]).VectorStore("t", "http://127.0.0.1:1", lambda x: None))
+    recall = MemoryRecallService(db, store, None)
+    con = MemoryConsolidator(db, store, llm)
+    pm = PersonaManager(tmp_path / "persona.yaml")
+    identity = IdentityResolver(db)
+    approval = ApprovalService(db, bus)
+
+    def ctx_builder():
+        return PluginContext(bus=bus, db=db, llm=llm, adapters=adapters, memory_store=store, approval=approval)
+
+    loader = PluginLoader(db, ctx_builder)
+    await loader.load_all()
+    sandbox = SandboxManager(enabled=False, image="", pool_size=0, timeout=30)
+    orch = AgentOrchestrator(
+        bus=bus, db=db, llm=llm, persona_mgr=pm, emotion=EmotionEngine(),
+        memory_store=store, recall_svc=recall, consolidator=con, plugins=loader,
+        sandbox=sandbox, identity=identity, adapters=adapters, approval=approval,
+    )
+    await orch.start()
+    return orch, cap
+
+
+async def test_compaction_summarizes_and_prunes(db, tmp_path):
+    """历史超阈值时压缩：生成摘要、删除旧消息、关键原话保留。"""
+    import json
+
+    reply = json.dumps({"summary": "他们聊了很久的天", "key_messages": ["她喜欢年糕"]}, ensure_ascii=False)
+    orch, _ = await make_orch(db, tmp_path, StubLLM(reply))
+    ch = "qq:private:10001"
+    # 灌入 70 条历史（超过默认阈值 60）
+    for i in range(70):
+        await orch._save_history(
+            ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+                sender_id="10001", sender_name="小明",
+                raw_text=f"第 {i} 句话", timestamp=time.time() + i,
+            ),
+            "user",
+        )
+    await orch._maybe_compact(ch)
+    compacted = await orch._get_compacted(ch)
+    assert compacted is not None
+    assert "聊了很久" in compacted["summary"]
+    assert compacted["key_messages"] == ["她喜欢年糕"]
+    # 压缩后旧消息被删除，剩余未压缩的（70 - batch 30 = 40）
+    rows = await db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_key=?", (ch,))
+    assert rows[0]["c"] <= 70 - 30
+
+
+async def test_compaction_parses_fenced_json(db, tmp_path):
+    """容忍 LLM 输出带 ```json 围栏。"""
+    orch, _ = await make_orch(db, tmp_path, StubLLM("```json\n{\"summary\": \"有围栏的摘要\"}\n```"))
+    summary, key_msgs = orch._parse_compaction("```json\n{\"summary\": \"有围栏的摘要\", \"key_messages\": []}\n```")
+    assert summary == "有围栏的摘要"
+    assert key_msgs == []
+
+
+async def test_compaction_skipped_in_mock_mode(db, tmp_path, llm_mock):
+    """mock 模式不产生摘要。"""
+    orch, _ = await make_orch(db, tmp_path, llm_mock)
+    ch = "qq:private:10001"
+    for i in range(70):
+        await orch._save_history(
+            ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+                sender_id="10001", sender_name="小明",
+                raw_text=f"第 {i} 句话", timestamp=time.time() + i,
+            ),
+            "user",
+        )
+    await orch._maybe_compact(ch)
+    assert await orch._get_compacted(ch) is None
+
+
+async def test_sensitive_tool_requires_approval(db, tmp_path):
+    """敏感工具被闸门拦截并生成审批单。"""
+    orch, cap = await make_orch(db, tmp_path, StubLLM())
+    orch.plugins.is_sensitive = lambda name: name == "danger_tool"
+    msg = make_msg()
+    text = await orch._exec_tool("danger_tool", '{"x": 1}', msg)
+    assert "审批中" in text
+    items = await orch.approval.list(status="pending")
+    assert len(items) == 1 and items[0]["tool_name"] == "danger_tool"
+
+
+async def test_approval_approved_auto_executes(db, tmp_path):
+    """审批通过后自动执行并主动告知来源会话。"""
+    orch, cap = await make_orch(db, tmp_path, StubLLM())
+    orch.plugins.is_sensitive = lambda name: name == "danger_tool"
+    orch.plugins.invoke_tool = lambda name, args: "已执行 danger_tool"
+    msg = make_msg()
+    await orch._exec_tool("danger_tool", "{}", msg)
+    aid = (await orch.approval.list(status="pending"))[0]["id"]
+    await orch.approval.decide(aid, "approve", "主人")
+    assert cap.sent, "批准后应主动告知"
+    assert "主人批准了" in cap.sent[-1]

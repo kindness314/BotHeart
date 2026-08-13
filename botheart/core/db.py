@@ -63,9 +63,28 @@ CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT
 );
+CREATE TABLE IF NOT EXISTS plugin_state (
+  plugin TEXT PRIMARY KEY,
+  enabled INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  tool_name TEXT NOT NULL,
+  args_json TEXT DEFAULT '{}',
+  channel_key TEXT DEFAULT '',
+  platform TEXT DEFAULT '',
+  requester_id TEXT DEFAULT '',
+  requester_name TEXT DEFAULT '',
+  status TEXT DEFAULT 'pending',
+  created_at REAL,
+  decided_at REAL DEFAULT 0,
+  decided_by TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS kv (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 """
-
-
 class DB:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)

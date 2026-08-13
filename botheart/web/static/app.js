@@ -95,6 +95,7 @@ const TAB_LOADERS = {
   memories: loadMemories,
   persons: loadPersons,
   plugins: loadPlugins,
+  approvals: loadApprovals,
   chat: () => {},
   logs: loadLogs,
 };
@@ -556,6 +557,57 @@ async function loadPlugins() {
 
 $("#btnPluginsRefresh").addEventListener("click", () => {
   loadPlugins().catch((e) => toast(e.message, true));
+});
+
+/* ---------------- 审批页 ---------------- */
+
+async function loadApprovals() {
+  const status = $("#apprStatus").value;
+  const list = await api("/api/approvals?limit=100" + (status ? "&status=" + status : ""));
+  const tbody = $("#apprRows");
+  tbody.innerHTML = "";
+  $("#apprEmpty").classList.toggle("hidden", list.length > 0);
+  list.forEach((it) => {
+    const tr = document.createElement("tr");
+    const when = new Date(it.created_at * 1000).toLocaleString("zh-CN");
+    const args = JSON.stringify(it.args || {});
+    const statusText = { pending: "待审批", approved: "已批准", rejected: "已拒绝", timeout: "已超时" }[it.status] || it.status;
+    tr.innerHTML =
+      "<td>" + it.id + "</td><td>" + (it.tool_name || "-") + "</td>" +
+      "<td class='muted'>" + (args.length > 40 ? args.slice(0, 40) + "…" : args) + "</td>" +
+      "<td class='muted'>" + (it.channel_key || "-") + "</td>" +
+      "<td>" + (it.requester_name || it.requester_id || "-") + "</td>" +
+      "<td class='muted'>" + when + "</td><td>" + statusText + "</td><td>";
+    if (it.status === "pending") {
+      const ok = document.createElement("button");
+      ok.className = "btn btn-primary btn-sm";
+      ok.textContent = "批准";
+      ok.addEventListener("click", () => decideApproval(it.id, "approve"));
+      const no = document.createElement("button");
+      no.className = "btn btn-sm";
+      no.textContent = "拒绝";
+      no.addEventListener("click", () => decideApproval(it.id, "reject"));
+      tr.lastChild.append(ok, no);
+    }
+    tbody.appendChild(tr);
+  });
+}
+
+async function decideApproval(id, action) {
+  try {
+    await api("/api/approvals/" + id + "/decide", { method: "POST", body: { action } });
+    toast(action === "approve" ? "已批准 " + id : "已拒绝 " + id);
+    loadApprovals().catch(() => {});
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+$("#btnApprovalsRefresh").addEventListener("click", () => {
+  loadApprovals().catch((e) => toast(e.message, true));
+});
+$("#apprStatus").addEventListener("change", () => {
+  loadApprovals().catch((e) => toast(e.message, true));
 });
 
 /* ---------------- 测试对话页 ---------------- */

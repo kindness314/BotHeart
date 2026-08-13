@@ -64,9 +64,24 @@ class Settings(BaseSettings):
     reply_split_len: int = 60
     # 两条回复之间的最小间隔（人话化节奏）
     reply_min_interval_s: float = 1.2
-    history_turns: int = 12
+    # 上下文携带的完整历史轮数（大上下文：更多完整消息）
+    history_turns: int = 20
     memory_recall_k: int = 6
     memory_consolidate_interval_min: int = 10
+
+    # ---- 大上下文（长会话压缩）----
+    # 完整历史超过该条数时触发压缩（异步后台进行）
+    history_compaction_threshold: int = 60
+    # 每次压缩最旧的消息条数
+    history_compaction_batch: int = 30
+    # 压缩摘要最大字符数，超过则触发再次压缩（多级）
+    history_summary_max_chars: int = 1200
+
+    # ---- 敏感操作审批 ----
+    # 审批超时（分钟），超时自动拒绝
+    approval_timeout_min: int = 10
+    # 沙箱执行代码是否默认需要主人审批（安全默认开）
+    sandbox_requires_approval: bool = True
 
     # 人设文件路径（相对 data_dir 或绝对路径）
     persona_file: Path = Path("persona.yaml")

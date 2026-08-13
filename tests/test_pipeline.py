@@ -44,6 +44,8 @@ class FakeQQAdapter(Adapter):
 
 
 async def make_orch(db, tmp_path, llm_mock, vector_offline):
+    from botheart.core.approval import ApprovalService
+
     bus = EventBus()
     adapters = AdapterRegistry()
     qq = FakeQQAdapter(bus)
@@ -53,10 +55,12 @@ async def make_orch(db, tmp_path, llm_mock, vector_offline):
     con = MemoryConsolidator(db, store, llm_mock)
     pm = PersonaManager(tmp_path / "persona.yaml")
     identity = IdentityResolver(db)
+    approval = ApprovalService(db, bus)
 
     def ctx_builder():
         return PluginContext(
-            bus=bus, db=db, llm=llm_mock, adapters=adapters, memory_store=store
+            bus=bus, db=db, llm=llm_mock, adapters=adapters,
+            memory_store=store, approval=approval,
         )
 
     loader = PluginLoader(db, ctx_builder)
@@ -65,7 +69,7 @@ async def make_orch(db, tmp_path, llm_mock, vector_offline):
     orch = AgentOrchestrator(
         bus=bus, db=db, llm=llm_mock, persona_mgr=pm, emotion=EmotionEngine(),
         memory_store=store, recall_svc=recall, consolidator=con, plugins=loader,
-        sandbox=sandbox, identity=identity, adapters=adapters,
+        sandbox=sandbox, identity=identity, adapters=adapters, approval=approval,
     )
     await orch.start()
     return orch, qq

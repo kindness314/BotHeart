@@ -18,17 +18,26 @@ class PluginContext:
     并额外注入 commands（全部命令元数据）与 is_owner_fn（拥有者判断）。
     """
 
-    def __init__(self, bus, db, llm, adapters, memory_store, orchestrator=None) -> None:
+    def __init__(
+        self,
+        bus,
+        db,
+        llm,
+        adapters,
+        memory_store,
+        orchestrator=None,
+        approval=None,
+    ) -> None:
         self.bus = bus
         self.db = db
         self.llm = llm
         self.adapters = adapters  # AdapterRegistry 或 None
         self.memory_store = memory_store  # MemoryStore 或 None
         self.orchestrator = orchestrator
+        self.approval = approval  # ApprovalService 或 None
         # 由 PluginLoader 注入：
         self.commands: list[Command] = []  # 全部插件的 Command 元数据（help 插件使用）
         self.is_owner_fn: Callable[[ChatMessage], Awaitable[bool]] | None = None
-
     async def send_text(self, channel: ChatChannel, text: str) -> None:
         """经适配器发送一条文本消息。"""
         if self.adapters is None:
@@ -91,11 +100,13 @@ class Rule:
 class Tool:
     """一个 LLM 工具（function calling）的元数据。"""
 
-    def __init__(self, name, description, parameters, fn):
+    def __init__(self, name, description, parameters, fn, sensitive=False):
         self.name = name
         self.description = description
         self.parameters = parameters or {"type": "object", "properties": {}}
         self.fn = fn
+        # 敏感工具：LLM 调用时不直接执行，需拥有者审批
+        self.sensitive = sensitive
 
 
 class BotPlugin:
@@ -130,11 +141,11 @@ class BotPlugin:
 
         return _deco
 
-    def tool(self, name, description="", parameters=None):
-        """注册 LLM 工具：fn: async (ctx, **kwargs) -> str。"""
+    def tool(self, name, description="", parameters=None, sensitive=False):
+        """注册 LLM 工具：fn: async (ctx, **kwargs) -> str。sensitive=True 时需审批。"""
 
         def _deco(fn):
-            self.tools.append(Tool(name, description, parameters, fn))
+            self.tools.append(Tool(name, description, parameters, fn, sensitive=sensitive))
             return fn
 
         return _deco

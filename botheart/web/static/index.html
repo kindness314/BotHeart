@@ -22,6 +22,7 @@
     <button class="tab" data-tab="memories" type="button">记忆</button>
     <button class="tab" data-tab="persons" type="button">人物</button>
     <button class="tab" data-tab="plugins" type="button">插件</button>
+    <button class="tab" data-tab="approvals" type="button">审批</button>
     <button class="tab" data-tab="chat" type="button">测试对话</button>
     <button class="tab" data-tab="logs" type="button">日志</button>
   </nav>
@@ -196,6 +197,35 @@
       </div>
       <div class="card">
         <ul id="pluginList" class="plugin-list"></ul>
+      </div>
+    </section>
+
+
+    <!-- 审批 -->
+    <section class="page hidden" id="page-approvals">
+      <div class="page-head">
+        <h2>敏感操作审批</h2>
+        <div class="row">
+          <label class="inline">状态
+            <select id="apprStatus">
+              <option value="">全部</option>
+              <option value="pending" selected>待审批</option>
+              <option value="approved">已批准</option>
+              <option value="rejected">已拒绝</option>
+              <option value="timeout">已超时</option>
+            </select>
+          </label>
+          <button id="btnApprovalsRefresh" class="btn" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="card">
+        <table class="table">
+          <thead>
+            <tr><th>审批号</th><th>工具</th><th>参数</th><th>来源</th><th>请求人</th><th>时间</th><th>状态</th><th>操作</th></tr>
+          </thead>
+          <tbody id="apprRows"></tbody>
+        </table>
+        <p id="apprEmpty" class="muted hidden">暂无审批记录</p>
       </div>
     </section>
 

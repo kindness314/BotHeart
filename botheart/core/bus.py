@@ -20,6 +20,8 @@ EVENT_PERSONA_CHANGED = "persona.changed"
 EVENT_PLUGIN_LOADED = "plugin.loaded"
 EVENT_PLUGIN_UNLOADED = "plugin.unloaded"
 EVENT_INITIATOR_TRIGGER = "initiator.trigger"
+EVENT_APPROVAL_REQUESTED = "approval.requested"
+EVENT_APPROVAL_DECIDED = "approval.decided"
 
 
 class EventBus:

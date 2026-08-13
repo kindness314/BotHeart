@@ -349,6 +349,14 @@ class PluginLoader:
                 )
         return tools
 
+    def is_sensitive(self, name: str) -> bool:
+        """工具是否标记为敏感（调用需主人审批）。"""
+        for plugin in self._enabled_plugins():
+            for tool in plugin.tools:
+                if tool.name == name:
+                    return bool(tool.sensitive)
+        return False
+
     async def invoke_tool(self, name: str, arguments_json: str) -> str:
         """调用 LLM 工具；异常返回错误字符串，不抛出。"""
         ctx = self._build_ctx()

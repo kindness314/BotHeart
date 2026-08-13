@@ -18,6 +18,7 @@ from botheart.agent.initiator import Initiator
 from botheart.agent.orchestrator import AgentOrchestrator
 from botheart.agent.persona import PersonaManager
 from botheart.config import settings
+from botheart.core.approval import ApprovalService
 from botheart.core.bus import EventBus
 from botheart.core.db import DB
 from botheart.core.llm import LLMClient
@@ -85,6 +86,7 @@ class AppContext:
         self.recall_svc = MemoryRecallService(self.db, self.memory_store, self.vector)
         self.consolidator = MemoryConsolidator(self.db, self.memory_store, self.llm)
         self.identity = IdentityResolver(self.db)
+        self.approval = ApprovalService(self.db, self.bus)
         self.adapters = AdapterRegistry()
         self.plugins = PluginLoader(self.db, ctx_builder=None)
         self.sandbox = SandboxManager(
@@ -107,6 +109,7 @@ class AppContext:
             adapters=self.adapters,
             memory_store=self.memory_store,
             orchestrator=self.orchestrator,
+            approval=self.approval,
         )
 
     async def _status_watcher(self) -> None:
@@ -138,9 +141,31 @@ class AppContext:
                 log.exception("记忆固化失败")
 
 
+def _ensure_admin_token() -> None:
+    """安全默认：未配置 admin_token 时自动生成随机 token 并落盘提示。"""
+    if settings.admin_token:
+        return
+    import secrets
+
+    token = secrets.token_hex(16)
+    settings.admin_token = token
+    try:
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        (settings.data_dir / "admin_token.txt").write_text(
+            token + "\n", encoding="utf-8"
+        )
+    except OSError:
+        pass
+    log.warning(
+        "未配置 BOTHEART_ADMIN_TOKEN，已自动生成并写入 %s/admin_token.txt（请妥善保管）",
+        settings.data_dir,
+    )
+
+
 async def _build(ctx: AppContext) -> None:
     """异步初始化所有组件。"""
     await ctx.db.init()
+    _ensure_admin_token()
     await ctx.identity.init()
     await ctx.vector.init()
     ctx.plugins.ctx_builder = ctx.make_plugin_ctx
@@ -158,6 +183,7 @@ async def _build(ctx: AppContext) -> None:
         sandbox=ctx.sandbox,
         identity=ctx.identity,
         adapters=ctx.adapters,
+        approval=ctx.approval,
     )
     await ctx.orchestrator.start()
     ctx.initiator = Initiator(
@@ -267,6 +293,7 @@ def create_app() -> FastAPI:
         adapters=ctx.adapters,
         orchestrator=_OrchestratorRef(ctx),
         status_fn=ctx.status.to_dict,
+        approval=ctx.approval,
         bus=ctx.bus,
     )
     app = create_web_app(deps)

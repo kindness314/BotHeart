@@ -13,12 +13,13 @@ import re
 import time
 from datetime import datetime
 
-from botheart.agent.prompts import INITIATOR_PROMPT
+from botheart.agent.prompts import COMPACTION_PROMPT, INITIATOR_PROMPT
 from botheart.agent.types import AgentResult, AgentTurn
 from botheart.config import settings
 from botheart.core.bus import (
     EVENT_AGENT_FINISHED,
     EVENT_AGENT_STARTED,
+    EVENT_APPROVAL_DECIDED,
     EVENT_MESSAGE_RECEIVED,
     EVENT_MESSAGE_SENT,
     EventBus,
@@ -38,6 +39,8 @@ from botheart.schemas.message import (
 log = logging.getLogger(__name__)
 
 _MAX_TOOL_ROUNDS = 3
+_COMPACT_UPTO_PREFIX = "compacted:"
+log = logging.getLogger(__name__)
 
 
 class AgentOrchestrator:
@@ -55,6 +58,7 @@ class AgentOrchestrator:
         sandbox,
         identity,
         adapters,
+        approval,
     ) -> None:
         self.bus = bus
         self.db = db
@@ -68,10 +72,13 @@ class AgentOrchestrator:
         self.sandbox = sandbox
         self.identity = identity
         self.adapters = adapters
+        self.approval = approval
         self._self_ids: dict[str, str] = {}  # platform -> bot id
+        self._compact_locks: dict[str, asyncio.Lock] = {}
 
     async def start(self) -> None:
         self.bus.subscribe(EVENT_MESSAGE_RECEIVED, self.handle_message)
+        self.bus.subscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
         log.info("编排器已就绪")
 
     # ---------------------------------------------------------------- 入站
@@ -194,6 +201,9 @@ class AgentOrchestrator:
         )
         log.info("回复完成 [%sms, tools=%d]: %s", result.latency_ms, result.tool_calls, reply_text[:60])
 
+        # 大上下文：回复完成后异步压缩超长历史（不阻塞本次回复）
+        asyncio.create_task(self._maybe_compact(msg.channel.key()))
+
     async def _generate_reply(self, msg: ChatMessage, person, on_part=None) -> AgentResult:
         """构建上下文并驱动 LLM（流式 + 工具循环）。
 
@@ -204,7 +214,14 @@ class AgentOrchestrator:
         messages: list[dict] = [{"role": t.role, "content": t.content} for t in history]
         messages.append({"role": "user", "content": msg.raw_text or "…"})
 
-        # 2. 记忆检索（本人 + 全局）
+        # 2. 大上下文历史摘要 + 记忆检索（本人 + 全局）
+        compacted = await self._get_compacted(msg.channel.key())
+        hist_ctx = ""
+        if compacted:
+            hist_ctx = f"——历史摘要——\n{compacted.get('summary', '')}\n"
+            key_msgs = compacted.get("key_messages") or []
+            if key_msgs:
+                hist_ctx += "重要的话：\n" + "\n".join(f"- 「{m}」" for m in key_msgs)
         recalls = await self.recall_svc.recall(
             MemoryRecall(
                 query=msg.raw_text, person_id=person.id, limit=settings.memory_recall_k
@@ -214,7 +231,7 @@ class AgentOrchestrator:
             MemoryRecall(query=msg.raw_text, person_id="global", limit=3)
         )
         mem_lines = [f"- {e.content}" for e in recalls + global_recalls]
-        memory_context = "\n".join(mem_lines) if mem_lines else ""
+        memory_context = hist_ctx + (("\n" + "\n".join(mem_lines)) if mem_lines else "")
 
         # 3. system prompt
         card = self.persona.get()
@@ -290,7 +307,7 @@ class AgentOrchestrator:
                     }
                 )
                 for tc in round_tools:
-                    tool_result = await self._exec_tool(tc["name"], tc["arguments"])
+                    tool_result = await self._exec_tool(tc["name"], tc["arguments"], msg)
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_result})
                 continue  # 执行工具后重入
             if round_content:
@@ -305,15 +322,133 @@ class AgentOrchestrator:
         result.parts = flushed if flushed else self._split_reply(text) if text else []
         return result
 
-    async def _exec_tool(self, name: str, arguments_json: str) -> str:
+    async def _exec_tool(self, name: str, arguments_json: str, msg: ChatMessage | None = None) -> str:
         try:
             args = json.loads(arguments_json or "{}")
         except json.JSONDecodeError:
             args = {}
         log.info("工具调用: %s %s", name, arguments_json[:120])
+        # 审批闸门：沙箱默认敏感，插件工具按 sensitive 标记
+        if name == "sandbox_exec" and self.sandbox.available:
+            sensitive = settings.sandbox_requires_approval
+        else:
+            sensitive = self.plugins.is_sensitive(name)
+        if sensitive and msg is not None:
+            return await self.approval.request(
+                name, args, msg.channel, msg.sender_id, msg.sender_name
+            )
         if name == "sandbox_exec" and self.sandbox.available:
             return await self.sandbox.invoke(args.get("code", ""))
         return await self.plugins.invoke_tool(name, arguments_json)
+
+    async def _get_compacted(self, channel_key: str) -> dict | None:
+        raw = await self.db.kv_get(f"{_COMPACT_UPTO_PREFIX}{channel_key}")
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+
+    async def _maybe_compact(self, channel_key: str) -> None:
+        """异步压缩：历史超过阈值时把最旧批次总结为摘要（多级）。"""
+        lock = self._compact_locks.setdefault(channel_key, asyncio.Lock())
+        async with lock:
+            count = await self.db.query_one(
+                "SELECT COUNT(*) AS c FROM messages WHERE channel_key=?",
+                (channel_key,),
+            )
+            if not count or count["c"] <= settings.history_compaction_threshold:
+                return
+            if self.llm.mock:
+                return  # mock 模式不产生垃圾摘要
+            rows = await self.db.query(
+                "SELECT role, content, ts FROM messages WHERE channel_key=? "
+                "ORDER BY ts ASC LIMIT ?",
+                (channel_key, settings.history_compaction_batch),
+            )
+            if not rows:
+                return
+            old = await self._get_compacted(channel_key)
+            excerpt = f"（之前的摘要）{old['summary']}\n" if old else ""
+            excerpt += "\n".join(f"{r['role']}: {r['content']}" for r in rows)
+            raw = await self.llm.chat(
+                [{"role": "user", "content": COMPACTION_PROMPT.format(messages=excerpt[:6000])}],
+                model=settings.llm_think_model,
+            )
+            summary, key_msgs = self._parse_compaction(raw)
+            if not summary:
+                log.warning("压缩总结为空，保留原始消息稍后重试")
+                return
+            await self.db.kv_set(
+                f"{_COMPACT_UPTO_PREFIX}{channel_key}",
+                json.dumps({"summary": summary, "key_messages": key_msgs}, ensure_ascii=False),
+            )
+            # 已压缩的消息删除（内容已进入摘要，摘要即压缩产物）
+            for r in rows:
+                await self.db.execute(
+                    "DELETE FROM messages WHERE channel_key=? AND ts=?",
+                    (channel_key, r["ts"]),
+                )
+            log.info("已压缩 %s 条历史（摘要 %s 字，关键原话 %s 句）", len(rows), len(summary), len(key_msgs))
+
+    def _parse_compaction(self, raw: str) -> tuple[str, list[str]]:
+        """解析压缩结果 JSON（容忍 markdown 代码围栏与多余文本）。"""
+        text = raw.strip()
+        if text.startswith("```"):
+            rest = text[3:]
+            if "```" in rest:
+                text = rest.split("```", 1)[0]
+            if text.startswith("json"):
+                text = text[4:].strip()
+        summary, key_msgs = "", []
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                summary = str(data.get("summary", "")).strip()
+                key_msgs = [
+                    str(m).strip()
+                    for m in (data.get("key_messages") or [])
+                    if str(m).strip()
+                ][:5]
+        except (json.JSONDecodeError, AttributeError):
+            pass
+        if not summary and raw.strip():
+            summary = raw.strip()
+        return summary[: settings.history_summary_max_chars], key_msgs
+
+    async def _on_approval_decided(self, payload: dict) -> None:
+        """审批通过后主动告知来源会话并自动执行工具。"""
+        if payload.get("status") != "approved":
+            return
+        tool_name = payload.get("tool_name")
+        channel_key = payload.get("channel_key")
+        args = payload.get("args") or {}
+        if not channel_key or not tool_name:
+            return
+        try:
+            platform_s, ctype_s, cid = channel_key.split(":")
+            channel = ChatChannel(
+                platform=Platform(platform_s),
+                channel_type=ChannelType(ctype_s),
+                channel_id=cid,
+            )
+        except ValueError:
+            return
+        adapter = self.adapters.get(channel.platform)
+        if not adapter:
+            return
+        try:
+            if tool_name == "sandbox_exec" and self.sandbox.available:
+                result = await self.sandbox.invoke(args.get("code", ""))
+            else:
+                result = await self.plugins.invoke_tool(
+                    tool_name, json.dumps(args, ensure_ascii=False)
+                )
+            text = f"主人批准了，我来帮你执行：\n{result}"
+        except Exception as exc:
+            text = f"主人批准了，但我执行失败了：{exc}"
+        await adapter.send(channel, [text_segment(text)])
 
     # ---------------------------------------------------------------- 工具函数
 
