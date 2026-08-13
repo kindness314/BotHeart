@@ -189,6 +189,9 @@ const SET_FIELD_IDS = {
   initiator_sleep_hour: "setSleepHour",
 };
 
+let settingsSnapshot = null;
+let wizardStep = 1;
+
 /* 常见 LLM 供应商预设（OpenAI 兼容接口）。模型名为推荐值，可手动修改。 */
 const LLM_PROVIDERS = [
   { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1", models: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"], embed: "text-embedding-3-small" },
@@ -241,6 +244,9 @@ function applyProvider(id) {
 $("#setLlmProvider").addEventListener("change", (e) => {
   applyProvider(e.target.value);
 });
+
+// 初始化供应商下拉（script 位于 body 末尾，DOM 已就绪）
+fillProviderSelect();
 
 async function loadSettings() {
   const s = await api("/api/settings");
