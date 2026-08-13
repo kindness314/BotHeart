@@ -51,7 +51,12 @@
         <!-- 第 1 步：LLM -->
         <div class="wizard-panel" id="wiz-1">
           <h3>第一步：配置大模型（LLM）</h3>
-          <p class="hint">支持任何 OpenAI 兼容接口。未配置 API Key 时进入演示模式（mock），回复为模拟内容。</p>
+          <p class="hint">选择供应商后自动填好接口地址与推荐模型（可再修改），也支持自定义任意 OpenAI 兼容接口。未配置 API Key 时进入演示模式（mock）。</p>
+          <label>供应商
+            <select id="setLlmProvider">
+              <option value="">自定义</option>
+            </select>
+          </label>
           <label>接口地址（Base URL）
             <input type="text" id="setLlmBaseUrl" placeholder="https://api.openai.com/v1">
           </label>
@@ -59,14 +64,15 @@
             <input type="password" id="setLlmApiKey" placeholder="sk-..." autocomplete="off">
           </label>
           <label>对话模型
-            <input type="text" id="setLlmChatModel" placeholder="gpt-4o-mini">
+            <input type="text" id="setLlmChatModel" placeholder="gpt-4o-mini" list="modelList">
           </label>
           <label>思考 / 复杂任务模型
-            <input type="text" id="setLlmThinkModel" placeholder="gpt-4o">
+            <input type="text" id="setLlmThinkModel" placeholder="gpt-4o" list="modelList">
           </label>
           <label>向量模型
             <input type="text" id="setLlmEmbedModel" placeholder="text-embedding-3-small">
           </label>
+          <datalist id="modelList"></datalist>
           <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
         </div>
         <!-- 第 2 步：NapCat -->

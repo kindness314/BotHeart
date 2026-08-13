@@ -189,13 +189,64 @@ const SET_FIELD_IDS = {
   initiator_sleep_hour: "setSleepHour",
 };
 
-let settingsSnapshot = null;
-let wizardStep = 1;
+/* 常见 LLM 供应商预设（OpenAI 兼容接口）。模型名为推荐值，可手动修改。 */
+const LLM_PROVIDERS = [
+  { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1", models: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"], embed: "text-embedding-3-small" },
+  { id: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com/v1", models: ["deepseek-chat", "deepseek-reasoner"], embed: "" },
+  { id: "qwen", label: "通义千问（阿里云）", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", models: ["qwen-plus", "qwen-max", "qwen-turbo"], embed: "text-embedding-v3" },
+  { id: "kimi", label: "Kimi（月之暗面）", base_url: "https://api.moonshot.cn/v1", models: ["kimi-k2-0905-preview", "moonshot-v1-32k"], embed: "" },
+  { id: "glm", label: "智谱 GLM", base_url: "https://open.bigmodel.cn/api/paas/v4", models: ["glm-4-flash", "glm-4-plus", "glm-4-air"], embed: "embedding-3" },
+  { id: "siliconflow", label: "硅基流动", base_url: "https://api.siliconflow.cn/v1", models: ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-72B-Instruct", "deepseek-ai/DeepSeek-R1"], embed: "BAAI/bge-m3" },
+  { id: "ollama", label: "Ollama（本地）", base_url: "http://localhost:11434/v1", models: ["qwen2.5", "llama3.1", "deepseek-r1"], embed: "nomic-embed-text" },
+  { id: "gemini", label: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", models: ["gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash"], embed: "text-embedding-004" },
+  { id: "groq", label: "Groq（快）", base_url: "https://api.groq.com/openai/v1", models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"], embed: "" },
+  { id: "mistral", label: "Mistral AI", base_url: "https://api.mistral.ai/v1", models: ["mistral-large-latest", "mistral-small-latest", "codestral-latest"], embed: "mistral-embed" },
+  { id: "xai", label: "xAI（Grok）", base_url: "https://api.x.ai/v1", models: ["grok-2-latest", "grok-beta"], embed: "" },
+  { id: "openrouter", label: "OpenRouter（聚合）", base_url: "https://openrouter.ai/api/v1", models: ["deepseek/deepseek-chat", "openai/gpt-4o", "anthropic/claude-3.5-sonnet"], embed: "" },
+  { id: "together", label: "Together AI", base_url: "https://api.together.xyz/v1", models: ["meta-llama/Llama-3.3-70B-Instruct-Turbo", "deepseek-ai/DeepSeek-V3"], embed: "" },
+];
+/* 注：Anthropic Claude 官方不提供 OpenAI 兼容端点，需第三方代理，未列入预设；
+   opencode serve 为自定义接口（非 /v1/chat/completions），不能作为 LLM 供应商。 */
+
+function fillProviderSelect() {
+  const sel = $("#setLlmProvider");
+  LLM_PROVIDERS.forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.label;
+    sel.appendChild(opt);
+  });
+  const dl = $("#modelList");
+  dl.innerHTML = "";
+  LLM_PROVIDERS.forEach((p) => {
+    p.models.forEach((m) => {
+      const op = document.createElement("option");
+      op.value = m;
+      dl.appendChild(op);
+    });
+  });
+}
+
+function applyProvider(id) {
+  const p = LLM_PROVIDERS.find((x) => x.id === id);
+  if (!p) return;
+  setVal("setLlmBaseUrl", p.base_url);
+  setVal("setLlmChatModel", p.models[0] || "");
+  setVal("setLlmThinkModel", p.models[1] || p.models[0] || "");
+  if (p.embed) setVal("setLlmEmbedModel", p.embed);
+}
+
+$("#setLlmProvider").addEventListener("change", (e) => {
+  applyProvider(e.target.value);
+});
 
 async function loadSettings() {
   const s = await api("/api/settings");
   settingsSnapshot = s;
   for (const key in SET_FIELD_IDS) setVal(SET_FIELD_IDS[key], s[key]);
+  // 按当前 base_url 自动选中供应商（匹配不到保持「自定义」）
+  const matched = LLM_PROVIDERS.find((p) => p.base_url === s.llm_base_url);
+  setVal("setLlmProvider", matched ? matched.id : "");
   renderWizardStep();
 }
 
