@@ -23,10 +23,11 @@ services:
       # QQ 接入走 napcat 服务名（NapCat 的 OneBot v11 WebSocket 服务器端口 3001）
       BOTHEART_NAPCAT_WS_URL: ws://napcat:3001
       # 数据目录固定在容器内 /app/data（宿主机 ../data 挂载）
-      BOTHEART_DATA_DIR: /app/data
     volumes:
       # 运行时数据持久化到宿主机项目根目录的 data/
       - ../data:/app/data
+      # .env 共享挂载：面板保存的配置直接写宿主机 .env（持久化）
+      - ../.env:/app/.env
     ports:
       - "8080:8080" # Web 管理面板
     depends_on:

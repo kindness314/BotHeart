@@ -53,6 +53,15 @@ class OneBot11Adapter(Adapter):
             self._self_id = profile.bot_id
             log.info("QQ 登录账号: %s (%s)", self._bot_name, self._self_id)
 
+    async def reconnect(self) -> None:
+        """按最新配置（ws 地址/token）重建连接：面板保存设置后热生效。"""
+        await self.client.close()
+        self.client = OneBot11Client(
+            settings.napcat_ws_url, settings.napcat_token, self._on_event
+        )
+        await self.client.start()
+        log.info("OneBot 连接已按新配置重建: %s", settings.napcat_ws_url)
+
     async def stop(self) -> None:
         await self.client.close()
 

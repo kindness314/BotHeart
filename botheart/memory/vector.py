@@ -82,7 +82,8 @@ class VectorStore:
             log.info("向量库就绪：%s（集合 %s，维度 %d）", self.url, self.collection, dim)
         except Exception:
             log.warning(
-                "无法连接向量库 %s，向量记忆不可用（降级为纯 SQLite）", self.url, exc_info=True
+                "向量库不可用，向量记忆降级为纯 SQLite；"
+                "若已配置 API Key 仍如此，请检查嵌入模型是否被服务商支持（如无向量模型的服务需另配嵌入模型）"
             )
             if client is not None:
                 try:

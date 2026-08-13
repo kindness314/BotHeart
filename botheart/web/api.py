@@ -362,6 +362,15 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 log.info("LLM 客户端已热更新")
             except Exception:
                 log.exception("LLM 热更新失败")
+        # NapCat 相关变更 → OneBot 适配器热重连（立即生效）
+        if any(key.startswith("napcat_") for key in changed):
+            napcat = deps.adapters.get(Platform.QQ) if deps.adapters else None
+            if napcat and hasattr(napcat, "reconnect"):
+                try:
+                    await napcat.reconnect()
+                    log.info("NapCat 连接已热重连")
+                except Exception:
+                    log.exception("NapCat 热重连失败（容器重启后生效）")
         return _settings_snapshot(deps)
 
     # ------------------------------------------------------------ 测试对话
