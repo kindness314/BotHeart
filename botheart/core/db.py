@@ -1,0 +1,134 @@
+"""SQLite 存储层（aiosqlite）。"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+log = logging.getLogger(__name__)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS persons (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  note TEXT DEFAULT '',
+  created_at REAL,
+  last_active_at REAL
+);
+CREATE TABLE IF NOT EXISTS bindings (
+  platform TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  person_id TEXT NOT NULL,
+  name TEXT DEFAULT '',
+  is_owner INTEGER DEFAULT 0,
+  PRIMARY KEY (platform, external_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  channel_key TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT,
+  sender_id TEXT,
+  sender_name TEXT,
+  segments_json TEXT,
+  ts REAL
+);
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  person_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  content TEXT NOT NULL,
+  importance REAL,
+  tags_json TEXT DEFAULT '[]',
+  created_at REAL,
+  last_access_at REAL DEFAULT 0,
+  access_count INTEGER DEFAULT 0,
+  source_channel TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS channels (
+  key TEXT PRIMARY KEY,
+  platform TEXT,
+  channel_type TEXT,
+  channel_id TEXT,
+  last_active REAL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS plugin_state (
+  plugin TEXT PRIMARY KEY,
+  enabled INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS kv (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+"""
+
+
+class DB:
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        self._conn: aiosqlite.Connection | None = None
+
+    async def init(self) -> None:
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(self.path)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.executescript(_SCHEMA)
+        await self._conn.commit()
+        log.info("数据库就绪: %s", self.path)
+
+    async def close(self) -> None:
+        if self._conn:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("数据库未初始化，请先调用 await db.init()")
+        return self._conn
+
+    async def execute(self, sql: str, params: tuple = ()) -> int:
+        """执行写操作，返回 lastrowid。"""
+        cur = await self.conn.execute(sql, params)
+        await self.conn.commit()
+        return cur.lastrowid or 0
+
+    async def execute_many(self, sql: str, seq: list[tuple]) -> None:
+        await self.conn.executemany(sql, seq)
+        await self.conn.commit()
+
+    async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(sql, params)
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def query_one(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:
+        rows = await self.query(sql, params)
+        return rows[0] if rows else None
+
+    # ---- KV 便捷方法 ----
+    async def kv_get(self, key: str) -> str | None:
+        row = await self.query_one("SELECT value FROM kv WHERE key=?", (key,))
+        return row["value"] if row else None
+
+    async def kv_set(self, key: str, value: str) -> None:
+        await self.execute(
+            "INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+
+def dumps_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def loads_json(s: str | None, default: Any = None) -> Any:
+    if not s:
+        return default
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        return default

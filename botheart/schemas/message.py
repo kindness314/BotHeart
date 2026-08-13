@@ -1,0 +1,101 @@
+"""统一消息模型：所有平台的消息在此归一化。"""
+from __future__ import annotations
+
+import time
+import uuid
+from enum import Enum
+
+from pydantic import BaseModel, Field
+
+
+class Platform(str, Enum):
+    QQ = "qq"
+    DISCORD = "discord"
+    TELEGRAM = "telegram"
+    CONSOLE = "console"  # 终端调试平台
+
+
+class ChannelType(str, Enum):
+    PRIVATE = "private"
+    GROUP = "group"
+
+
+class SegmentType(str, Enum):
+    TEXT = "text"
+    IMAGE = "image"
+    FACE = "face"
+    AT = "at"
+    REPLY = "reply"
+    VOICE = "voice"
+    VIDEO = "video"
+    RECORD = "record"
+    FILE = "file"
+
+
+class Segment(BaseModel):
+    type: SegmentType
+    data: dict[str, str] = Field(default_factory=dict)
+
+
+class ChatChannel(BaseModel):
+    """一个会话通道（平台 + 私聊/群聊 + 目标 id）。"""
+
+    platform: Platform
+    channel_type: ChannelType
+    channel_id: str
+
+    def key(self) -> str:
+        return f"{self.platform.value}:{self.channel_type.value}:{self.channel_id}"
+
+
+class ChatMessage(BaseModel):
+    """归一化后的入站消息。"""
+
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
+    platform: Platform
+    channel: ChatChannel
+    sender_id: str
+    sender_name: str
+    segments: list[Segment] = Field(default_factory=list)
+    raw_text: str = ""
+    msg_id: str = ""  # 平台原始消息 id（用于回复引用）
+    timestamp: float = Field(default_factory=time.time)
+    is_self: bool = False  # 是否机器人自己发出的消息（回声）
+
+
+class OutgoingMessage(BaseModel):
+    """出站消息。"""
+
+    channel: ChatChannel
+    segments: list[Segment] = Field(default_factory=list)
+    group_msg_id: str = ""  # 平台回复链 id，用于连续拆分消息保持回复串
+
+
+class PlatformProfile(BaseModel):
+    platform: Platform
+    bot_id: str = ""
+    bot_name: str = ""
+    connected: bool = False
+
+
+def text_segment(text: str) -> Segment:
+    return Segment(type=SegmentType.TEXT, data={"text": text})
+
+
+def extract_text(segments: list[Segment]) -> str:
+    """从分段中提取纯文本（at/图片等非文本段会以占位符标注）。"""
+    parts: list[str] = []
+    for seg in segments:
+        if seg.type == SegmentType.TEXT:
+            parts.append(seg.data.get("text", ""))
+        elif seg.type == SegmentType.AT:
+            parts.append("@")
+        elif seg.type == SegmentType.IMAGE:
+            parts.append("[图片]")
+        elif seg.type == SegmentType.VOICE:
+            parts.append("[语音]")
+        elif seg.type == SegmentType.FACE:
+            parts.append("[表情]")
+        elif seg.type == SegmentType.VIDEO:
+            parts.append("[视频]")
+    return "".join(parts).strip()

@@ -1,0 +1,80 @@
+"""BotHeart 配置系统 — 环境变量前缀 BOTHEART_，支持 .env 文件。
+
+所有配置均可通过环境变量覆盖，例如 BOTHEART_LLM_BASE_URL。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="BOTHEART_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # ---- 基础 ----
+    data_dir: Path = Path("data")
+    web_port: int = 8080
+    # Web 面板鉴权 token；为空表示不鉴权
+    admin_token: str = ""
+    # 拥有者绑定，格式 "platform:external_id"，例如 "qq:12345678"
+    owner_binding: str = ""
+
+    # ---- LLM（OpenAI 兼容接口）----
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_api_key: str = ""
+    # 快速模型：日常对话
+    llm_chat_model: str = "gpt-4o-mini"
+    # 强模型：复杂任务/工具调用/记忆整理
+    llm_think_model: str = "gpt-4o"
+    llm_embed_model: str = "text-embedding-3-small"
+    llm_temperature: float = 0.85
+    # 无 API key 时用内置 mock 模型（演示/测试用）
+    llm_mock: bool = False
+
+    # ---- NapCat OneBot v11 ----
+    napcat_ws_url: str = "ws://127.0.0.1:3001"
+    napcat_token: str = ""
+
+    # ---- 向量记忆 ----
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_collection: str = "botheart_memories"
+
+    # ---- 代码沙箱 ----
+    sandbox_enabled: bool = False
+    sandbox_image: str = "botheart-sandbox:latest"
+    sandbox_pool_size: int = 2
+    sandbox_timeout: int = 30
+
+    # ---- 主动对话 ----
+    initiator_enabled: bool = False
+    initiator_interval_min: int = 30
+    initiator_max_per_day: int = 4
+    initiator_wake_hour: int = 8
+    initiator_sleep_hour: int = 23
+
+    # ---- 对话行为 ----
+    reply_max_len: int = 400
+    # 超过该长度的人话回复会被拆成多条发送
+    reply_split_len: int = 60
+    # 两条回复之间的最小间隔（人话化节奏）
+    reply_min_interval_s: float = 1.2
+    history_turns: int = 12
+    memory_recall_k: int = 6
+    memory_consolidate_interval_min: int = 10
+
+    # 人设文件路径（相对 data_dir 或绝对路径）
+    persona_file: Path = Path("persona.yaml")
+
+    @property
+    def persona_path(self) -> Path:
+        p = self.persona_file
+        return p if p.is_absolute() else self.data_dir / p
+
+
+settings = Settings()

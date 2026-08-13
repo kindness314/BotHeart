@@ -1,0 +1,52 @@
+"""异步事件总线 — 模块间解耦通信。"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import defaultdict
+from typing import Any, Awaitable, Callable
+
+log = logging.getLogger(__name__)
+
+Handler = Callable[[Any], Awaitable[None]]
+
+# ---- 事件名常量 ----
+EVENT_MESSAGE_RECEIVED = "message.received"
+EVENT_MESSAGE_SENT = "message.sent"
+EVENT_AGENT_STARTED = "agent.started"
+EVENT_AGENT_FINISHED = "agent.finished"
+EVENT_MEMORY_CREATED = "memory.created"
+EVENT_PERSONA_CHANGED = "persona.changed"
+EVENT_PLUGIN_LOADED = "plugin.loaded"
+EVENT_PLUGIN_UNLOADED = "plugin.unloaded"
+EVENT_INITIATOR_TRIGGER = "initiator.trigger"
+
+
+class EventBus:
+    def __init__(self) -> None:
+        self._subs: dict[str, list[Handler]] = defaultdict(list)
+        self._lock = asyncio.Lock()
+
+    def subscribe(self, event: str, handler: Handler) -> None:
+        """订阅事件。handler 接收一个 payload 参数。"""
+        self._subs[event].append(handler)
+
+    def unsubscribe(self, event: str, handler: Handler) -> None:
+        if event in self._subs and handler in self._subs[event]:
+            self._subs[event].remove(handler)
+
+    async def emit(self, event: str, payload: Any = None) -> None:
+        """发布事件：并行等待所有订阅者完成。"""
+        handlers = list(self._subs.get(event, []))
+        if not handlers:
+            return
+        results = await asyncio.gather(
+            *(self._safe_call(h, event, payload) for h in handlers),
+            return_exceptions=True,
+        )
+        for r in results:
+            if isinstance(r, Exception):
+                log.error("事件 %s 处理器异常: %s", event, r)
+
+    async def _safe_call(self, handler: Handler, event: str, payload: Any) -> None:
+        await handler(payload)
