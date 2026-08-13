@@ -4,18 +4,10 @@
 """
 from __future__ import annotations
 
-# 系统提示词模板：身份 / 性格 / 说话风格 / 喜好 / 习惯 / 关系 / 情感状态 / 当前时间 / 规则 / 记忆注入区。
-# `{memory_context}` 为记忆注入占位，非空时按格式 `——相关记忆——\n{memory_context}\n——` 呈现，为空时省略。
-SYSTEM_PROMPT_TEMPLATE = """你是 {name}{avatar_emoji}，{gender}性，{age} 岁。
-
-{background}
-
-# 性格
-{personality}
-
-# 说话风格
-{speech_style}
-
+# 系统提示词模板：人格宪法（最高优先级）→ 身份 / 性格 / 说话风格 / 喜好 / 习惯 / 关系 / 情感状态 / 当前时间 / 规则 / 记忆注入区。
+# `{constitution}` 为人格宪法占位（空时省略）；`{memory_context}` 为记忆注入占位，
+# 非空时按格式 `——相关记忆——\n{memory_context}\n——` 呈现，为空时省略。
+SYSTEM_PROMPT_TEMPLATE = """{constitution}你是 {name}{avatar_emoji}，{gender}性，{age} 岁。
 # 喜好
 喜欢：{likes}
 不喜欢：{dislikes}

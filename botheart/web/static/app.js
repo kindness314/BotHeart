@@ -335,7 +335,7 @@ async function loadPersona() {
   setVal("pHabits", (p.habits || []).join("，"));
   setVal("pRelationship", p.relationship);
   setVal("pRules", (p.rules || []).join("\n"));
-  personaExamples = (p.dialogue_examples || []).map((ex) => ({ user: ex.user || "", bot: ex.bot || "" }));
+  setVal("pConstitution", p.constitution || "");
   renderExamples();
 }
 
@@ -346,7 +346,7 @@ $("#btnAddExample").addEventListener("click", () => {
 
 $("#btnPersonaSave").addEventListener("click", () => {
   const card = {
-    name: $("#pName").value.trim() || "小芯",
+    name: $("#pName").value.trim() || "心",
     avatar_emoji: $("#pEmoji").value.trim(),
     gender: $("#pGender").value.trim(),
     age: $("#pAge").value.trim(),
@@ -361,6 +361,7 @@ $("#btnPersonaSave").addEventListener("click", () => {
       .filter((ex) => ex.user.trim() || ex.bot.trim())
       .map((ex) => ({ user: ex.user.trim(), bot: ex.bot.trim() })),
     rules: String($("#pRules").value || "").split("\n").map((x) => x.trim()).filter(Boolean),
+    constitution: $("#pConstitution").value,
   };
   api("/api/persona", { method: "PUT", body: card })
     .then(() => toast("人设已保存"))

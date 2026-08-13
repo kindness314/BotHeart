@@ -1,5 +1,5 @@
-"""人设管理测试：默认模板生成、保存读回、system prompt 组装。"""
-from botheart.agent.persona import PersonaManager
+"""人设管理测试：默认人设（心+宪法）、保存读回、system prompt 组装。"""
+from botheart.agent.persona import PersonaManager, default_persona
 from botheart.schemas.persona import EmotionState, PersonaCard
 
 
@@ -8,6 +8,13 @@ async def test_default_persona_created(tmp_path):
     card = pm.get()
     assert card.name
     assert (tmp_path / "persona.yaml").exists()
+
+
+def test_default_persona_is_xin_with_constitution():
+    card = default_persona()
+    assert card.name == "心"
+    assert "人格公理" in card.constitution
+    assert "真实永远优先于表演" in card.constitution
 
 
 async def test_save_roundtrip(tmp_path):
@@ -20,6 +27,24 @@ async def test_save_roundtrip(tmp_path):
     loaded = pm2.get()
     assert loaded.name == "测试芯"
     assert loaded.personality == ["独立", "机灵"]
+    assert loaded.constitution == card.constitution
+
+
+def test_system_prompt_injects_constitution():
+    pm = PersonaManager.__new__(PersonaManager)
+    card = default_persona()
+    sp = pm.build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "")
+    assert sp.startswith("# Persona Constitution")
+    assert "人格公理" in sp
+    assert "心" in sp
+
+
+def test_system_prompt_without_constitution():
+    pm = PersonaManager.__new__(PersonaManager)
+    card = PersonaCard(name="测试")
+    sp = pm.build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "")
+    assert not sp.startswith("# Persona Constitution")
+    assert "测试" in sp
 
 
 def test_system_prompt_contains_identity():
