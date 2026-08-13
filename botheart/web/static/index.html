@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BotHeart 管理面板</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">BotHeart 管理面板</div>
+    <div class="topbar-right">
+      <span id="connStatus" class="conn-badge">连接中…</span>
+      <button id="btnLogin" class="btn btn-ghost" type="button">重新登录</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabbar">
+    <button class="tab active" data-tab="status" type="button">状态</button>
+    <button class="tab" data-tab="settings" type="button">设置</button>
+    <button class="tab" data-tab="persona" type="button">人设</button>
+    <button class="tab" data-tab="memories" type="button">记忆</button>
+    <button class="tab" data-tab="persons" type="button">人物</button>
+    <button class="tab" data-tab="plugins" type="button">插件</button>
+    <button class="tab" data-tab="chat" type="button">测试对话</button>
+    <button class="tab" data-tab="logs" type="button">日志</button>
+  </nav>
+
+  <main class="container">
+    <!-- 状态 -->
+    <section class="page" id="page-status">
+      <div class="page-head">
+        <h2>运行状态</h2>
+        <button id="btnRefreshStatus" class="btn" type="button">刷新</button>
+      </div>
+      <div id="statusGrid" class="card-grid"></div>
+      <div class="card" id="statusExtra"></div>
+    </section>
+
+    <!-- 设置引导向导 -->
+    <section class="page hidden" id="page-settings">
+      <h2>设置引导</h2>
+      <ol class="steps" id="wizardSteps">
+        <li class="step active" data-step="1">1. LLM</li>
+        <li class="step" data-step="2">2. NapCat</li>
+        <li class="step" data-step="3">3. 行为</li>
+        <li class="step" data-step="4">4. 完成</li>
+      </ol>
+      <div class="card">
+        <!-- 第 1 步：LLM -->
+        <div class="wizard-panel" id="wiz-1">
+          <h3>第一步：配置大模型（LLM）</h3>
+          <p class="hint">支持任何 OpenAI 兼容接口。未配置 API Key 时进入演示模式（mock），回复为模拟内容。</p>
+          <label>接口地址（Base URL）
+            <input type="text" id="setLlmBaseUrl" placeholder="https://api.openai.com/v1">
+          </label>
+          <label>API Key
+            <input type="password" id="setLlmApiKey" placeholder="sk-..." autocomplete="off">
+          </label>
+          <label>对话模型
+            <input type="text" id="setLlmChatModel" placeholder="gpt-4o-mini">
+          </label>
+          <label>思考 / 复杂任务模型
+            <input type="text" id="setLlmThinkModel" placeholder="gpt-4o">
+          </label>
+          <label>向量模型
+            <input type="text" id="setLlmEmbedModel" placeholder="text-embedding-3-small">
+          </label>
+          <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
+        </div>
+        <!-- 第 2 步：NapCat -->
+        <div class="wizard-panel hidden" id="wiz-2">
+          <h3>第二步：连接 NapCat（QQ）</h3>
+          <p class="hint">启动 NapCat 后，在「网络配置」中开启 WebSocket 服务器，地址一般为 ws://127.0.0.1:3001；
+            Token 需与 NapCat 的 Access Token 一致（没有可留空）。</p>
+          <label>WebSocket 地址
+            <input type="text" id="setNapcatWsUrl" placeholder="ws://127.0.0.1:3001">
+          </label>
+          <label>Access Token
+            <input type="password" id="setNapcatToken" placeholder="可选" autocomplete="off">
+          </label>
+        </div>
+        <!-- 第 3 步：行为 -->
+        <div class="wizard-panel hidden" id="wiz-3">
+          <h3>第三步：行为设置</h3>
+          <label class="inline"><input type="checkbox" id="setInitiatorEnabled"> 开启主动对话（到点主动找主人聊天）</label>
+          <label>主动对话间隔（分钟）
+            <input type="number" id="setInitiatorInterval" min="1" max="1440">
+          </label>
+          <label>每天最多主动次数
+            <input type="number" id="setInitiatorMaxPerDay" min="0" max="100">
+          </label>
+          <label>活跃时间段（小时，0-23）
+            <input type="number" id="setWakeHour" min="0" max="23"> 至
+            <input type="number" id="setSleepHour" min="0" max="23">
+          </label>
+        </div>
+        <!-- 第 4 步：完成 -->
+        <div class="wizard-panel hidden" id="wiz-4">
+          <h3>第四步：完成</h3>
+          <p class="hint">确认以上配置无误后保存。保存后配置写入 .env 文件，LLM 相关变更即时生效。</p>
+          <ul id="wizSummary" class="summary"></ul>
+          <div id="wizResult" class="result hidden"></div>
+        </div>
+        <div class="wizard-nav">
+          <button id="btnWizPrev" class="btn" type="button">上一步</button>
+          <button id="btnWizNext" class="btn btn-primary" type="button">下一步</button>
+          <button id="btnWizSave" class="btn btn-success hidden" type="button">保存并完成</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 人设 -->
+    <section class="page hidden" id="page-persona">
+      <div class="page-head">
+        <h2>人设编辑</h2>
+        <button id="btnPersonaSave" class="btn btn-primary" type="button">保存人设</button>
+      </div>
+      <div class="card grid-2">
+        <label>名字 <input type="text" id="pName"></label>
+        <label>头像表情 <input type="text" id="pEmoji"></label>
+        <label>性别 <input type="text" id="pGender"></label>
+        <label>年龄 <input type="text" id="pAge"></label>
+      </div>
+      <div class="card">
+        <label>背景故事 <textarea id="pBackground" rows="2"></textarea></label>
+        <label>性格（逗号分隔）<input type="text" id="pPersonality"></label>
+        <label>说话风格 <textarea id="pSpeechStyle" rows="2"></textarea></label>
+        <label>喜好（逗号分隔）<input type="text" id="pLikes"></label>
+        <label>讨厌（逗号分隔）<input type="text" id="pDislikes"></label>
+        <label>习惯（逗号分隔）<input type="text" id="pHabits"></label>
+        <label>关系描述 <textarea id="pRelationship" rows="2"></textarea></label>
+        <label>规则（每行一条）<textarea id="pRules" rows="4"></textarea></label>
+      </div>
+      <div class="card">
+        <div class="page-head">
+          <h3>对话示例</h3>
+          <button id="btnAddExample" class="btn" type="button">+ 添加示例</button>
+        </div>
+        <div id="exampleList"></div>
+      </div>
+    </section>
+
+    <!-- 记忆 -->
+    <section class="page hidden" id="page-memories">
+      <div class="page-head">
+        <h2>记忆库</h2>
+        <button id="btnMemoryRefresh" class="btn" type="button">刷新</button>
+      </div>
+      <div class="card filters">
+        <label>人物 ID <input type="text" id="memPersonId" value="global"></label>
+        <label>类型
+          <select id="memKind">
+            <option value="">全部</option>
+            <option value="core">核心</option>
+            <option value="episodic">事件</option>
+            <option value="semantic">语义</option>
+          </select>
+        </label>
+        <label>条数 <input type="number" id="memLimit" value="50" min="1" max="500"></label>
+        <button id="btnMemoryQuery" class="btn btn-primary" type="button">查询</button>
+      </div>
+      <div class="card">
+        <table class="table">
+          <thead>
+            <tr><th>内容</th><th>类型</th><th>重要性</th><th>时间</th><th>人物</th><th>操作</th></tr>
+          </thead>
+          <tbody id="memRows"></tbody>
+        </table>
+        <p id="memEmpty" class="muted hidden">暂无记忆</p>
+      </div>
+    </section>
+
+    <!-- 人物 -->
+    <section class="page hidden" id="page-persons">
+      <div class="page-head">
+        <h2>人物管理</h2>
+        <button id="btnPersonsRefresh" class="btn" type="button">刷新</button>
+      </div>
+      <div class="card">
+        <h3>新建人物</h3>
+        <div class="row">
+          <label>名字 <input type="text" id="newPersonName" placeholder="如：妈妈"></label>
+          <label>备注 <input type="text" id="newPersonNote" placeholder="可选"></label>
+          <button id="btnPersonCreate" class="btn btn-primary" type="button">创建</button>
+        </div>
+      </div>
+      <div id="personList" class="card-grid"></div>
+    </section>
+
+    <!-- 插件 -->
+    <section class="page hidden" id="page-plugins">
+      <div class="page-head">
+        <h2>插件管理</h2>
+        <button id="btnPluginsRefresh" class="btn" type="button">刷新</button>
+      </div>
+      <div class="card">
+        <ul id="pluginList" class="plugin-list"></ul>
+      </div>
+    </section>
+
+    <!-- 测试对话 -->
+    <section class="page hidden" id="page-chat">
+      <div class="page-head">
+        <h2>测试对话</h2>
+        <button id="btnChatClear" class="btn" type="button">清空</button>
+      </div>
+      <div class="card chat-box">
+        <div id="chatMessages" class="chat-messages"></div>
+        <div class="chat-input">
+          <input type="text" id="chatText" placeholder="输入一句话，测试 bot 如何回应…" autocomplete="off">
+          <button id="btnChatSend" class="btn btn-primary" type="button">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 日志 -->
+    <section class="page hidden" id="page-logs">
+      <div class="page-head">
+        <h2>运行日志</h2>
+        <div class="row">
+          <label class="inline"><input type="checkbox" id="logAuto" checked> 自动刷新（5 秒）</label>
+          <button id="btnLogsRefresh" class="btn" type="button">刷新</button>
+        </div>
+      </div>
+      <pre id="logContent" class="log-view"></pre>
+    </section>
+  </main>
+
+  <!-- 登录弹窗 -->
+  <div class="modal-backdrop hidden" id="loginModal">
+    <div class="modal">
+      <h3>需要管理员令牌</h3>
+      <p class="hint">服务端开启了鉴权。请输入 .env 中配置的 <code>BOTHEART_ADMIN_TOKEN</code>
+        （服务端未配置时留空即可）。令牌只保存在本机浏览器 localStorage。</p>
+      <input type="password" id="loginToken" placeholder="Admin Token" autocomplete="off">
+      <div class="modal-actions">
+        <button id="btnLoginCancel" class="btn" type="button">取消</button>
+        <button id="btnLoginOk" class="btn btn-primary" type="button">保存并进入</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

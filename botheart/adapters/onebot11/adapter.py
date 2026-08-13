@@ -1,0 +1,157 @@
+"""OneBot v11 适配器（QQ / NapCat）。"""
+from __future__ import annotations
+
+import logging
+
+from botheart.adapters.base import Adapter
+from botheart.adapters.onebot11.client import OneBot11Client
+from botheart.config import settings
+from botheart.core.bus import EventBus
+from botheart.schemas.message import (
+    ChannelType,
+    ChatChannel,
+    ChatMessage,
+    OutgoingMessage,
+    Platform,
+    PlatformProfile,
+    Segment,
+    SegmentType,
+    extract_text,
+)
+
+log = logging.getLogger(__name__)
+
+# OneBot v11 消息类型 → 内部 SegmentType
+_TYPE_MAP = {
+    "text": SegmentType.TEXT,
+    "face": SegmentType.FACE,
+    "image": SegmentType.IMAGE,
+    "at": SegmentType.AT,
+    "reply": SegmentType.REPLY,
+    "record": SegmentType.VOICE,
+    "voice": SegmentType.VOICE,
+    "video": SegmentType.VIDEO,
+    "file": SegmentType.FILE,
+}
+
+
+class OneBot11Adapter(Adapter):
+    platform = Platform.QQ
+
+    def __init__(self, bus: EventBus) -> None:
+        super().__init__(bus)
+        self.client = OneBot11Client(
+            settings.napcat_ws_url, settings.napcat_token, self._on_event
+        )
+        self._self_id: str = ""
+        self._bot_name: str = ""
+
+    async def start(self) -> None:
+        await self.client.start()
+        profile = await self.get_profile()
+        if profile.connected:
+            self._self_id = profile.bot_id
+            log.info("QQ 登录账号: %s (%s)", self._bot_name, self._self_id)
+
+    async def stop(self) -> None:
+        await self.client.close()
+
+    # ---------------------------------------------------------------- 入站
+
+    async def _on_event(self, data: dict) -> None:
+        if data.get("post_type") != "message":
+            return
+        message_type = data.get("message_type")
+        if message_type not in ("group", "private"):
+            return
+        sender = data.get("sender") or {}
+        user_id = str(data.get("user_id") or "")
+        if message_type == "group":
+            channel = ChatChannel(
+                platform=Platform.QQ,
+                channel_type=ChannelType.GROUP,
+                channel_id=str(data.get("group_id") or ""),
+            )
+        else:
+            channel = ChatChannel(
+                platform=Platform.QQ,
+                channel_type=ChannelType.PRIVATE,
+                channel_id=user_id,
+            )
+        segments = self._to_segments(data.get("message") or [])
+        msg = ChatMessage(
+            platform=Platform.QQ,
+            channel=channel,
+            sender_id=user_id,
+            sender_name=str(sender.get("card") or sender.get("nickname") or user_id),
+            segments=segments,
+            raw_text=extract_text(segments),
+            msg_id=str(data.get("message_id") or ""),
+            is_self=bool(self._self_id and user_id == self._self_id),
+        )
+        await self._dispatch(msg)
+
+    def _to_segments(self, raw: list) -> list[Segment]:
+        out: list[Segment] = []
+        for item in raw:
+            t = item.get("type", "text")
+            data = dict(item.get("data") or {})
+            seg_type = _TYPE_MAP.get(t)
+            if seg_type is None:
+                continue
+            out.append(Segment(type=seg_type, data=data))
+        return out
+
+    # ---------------------------------------------------------------- 出站
+
+    async def send(self, channel: ChatChannel, segments: list[Segment]) -> OutgoingMessage:
+        if not self.client.connected:
+            log.warning("NapCat 未连接，消息丢弃: %s", extract_text(segments)[:50])
+            return OutgoingMessage(channel=channel, segments=segments)
+        message = self._to_onebot(segments)
+        try:
+            if channel.channel_type == ChannelType.GROUP:
+                params = {"message_type": "group", "group_id": int(channel.channel_id), "message": message}
+            else:
+                params = {"message_type": "private", "user_id": int(channel.channel_id), "message": message}
+        except ValueError:
+            log.error("非法 channel_id: %s", channel.channel_id)
+            return OutgoingMessage(channel=channel, segments=segments)
+        resp = await self.client.call_action("send_msg", params)
+        group_msg_id = ""
+        if resp and resp.get("status") == "ok" and resp.get("data"):
+            group_msg_id = str(resp["data"].get("message_id") or "")
+        return OutgoingMessage(channel=channel, segments=segments, group_msg_id=group_msg_id)
+
+    def _to_onebot(self, segments: list[Segment]) -> list[dict]:
+        out: list[dict] = []
+        for seg in segments:
+            d = seg.data
+            if seg.type == SegmentType.TEXT:
+                out.append({"type": "text", "data": {"text": d.get("text", "")}})
+            elif seg.type == SegmentType.IMAGE:
+                keep = {k: v for k, v in d.items() if k in ("file", "url", "path")}
+                out.append({"type": "image", "data": keep})
+            elif seg.type == SegmentType.AT:
+                out.append({"type": "at", "data": {"qq": d.get("qq", "")}})
+            elif seg.type == SegmentType.REPLY:
+                out.append({"type": "reply", "data": {"id": d.get("id", "")}})
+            elif seg.type == SegmentType.FACE:
+                out.append({"type": "face", "data": {"id": d.get("id", "")}})
+            else:
+                out.append({"type": seg.type.value, "data": dict(d)})
+        return out
+
+    async def get_profile(self) -> PlatformProfile:
+        resp = await self.client.call_action("get_login_info")
+        if resp and resp.get("status") == "ok" and resp.get("data"):
+            data = resp["data"]
+            self._self_id = str(data.get("user_id") or "")
+            self._bot_name = str(data.get("nickname") or "")
+            return PlatformProfile(
+                platform=Platform.QQ,
+                bot_id=self._self_id,
+                bot_name=self._bot_name,
+                connected=self.client.connected,
+            )
+        return PlatformProfile(platform=Platform.QQ, connected=self.client.connected)

@@ -1,0 +1,657 @@
+"use strict";
+
+/* BotHeart 管理面板前端 —— 原生 JS + fetch，无构建、无外部 CDN */
+
+const TOKEN_KEY = "botheart_admin_token";
+let token = localStorage.getItem(TOKEN_KEY) || "";
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+/* ---------------- 通用工具 ---------------- */
+
+async function api(path, options = {}) {
+  const headers = Object.assign({}, options.headers || {});
+  if (token) headers["Authorization"] = "Bearer " + token;
+  if (options.body !== undefined && !(options.body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+    options = Object.assign({}, options, { body: JSON.stringify(options.body) });
+  }
+  const resp = await fetch(path, Object.assign({}, options, { headers }));
+  if (resp.status === 401) {
+    showLogin();
+    const err = new Error("未授权，请先登录");
+    err.unauthorized = true;
+    throw err;
+  }
+  if (!resp.ok) {
+    let detail = resp.status + " " + resp.statusText;
+    try {
+      const j = await resp.json();
+      if (j && j.detail) {
+        detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+      }
+    } catch (e) { /* 忽略解析失败 */ }
+    throw new Error(detail);
+  }
+  const text = await resp.text();
+  return text ? JSON.parse(text) : null;
+}
+
+function toast(msg, isError = false) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.toggle("error", Boolean(isError));
+  el.classList.remove("hidden");
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => el.classList.add("hidden"), 2600);
+}
+
+function fmtTime(ts) {
+  if (!ts) return "-";
+  return new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false });
+}
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function setVal(id, v) {
+  const el = $("#" + id);
+  if (!el) return;
+  if (el.type === "checkbox") el.checked = Boolean(v);
+  else el.value = v == null ? "" : String(v);
+}
+
+function splitList(s) {
+  return String(s || "").split(/[，,]/).map((x) => x.trim()).filter(Boolean);
+}
+
+/* ---------------- Tab 切换 ---------------- */
+
+let currentTab = "status";
+let logTimer = null;
+
+function switchTab(name) {
+  currentTab = name;
+  $$("#tabbar .tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  $$(".page").forEach((p) => p.classList.toggle("hidden", p.id !== "page-" + name));
+  if (name === "logs") refreshLogTimer();
+  else clearInterval(logTimer);
+  const loader = TAB_LOADERS[name];
+  if (loader) loader().catch((e) => toast("加载失败：" + e.message, true));
+  if (name === "chat") $("#chatText").focus();
+}
+
+const TAB_LOADERS = {
+  status: loadStatus,
+  settings: loadSettings,
+  persona: loadPersona,
+  memories: loadMemories,
+  persons: loadPersons,
+  plugins: loadPlugins,
+  chat: () => {},
+  logs: loadLogs,
+};
+
+$("#tabbar").addEventListener("click", (e) => {
+  const btn = e.target.closest(".tab");
+  if (btn) switchTab(btn.dataset.tab);
+});
+
+/* ---------------- 状态页 ---------------- */
+
+async function loadStatus() {
+  const st = await api("/api/status");
+  const s = st.services || {};
+  const cards = [
+    {
+      title: "LLM",
+      items: [
+        ["模式", s.llm && s.llm.mock ? "演示模式（mock）" : "真实调用"],
+        ["模型", (s.llm && s.llm.model) || "-"],
+        ["接口", (s.llm && s.llm.base_url) || "-"],
+      ],
+    },
+    {
+      title: "NapCat（QQ）",
+      items: [
+        ["连接", s.napcat && s.napcat.connected ? "已连接" : "未连接"],
+        ["地址", (s.napcat && s.napcat.ws_url) || "-"],
+      ],
+    },
+    {
+      title: "向量记忆（Qdrant）",
+      items: [
+        ["可用", s.qdrant && s.qdrant.available ? "可用" : "不可用（降级为纯 SQLite）"],
+      ],
+    },
+    {
+      title: "代码沙箱",
+      items: [
+        ["开关", s.sandbox && s.sandbox.enabled ? "已开启" : "已关闭"],
+        ["可用", s.sandbox && s.sandbox.available ? "可用" : "不可用"],
+      ],
+    },
+    {
+      title: "主动对话",
+      items: [
+        ["开关", s.initiator && s.initiator.enabled ? "已开启" : "已关闭"],
+      ],
+    },
+  ];
+  const grid = $("#statusGrid");
+  grid.innerHTML = "";
+  for (const c of cards) {
+    const card = document.createElement("div");
+    card.className = "card status-card";
+    let html = "<h3>" + esc(c.title) + "</h3><table class='kv'>";
+    for (const pair of c.items) {
+      html += "<tr><td>" + esc(pair[0]) + "</td><td>" + esc(pair[1]) + "</td></tr>";
+    }
+    html += "</table>";
+    card.innerHTML = html;
+    grid.appendChild(card);
+  }
+  $("#statusExtra").innerHTML =
+    "<h3>概览</h3><p>版本 <code>" + esc(st.version || "-") +
+    "</code> ｜ 当前人设：" + esc(st.persona_name || "（未设置）") + "</p>";
+  const badge = $("#connStatus");
+  badge.textContent = "已连接";
+  badge.classList.remove("error");
+}
+
+$("#btnRefreshStatus").addEventListener("click", () => {
+  loadStatus().catch((e) => toast(e.message, true));
+});
+
+/* ---------------- 设置向导 ---------------- */
+
+const SET_FIELD_IDS = {
+  llm_base_url: "setLlmBaseUrl",
+  llm_api_key: "setLlmApiKey",
+  llm_chat_model: "setLlmChatModel",
+  llm_think_model: "setLlmThinkModel",
+  llm_embed_model: "setLlmEmbedModel",
+  llm_mock: "setLlmMock",
+  napcat_ws_url: "setNapcatWsUrl",
+  napcat_token: "setNapcatToken",
+  initiator_enabled: "setInitiatorEnabled",
+  initiator_interval_min: "setInitiatorInterval",
+  initiator_max_per_day: "setInitiatorMaxPerDay",
+  initiator_wake_hour: "setWakeHour",
+  initiator_sleep_hour: "setSleepHour",
+};
+
+let settingsSnapshot = null;
+let wizardStep = 1;
+
+async function loadSettings() {
+  const s = await api("/api/settings");
+  settingsSnapshot = s;
+  for (const key in SET_FIELD_IDS) setVal(SET_FIELD_IDS[key], s[key]);
+  renderWizardStep();
+}
+
+function renderWizardStep() {
+  $$(".wizard-panel").forEach((p) => p.classList.add("hidden"));
+  $("#wiz-" + wizardStep).classList.remove("hidden");
+  $$("#wizardSteps .step").forEach((li) => {
+    li.classList.toggle("active", Number(li.dataset.step) === wizardStep);
+  });
+  $("#btnWizPrev").classList.toggle("hidden", wizardStep === 1);
+  $("#btnWizNext").classList.toggle("hidden", wizardStep === 4);
+  $("#btnWizSave").classList.toggle("hidden", wizardStep !== 4);
+  if (wizardStep === 4) renderWizSummary();
+}
+
+function collectSettings() {
+  const out = {};
+  for (const key in SET_FIELD_IDS) {
+    const el = $("#" + SET_FIELD_IDS[key]);
+    if (!el) continue;
+    if (el.type === "checkbox") out[key] = el.checked;
+    else if (el.type === "number") out[key] = el.value === "" ? null : Number(el.value);
+    else out[key] = el.value;
+  }
+  return out;
+}
+
+function renderWizSummary() {
+  const v = collectSettings();
+  const s = settingsSnapshot || {};
+  const rows = [
+    ["LLM 接口", v.llm_base_url || "-"],
+    ["API Key", v.llm_api_key === "sk-***" ? "已配置（打码显示）" : (v.llm_api_key ? "已填写" : "未填写（演示模式）")],
+    ["对话模型", v.llm_chat_model || "-"],
+    ["思考模型", v.llm_think_model || "-"],
+    ["向量模型", v.llm_embed_model || "-"],
+    ["演示模式", v.llm_mock ? "强制开启" : "自动"],
+    ["NapCat 地址", v.napcat_ws_url || "-"],
+    ["NapCat Token", v.napcat_token ? "已配置" : "未配置"],
+    ["主动对话", v.initiator_enabled ? "开启" : "关闭"],
+    ["主动间隔（分钟）", v.initiator_interval_min == null ? (s.initiator_interval_min == null ? "-" : s.initiator_interval_min) : v.initiator_interval_min],
+    ["每日上限", v.initiator_max_per_day == null ? (s.initiator_max_per_day == null ? "-" : s.initiator_max_per_day) : v.initiator_max_per_day],
+    ["活跃时段", String(v.initiator_wake_hour == null ? (s.initiator_wake_hour == null ? "-" : s.initiator_wake_hour) : v.initiator_wake_hour) +
+      " - " + String(v.initiator_sleep_hour == null ? (s.initiator_sleep_hour == null ? "-" : s.initiator_sleep_hour) : v.initiator_sleep_hour)],
+  ];
+  $("#wizSummary").innerHTML = rows
+    .map((pair) => "<li><b>" + esc(pair[0]) + "：</b>" + esc(pair[1]) + "</li>")
+    .join("");
+}
+
+async function saveSettings() {
+  const body = collectSettings();
+  for (const k in body) {
+    if (body[k] === null) delete body[k];
+  }
+  const s = await api("/api/settings", { method: "PUT", body });
+  settingsSnapshot = s;
+  for (const key in SET_FIELD_IDS) setVal(SET_FIELD_IDS[key], s[key]);
+  const res = $("#wizResult");
+  res.classList.remove("hidden");
+  res.innerHTML =
+    "<p class='ok'>配置已保存并即时生效（已写入 .env）。</p>" +
+    "<button class='btn btn-primary' id='btnGoChat' type='button'>去测试对话</button>";
+  $("#btnGoChat").addEventListener("click", () => switchTab("chat"));
+  toast("设置已保存");
+}
+
+$("#btnWizNext").addEventListener("click", () => {
+  if (wizardStep < 4) {
+    wizardStep += 1;
+    renderWizardStep();
+  }
+});
+$("#btnWizPrev").addEventListener("click", () => {
+  if (wizardStep > 1) {
+    wizardStep -= 1;
+    renderWizardStep();
+  }
+});
+$("#btnWizSave").addEventListener("click", () => {
+  saveSettings().catch((e) => toast("保存失败：" + e.message, true));
+});
+
+/* ---------------- 人设页 ---------------- */
+
+let personaExamples = [];
+
+function labelWrap(text, input) {
+  const label = document.createElement("label");
+  label.appendChild(document.createTextNode(text));
+  label.appendChild(input);
+  return label;
+}
+
+function renderExamples() {
+  const box = $("#exampleList");
+  box.innerHTML = "";
+  personaExamples.forEach((ex, i) => {
+    const row = document.createElement("div");
+    row.className = "row example-row";
+    const u = document.createElement("input");
+    u.type = "text";
+    u.placeholder = "用户说的话";
+    u.value = ex.user;
+    u.addEventListener("input", () => { personaExamples[i].user = u.value; });
+    const b = document.createElement("input");
+    b.type = "text";
+    b.placeholder = "Bot 的回应";
+    b.value = ex.bot;
+    b.addEventListener("input", () => { personaExamples[i].bot = b.value; });
+    const del = document.createElement("button");
+    del.className = "btn btn-danger btn-sm";
+    del.type = "button";
+    del.textContent = "删除";
+    del.addEventListener("click", () => {
+      personaExamples.splice(i, 1);
+      renderExamples();
+    });
+    row.appendChild(labelWrap("用户", u));
+    row.appendChild(labelWrap("Bot", b));
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+async function loadPersona() {
+  const p = await api("/api/persona");
+  setVal("pName", p.name);
+  setVal("pEmoji", p.avatar_emoji);
+  setVal("pGender", p.gender);
+  setVal("pAge", p.age);
+  setVal("pBackground", p.background);
+  setVal("pPersonality", (p.personality || []).join("，"));
+  setVal("pSpeechStyle", p.speech_style);
+  setVal("pLikes", (p.likes || []).join("，"));
+  setVal("pDislikes", (p.dislikes || []).join("，"));
+  setVal("pHabits", (p.habits || []).join("，"));
+  setVal("pRelationship", p.relationship);
+  setVal("pRules", (p.rules || []).join("\n"));
+  personaExamples = (p.dialogue_examples || []).map((ex) => ({ user: ex.user || "", bot: ex.bot || "" }));
+  renderExamples();
+}
+
+$("#btnAddExample").addEventListener("click", () => {
+  personaExamples.push({ user: "", bot: "" });
+  renderExamples();
+});
+
+$("#btnPersonaSave").addEventListener("click", () => {
+  const card = {
+    name: $("#pName").value.trim() || "小芯",
+    avatar_emoji: $("#pEmoji").value.trim(),
+    gender: $("#pGender").value.trim(),
+    age: $("#pAge").value.trim(),
+    background: $("#pBackground").value.trim(),
+    personality: splitList($("#pPersonality").value),
+    speech_style: $("#pSpeechStyle").value.trim(),
+    likes: splitList($("#pLikes").value),
+    dislikes: splitList($("#pDislikes").value),
+    habits: splitList($("#pHabits").value),
+    relationship: $("#pRelationship").value.trim(),
+    dialogue_examples: personaExamples
+      .filter((ex) => ex.user.trim() || ex.bot.trim())
+      .map((ex) => ({ user: ex.user.trim(), bot: ex.bot.trim() })),
+    rules: String($("#pRules").value || "").split("\n").map((x) => x.trim()).filter(Boolean),
+  };
+  api("/api/persona", { method: "PUT", body: card })
+    .then(() => toast("人设已保存"))
+    .catch((e) => toast("保存失败：" + e.message, true));
+});
+
+/* ---------------- 记忆页 ---------------- */
+
+async function loadMemories() {
+  const personId = $("#memPersonId").value.trim() || "global";
+  const kind = $("#memKind").value;
+  const limit = Number($("#memLimit").value) || 50;
+  const qs = new URLSearchParams({ person_id: personId, limit: String(limit) });
+  if (kind) qs.set("kind", kind);
+  const rows = await api("/api/memories?" + qs.toString());
+  const tbody = $("#memRows");
+  tbody.innerHTML = "";
+  const kindNames = { core: "核心", episodic: "事件", semantic: "语义" };
+  rows.forEach((m) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML =
+      "<td class='mem-content'>" + esc(m.content) + "</td>" +
+      "<td>" + esc(kindNames[m.kind] || m.kind) + "</td>" +
+      "<td>" + esc(Number(m.importance || 0).toFixed(2)) + "</td>" +
+      "<td>" + esc(fmtTime(m.created_at)) + "</td>" +
+      "<td>" + esc(m.person_id) + "</td>" +
+      "<td><button class='btn btn-danger btn-sm' type='button'>删除</button></td>";
+    tr.querySelector("button").addEventListener("click", async () => {
+      try {
+        await api("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
+        toast("已删除");
+        loadMemories().catch(() => {});
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+    tbody.appendChild(tr);
+  });
+  $("#memEmpty").classList.toggle("hidden", rows.length > 0);
+}
+
+$("#btnMemoryQuery").addEventListener("click", () => {
+  loadMemories().catch((e) => toast(e.message, true));
+});
+$("#btnMemoryRefresh").addEventListener("click", () => {
+  loadMemories().catch((e) => toast(e.message, true));
+});
+
+/* ---------------- 人物页 ---------------- */
+
+async function loadPersons() {
+  const persons = await api("/api/persons");
+  const box = $("#personList");
+  box.innerHTML = "";
+  if (!persons.length) {
+    box.innerHTML = "<p class='muted'>还没有人物，先在下方新建一个吧。</p>";
+    return;
+  }
+  const platformNames = { qq: "QQ", discord: "Discord", telegram: "Telegram" };
+  persons.forEach((p) => {
+    const card = document.createElement("div");
+    card.className = "card person-card";
+    let binds;
+    if (p.bindings && p.bindings.length) {
+      binds = p.bindings.map((b) =>
+        "<span class='chip'>" +
+        esc(platformNames[b.platform] || b.platform) + ":" + esc(b.external_id) +
+        (b.name ? "（" + esc(b.name) + "）" : "") +
+        (b.is_owner ? " 拥有者" : "") +
+        " <a href='#' class='chip-del' data-bind='" + esc(b.platform) + "|" + esc(b.external_id) + "'>✕</a>" +
+        "</span>").join(" ");
+    } else {
+      binds = "<span class='muted'>未绑定任何平台</span>";
+    }
+    card.innerHTML =
+      "<h3>" + esc(p.name) + " <span class='badge'>记忆 " + Number(p.memory_count || 0) + " 条</span></h3>" +
+      "<p class='muted'>" + esc(p.note || "无备注") + "</p>" +
+      "<div class='chips'>" + binds + "</div>" +
+      "<div class='row bind-row'>" +
+      "<select class='bind-platform'>" +
+      "<option value='qq'>QQ</option>" +
+      "<option value='discord'>Discord</option>" +
+      "<option value='telegram'>Telegram</option>" +
+      "</select>" +
+      "<input type='text' class='bind-eid' placeholder='外部 ID'>" +
+      "<input type='text' class='bind-name' placeholder='显示名（可选）'>" +
+      "<button class='btn btn-sm' type='button'>绑定</button>" +
+      "</div>";
+    card.querySelectorAll(".chip-del").forEach((a) => {
+      a.addEventListener("click", async (e) => {
+        e.preventDefault();
+        const parts = a.dataset.bind.split("|");
+        try {
+          await api(
+            "/api/persons/" + encodeURIComponent(p.id) +
+            "/bindings/" + encodeURIComponent(parts[0]) + "/" + encodeURIComponent(parts[1]),
+            { method: "DELETE" }
+          );
+          toast("已解绑");
+          loadPersons().catch(() => {});
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+    card.querySelector(".bind-row button").addEventListener("click", async () => {
+      const platform = card.querySelector(".bind-platform").value;
+      const eid = card.querySelector(".bind-eid").value.trim();
+      const name = card.querySelector(".bind-name").value.trim();
+      if (!eid) {
+        toast("请填写外部 ID", true);
+        return;
+      }
+      try {
+        await api("/api/persons/" + encodeURIComponent(p.id) + "/bind", {
+          method: "POST",
+          body: { platform, external_id: eid, name },
+        });
+        toast("绑定成功");
+        loadPersons().catch(() => {});
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    box.appendChild(card);
+  });
+}
+
+$("#btnPersonCreate").addEventListener("click", async () => {
+  const name = $("#newPersonName").value.trim();
+  const note = $("#newPersonNote").value.trim();
+  if (!name) {
+    toast("请填写名字", true);
+    return;
+  }
+  try {
+    await api("/api/persons", { method: "POST", body: { name, note } });
+    $("#newPersonName").value = "";
+    $("#newPersonNote").value = "";
+    toast("已创建人物");
+    loadPersons().catch(() => {});
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+$("#btnPersonsRefresh").addEventListener("click", () => {
+  loadPersons().catch((e) => toast(e.message, true));
+});
+
+/* ---------------- 插件页 ---------------- */
+
+async function loadPlugins() {
+  const plugins = await api("/api/plugins");
+  const ul = $("#pluginList");
+  ul.innerHTML = "";
+  if (!plugins.length) {
+    ul.innerHTML = "<li class='muted'>暂无插件</li>";
+    return;
+  }
+  plugins.forEach((pl) => {
+    const li = document.createElement("li");
+    li.className = "plugin-item";
+    const label = document.createElement("label");
+    label.className = "switch";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = Boolean(pl.enabled);
+    cb.addEventListener("change", async () => {
+      try {
+        const r = await api("/api/plugins/" + encodeURIComponent(pl.name) + "/toggle", { method: "POST" });
+        cb.checked = Boolean(r.enabled);
+        toast("插件 " + pl.name + (r.enabled ? " 已启用" : " 已禁用"));
+      } catch (e) {
+        cb.checked = !cb.checked;
+        toast(e.message, true);
+      }
+    });
+    const slider = document.createElement("span");
+    slider.className = "slider";
+    label.appendChild(cb);
+    label.appendChild(slider);
+    const info = document.createElement("div");
+    info.className = "plugin-info";
+    info.innerHTML =
+      "<b>" + esc(pl.name) + "</b> " +
+      "<span class='muted'>v" + esc(pl.version || "-") + " · " + esc(pl.author || "未知作者") + "</span>" +
+      "<p>" + esc(pl.description || "") + "</p>";
+    li.appendChild(label);
+    li.appendChild(info);
+    ul.appendChild(li);
+  });
+}
+
+$("#btnPluginsRefresh").addEventListener("click", () => {
+  loadPlugins().catch((e) => toast(e.message, true));
+});
+
+/* ---------------- 测试对话页 ---------------- */
+
+function appendChat(role, text) {
+  const box = $("#chatMessages");
+  const div = document.createElement("div");
+  div.className = "bubble " + role;
+  div.textContent = text;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+async function sendChat() {
+  const input = $("#chatText");
+  const text = input.value.trim();
+  if (!text) return;
+  appendChat("user", text);
+  input.value = "";
+  input.disabled = true;
+  const sending = appendChat("bot", "…");
+  try {
+    const r = await api("/api/chat/test", { method: "POST", body: { text } });
+    sending.textContent = r.reply || "（空回复）";
+  } catch (e) {
+    sending.textContent = "（调用失败：" + e.message + "）";
+  } finally {
+    input.disabled = false;
+    input.focus();
+  }
+}
+
+$("#btnChatSend").addEventListener("click", sendChat);
+$("#chatText").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") sendChat();
+});
+$("#btnChatClear").addEventListener("click", () => {
+  $("#chatMessages").innerHTML = "";
+});
+
+/* ---------------- 日志页 ---------------- */
+
+async function loadLogs() {
+  const r = await api("/api/logs?lines=200");
+  $("#logContent").textContent = r.lines || "（暂无日志）";
+}
+
+function refreshLogTimer() {
+  clearInterval(logTimer);
+  if (currentTab === "logs" && $("#logAuto").checked) {
+    logTimer = setInterval(() => loadLogs().catch(() => {}), 5000);
+  }
+}
+
+$("#logAuto").addEventListener("change", refreshLogTimer);
+$("#btnLogsRefresh").addEventListener("click", () => {
+  loadLogs().catch((e) => toast(e.message, true));
+});
+
+/* ---------------- 登录弹窗 ---------------- */
+
+function showLogin() {
+  $("#loginModal").classList.remove("hidden");
+  setTimeout(() => $("#loginToken").focus(), 50);
+}
+
+function hideLogin() {
+  $("#loginModal").classList.add("hidden");
+  $("#loginToken").value = "";
+}
+
+$("#btnLoginOk").addEventListener("click", () => {
+  const t = $("#loginToken").value.trim();
+  token = t;
+  if (t) localStorage.setItem(TOKEN_KEY, t);
+  else localStorage.removeItem(TOKEN_KEY);
+  hideLogin();
+  toast(token ? "已保存令牌" : "已清除令牌（免鉴权模式）");
+  switchTab(currentTab);
+});
+
+$("#btnLoginCancel").addEventListener("click", hideLogin);
+$("#loginToken").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("#btnLoginOk").click();
+});
+$("#btnLogin").addEventListener("click", showLogin);
+
+/* ---------------- 启动 ---------------- */
+
+(function init() {
+  loadStatus().catch((e) => {
+    if (!e.unauthorized) {
+      const badge = $("#connStatus");
+      badge.textContent = "连接失败：" + e.message;
+      badge.classList.add("error");
+    }
+  });
+})();

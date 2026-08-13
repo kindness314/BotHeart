@@ -1,0 +1,260 @@
+# BotHeart — 一个有心的 AI 家人
+
+> 跨平台 · 有记忆 · 有人格 · 会主动关心你
+
+BotHeart 是一个可自托管的 AI 家人机器人：它不只回消息，还会记住你们的日常、拥有稳定的性格与情绪、偶尔主动发起话题关心你。当前支持 QQ（通过 NapCat + OneBot v11 协议接入），架构上为多平台预留了扩展位。
+
+## 功能特性
+
+- **跨平台接入**：基于 OneBot v11 协议，通过 NapCat 接入 QQ 私聊与群聊；适配器架构为 Discord / Telegram 等平台预留扩展位。
+- **长期记忆**：对话自动固化为记忆（SQLite + Qdrant 向量检索），支持语义召回、重要性排序与自然遗忘（衰减清理）。
+- **人格系统**：YAML 人设卡片 + 情感引擎，回复风格、语气、情绪随人设与对话内容变化，支持热编辑。
+- **主动对话**：在设定的时间段内主动发起问候 / 关心，自带每日次数与冷却限制。
+- **插件系统**：内置骰子 / 时间 / 便签 / 记住 / 计算 / 帮助等插件；用户插件目录热加载，也可为 LLM 暴露工具调用。
+- **代码沙箱**：可选 Docker 沙箱（`--network none` 断网隔离）安全执行用户代码，让 AI 真正"动手算"。
+- **Web 管理面板**：零构建、离线可用的中文面板，提供状态 / 设置向导 / 人设 / 记忆 / 人物 / 插件 / 测试对话 / 日志八个页面。
+- **一键部署**：`docker compose` 一条命令拉起 BotHeart + NapCat + Qdrant 三件套。
+
+## 架构
+
+```mermaid
+flowchart LR
+    subgraph 平台层
+        QQ["QQ 私聊 / 群聊"]
+    end
+    subgraph 外部依赖
+        NapCat["NapCat<br/>QQ 协议实现"]
+        LLM["LLM API<br/>OpenAI 兼容"]
+        Qdrant["Qdrant 向量库"]
+    end
+    subgraph BotHeart
+        Adapters["适配器层<br/>OneBot v11"]
+        Bus["事件总线<br/>EventBus"]
+        Orchestrator["编排器<br/>Agent 主循环"]
+        Persona["人设与情感<br/>PersonaManager / EmotionEngine"]
+        Memory["记忆系统<br/>MemoryStore / Recall"]
+        Plugins["插件系统<br/>内置 + 用户插件"]
+        Sandbox["代码沙箱<br/>Docker 隔离"]
+        Web["Web 管理面板<br/>FastAPI"]
+    end
+
+    QQ --> NapCat
+    NapCat -- "WebSocket :3001" --> Adapters
+    Adapters --> Bus --> Orchestrator
+    Orchestrator --> Persona
+    Orchestrator --> Memory
+    Orchestrator --> Plugins
+    Orchestrator --> Sandbox
+    Memory <--> Qdrant
+    Orchestrator --> LLM
+    Web <--> Bus
+    Web <--> Memory
+    Web <--> Plugins
+```
+
+**核心流程**：NapCat 把 QQ 消息转成 OneBot v11 事件 → 适配器转为内部 `ChatMessage` 发到事件总线 → 编排器按顺序执行「插件规则 → 命令 → 人设与情感加工 → 记忆召回 → LLM 生成 → 记忆写入」，最后经适配器把回复发回 QQ。
+
+## 快速开始
+
+### 方式一：Docker Compose（推荐，3 步）
+
+前置条件：安装 Docker Desktop（或任意带 compose 插件的 Docker 环境）。
+
+**第 1 步：准备配置**
+
+```bash
+# Linux / macOS
+cp .env.example .env
+# Windows
+copy .env.example .env
+```
+
+编辑 `.env`，至少填写你的 LLM API Key（`BOTHEART_LLM_API_KEY`）。未配置 Key 时 BotHeart 会进入 **mock 演示模式**，可先体验完整流程。
+
+**第 2 步：启动三件套**
+
+```bash
+cd docker
+docker compose up -d --build
+```
+
+这会依次拉起 `botheart`（主服务）、`napcat`（QQ 接入）、`qdrant`（向量库），数据分别持久化在宿主机 `./data` 与三个命名卷中。
+
+**第 3 步：扫码登录 NapCat 并进入面板**
+
+1. 浏览器打开 NapCat WebUI：<http://localhost:6099>，按引导登录你的 QQ 账号。
+2. 在 WebUI 中确认已开启 **OneBot v11 WebSocket 服务器**（端口 3001）。
+3. 打开 BotHeart 面板：<http://localhost:8080>，在「设置」向导第 2 步确认 NapCat 地址（compose 部署默认已注入 `ws://napcat:3001`），然后到「测试对话」页跟你的 AI 家人聊两句吧。
+
+> 提示：群聊/私聊消息默认端口 3000（HTTP API）与 3001（WebSocket 服务器）；`BOTHEART_NAPCAT_WS_URL` 指向的是 WebSocket 服务器地址。
+
+### 方式二：原生运行
+
+前置条件：Python 3.11+，自行准备 NapCat 与 Qdrant。
+
+```bash
+# 1. 安装依赖（含开发依赖）
+python -m pip install -e .[dev]
+
+# 2. 准备配置
+copy .env.example .env   # Windows
+# cp .env.example .env   # Linux / macOS
+
+# 3. 启动 NapCat（QQ 接入）与 Qdrant（向量库）——按各自官方方式
+docker run -d --name qdrant -p 6333:6333 -v qdrant_data:/qdrant/storage qdrant/qdrant
+
+# 4. 启动主服务
+uvicorn botheart.main:app --host 0.0.0.0 --port 8080
+```
+
+## Web 面板引导
+
+启动后访问 <http://localhost:8080>（若设置了 `BOTHEART_ADMIN_TOKEN`，首次会要求输入 token）。
+
+面板顶部有 8 个页面：
+
+| 页面 | 用途 |
+| --- | --- |
+| 状态 | 各服务连接状态一览（LLM / NapCat / 向量库 / 沙箱 / 主动对话） |
+| 设置 | **引导向导**：第 1 步 LLM（未配 Key 会提示演示模式）→ 第 2 步 NapCat → 第 3 步 行为（主动对话）→ 第 4 步 完成 |
+| 人设 | 编辑人设卡片（身份 / 性格 / 说话风格 / 对话示例），保存即热生效 |
+| 记忆 | 按人物与类型筛选、查看、删除长期记忆 |
+| 人物 | 管理认识的每个人及其平台绑定 |
+| 插件 | 查看插件列表、启用 / 禁用 |
+| 测试对话 | 以控制台身份与 AI 对话，验证整体链路 |
+| 日志 | 实时滚动查看运行日志（5 秒自动刷新） |
+
+## 配置项
+
+所有配置通过环境变量注入（前缀 `BOTHEART_`），完整示例见 [`.env.example`](.env.example)。
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BOTHEART_DATA_DIR` | `data` | 运行时数据目录（数据库 / 日志 / 人设 / 用户插件） |
+| `BOTHEART_WEB_PORT` | `8080` | Web 面板端口 |
+| `BOTHEART_ADMIN_TOKEN` | 空 | Web 面板鉴权 token，空 = 不鉴权 |
+| `BOTHEART_OWNER_BINDING` | 空 | 拥有者绑定，格式 `platform:external_id`（如 `qq:12345678`） |
+| `BOTHEART_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 API 地址 |
+| `BOTHEART_LLM_API_KEY` | 空 | API Key，空 = 自动 mock 演示模式 |
+| `BOTHEART_LLM_CHAT_MODEL` | `gpt-4o-mini` | 快速模型：日常对话 |
+| `BOTHEART_LLM_THINK_MODEL` | `gpt-4o` | 强模型：复杂任务 / 工具调用 / 记忆整理 |
+| `BOTHEART_LLM_EMBED_MODEL` | `text-embedding-3-small` | 向量嵌入模型 |
+| `BOTHEART_LLM_TEMPERATURE` | `0.85` | 生成温度 |
+| `BOTHEART_LLM_MOCK` | `false` | 强制使用内置 mock 模型 |
+| `BOTHEART_NAPCAT_WS_URL` | `ws://127.0.0.1:3001` | NapCat OneBot v11 WebSocket 地址（compose 注入 `ws://napcat:3001`） |
+| `BOTHEART_NAPCAT_TOKEN` | 空 | NapCat 访问 token |
+| `BOTHEART_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant 地址（compose 注入 `http://qdrant:6333`） |
+| `BOTHEART_QDRANT_COLLECTION` | `botheart_memories` | 记忆向量集合名 |
+| `BOTHEART_SANDBOX_ENABLED` | `false` | 启用 Docker 代码沙箱 |
+| `BOTHEART_SANDBOX_IMAGE` | `botheart-sandbox:latest` | 沙箱镜像名 |
+| `BOTHEART_SANDBOX_POOL_SIZE` | `2` | 沙箱容器池大小 |
+| `BOTHEART_SANDBOX_TIMEOUT` | `30` | 沙箱单次执行超时（秒） |
+| `BOTHEART_INITIATOR_ENABLED` | `false` | 启用主动对话 |
+| `BOTHEART_INITIATOR_INTERVAL_MIN` | `30` | 主动对话触发间隔（分钟） |
+| `BOTHEART_INITIATOR_MAX_PER_DAY` | `4` | 每人每日最多主动对话次数 |
+| `BOTHEART_INITIATOR_WAKE_HOUR` | `8` | 主动对话开始小时 |
+| `BOTHEART_INITIATOR_SLEEP_HOUR` | `23` | 主动对话结束小时 |
+| `BOTHEART_REPLY_MAX_LEN` | `400` | 单条回复最大长度（字符） |
+| `BOTHEART_REPLY_SPLIT_LEN` | `60` | 超长回复拆条阈值 |
+| `BOTHEART_REPLY_MIN_INTERVAL_S` | `1.2` | 两条回复最小间隔（秒） |
+| `BOTHEART_HISTORY_TURNS` | `12` | 上下文历史轮数 |
+| `BOTHEART_MEMORY_RECALL_K` | `6` | 记忆召回条数 |
+| `BOTHEART_MEMORY_CONSOLIDATE_INTERVAL_MIN` | `10` | 记忆固化间隔（分钟） |
+| `BOTHEART_PERSONA_FILE` | `persona.yaml` | 人设文件路径（相对 `data_dir`） |
+
+## 插件开发指南
+
+用户插件放在 `data/plugins/` 目录（首次启动自动创建），每个 `.py` 文件定义全局变量 `plugin` 即被自动加载，修改后无需重启（自动热重载）。
+
+```python
+# data/plugins/hello.py —— 用户插件示例
+from botheart.plugins import BotPlugin
+
+plugin = BotPlugin(
+    name="hello",
+    description="打招呼示例",
+    version="0.1.0",
+    author="你",
+)
+
+
+# 命令插件：群友发 /hello 或 /hi 时触发
+@plugin.command("hello", aliases=("hi",), description="打个招呼")
+async def hello(ctx, msg, args):
+    return f"你好呀，{msg.sender_name}！"
+
+
+# 消息规则插件：消息命中正则时触发（返回 None 则继续传递给下一个处理器）
+@plugin.on_message(pattern=r"晚安")
+async def goodnight(ctx, msg):
+    return "晚安，做个好梦 ~"
+```
+
+要点：
+
+- **命令**：`ctx` 为 `PluginContext`，可用 `ctx.send_text(channel, text)` 主动发消息、`ctx.reply(msg, text)` 回复当前会话、`ctx.memory_add(person_id, content)` 写记忆。
+- **权限**：`permission="owner"` 的命令只对拥有者开放（`BOTHEART_OWNER_BINDING` 指定的人）。
+- **工具**：`@plugin.tool("name", description=..., parameters={...})` 可把函数暴露为 LLM 工具，让 AI 在对话中调用。
+- **规则优先级**：`@plugin.on_message(pattern=..., priority=n)`，数字越大越先执行。
+- 内置插件列表：`/roll`（骰子）、`/time`、`/note`（便签）、`/notes`、`/记住`、`/忘了`、`/calc`（安全计算）、`/help`。
+
+## 常见问题（FAQ）
+
+**Q：QQ 消息收不到 / 发不出？**
+先看 NapCat WebUI（<http://localhost:6099>）是否登录成功、OneBot v11 WebSocket 服务器是否已开启；再检查面板「状态」页 NapCat 连接是否正常，确认 `BOTHEART_NAPCAT_WS_URL` 与 NapCat 配置的端口 / token 一致。
+
+**Q：面板端口 8080 被占用？**
+修改 `.env` 的 `BOTHEART_WEB_PORT` 与 compose 中 `8080:8080` 的左侧端口后重启。
+
+**Q：没填 API Key 能用吗？**
+能。BotHeart 会自动进入 mock 演示模式（`BOTHEART_LLM_MOCK` 可强制开启）：对话与记忆功能可完整体验，只是回复内容为内置模板而非真实模型输出。面板「状态」页会明确显示当前是否为 mock。
+
+**Q：主动对话为什么不说话？**
+检查三点：`BOTHEART_INITIATOR_ENABLED=true`、当前时间在 `WAKE_HOUR`~`SLEEP_HOUR` 之间、以及最近 60 分钟内该会话未触发过（冷却机制）。注意主动对话只发给**最近活跃**的会话。
+
+**Q：代码沙箱怎么启用？**
+原生运行：先 `docker build -f docker/Dockerfile.sandbox -t botheart-sandbox:latest .`，再设 `BOTHEART_SANDBOX_ENABLED=true`。Docker 部署下沙箱容器由宿主机的 Docker 守护进程管理，botheart 容器内需要挂载 Docker socket 才能使用（有安全风险，默认不挂载）。
+
+**Q：数据都存在哪里？**
+所有运行时数据（SQLite 数据库、日志、人设、用户插件、NapCat 与 Qdrant 卷）都在项目根目录 `data/` 与命名卷中，备份该目录即可完整迁移。
+
+**Q：如何升级？**
+```bash
+cd docker
+docker compose pull && docker compose up -d --build
+```
+
+**Q：NapCat 镜像名为什么是 `mlikiowa/napcat-docker`？**
+这是官方 [NapNeko/NapCat-Docker](https://github.com/NapNeko/NapCat-Docker) 仓库发布的镜像名。本项目开发时本地 Docker 守护进程不可用，`docker manifest inspect mlikiowa/napcat-docker:latest` 无法在线验证，故在 compose 中通过 `NAPCAT_IMAGE` 占位变量（默认 `mlikiowa/napcat-docker:latest`）引用——如需切换官方后续发布的镜像名，设置 `NAPCAT_IMAGE` 环境变量即可：
+
+```bash
+NAPCAT_IMAGE=<新镜像名> docker compose up -d
+```
+**Q：国内网络拉取镜像超时 / 失败？**
+Docker Hub 在国内经常连接超时。两种解法：
+1. 提前用国内镜像源手动拉取并打标签（推荐）：
+```bash
+docker pull docker.m.daocloud.io/library/python:3.12-slim && docker tag docker.m.daocloud.io/library/python:3.12-slim python:3.12-slim
+docker pull docker.m.daocloud.io/qdrant/qdrant:latest && docker tag docker.m.daocloud.io/qdrant/qdrant:latest qdrant/qdrant:latest
+docker pull docker.m.daocloud.io/mlikiowa/napcat-docker:latest && docker tag docker.m.daocloud.io/mlikiowa/napcat-docker:latest mlikiowa/napcat-docker:latest
+```
+2. 或给 Docker 配置 registry-mirror（在 Docker Desktop 设置 → Docker Engine 里加 `"registry-mirrors": ["https://docker.m.daocloud.io"]`），之后 `docker compose up -d` 即可。
+
+## 项目结构
+
+```
+BotHeart/
+├── botheart/            # 主代码
+│   ├── adapters/        #   平台适配器（OneBot v11 / QQ）
+│   ├── agent/           #   人设 / 情感 / 主动对话
+│   ├── memory/          #   记忆系统（SQLite + Qdrant）
+│   ├── plugins/         #   插件系统 + 内置插件
+│   ├── sandbox/         #   Docker 代码沙箱
+│   ├── web/             #   Web 管理面板
+│   └── core/            #   事件总线 / 数据库 / LLM 客户端
+├── docker/              # 部署文件（Dockerfile / compose）
+├── data/                # 运行时数据（自动生成，已 gitignore）
+├── docs/                # 开发契约文档
+├── .env.example         # 配置示例
+└── pyproject.toml
+```

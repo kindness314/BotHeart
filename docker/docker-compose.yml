@@ -1,0 +1,66 @@
+# ============================================================
+# BotHeart 一键部署：botheart（主服务）+ napcat（QQ 接入）+ qdrant（向量库）
+# 三个服务位于同一默认 bridge 网络，通过服务名互相访问。
+# 使用方式：
+#   cd docker
+#   docker compose up -d --build
+# 首次使用请先复制 .env.example 为项目根目录下的 .env 并填写配置。
+# ============================================================
+
+services:
+  botheart:
+    # 构建上下文为项目根目录（..），Dockerfile 位于 docker/ 下
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    env_file:
+      # 项目根目录的 .env（首次运行不存在时跳过，用默认配置 + 面板向导）
+      - path: ../.env
+        required: false
+    environment:
+      # 容器内互相访问：向量库走 qdrant 服务名
+      BOTHEART_QDRANT_URL: http://qdrant:6333
+      # QQ 接入走 napcat 服务名（NapCat 的 OneBot v11 WebSocket 服务器端口 3001）
+      BOTHEART_NAPCAT_WS_URL: ws://napcat:3001
+      # 数据目录固定在容器内 /app/data（宿主机 ../data 挂载）
+      BOTHEART_DATA_DIR: /app/data
+    volumes:
+      # 运行时数据持久化到宿主机项目根目录的 data/
+      - ../data:/app/data
+    ports:
+      - "8080:8080" # Web 管理面板
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+
+  napcat:
+    # 官方镜像：NapNeko/NapCat-Docker 仓库发布的 mlikiowa/napcat-docker
+    # （本机未连网验证，已通过官方仓库文档确认镜像名；如需切换，
+    #   可用 NAPCAT_IMAGE 变量覆盖，例如：
+    #   NAPCAT_IMAGE=xxx/napcat:latest docker compose up -d）
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
+    environment:
+      NAPCAT_UID: 1000 # 容器内运行 UID
+      NAPCAT_GID: 1000 # 容器内运行 GID
+    ports:
+      - "3000:3000" # OneBot v11 HTTP API
+      - "3001:3001" # OneBot v11 WebSocket 服务器（BotHeart 连接此端口）
+      - "6099:6099" # NapCat WebUI 配置面板（官方推荐端口）
+    volumes:
+      # NapCat 配置文件（WebUI 生成的配置持久化于此）
+      - napcat_config:/app/napcat/config
+      # QQ 登录数据（登录态持久化，避免每次重启重新扫码）
+      - napcat_qq:/app/.config/QQ
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant
+    volumes:
+      # 向量数据持久化
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  napcat_config:
+  napcat_qq:
+  qdrant_data:

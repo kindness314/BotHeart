@@ -1,0 +1,142 @@
+"""向量存储 — 基于 Qdrant 的语义检索层，连接失败时安全降级为不可用。"""
+from __future__ import annotations
+
+import asyncio
+import uuid
+from typing import Any, Awaitable, Callable
+
+from botheart.logging import get_logger
+
+log = get_logger(__name__)
+
+# qdrant-client 为可选依赖；未安装时整个向量层降级为 no-op，不影响主流程。
+try:
+    from qdrant_client import AsyncQdrantClient
+    from qdrant_client.models import Distance, PointStruct, VectorParams
+except ImportError:  # pragma: no cover
+    AsyncQdrantClient = None  # type: ignore[assignment,misc]
+    Distance = None  # type: ignore[assignment,misc]
+    VectorParams = None  # type: ignore[assignment,misc]
+    PointStruct = None  # type: ignore[assignment,misc]
+
+EmbedFn = Callable[[list[str]], Awaitable[list[list[float]]]]
+
+
+def _point_id(memory_id: str) -> uuid.UUID:
+    """把任意记忆 id 映射为 Qdrant 合法的 UUID 主键。
+
+    MemoryEntry.id 是 16 位 hex 字符串，不是标准 UUID；Qdrant 的字符串主键
+    必须是合法 UUID，因此统一用 uuid5 映射，payload 里始终保留原始 memory_id。
+    """
+    try:
+        return uuid.UUID(memory_id)
+    except ValueError:
+        return uuid.uuid5(uuid.NAMESPACE_URL, f"botheart:memory:{memory_id}")
+
+
+class VectorStore:
+    """Qdrant 向量存储封装。
+
+    所有方法都容忍失败：连接失败或运行时异常时安全降级（no-op / 空结果），
+    保证记忆系统在无向量库环境下仍可完整工作。
+    """
+
+    def __init__(self, collection: str, url: str, embed_fn: EmbedFn) -> None:
+        self.collection = collection
+        self.url = url
+        self.embed_fn = embed_fn
+        self.client: Any = None
+        self.available = False
+        self._dim = 0
+        self._init_done = False
+
+    async def init(self) -> None:
+        """连接 Qdrant 并确保集合存在；任何失败都降级为不可用（只尝试一次）。"""
+        if self._init_done:
+            return
+        self._init_done = True
+        if AsyncQdrantClient is None:
+            log.warning("qdrant-client 未安装，向量记忆不可用（降级为纯 SQLite）")
+            return
+        client: Any = None
+        try:
+            client = AsyncQdrantClient(url=self.url, timeout=3.0)
+            # 用探针文本探测向量维度（与后续写入使用同一个 embed_fn，保证维度一致）
+            probe = await asyncio.wait_for(self.embed_fn(["记忆维度探针"]), timeout=10.0)
+            dim = len(probe[0]) if probe else 0
+            if dim <= 0:
+                raise RuntimeError("embed 探针返回空向量")
+            collections = await asyncio.wait_for(client.get_collections(), timeout=3.0)
+            names = {c.name for c in collections.collections}
+            if self.collection not in names:
+                await asyncio.wait_for(
+                    client.create_collection(
+                        collection_name=self.collection,
+                        vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+                    ),
+                    timeout=3.0,
+                )
+            self.client = client
+            self._dim = dim
+            self.available = True
+            log.info("向量库就绪：%s（集合 %s，维度 %d）", self.url, self.collection, dim)
+        except Exception:
+            log.warning(
+                "无法连接向量库 %s，向量记忆不可用（降级为纯 SQLite）", self.url, exc_info=True
+            )
+            if client is not None:
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+
+    async def upsert(self, id: str, vector: list[float], payload: dict) -> None:
+        """写入一个向量点；失败仅告警，不抛异常。"""
+        if not self.available or self.client is None:
+            return
+        try:
+            point = PointStruct(
+                id=_point_id(id),
+                vector=vector,
+                payload={**payload, "memory_id": id},
+            )
+            await self.client.upsert(collection_name=self.collection, points=[point])
+        except Exception:
+            log.warning("向量写入失败: %s", id, exc_info=True)
+
+    async def search(self, vector: list[float], limit: int) -> list[dict]:
+        """余弦相似检索，返回 [{"id": 记忆id, "score": 相似度, ...payload}]。"""
+        if not self.available or self.client is None:
+            return []
+        try:
+            hits = await self.client.search(
+                collection_name=self.collection,
+                query_vector=vector,
+                limit=limit,
+            )
+            results: list[dict] = []
+            for h in hits:
+                payload = dict(h.payload or {})
+                results.append(
+                    {
+                        "id": payload.get("memory_id", str(h.id)),
+                        "score": float(h.score or 0.0),
+                        **payload,
+                    }
+                )
+            return results
+        except Exception:
+            log.warning("向量检索失败", exc_info=True)
+            return []
+
+    async def delete(self, ids: list[str]) -> None:
+        """按记忆 id 批量删除向量点；失败仅告警。"""
+        if not self.available or self.client is None or not ids:
+            return
+        try:
+            await self.client.delete(
+                collection_name=self.collection,
+                points_selector=[_point_id(i) for i in ids],
+            )
+        except Exception:
+            log.warning("向量删除失败: %s", ids, exc_info=True)

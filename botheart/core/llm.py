@@ -131,6 +131,54 @@ class LLMClient:
         preview = last if len(last) <= 40 else last[:40] + "…"
         return f"（模拟回复）你说的是「{preview}」对吧？当前是演示模式，在管理面板配置好 API Key 后我就能真正回答你啦~"
 
+    async def stream_chat_with_tools(
+        self,
+        messages: list[dict[str, str]],
+        tools: list[dict[str, Any]],
+        model: str | None = None,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """流式对话 + 工具调用。
+
+        产出事件：("content", str) 实时文本增量；("tool_calls", list[dict])
+        在流结束时产出一次（若模型请求了工具）。内容与工具调用同时出现时，
+        以工具调用为准（本轮内容丢弃），调用方应执行工具后重入。
+        """
+        if self.mock:
+            yield ("content", self._mock_reply(messages))
+            return
+        assert self._client is not None
+        stream = await self._client.chat.completions.create(
+            model=model or "gpt-4o",
+            messages=messages,
+            tools=tools,
+            stream=True,
+        )
+        pending: dict[int, dict[str, str]] = {}
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    idx = tc.index
+                    slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.function and tc.function.name:
+                        slot["name"] += tc.function.name
+                    if tc.function and tc.function.arguments:
+                        slot["arguments"] += tc.function.arguments
+            if delta.content:
+                yield ("content", delta.content)
+        if pending:
+            yield (
+                "tool_calls",
+                [
+                    {"id": s["id"], "name": s["name"], "arguments": s["arguments"]}
+                    for s in pending.values()
+                ],
+            )
+
 
 def cosine_sim(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):

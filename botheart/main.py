@@ -1,0 +1,277 @@
+"""BotHeart 应用入口：装配所有组件，管理生命周期。
+
+启动流程：数据库 → 身份 → 向量库 → 插件 → 沙箱 → 编排器 → 适配器 → 后台任务。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from botheart.adapters.base import AdapterRegistry
+from botheart.adapters.console import ConsoleAdapter
+from botheart.adapters.onebot11 import OneBot11Adapter
+from botheart.agent.emotion import EmotionEngine
+from botheart.agent.initiator import Initiator
+from botheart.agent.orchestrator import AgentOrchestrator
+from botheart.agent.persona import PersonaManager
+from botheart.config import settings
+from botheart.core.bus import EventBus
+from botheart.core.db import DB
+from botheart.core.llm import LLMClient
+from botheart.identity import IdentityResolver
+from botheart.logging import get_logger, setup_logging
+from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore, VectorStore
+from botheart.plugins import PluginLoader
+from botheart.sandbox import SandboxManager
+from botheart.schemas.message import Platform
+from botheart.web import WebDeps, create_web_app
+
+setup_logging(settings.data_dir)
+log = get_logger("main")
+
+
+class ServiceStatus:
+    """服务状态缓存（同步读取，供 Web 面板 status 端点）。"""
+
+    def __init__(self) -> None:
+        self.llm_mock: bool = True
+        self.llm_model: str = settings.llm_chat_model
+        self.napcat_connected: bool = False
+        self.napcat_ws: str = settings.napcat_ws_url
+        self.qdrant_available: bool = False
+        self.sandbox_available: bool = False
+        self.initiator_enabled: bool = settings.initiator_enabled
+
+    def to_dict(self) -> dict:
+        return {
+            "services": {
+                "llm": {
+                    "mock": self.llm_mock,
+                    "model": self.llm_model,
+                    "base_url": settings.llm_base_url,
+                    "configured": bool(settings.llm_api_key),
+                },
+                "napcat": {
+                    "connected": self.napcat_connected,
+                    "ws_url": self.napcat_ws,
+                },
+                "qdrant": {"available": self.qdrant_available},
+                "sandbox": {
+                    "enabled": settings.sandbox_enabled,
+                    "available": self.sandbox_available,
+                },
+                "initiator": {"enabled": self.initiator_enabled},
+            },
+            "version": "0.1.0",
+            "persona_name": "",
+        }
+
+
+class AppContext:
+    """运行期组件容器。"""
+
+    def __init__(self) -> None:
+        self.status = ServiceStatus()
+        self.bus = EventBus()
+        self.db = DB(settings.data_dir / "botheart.db")
+        self.llm = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_mock)
+        self.persona = PersonaManager(settings.persona_path)
+        self.emotion = EmotionEngine()
+        self.vector = VectorStore(settings.qdrant_collection, settings.qdrant_url, self.llm.embed)
+        self.memory_store = MemoryStore(self.db, self.vector)
+        self.recall_svc = MemoryRecallService(self.db, self.memory_store, self.vector)
+        self.consolidator = MemoryConsolidator(self.db, self.memory_store, self.llm)
+        self.identity = IdentityResolver(self.db)
+        self.adapters = AdapterRegistry()
+        self.plugins = PluginLoader(self.db, ctx_builder=None)
+        self.sandbox = SandboxManager(
+            enabled=settings.sandbox_enabled,
+            image=settings.sandbox_image,
+            pool_size=settings.sandbox_pool_size,
+            timeout=settings.sandbox_timeout,
+        )
+        self.orchestrator: AgentOrchestrator | None = None
+        self.initiator: Initiator | None = None
+        self._tasks: list[asyncio.Task] = []
+
+    def make_plugin_ctx(self):
+        from botheart.plugins.base import PluginContext
+
+        return PluginContext(
+            bus=self.bus,
+            db=self.db,
+            llm=self.llm,
+            adapters=self.adapters,
+            memory_store=self.memory_store,
+            orchestrator=self.orchestrator,
+        )
+
+    async def _status_watcher(self) -> None:
+        """周期性刷新服务状态缓存。"""
+        while True:
+            try:
+                self.status.llm_mock = self.llm.mock
+                napcat = self.adapters.get(Platform.QQ)
+                if napcat:
+                    try:
+                        profile = await napcat.get_profile()
+                        self.status.napcat_connected = profile.connected
+                    except Exception:
+                        self.status.napcat_connected = False
+                self.status.qdrant_available = self.vector.available
+                self.status.sandbox_available = self.sandbox.available
+                self.status.persona_name = self.persona.get().name
+            except Exception:
+                log.debug("状态刷新失败", exc_info=True)
+            await asyncio.sleep(10)
+
+    async def _consolidation_loop(self) -> None:
+        """定期记忆固化（睡眠整理）。"""
+        while True:
+            await asyncio.sleep(settings.memory_consolidate_interval_min * 60)
+            try:
+                await self.consolidator.run_consolidation()
+            except Exception:
+                log.exception("记忆固化失败")
+
+
+async def _build(ctx: AppContext) -> None:
+    """异步初始化所有组件。"""
+    await ctx.db.init()
+    await ctx.identity.init()
+    await ctx.vector.init()
+    ctx.plugins.ctx_builder = ctx.make_plugin_ctx
+    await ctx.plugins.load_all()
+    ctx.orchestrator = AgentOrchestrator(
+        bus=ctx.bus,
+        db=ctx.db,
+        llm=ctx.llm,
+        persona_mgr=ctx.persona,
+        emotion=ctx.emotion,
+        memory_store=ctx.memory_store,
+        recall_svc=ctx.recall_svc,
+        consolidator=ctx.consolidator,
+        plugins=ctx.plugins,
+        sandbox=ctx.sandbox,
+        identity=ctx.identity,
+        adapters=ctx.adapters,
+    )
+    await ctx.orchestrator.start()
+    ctx.initiator = Initiator(
+        run_proactive=ctx.orchestrator.proactive_message,
+        interval_min=settings.initiator_interval_min,
+        max_per_day=settings.initiator_max_per_day,
+        wake_hour=settings.initiator_wake_hour,
+        sleep_hour=settings.initiator_sleep_hour,
+        db=ctx.db,
+    )
+
+    # 适配器
+    ctx.adapters.register(ConsoleAdapter(ctx.bus))
+    try:
+        ctx.adapters.register(OneBot11Adapter(ctx.bus))
+        log.info("OneBot v11 适配器已注册: %s", settings.napcat_ws_url)
+    except Exception:
+        log.exception("OneBot v11 适配器注册失败")
+    for adapter in ctx.adapters.all():
+        ctx._tasks.append(asyncio.create_task(_adapter_runner(adapter)))
+
+    # 沙箱
+    if settings.sandbox_enabled:
+        try:
+            await ctx.sandbox.start()
+        except Exception:
+            log.exception("沙箱启动失败（可禁用 BOTHEART_SANDBOX_ENABLED）")
+
+    # 主动对话
+    if settings.initiator_enabled:
+        await ctx.initiator.start()
+
+    # 后台任务
+    ctx._tasks.append(asyncio.create_task(ctx._status_watcher()))
+    ctx._tasks.append(asyncio.create_task(ctx._consolidation_loop()))
+    if hasattr(ctx.plugins, "watch"):
+        ctx._tasks.append(asyncio.create_task(_safe_watch(ctx.plugins)))
+
+    log.info("BotHeart 启动完成（人设: %s，LLM: %s）", ctx.persona.get().name, "mock" if ctx.llm.mock else "real")
+
+
+async def _adapter_runner(adapter) -> None:
+    try:
+        await adapter.start()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("适配器 %s 运行异常退出", adapter.platform.value)
+
+
+async def _safe_watch(plugins) -> None:
+    try:
+        await plugins.watch()
+    except Exception:
+        log.debug("插件热更新监听已停止", exc_info=True)
+
+
+async def _teardown(ctx: AppContext) -> None:
+    for t in ctx._tasks:
+        t.cancel()
+    if ctx.initiator:
+        await ctx.initiator.stop()
+    if ctx.sandbox:
+        try:
+            await ctx.sandbox.stop()
+        except Exception:
+            log.debug("沙箱停止异常", exc_info=True)
+    for adapter in ctx.adapters.all():
+        try:
+            await adapter.stop()
+        except Exception:
+            log.debug("适配器停止异常", exc_info=True)
+    await ctx.db.close()
+
+
+class _OrchestratorRef:
+    """编排器惰性引用：create_app 时编排器尚未装配（lifespan 后才就绪），
+    请求到来时再解析，避免 WebDeps 持有 None。"""
+
+    def __init__(self, ctx: "AppContext") -> None:
+        self._ctx = ctx
+
+    async def handle_text(self, text: str) -> str:
+        orch = self._ctx.orchestrator
+        if orch is None:
+            return "(未就绪)"
+        return await orch.handle_text(text)
+
+
+def create_app() -> FastAPI:
+    ctx = AppContext()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await _build(ctx)
+        yield
+        await _teardown(ctx)
+
+    deps = WebDeps(
+        db=ctx.db,
+        llm=ctx.llm,
+        settings=settings,
+        persona=ctx.persona,
+        memory=ctx.memory_store,
+        plugins=ctx.plugins,
+        identity=ctx.identity,
+        adapters=ctx.adapters,
+        orchestrator=_OrchestratorRef(ctx),
+        status_fn=ctx.status.to_dict,
+        bus=ctx.bus,
+    )
+    app = create_web_app(deps)
+    app.router.lifespan_context = lifespan
+    return app
+
+
+app = create_app()

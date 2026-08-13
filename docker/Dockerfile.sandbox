@@ -1,0 +1,12 @@
+# BotHeart 代码沙箱镜像（无网络，隔离执行用户代码）
+# 构建方式（构建上下文必须是项目根目录）：
+#   docker build -f docker/Dockerfile.sandbox -t botheart-sandbox:latest .
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# 沙箱内运行的独立脚本：不 import botheart 任何东西
+COPY botheart/sandbox/runner.py /app/runner.py
+
+# 从 stdin 读取任务 JSON，执行后把结果 JSON 写到 stdout，循环处理
+CMD ["python", "/app/runner.py"]

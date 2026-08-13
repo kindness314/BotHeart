@@ -1,0 +1,130 @@
+"""跨平台身份解析：外部账号 → Person。
+
+QQ 群里的"我"和私聊里的"我"、Discord 里的"我"，绑定到同一个 Person，
+从而共享人格与记忆 —— 这是"多对话共通"的基础。
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+from botheart.config import settings
+from botheart.core.db import DB
+from botheart.schemas.identity import Person, PlatformBinding
+from botheart.schemas.message import Platform
+
+log = logging.getLogger(__name__)
+
+
+class IdentityResolver:
+    def __init__(self, db: DB) -> None:
+        self.db = db
+
+    async def init(self) -> None:
+        """初始化：把 settings.owner_binding（如 qq:123456）标记为拥有者。"""
+        if not settings.owner_binding:
+            return
+        try:
+            platform_str, external_id = settings.owner_binding.split(":", 1)
+            platform = Platform(platform_str)
+        except (ValueError, KeyError):
+            log.warning("owner_binding 格式错误（应为 platform:external_id）: %s", settings.owner_binding)
+            return
+        person = await self.resolve(platform, external_id, name="主人")
+        for b in person.bindings:
+            if b.platform == platform and b.external_id == external_id and not b.is_owner:
+                await self.db.execute(
+                    "UPDATE bindings SET is_owner=1 WHERE platform=? AND external_id=?",
+                    (platform.value, external_id),
+                )
+                log.info("已把 %s:%s 设为拥有者", platform.value, external_id)
+
+    async def resolve(self, platform: Platform, external_id: str, name: str = "") -> Person:
+        """按平台账号解析 Person：不存在则自动创建。"""
+        row = await self.db.query_one(
+            "SELECT person_id, is_owner FROM bindings WHERE platform=? AND external_id=?",
+            (platform.value, external_id),
+        )
+        now = time.time()
+        if row:
+            person = await self._load(row["person_id"])
+            if name and name != row.get("_name", ""):
+                await self.db.execute(
+                    "UPDATE bindings SET name=? WHERE platform=? AND external_id=?",
+                    (name, platform.value, external_id),
+                )
+            await self.db.execute("UPDATE persons SET last_active_at=? WHERE id=?", (now, person.id))
+            return person
+        # 新人物
+        person = Person(name=name or external_id, created_at=now, last_active_at=now)
+        await self.db.execute(
+            "INSERT INTO persons(id, name, note, created_at, last_active_at) VALUES(?,?,?,?,?)",
+            (person.id, person.name, person.note, now, now),
+        )
+        await self.db.execute(
+            "INSERT INTO bindings(platform, external_id, person_id, name, is_owner) VALUES(?,?,?,?,0)",
+            (platform.value, external_id, person.id, name),
+        )
+        log.info("新人物 %s (%s:%s)", person.name, platform.value, external_id)
+        return person
+
+    async def bind(self, person_id: str, platform: Platform, external_id: str, name: str = "") -> None:
+        await self.db.execute(
+            "INSERT INTO bindings(platform, external_id, person_id, name, is_owner) VALUES(?,?,?,?,0) "
+            "ON CONFLICT(platform, external_id) DO UPDATE SET person_id=excluded.person_id, name=excluded.name",
+            (platform.value, external_id, person_id, name),
+        )
+        log.info("绑定 %s:%s -> %s", platform.value, external_id, person_id)
+
+    async def unbind(self, person_id: str, platform: Platform, external_id: str) -> None:
+        await self.db.execute(
+            "DELETE FROM bindings WHERE platform=? AND external_id=? AND person_id=?",
+            (platform.value, external_id, person_id),
+        )
+
+    async def get_person(self, person_id: str) -> Person | None:
+        return await self._load(person_id)
+
+    async def list_persons(self) -> list[dict]:
+        rows = await self.db.query(
+            "SELECT p.*, (SELECT COUNT(*) FROM memories m WHERE m.person_id=p.id) AS memory_count "
+            "FROM persons p ORDER BY p.last_active_at DESC"
+        )
+        out = []
+        for r in rows:
+            person = await self._load(r["id"])
+            out.append({**person.model_dump(), "memory_count": r["memory_count"]})
+        return out
+
+    async def is_owner(self, platform: Platform, external_id: str) -> bool:
+        row = await self.db.query_one(
+            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=?",
+            (platform.value, external_id),
+        )
+        return bool(row and row["is_owner"])
+
+    async def _load(self, person_id: str) -> Person | None:
+        row = await self.db.query_one("SELECT * FROM persons WHERE id=?", (person_id,))
+        if not row:
+            return None
+        binds = await self.db.query(
+            "SELECT platform, external_id, name, is_owner FROM bindings WHERE person_id=?",
+            (person_id,),
+        )
+        bindings = [
+            PlatformBinding(
+                platform=Platform(b["platform"]),
+                external_id=b["external_id"],
+                name=b["name"] or "",
+                is_owner=bool(b["is_owner"]),
+            )
+            for b in binds
+        ]
+        return Person(
+            id=row["id"],
+            name=row["name"],
+            note=row["note"] or "",
+            bindings=bindings,
+            created_at=row["created_at"],
+            last_active_at=row["last_active_at"],
+        )

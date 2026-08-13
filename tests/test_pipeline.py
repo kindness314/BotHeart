@@ -1,0 +1,116 @@
+"""端到端流水线测试：编排器在 mock LLM 下的行为。"""
+from botheart.adapters.base import Adapter, AdapterRegistry
+from botheart.agent.emotion import EmotionEngine
+from botheart.agent.orchestrator import AgentOrchestrator
+from botheart.agent.persona import PersonaManager
+from botheart.core.bus import EventBus
+from botheart.identity import IdentityResolver
+from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore
+from botheart.plugins import PluginContext, PluginLoader
+from botheart.sandbox import SandboxManager
+from botheart.schemas.message import (
+    ChannelType,
+    ChatChannel,
+    ChatMessage,
+    OutgoingMessage,
+    Platform,
+    PlatformProfile,
+    Segment,
+    SegmentType,
+    extract_text,
+    text_segment,
+)
+
+
+class FakeQQAdapter(Adapter):
+    platform = Platform.QQ
+
+    def __init__(self, bus):
+        super().__init__(bus)
+        self.sent: list[str] = []
+
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+    async def send(self, channel, segments):
+        self.sent.append(extract_text(segments))
+        return OutgoingMessage(channel=channel, segments=segments)
+
+    async def get_profile(self):
+        return PlatformProfile(platform=Platform.QQ, bot_id="bot001", bot_name="小芯", connected=True)
+
+
+async def make_orch(db, tmp_path, llm_mock, vector_offline):
+    bus = EventBus()
+    adapters = AdapterRegistry()
+    qq = FakeQQAdapter(bus)
+    adapters.register(qq)
+    store = MemoryStore(db, vector_offline)
+    recall = MemoryRecallService(db, store, vector_offline)
+    con = MemoryConsolidator(db, store, llm_mock)
+    pm = PersonaManager(tmp_path / "persona.yaml")
+    identity = IdentityResolver(db)
+
+    def ctx_builder():
+        return PluginContext(
+            bus=bus, db=db, llm=llm_mock, adapters=adapters, memory_store=store
+        )
+
+    loader = PluginLoader(db, ctx_builder)
+    await loader.load_all()
+    sandbox = SandboxManager(enabled=False, image="", pool_size=0, timeout=30)
+    orch = AgentOrchestrator(
+        bus=bus, db=db, llm=llm_mock, persona_mgr=pm, emotion=EmotionEngine(),
+        memory_store=store, recall_svc=recall, consolidator=con, plugins=loader,
+        sandbox=sandbox, identity=identity, adapters=adapters,
+    )
+    await orch.start()
+    return orch, qq
+
+
+async def test_handle_text_returns_reply(db, tmp_path, llm_mock, vector_offline):
+    orch, _ = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    reply = await orch.handle_text("你好呀")
+    assert "模拟回复" in reply
+    rows = await db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_key='console:private:console'")
+    assert rows[0]["c"] >= 1
+
+
+async def test_group_message_without_mention_skipped(db, tmp_path, llm_mock, vector_offline):
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[text_segment("今天天气不错")], raw_text="今天天气不错",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent == [], "群聊未 @ 不应回复"
+
+
+async def test_group_message_mentioned_replies(db, tmp_path, llm_mock, vector_offline):
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    at = Segment(type=SegmentType.AT, data={"qq": "bot001"})
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[at, text_segment("在吗")], raw_text="@ 在吗",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent, "被 @ 应回复"
+
+
+async def test_self_message_ignored(db, tmp_path, llm_mock, vector_offline):
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+        sender_id="bot001", sender_name="小芯",
+        segments=[text_segment("我自己说的话")], raw_text="我自己说的话", is_self=True,
+    )
+    await orch.handle_message(msg)
+    assert qq.sent == []
