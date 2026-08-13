@@ -23,8 +23,8 @@
     <button class="tab" data-tab="persons" type="button">人物</button>
     <button class="tab" data-tab="plugins" type="button">插件</button>
     <button class="tab" data-tab="approvals" type="button">审批</button>
+    <button class="tab" data-tab="qq" type="button">QQ 接入</button>
     <button class="tab" data-tab="chat" type="button">测试对话</button>
-    <button class="tab" data-tab="logs" type="button">日志</button>
   </nav>
 
   <main class="container">
@@ -74,12 +74,9 @@
           </label>
           <datalist id="modelList"></datalist>
           <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
-        </div>
-        <!-- 第 2 步：NapCat -->
-        <div class="wizard-panel hidden" id="wiz-2">
-          <h3>第二步：连接 NapCat（QQ）</h3>
           <p class="hint">启动 NapCat 后，在「网络配置」中开启 WebSocket 服务器，地址一般为 ws://127.0.0.1:3001；
-            Token 需与 NapCat 的 Access Token 一致（没有可留空）。</p>
+            Token 需与 NapCat 的 Access Token 一致（没有可留空）。
+            <a href="http://localhost:6099/webui" target="_blank" rel="noopener">去 NapCat WebUI 配置 →</a></p>
           <label>WebSocket 地址
             <input type="text" id="setNapcatWsUrl" placeholder="ws://127.0.0.1:3001">
           </label>
@@ -233,6 +230,24 @@
         </table>
         <p id="apprEmpty" class="muted hidden">暂无审批记录</p>
       </div>
+    </section>
+
+
+    <!-- QQ 接入（内嵌 NapCat WebUI） -->
+    <section class="page hidden" id="page-qq">
+      <div class="page-head">
+        <h2>QQ 接入（NapCat）</h2>
+        <div class="row">
+          <span class="muted">登录、网络配置都在这里完成</span>
+          <a class="btn" href="http://localhost:6099/webui" target="_blank" rel="noopener">新窗口打开</a>
+        </div>
+      </div>
+      <div class="card hint">
+        首次使用：① 扫码登录你的 QQ → ② 网络配置里开启「OneBot v11 WebSocket 服务器」（端口 3001）→
+        ③ 回「状态」页确认 NapCat connected。若本页显示空白，请确认 NapCat 服务已启动（docker compose up -d）。
+      </div>
+      <iframe id="napcatFrame" class="napcat-frame" src="http://localhost:6099/webui"
+        title="NapCat 管理界面"></iframe>
     </section>
 
     <!-- 测试对话 -->
