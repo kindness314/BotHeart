@@ -272,6 +272,24 @@ input[type="checkbox"] {
   transform: translateY(1px);
 }
 
+/* 分段切换（日志页：运行/聊天） */
+.seg {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.seg-btn {
+  opacity: 0.55;
+  padding: 8px 12px;
+}
+
+.seg-btn.active {
+  opacity: 1;
+  background: #2b3145;
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
 .btn-primary {
   background: var(--primary);
   border-color: var(--primary);

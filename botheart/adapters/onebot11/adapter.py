@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from botheart.adapters.base import Adapter
 from botheart.adapters.onebot11.client import OneBot11Client
@@ -17,6 +18,7 @@ from botheart.schemas.message import (
     Segment,
     SegmentType,
     extract_text,
+    text_segment,
 )
 
 log = logging.getLogger(__name__)
@@ -45,6 +47,7 @@ class OneBot11Adapter(Adapter):
         )
         self._self_id: str = ""
         self._bot_name: str = ""
+        self._name_cache: dict[str, tuple[str, float]] = {}  # qq -> (昵称, 获取时间)，10 分钟 TTL
 
     async def start(self) -> None:
         await self.client.start()
@@ -68,6 +71,9 @@ class OneBot11Adapter(Adapter):
     # ---------------------------------------------------------------- 入站
 
     async def _on_event(self, data: dict) -> None:
+        if data.get("post_type") == "notice":
+            await self._on_notice(data)
+            return
         if data.get("post_type") != "message":
             return
         message_type = data.get("message_type")
@@ -81,6 +87,8 @@ class OneBot11Adapter(Adapter):
                 channel_type=ChannelType.GROUP,
                 channel_id=str(data.get("group_id") or ""),
             )
+            if not self._self_id:
+                await self._ensure_self_id()
         else:
             channel = ChatChannel(
                 platform=Platform.QQ,
@@ -88,6 +96,13 @@ class OneBot11Adapter(Adapter):
                 channel_id=user_id,
             )
         segments = self._to_segments(data.get("message") or [])
+        if message_type == "group" and self._self_id:
+            # 剥离对机器人自己的 @，避免 "@心 你好" 的 @ 噪音进入文本与历史
+            segments = [
+                s
+                for s in segments
+                if not (s.type == SegmentType.AT and str(s.data.get("qq", "")) == self._self_id)
+            ]
         msg = ChatMessage(
             platform=Platform.QQ,
             channel=channel,
@@ -99,6 +114,86 @@ class OneBot11Adapter(Adapter):
             is_self=bool(self._self_id and user_id == self._self_id),
         )
         await self._dispatch(msg)
+
+    async def _on_notice(self, data: dict) -> None:
+        """通知事件：目前只处理「戳一戳」（群内与好友，OneBot `notify/poke`）。"""
+        if data.get("notice_type") != "notify" or data.get("sub_type") != "poke":
+            return
+        user_id = str(data.get("user_id") or "")
+        target_id = str(data.get("target_id") or "")
+        if not user_id or not target_id or user_id == target_id:
+            return  # 信息不全或自己戳自己
+        if not self._self_id:
+            await self._ensure_self_id()
+        if not self._self_id or target_id != self._self_id:
+            return  # 只响应戳机器人本人的事件
+        group_id = data.get("group_id")
+        if group_id:
+            channel = ChatChannel(
+                platform=Platform.QQ,
+                channel_type=ChannelType.GROUP,
+                channel_id=str(group_id),
+            )
+        else:
+            # 好友戳一戳：没有 group_id，按私聊通道处理
+            channel = ChatChannel(
+                platform=Platform.QQ,
+                channel_type=ChannelType.PRIVATE,
+                channel_id=user_id,
+            )
+        name = await self._nickname(user_id)
+        msg = ChatMessage(
+            platform=Platform.QQ,
+            channel=channel,
+            sender_id=user_id,
+            sender_name=name,
+            segments=[text_segment(f"{name}戳了戳你")],
+            raw_text=f"{name}戳了戳你",
+            trigger="poke",
+        )
+        await self._dispatch(msg)
+
+    async def _ensure_self_id(self) -> None:
+        """兜底拉取登录信息（start 已做，事件早于 profile 返回时用）。"""
+        try:
+            await self.get_profile()
+        except Exception:
+            pass
+
+    async def _nickname(self, user_id: str) -> str:
+        """取用户昵称（10 分钟缓存），失败退化为 QQ 号。"""
+        now = time.time()
+        cached = self._name_cache.get(user_id)
+        if cached and now - cached[1] < 600:
+            return cached[0]
+        name = user_id
+        try:
+            resp = await self.client.call_action("get_stranger_info", {"user_id": user_id})
+            if resp and resp.get("status") == "ok" and resp.get("data"):
+                name = str(resp["data"].get("nickname") or user_id)
+        except Exception:
+            pass
+        self._name_cache[user_id] = (name, now)
+        return name
+
+    async def get_message(self, msg_id: str) -> dict | None:
+        """按平台消息 id 查询原文（get_msg），归一化为 {sender_id, sender_name, text}；失败返回 None。"""
+        try:
+            resp = await self.client.call_action("get_msg", {"message_id": msg_id})
+        except Exception:
+            return None
+        if not resp or resp.get("status") != "ok" or not resp.get("data"):
+            return None
+        data = resp["data"]
+        sender = data.get("sender") or {}
+        sender_id = str(data.get("user_id") or sender.get("user_id") or "")
+        sender_name = str(sender.get("card") or sender.get("nickname") or sender_id)
+        raw = data.get("message")
+        if isinstance(raw, list):
+            text = extract_text(self._to_segments(raw))
+        else:
+            text = str(raw or "")
+        return {"sender_id": sender_id, "sender_name": sender_name, "text": text}
 
     def _to_segments(self, raw: list) -> list[Segment]:
         out: list[Segment] = []

@@ -19,11 +19,11 @@ from botheart.agent.orchestrator import AgentOrchestrator
 from botheart.agent.persona import PersonaManager
 from botheart.config import settings
 from botheart.core.approval import ApprovalService
-from botheart.core.bus import EventBus
+from botheart.core.bus import EVENT_MESSAGE_RECEIVED, EVENT_MESSAGE_SENT, EventBus
 from botheart.core.db import DB
 from botheart.core.llm import LLMClient
 from botheart.identity import IdentityResolver
-from botheart.logging import get_logger, setup_logging
+from botheart.logging import get_logger, setup_chat_log, setup_logging
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore, VectorStore
 from botheart.plugins import PluginLoader
 from botheart.sandbox import SandboxManager
@@ -186,6 +186,19 @@ async def _build(ctx: AppContext) -> None:
         approval=ctx.approval,
     )
     await ctx.orchestrator.start()
+
+    # 聊天记录：订阅收发事件写入 data/logs/chat.log（含戳一戳）
+    chat_log = setup_chat_log(settings.data_dir)
+    bot_name = ctx.persona.get().name
+
+    async def _on_chat_received(msg) -> None:
+        chat_log.info("[%s] %s: %s", msg.channel.key(), msg.sender_name, msg.raw_text or "…")
+
+    async def _on_chat_sent(payload) -> None:
+        chat_log.info("[%s] %s: %s", payload.get("channel", ""), bot_name, payload.get("text", ""))
+
+    ctx.bus.subscribe(EVENT_MESSAGE_RECEIVED, _on_chat_received)
+    ctx.bus.subscribe(EVENT_MESSAGE_SENT, _on_chat_sent)
     ctx.initiator = Initiator(
         run_proactive=ctx.orchestrator.proactive_message,
         interval_min=settings.initiator_interval_min,

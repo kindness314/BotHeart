@@ -42,6 +42,14 @@ class FakeQQAdapter(Adapter):
     async def get_profile(self):
         return PlatformProfile(platform=Platform.QQ, bot_id="bot001", bot_name="小芯", connected=True)
 
+    async def get_message(self, msg_id):
+        """测试桩：按消息 id 返回被引用消息（与 orchestrator 的引用判定配合）。"""
+        table = {
+            "m-bot-1": {"sender_id": "bot001", "sender_name": "小芯", "text": "今天天气不错"},
+            "m-other-1": {"sender_id": "10002", "sender_name": "李四", "text": "在吗"},
+        }
+        return table.get(msg_id)
+
 
 async def make_orch(db, tmp_path, llm_mock, vector_offline):
     from botheart.core.approval import ApprovalService
@@ -118,3 +126,50 @@ async def test_self_message_ignored(db, tmp_path, llm_mock, vector_offline):
     )
     await orch.handle_message(msg)
     assert qq.sent == []
+
+async def test_group_reply_to_bot_triggers(db, tmp_path, llm_mock, vector_offline):
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[
+            Segment(type=SegmentType.REPLY, data={"id": "m-bot-1"}),
+            text_segment("谢谢"),
+        ],
+        raw_text="[引用] 谢谢",
+        msg_id="in-1",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent, "回复（引用）机器人消息应触发回复"
+
+
+async def test_group_reply_to_other_skipped(db, tmp_path, llm_mock, vector_offline):
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[
+            Segment(type=SegmentType.REPLY, data={"id": "m-other-1"}),
+            text_segment("哈哈哈"),
+        ],
+        raw_text="[引用] 哈哈哈",
+        msg_id="in-2",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent == [], "引用别人的消息不应回复"
+
+
+async def test_poke_triggers_reply(db, tmp_path, llm_mock, vector_offline):
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[text_segment("张三戳了戳你")],
+        raw_text="张三戳了戳你",
+        trigger="poke",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent, "被戳一戳应回复"

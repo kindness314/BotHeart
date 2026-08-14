@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Awaitable, Callable
 
+from botheart.core.bus import EVENT_MESSAGE_SENT
 from botheart.schemas.memory import MemoryEntry, MemoryKind
 from botheart.schemas.message import ChatChannel, ChatMessage, text_segment
 
@@ -46,6 +47,8 @@ class PluginContext:
         if adapter is None:
             return
         await adapter.send(channel, [text_segment(text)])
+        if self.bus:
+            await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": channel.key(), "text": text})
 
     async def reply(self, msg: ChatMessage, text: str) -> None:
         """回复当前会话（同一通道）。"""

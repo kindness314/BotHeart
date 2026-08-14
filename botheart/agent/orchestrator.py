@@ -74,6 +74,7 @@ class AgentOrchestrator:
         self.adapters = adapters
         self.approval = approval
         self._self_ids: dict[str, str] = {}  # platform -> bot id
+        self._quoted: dict[str, dict] = {}  # msg_id -> 引用消息信息（含 is_bot），防重复查询
         self._compact_locks: dict[str, asyncio.Lock] = {}
 
     async def start(self) -> None:
@@ -82,20 +83,25 @@ class AgentOrchestrator:
         log.info("编排器已就绪")
 
     # ---------------------------------------------------------------- 入站
-
     async def handle_message(self, msg: ChatMessage) -> None:
         if msg.is_self:
             return
         try:
             person = await self.identity.resolve(msg.platform, msg.sender_id, msg.sender_name)
             await self._record_channel(msg.channel)
+
+            # 戳一戳：直接触发回复（不经过插件/群聊门槛），像真人被戳一样回应
+            if msg.trigger == "poke":
+                await self._reply(msg, person)
+                return
+
             await self.emotion.observe(msg.raw_text, is_user=True)
 
             # 插件快速通道：命令与消息规则不经过 LLM（loader 内部构建 ctx）
             if await self.plugins.dispatch_message(msg):
                 return
 
-            # 群聊只在被 @ 或提到名字时回复，避免打扰
+            # 群聊只在被 @、提到名字、或回复（引用）机器人消息时回复，避免打扰
             if not await self._should_respond(msg):
                 return
 
@@ -212,7 +218,13 @@ class AgentOrchestrator:
         # 1. 历史
         history = await self._load_history(msg.channel.key())
         messages: list[dict] = [{"role": t.role, "content": t.content} for t in history]
-        messages.append({"role": "user", "content": msg.raw_text or "…"})
+        content = msg.raw_text or "…"
+        if msg.trigger == "poke":
+            content = f"{content}（你被戳了一下，用一句简短、自然、符合性格的话回应）"
+        quoted = self._quoted.get(msg.msg_id)
+        if quoted and quoted.get("is_bot") and quoted.get("text"):
+            content = f"[引用了你的消息：「{quoted['text'][:120]}」]\n{content}"
+        messages.append({"role": "user", "content": content})
 
         # 2. 大上下文历史摘要 + 记忆检索（本人 + 全局）
         compacted = await self._get_compacted(msg.channel.key())
@@ -484,24 +496,59 @@ class AgentOrchestrator:
             return True
         if msg.platform == Platform.CONSOLE:
             return True
-        # 群聊：被 @ 或提到人设名
-        self_id = self._self_ids.get(msg.platform.value)
-        if not self_id:
-            adapter = self.adapters.get(msg.platform)
-            if adapter:
-                try:
-                    profile = await adapter.get_profile()
-                    self_id = profile.bot_id
-                    self._self_ids[msg.platform.value] = self_id
-                except Exception:
-                    pass
+        # 群聊触发条件：被 @ / 提到人设名 / 回复（引用）了机器人的消息
+        if await self._is_reply_to_bot(msg):
+            return True
+        self_id = await self._get_self_id(msg.platform)
         for seg in msg.segments:
-            if seg.type == SegmentType.AT and self_id and seg.data.get("qq") == self_id:
+            if seg.type == SegmentType.AT and self_id and str(seg.data.get("qq", "")) == self_id:
                 return True
         name = self.persona.get().name
         if name and name in msg.raw_text:
             return True
         return False
+
+    async def _get_self_id(self, platform: Platform) -> str:
+        """查询并缓存平台侧机器人自身 id。"""
+        self_id = self._self_ids.get(platform.value)
+        if self_id:
+            return self_id
+        adapter = self.adapters.get(platform)
+        if adapter:
+            try:
+                profile = await adapter.get_profile()
+                self_id = profile.bot_id or ""
+                self._self_ids[platform.value] = self_id
+            except Exception:
+                return ""
+        return self_id or ""
+
+    async def _is_reply_to_bot(self, msg: ChatMessage) -> bool:
+        """群消息带 reply 段且引用的正是机器人发的消息 → 视为触发。"""
+        reply_seg = next((s for s in msg.segments if s.type == SegmentType.REPLY), None)
+        quoted_id = (reply_seg.data.get("id", "") if reply_seg else "") or ""
+        if not quoted_id or not msg.msg_id:
+            return False
+        quoted = self._quoted.get(msg.msg_id)
+        if quoted is None:
+            quoted = await self._fetch_quoted(msg, quoted_id)
+            self._quoted[msg.msg_id] = quoted
+        return bool(quoted and quoted.get("is_bot"))
+
+    async def _fetch_quoted(self, msg: ChatMessage, quoted_id: str) -> dict | None:
+        """查询被引用消息，标记其是否机器人所发（供触发判定与上下文注入）。"""
+        adapter = self.adapters.get(msg.platform)
+        if not adapter or not hasattr(adapter, "get_message"):
+            return None
+        try:
+            info = await adapter.get_message(quoted_id)
+        except Exception:
+            return None
+        if not info:
+            return None
+        self_id = await self._get_self_id(msg.platform)
+        info["is_bot"] = bool(self_id and info.get("sender_id") == self_id)
+        return info
 
     async def _record_channel(self, channel: ChatChannel) -> None:
         await self.db.execute(

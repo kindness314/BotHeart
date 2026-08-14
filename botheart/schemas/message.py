@@ -61,6 +61,7 @@ class ChatMessage(BaseModel):
     msg_id: str = ""  # 平台原始消息 id（用于回复引用）
     timestamp: float = Field(default_factory=time.time)
     is_self: bool = False  # 是否机器人自己发出的消息（回声）
+    trigger: str = "message"  # 触发方式："message" 普通消息 | "poke" 戳一戳
 
 
 class OutgoingMessage(BaseModel):
@@ -83,19 +84,24 @@ def text_segment(text: str) -> Segment:
 
 
 def extract_text(segments: list[Segment]) -> str:
-    """从分段中提取纯文本（at/图片等非文本段会以占位符标注）。"""
+    """从分段中提取纯文本（at/引用/图片等非文本段以占位符标注）。"""
     parts: list[str] = []
     for seg in segments:
         if seg.type == SegmentType.TEXT:
             parts.append(seg.data.get("text", ""))
         elif seg.type == SegmentType.AT:
-            parts.append("@")
+            name = seg.data.get("name")
+            parts.append(f"@{name}" if name else "@")
+        elif seg.type == SegmentType.REPLY:
+            parts.append("[引用]")
         elif seg.type == SegmentType.IMAGE:
             parts.append("[图片]")
-        elif seg.type == SegmentType.VOICE:
+        elif seg.type in (SegmentType.VOICE, SegmentType.RECORD):
             parts.append("[语音]")
         elif seg.type == SegmentType.FACE:
             parts.append("[表情]")
         elif seg.type == SegmentType.VIDEO:
             parts.append("[视频]")
+        elif seg.type == SegmentType.FILE:
+            parts.append("[文件]")
     return "".join(parts).strip()

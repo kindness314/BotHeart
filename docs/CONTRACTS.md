@@ -5,7 +5,7 @@
 
 ## 0. 通用约定
 - 全部异步（asyncio），禁止线程、阻塞调用（沙箱 exec 除外，用 `asyncio.to_thread`）。
-- 日志：`from botheart.logging import get_logger; log = get_logger(__name__)`。
+- 日志：`from botheart.logging import get_logger; log = get_logger(__name)`；聊天记录用 `setup_chat_log(data_dir)`（写 `data/logs/chat.log`，仅文件）。
 - 配置：`from botheart.config import settings`（pydantic-settings，env 前缀 `BOTHEART_`）。
 - 路径：所有运行时数据在 `settings.data_dir`（默认 `data/`）。
 - 写完用 `python -m py_compile <file>` 自查语法（无需安装依赖，不触发 import）。
@@ -20,7 +20,7 @@
 - `SegmentType`（TEXT/IMAGE/FACE/AT/REPLY/VOICE/VIDEO/RECORD/FILE）
 - `Segment(type: SegmentType, data: dict[str,str])`
 - `ChatChannel(platform, channel_type, channel_id)`，方法 `key() -> str`
-- `ChatMessage(id, platform, channel: ChatChannel, sender_id, sender_name, segments: list[Segment], raw_text, msg_id, timestamp, is_self)`
+- `ChatMessage(id, platform, channel: ChatChannel, sender_id, sender_name, segments: list[Segment], raw_text, msg_id, timestamp, is_self, trigger="message")`；`trigger`：`"message"` 普通消息 / `"poke"` 戳一戳。
 - `OutgoingMessage(channel, segments, group_msg_id)`
 - `PlatformProfile(platform, bot_id, bot_name, connected)`
 - 工具函数：`text_segment(text)`、`extract_text(segments)`
@@ -69,6 +69,9 @@
 2. `OneBot11Adapter(Adapter)`：
    - `platform = Platform.QQ`
    - `start()`：创建 client，on_event 中把 OneBot 事件转成 `ChatMessage` 后 `await self._dispatch(msg)`；`message_type=="group"` → GROUP（channel_id=group_id），`"private"` → PRIVATE（channel_id=user_id）；sender 取 `sender.card or sender.nickname`；`message_id` → msg_id；消息段转换：text/image/face/at/reply/record/voice/video（data 字段照搬，注意 OneBot v11 的 `file`/`url` 键）；`raw_text` 用 `extract_text`；自己发的消息（user_id == 登录 bot id）标记 `is_self=True`。
+   - 群消息额外处理：剥离对机器人自己的 `at` 段（`qq == self_id`）再算 raw_text，避免 "@心 你好" 的 @ 噪音；`self_id` 未知时先 `get_profile` 兜底。
+   - 通知事件：`post_type=="notice"` 且 `notice_type=="notify"`、`sub_type=="poke"`、`target_id == self_id` → 构建 `trigger="poke"` 的 `ChatMessage`（raw_text=`"{昵称}戳了戳你"`，昵称经 `get_stranger_info` 查询并 10 分钟缓存），群内戳→GROUP 通道、好友戳→PRIVATE 通道；戳别人/自己戳自己不响应。
+   - `await get_message(msg_id) -> dict | None`：调 `get_msg`，归一化为 `{sender_id, sender_name, text}`；失败返回 None（供编排器判定「回复引用的是否机器人」）。
    - `send(channel, segments)`：把内部 Segment 映射为 OneBot 段（text→text、image→image(file/url)、at→at(qq)、reply→reply(id)，其余原样 data）；`call_action("send_msg", {message_type, user_id 或 group_id, message})`；返回 OutgoingMessage。
    - `get_profile()`：`call_action("get_login_info")` → bot_id/昵称；连不上时 `connected=False`。
    - `stop()`：close client。
@@ -145,7 +148,8 @@
    - 发现路径：`botheart/plugins/builtin` 包内各模块 + `settings.data_dir/plugins/*.py`（用户插件目录，首次自动创建）。
    - 加载：importlib 导入模块，找全局变量 `plugin`（BotPlugin 实例）；记录 name→module；状态存 `plugin_state` 表（默认启用）。
    - `await load_all()`、`await reload(name)`、`await set_enabled(name, enabled)`（启用/禁用热更新，禁用时调 teardown）、`async def watch()`（watchfiles 监听用户插件目录，可选，main 会调用）。
-   - `await dispatch_message(msg: ChatMessage) -> bool`：按 priority 跑 on_message 规则；无 pattern 或 re.search(pattern, raw_text) 命中才执行；返回 str → reply 并 return True；raise StopProcessing → return True；规则全过再跑命令匹配：文本以 `/` 开头，取第一个词为命令名（含别名），命中则执行（args=剩余文本），返回 str → reply。返回 True 表示已消费（编排器不再走 LLM）。
+   - `await dispatch_message(msg: ChatMessage) -> bool`：按 priority 跑 on_message 规则；无 pattern 或 re.search(pattern, raw_text) 命中才执行；返回 str → reply 并 return True；raise StopProcessing → return True；规则全过再跑命令匹配：文本以 `/` 开头，取第一个词为命令名（含别名），命中则执行（args=剩余文本），返回 str → reply。返回 True 表示已消费（编排器不再走 LLM）。注意：`trigger=="poke"` 的消息不经过插件分发（编排器直接回复）。
+   - `PluginContext.send_text` 发送后需 `bus.emit(EVENT_MESSAGE_SENT, {"channel", "text"})`，保证插件回复也进聊天记录日志。
    - `get_tools() -> list[dict]`：转 OpenAI function 格式 `{"type":"function","function":{"name","description","parameters"}}`。
    - `await invoke_tool(name, arguments_json: str) -> str`：找到 tool fn，`json.loads` 参数，调 `fn(ctx, **kwargs)`；异常返回错误字符串（不抛）。
    - `list_plugins() -> list[dict]`：`[{name, description, version, author, enabled}]`
@@ -251,7 +255,7 @@ rules:
      - `GET /api/status`：`{services: {llm: {mock, model, base_url}, napcat: {connected, ws_url}, qdrant: {available}, sandbox: {enabled, available}, initiator: {enabled}}, version: "0.1.0", persona_name}`
      - `GET /api/persona` → PersonaCard；`PUT /api/persona`（body PersonaCard，保存并 emit EVENT_PERSONA_CHANGED）
      - `GET /api/settings`（api_key 打码为 `sk-***`）；`PUT /api/settings`（body 部分字段：llm_base_url/llm_api_key/llm_chat_model/llm_think_model/llm_embed_model/napcat_ws_url/napcat_token/initiator_enabled 等；保存到 `.env` 文件——读写项目根 `.env`，已存在键则更新；LLM 变更即时 `llm.reconfigure`）
-     - `POST /api/chat/test`（body `{text: str}`）：构造 CONSOLE 平台的测试消息走 `orchestrator.handle_text(text)`，返回 `{reply: str}`；orchestrator 为 None 时返回 `{reply: "(未就绪)"}`
+     - `GET /api/logs?lines=200`：读 `data/logs/botheart.log` 尾部；`GET /api/logs/chat?lines=200`：读 `data/logs/chat.log` 尾部（聊天记录）
      - `GET /api/memories?person_id=&kind=&limit=`（默认 global/all/50）；`DELETE /api/memories/{id}`
      - `GET /api/persons`（含 bindings、记忆条数）；`POST /api/persons`（{name, note}）；`POST /api/persons/{id}/bind`（{platform, external_id, name}）；`DELETE /api/persons/{id}/bindings/{platform}/{external_id}`
      - `GET /api/plugins`；`POST /api/plugins/{name}/toggle`

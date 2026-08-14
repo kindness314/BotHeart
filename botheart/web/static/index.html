@@ -25,6 +25,7 @@
     <button class="tab" data-tab="approvals" type="button">审批</button>
     <button class="tab" data-tab="qq" type="button">QQ 接入</button>
     <button class="tab" data-tab="chat" type="button">测试对话</button>
+    <button class="tab" data-tab="logs" type="button">日志</button>
   </nav>
 
   <main class="container">
@@ -268,8 +269,12 @@
     <!-- 日志 -->
     <section class="page hidden" id="page-logs">
       <div class="page-head">
-        <h2>运行日志</h2>
+        <h2>日志</h2>
         <div class="row">
+          <div class="seg" id="logTabs">
+            <button type="button" class="btn seg-btn active" data-kind="run">运行日志</button>
+            <button type="button" class="btn seg-btn" data-kind="chat">聊天记录</button>
+          </div>
           <label class="inline"><input type="checkbox" id="logAuto" checked> 自动刷新（5 秒）</label>
           <button id="btnLogsRefresh" class="btn" type="button">刷新</button>
         </div>

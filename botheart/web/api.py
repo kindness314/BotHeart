@@ -560,6 +560,13 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         content = await asyncio.to_thread(_read_log_tail, log_path, lines)
         return {"lines": content}
 
+    @api.get("/logs/chat")
+    async def get_chat_logs(lines: int = Query(200, ge=1, le=2000)) -> dict:
+        """读取 data/logs/chat.log 尾部内容（聊天记录）。"""
+        log_path = Path(deps.settings.data_dir) / "logs" / "chat.log"
+        content = await asyncio.to_thread(_read_log_tail, log_path, lines)
+        return {"lines": content}
+
     # ------------------------------------------------------------ 静态页
 
     router.include_router(api)

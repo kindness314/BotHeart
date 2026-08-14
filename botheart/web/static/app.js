@@ -716,8 +716,11 @@ $("#btnChatClear").addEventListener("click", () => {
 
 /* ---------------- 日志页 ---------------- */
 
+let logKind = "run"; // "run" 运行日志 | "chat" 聊天记录
+
 async function loadLogs() {
-  const r = await api("/api/logs?lines=200");
+  const url = logKind === "chat" ? "/api/logs/chat" : "/api/logs";
+  const r = await api(url + "?lines=200");
   $("#logContent").textContent = r.lines || "（暂无日志）";
 }
 
@@ -727,6 +730,15 @@ function refreshLogTimer() {
     logTimer = setInterval(() => loadLogs().catch(() => {}), 5000);
   }
 }
+
+$("#logTabs").addEventListener("click", (e) => {
+  const btn = e.target.closest(".seg-btn");
+  if (!btn) return;
+  logKind = btn.dataset.kind;
+  $$("#logTabs .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  loadLogs().catch(() => {});
+  refreshLogTimer();
+});
 
 $("#logAuto").addEventListener("change", refreshLogTimer);
 $("#btnLogsRefresh").addEventListener("click", () => {
