@@ -11,8 +11,9 @@
 最后再 ``mount /static``，避免静态挂载吞掉 API 路径。
 """
 from __future__ import annotations
-
 import asyncio
+import json
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -187,7 +188,69 @@ def _read_log_tail(path: Path, lines: int) -> str:
     return "\n".join(parts[-lines:])
 
 
+# ---------------------------------------------------------------- 连通性探测
+
+
+async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str]:
+    """探测 LLM 连通性：GET {base_url}/models（OpenAI 兼容标准端点）。"""
+    if mock or not api_key:
+        return False, "未配置 API Key，当前为演示模式（mock），保存 Key 后可测试"
+    url = base_url.rstrip("/") + "/models"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return False, f"鉴权失败（HTTP {exc.code}）：请检查 API Key 是否正确"
+        if exc.code == 404:
+            return False, "该接口不支持 /models 查询（HTTP 404），可用「测试对话」页直接验证"
+        return False, f"接口返回错误（HTTP {exc.code}）"
+    except Exception as exc:
+        return False, f"连接失败：{exc}"
+    models = data.get("data") or []
+    names = [str(m.get("id")) for m in models if isinstance(m, dict) and m.get("id")][:5]
+    detail = f"：{', '.join(names)}" + ("…" if len(models) > 5 else "") if names else ""
+    return True, f"连接成功，共 {len(models)} 个模型{detail}"
+
+
+async def _probe_napcat(ws_url: str, token: str) -> tuple[bool, str]:
+    """探测 NapCat：连 WebSocket 并调用 get_login_info（验证连通 + token + 登录态）。"""
+    import websockets
+
+    try:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        async with websockets.connect(
+            ws_url, additional_headers=headers, open_timeout=5, close_timeout=2
+        ) as ws:
+            await ws.send(json.dumps({"action": "get_login_info", "params": {}, "echo": "probe"}))
+            data: dict | None = None
+            async with asyncio.timeout(8):
+                while True:
+                    raw = await ws.recv()
+                    try:
+                        data = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if data.get("echo") == "probe":
+                        break
+    except Exception as exc:
+        return False, f"连接失败：{exc}"
+    if data and data.get("status") == "ok" and data.get("data"):
+        info = data["data"]
+        return True, f"已连接并登录：{info.get('nickname')}（{info.get('user_id')}）"
+    msg = (data or {}).get("msg") or (data or {}).get("message") or ""
+    return False, f"连接成功，但登录态异常：{msg}".strip() or "连接成功，但登录态异常"
+
+
+class SettingsTestBody(BaseModel):
+    """连通性测试请求：target 为 "llm" 或 "napcat"。"""
+
+    target: str
+
+
 # ---------------------------------------------------------------- 路由工厂
+
 
 class SettingsUpdate(BaseModel):
     """设置更新请求：只包含需要修改的字段（部分更新）。"""
@@ -372,6 +435,18 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 except Exception:
                     log.exception("NapCat 热重连失败（容器重启后生效）")
         return _settings_snapshot(deps)
+
+    @api.post("/settings/test")
+    async def test_settings(body: SettingsTestBody) -> dict:
+        """连通性测试：llm → 探测 /models；napcat → 探测 ws 登录态。"""
+        s = deps.settings
+        if body.target == "llm":
+            ok, msg = await _probe_llm(s.llm_base_url, s.llm_api_key, s.llm_mock)
+        elif body.target == "napcat":
+            ok, msg = await _probe_napcat(s.napcat_ws_url, s.napcat_token)
+        else:
+            raise HTTPException(status_code=400, detail=f"未知测试目标: {body.target}")
+        return {"ok": ok, "message": msg}
 
     # ------------------------------------------------------------ 测试对话
 

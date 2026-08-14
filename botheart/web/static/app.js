@@ -97,6 +97,7 @@ const TAB_LOADERS = {
   plugins: loadPlugins,
   approvals: loadApprovals,
   chat: () => {},
+  qq: loadQQ,
   logs: loadLogs,
 };
 
@@ -171,7 +172,7 @@ $("#btnRefreshStatus").addEventListener("click", () => {
   loadStatus().catch((e) => toast(e.message, true));
 });
 
-/* ---------------- 设置向导 ---------------- */
+/* ---------------- 设置页 ---------------- */
 
 const SET_FIELD_IDS = {
   llm_base_url: "setLlmBaseUrl",
@@ -190,7 +191,6 @@ const SET_FIELD_IDS = {
 };
 
 let settingsSnapshot = null;
-let wizardStep = 1;
 
 /* 常见 LLM 供应商预设（OpenAI 兼容接口）。模型名为推荐值，可手动修改。 */
 const LLM_PROVIDERS = [
@@ -260,20 +260,60 @@ async function loadSettings() {
   // 按当前 base_url 自动选中供应商（匹配不到保持「自定义」）
   const matched = LLM_PROVIDERS.find((p) => p.base_url === s.llm_base_url);
   setVal("setLlmProvider", matched ? matched.id : "");
-  renderWizardStep();
+  await renderSettingsStatus();
 }
 
-function renderWizardStep() {
-  $$(".wizard-panel").forEach((p) => p.classList.add("hidden"));
-  $("#wiz-" + wizardStep).classList.remove("hidden");
-  $$("#wizardSteps .step").forEach((li) => {
-    li.classList.toggle("active", Number(li.dataset.step) === wizardStep);
-  });
-  $("#btnWizPrev").classList.toggle("hidden", wizardStep === 1);
-  $("#btnWizNext").classList.toggle("hidden", wizardStep === 4);
-  $("#btnWizSave").classList.toggle("hidden", wizardStep !== 4);
-  if (wizardStep === 4) renderWizSummary();
+function setBadge(id, text, kind) {
+  const el = $("#" + id);
+  el.textContent = text;
+  el.className = "badge badge-" + kind;
 }
+
+async function renderSettingsStatus() {
+  let st = null;
+  try {
+    st = await api("/api/status");
+  } catch (e) {
+    return;
+  }
+  const svc = st.services || {};
+  const llm = svc.llm || {};
+  const llmOk = llm.configured && !llm.mock;
+  setBadge("badgeLlm", llmOk ? "已配置" : "演示模式", llmOk ? "ok" : "warn");
+  $("#descLlm").textContent = llmOk
+    ? "模型 " + (llm.model || "-") + "，已配置真实 API Key"
+    : "未配置 API Key，回复为演示内容（保存后可测试）";
+  const nap = svc.napcat || {};
+  setBadge("badgeNapcat", nap.connected ? "已连接" : "未连接", nap.connected ? "ok" : "err");
+  $("#descNapcat").textContent = nap.connected
+    ? "WebSocket " + (nap.ws_url || "") + " 已连通"
+    : "未连接（" + (nap.ws_url || "-") + "）——请确认 NapCat 已登录并开启 WS 服务器";
+  const qd = svc.qdrant || {};
+  setBadge("badgeVector", qd.available ? "可用" : "SQLite 降级", qd.available ? "ok" : "warn");
+  $("#descVector").textContent = qd.available
+    ? "Qdrant 向量检索可用"
+    : "向量库不可用，记忆改用 SQLite 检索";
+}
+
+async function testSettings(target) {
+  const isLlm = target === "llm";
+  const btn = $("#" + (isLlm ? "btnTestLlm" : "btnTestNapcat"));
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  try {
+    const r = await api("/api/settings/test", { method: "POST", body: { target } });
+    setBadge(isLlm ? "badgeLlm" : "badgeNapcat", r.ok ? "连接正常" : "连接失败", r.ok ? "ok" : "err");
+    $("#" + (isLlm ? "descLlm" : "descNapcat")).textContent = r.message;
+  } catch (e) {
+    toast("测试失败：" + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "测试连接";
+  }
+}
+
+$("#btnTestLlm").addEventListener("click", () => testSettings("llm"));
+$("#btnTestNapcat").addEventListener("click", () => testSettings("napcat"));
 
 function collectSettings() {
   const out = {};
@@ -287,29 +327,6 @@ function collectSettings() {
   return out;
 }
 
-function renderWizSummary() {
-  const v = collectSettings();
-  const s = settingsSnapshot || {};
-  const rows = [
-    ["LLM 接口", v.llm_base_url || "-"],
-    ["API Key", v.llm_api_key === "sk-***" ? "已配置（打码显示）" : (v.llm_api_key ? "已填写" : "未填写（演示模式）")],
-    ["对话模型", v.llm_chat_model || "-"],
-    ["思考模型", v.llm_think_model || "-"],
-    ["向量模型", v.llm_embed_model || "-"],
-    ["演示模式", v.llm_mock ? "强制开启" : "自动"],
-    ["NapCat 地址", v.napcat_ws_url || "-"],
-    ["NapCat Token", v.napcat_token ? "已配置" : "未配置"],
-    ["主动对话", v.initiator_enabled ? "开启" : "关闭"],
-    ["主动间隔（分钟）", v.initiator_interval_min == null ? (s.initiator_interval_min == null ? "-" : s.initiator_interval_min) : v.initiator_interval_min],
-    ["每日上限", v.initiator_max_per_day == null ? (s.initiator_max_per_day == null ? "-" : s.initiator_max_per_day) : v.initiator_max_per_day],
-    ["活跃时段", String(v.initiator_wake_hour == null ? (s.initiator_wake_hour == null ? "-" : s.initiator_wake_hour) : v.initiator_wake_hour) +
-      " - " + String(v.initiator_sleep_hour == null ? (s.initiator_sleep_hour == null ? "-" : s.initiator_sleep_hour) : v.initiator_sleep_hour)],
-  ];
-  $("#wizSummary").innerHTML = rows
-    .map((pair) => "<li><b>" + esc(pair[0]) + "：</b>" + esc(pair[1]) + "</li>")
-    .join("");
-}
-
 async function saveSettings() {
   const body = collectSettings();
   for (const k in body) {
@@ -318,30 +335,38 @@ async function saveSettings() {
   const s = await api("/api/settings", { method: "PUT", body });
   settingsSnapshot = s;
   for (const key in SET_FIELD_IDS) setVal(SET_FIELD_IDS[key], s[key]);
-  const res = $("#wizResult");
-  res.classList.remove("hidden");
-  res.innerHTML =
-    "<p class='ok'>配置已保存并即时生效（已写入 .env）。</p>" +
-    "<button class='btn btn-primary' id='btnGoChat' type='button'>去测试对话</button>";
-  $("#btnGoChat").addEventListener("click", () => switchTab("chat"));
-  toast("设置已保存");
+  toast("设置已保存并即时生效");
+  await renderSettingsStatus();
+  // 保存后自动做连通性测试，所见即所得
+  if (s.llm_api_key && !s.llm_mock) testSettings("llm");
+  testSettings("napcat");
 }
 
-$("#btnWizNext").addEventListener("click", () => {
-  if (wizardStep < 4) {
-    wizardStep += 1;
-    renderWizardStep();
-  }
-});
-$("#btnWizPrev").addEventListener("click", () => {
-  if (wizardStep > 1) {
-    wizardStep -= 1;
-    renderWizardStep();
-  }
-});
-$("#btnWizSave").addEventListener("click", () => {
+$("#btnSettingsSave").addEventListener("click", () => {
   saveSettings().catch((e) => toast("保存失败：" + e.message, true));
 });
+
+/* ---------------- QQ 接入页 ---------------- */
+
+async function loadQQ() {
+  try {
+    const st = await api("/api/status");
+    const nap = (st.services || {}).napcat || {};
+    const badge = $("#qqBadge");
+    const hint = $("#qqHint");
+    if (nap.connected) {
+      badge.textContent = "已连接";
+      badge.className = "badge badge-ok";
+      hint.textContent = "BotHeart 已通过 WebSocket 连接 NapCat";
+    } else {
+      badge.textContent = "未连接";
+      badge.className = "badge badge-err";
+      hint.textContent = "请先在下方 NapCat WebUI 扫码登录 QQ，连接会自动建立";
+    }
+  } catch (e) {
+    /* 状态接口失败时保持「检测中」 */
+  }
+}
 
 /* ---------------- 人设页 ---------------- */
 

@@ -222,6 +222,66 @@ input[type="checkbox"] {
   gap: 0 16px;
 }
 
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0 16px;
+}
+
+/* ---------- 服务状态卡（设置页） ---------- */
+
+.svc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.svc-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.svc-desc {
+  min-height: 2.4em;
+  margin: 8px 0 10px;
+}
+
+.badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.badge-ok {
+  background: rgba(52, 199, 123, 0.15);
+  color: #34c77b;
+}
+
+.badge-warn {
+  background: rgba(255, 193, 7, 0.15);
+  color: #ffc107;
+}
+
+.badge-err {
+  background: rgba(255, 82, 82, 0.15);
+  color: #ff5252;
+}
+
+.badge-unknown {
+  background: rgba(128, 128, 128, 0.15);
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .grid-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
 .row {
   display: flex;
   align-items: flex-end;

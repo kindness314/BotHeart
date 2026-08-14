@@ -39,31 +39,58 @@
       <div class="card" id="statusExtra"></div>
     </section>
 
-    <!-- 设置引导向导 -->
+    <!-- 设置 -->
     <section class="page hidden" id="page-settings">
-      <h2>设置引导</h2>
-      <ol class="steps" id="wizardSteps">
-        <li class="step active" data-step="1">1. LLM</li>
-        <li class="step" data-step="2">2. NapCat</li>
-        <li class="step" data-step="3">3. 行为</li>
-        <li class="step" data-step="4">4. 完成</li>
-      </ol>
+      <div class="page-head">
+        <h2>设置</h2>
+        <button id="btnSettingsSave" class="btn btn-primary" type="button">保存设置</button>
+      </div>
+
+      <!-- 服务状态一览 -->
+      <div class="card-grid" id="settingsStatus">
+        <div class="card svc-card">
+          <div class="svc-head">
+            <span class="svc-name">大模型（LLM）</span>
+            <span class="badge badge-unknown" id="badgeLlm">未检测</span>
+          </div>
+          <p class="svc-desc hint" id="descLlm">—</p>
+          <button class="btn btn-sm" id="btnTestLlm" type="button">测试连接</button>
+        </div>
+        <div class="card svc-card">
+          <div class="svc-head">
+            <span class="svc-name">QQ 接入（NapCat）</span>
+            <span class="badge badge-unknown" id="badgeNapcat">未检测</span>
+          </div>
+          <p class="svc-desc hint" id="descNapcat">—</p>
+          <button class="btn btn-sm" id="btnTestNapcat" type="button">测试连接</button>
+        </div>
+        <div class="card svc-card">
+          <div class="svc-head">
+            <span class="svc-name">向量记忆</span>
+            <span class="badge badge-unknown" id="badgeVector">—</span>
+          </div>
+          <p class="svc-desc hint" id="descVector">—</p>
+        </div>
+      </div>
+
+      <!-- LLM 配置 -->
       <div class="card">
-        <!-- 第 1 步：LLM -->
-        <div class="wizard-panel" id="wiz-1">
-          <h3>第一步：配置大模型（LLM）</h3>
-          <p class="hint">选择供应商后自动填好接口地址与推荐模型（可再修改），也支持自定义任意 OpenAI 兼容接口。未配置 API Key 时进入演示模式（mock）。</p>
+        <h3>大模型（LLM）</h3>
+        <p class="hint">选择供应商自动填好接口地址与推荐模型（可再修改）；也可选「自定义」填任意 OpenAI 兼容接口。未配置 API Key 时为演示模式（mock）。</p>
+        <div class="grid-2">
           <label>供应商
             <select id="setLlmProvider">
               <option value="">自定义</option>
             </select>
           </label>
-          <label>接口地址（Base URL）
-            <input type="text" id="setLlmBaseUrl" placeholder="https://api.openai.com/v1">
-          </label>
           <label>API Key
             <input type="password" id="setLlmApiKey" placeholder="sk-..." autocomplete="off">
           </label>
+        </div>
+        <label>接口地址（Base URL）
+          <input type="text" id="setLlmBaseUrl" placeholder="https://api.openai.com/v1">
+        </label>
+        <div class="grid-3">
           <label>对话模型
             <input type="text" id="setLlmChatModel" placeholder="gpt-4o-mini" list="modelList">
           </label>
@@ -73,44 +100,46 @@
           <label>向量模型
             <input type="text" id="setLlmEmbedModel" placeholder="text-embedding-3-small">
           </label>
-          <datalist id="modelList"></datalist>
-          <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
-          <p class="hint">启动 NapCat 后，在「网络配置」中开启 WebSocket 服务器，地址一般为 ws://127.0.0.1:3001；
-            Token 需与 NapCat 的 Access Token 一致（没有可留空）。
-            <a href="http://localhost:6099/webui" target="_blank" rel="noopener">去 NapCat WebUI 配置 →</a></p>
+        </div>
+        <datalist id="modelList"></datalist>
+        <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
+      </div>
+
+      <!-- NapCat 配置 -->
+      <div class="card">
+        <h3>QQ 接入（NapCat）</h3>
+        <p class="hint">BotHeart 通过 NapCat 的 OneBot v11 WebSocket 服务器收发 QQ 消息。Docker 部署时地址已自动注入（ws://napcat:3001），无需修改。首次使用请先到 NapCat WebUI 扫码登录 QQ——登录态自动保存，重启容器无需重新扫码。</p>
+        <div class="grid-2">
           <label>WebSocket 地址
             <input type="text" id="setNapcatWsUrl" placeholder="ws://127.0.0.1:3001">
           </label>
           <label>Access Token
-            <input type="password" id="setNapcatToken" placeholder="可选" autocomplete="off">
+            <input type="password" id="setNapcatToken" placeholder="与 NapCat 配置一致，可留空" autocomplete="off">
           </label>
         </div>
-        <!-- 第 3 步：行为 -->
-        <div class="wizard-panel hidden" id="wiz-3">
-          <h3>第三步：行为设置</h3>
-          <label class="inline"><input type="checkbox" id="setInitiatorEnabled"> 开启主动对话（到点主动找主人聊天）</label>
+        <div class="row">
+          <a class="btn" href="http://localhost:6099/webui" target="_blank" rel="noopener">打开 NapCat WebUI（登录 / 配置）→</a>
+          <span class="hint">若无法打开，请确认 NapCat 容器已启动。</span>
+        </div>
+      </div>
+
+      <!-- 行为配置 -->
+      <div class="card">
+        <h3>行为</h3>
+        <label class="inline"><input type="checkbox" id="setInitiatorEnabled"> 开启主动对话（到点主动找主人聊天）</label>
+        <div class="grid-3">
           <label>主动对话间隔（分钟）
             <input type="number" id="setInitiatorInterval" min="1" max="1440">
           </label>
           <label>每天最多主动次数
             <input type="number" id="setInitiatorMaxPerDay" min="0" max="100">
           </label>
-          <label>活跃时间段（小时，0-23）
-            <input type="number" id="setWakeHour" min="0" max="23"> 至
-            <input type="number" id="setSleepHour" min="0" max="23">
+          <label>活跃时段（小时，0-23）
+            <div class="row">
+              <input type="number" id="setWakeHour" min="0" max="23"> 至
+              <input type="number" id="setSleepHour" min="0" max="23">
+            </div>
           </label>
-        </div>
-        <!-- 第 4 步：完成 -->
-        <div class="wizard-panel hidden" id="wiz-4">
-          <h3>第四步：完成</h3>
-          <p class="hint">确认以上配置无误后保存。保存后配置写入 .env 文件，LLM 相关变更即时生效。</p>
-          <ul id="wizSummary" class="summary"></ul>
-          <div id="wizResult" class="result hidden"></div>
-        </div>
-        <div class="wizard-nav">
-          <button id="btnWizPrev" class="btn" type="button">上一步</button>
-          <button id="btnWizNext" class="btn btn-primary" type="button">下一步</button>
-          <button id="btnWizSave" class="btn btn-success hidden" type="button">保存并完成</button>
         </div>
       </div>
     </section>
@@ -239,13 +268,16 @@
       <div class="page-head">
         <h2>QQ 接入（NapCat）</h2>
         <div class="row">
-          <span class="muted">登录、网络配置都在这里完成</span>
+          <span class="badge badge-unknown" id="qqBadge">检测中…</span>
+          <span class="hint" id="qqHint"></span>
           <a class="btn" href="http://localhost:6099/webui" target="_blank" rel="noopener">新窗口打开</a>
         </div>
       </div>
       <div class="card hint">
-        首次使用：① 扫码登录你的 QQ → ② 网络配置里开启「OneBot v11 WebSocket 服务器」（端口 3001）→
-        ③ 回「状态」页确认 NapCat connected。若本页显示空白，请确认 NapCat 服务已启动（docker compose up -d）。
+        使用说明：
+        <b>首次使用</b>——点击上方「扫码登录」进入 NapCat WebUI，登录你的 QQ（登录态自动保存，以后重启容器无需重新扫码）；
+        <b>已配置模板</b>——OneBot v11 WebSocket 服务器（3001 端口）已由预置配置自动开启，无需手动设置。
+        若下方页面空白，请确认 NapCat 容器已启动。
       </div>
       <iframe id="napcatFrame" class="napcat-frame" src="http://localhost:6099/webui"
         title="NapCat 管理界面"></iframe>

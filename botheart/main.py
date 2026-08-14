@@ -142,23 +142,30 @@ class AppContext:
 
 
 def _ensure_admin_token() -> None:
-    """安全默认：未配置 admin_token 时自动生成随机 token 并落盘提示。"""
+    """安全默认：未配置 admin_token 时，优先复用已有 admin_token.txt，避免每次重启更换 token。"""
     if settings.admin_token:
         return
     import secrets
 
+    token_file = settings.data_dir / "admin_token.txt"
+    try:
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        if token_file.exists():
+            existing = token_file.read_text(encoding="utf-8").strip()
+            if existing:
+                settings.admin_token = existing
+                return
+    except OSError:
+        pass
     token = secrets.token_hex(16)
     settings.admin_token = token
     try:
-        settings.data_dir.mkdir(parents=True, exist_ok=True)
-        (settings.data_dir / "admin_token.txt").write_text(
-            token + "\n", encoding="utf-8"
-        )
+        token_file.write_text(token + "\n", encoding="utf-8")
     except OSError:
         pass
     log.warning(
-        "未配置 BOTHEART_ADMIN_TOKEN，已自动生成并写入 %s/admin_token.txt（请妥善保管）",
-        settings.data_dir,
+        "未配置 BOTHEART_ADMIN_TOKEN，已自动生成并写入 %s（请妥善保管）",
+        token_file,
     )
 
 

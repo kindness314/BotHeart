@@ -56,56 +56,45 @@ flowchart LR
 
 ## 快速开始
 
-### 方式一：Docker Compose（推荐，3 步）
+### 方式一：桌面应用（Windows 推荐）
 
-前置条件：安装 Docker Desktop（或任意带 compose 插件的 Docker 环境）。
+前置条件：安装 [Docker Desktop](https://www.docker.com/products/docker-desktop/)。
 
-**第 1 步：准备配置**
+1. 双击 **`start.bat`**（或右键 → 使用 PowerShell 运行）：自动检查 Docker、创建 `.env`、构建启动三件套、打开管理面板。
+2. 首次使用：到 NapCat WebUI（<http://localhost:6099/webui>）**扫码登录你的 QQ**——登录态自动保存，以后重启/重建容器无需重新扫码；OneBot v11 WebSocket（3001 端口）已由预置配置自动开启，无需手动设置。
+3. 在面板「设置」页选择你的 LLM 供应商、填入 API Key，点「测试连接」确认，然后到「测试对话」页跟你的 AI 家人聊两句。
 
-```bash
-# Linux / macOS
-cp .env.example .env
-# Windows
-copy .env.example .env
-```
+> 想要一个**独立的桌面程序**（不再每次开浏览器 + 输 token）？运行 `desktop/build.ps1` 打包出 `BotHeart.exe`，双击即用：自动拉起后端、免登录打开面板。
 
-编辑 `.env`，至少填写你的 LLM API Key（`BOTHEART_LLM_API_KEY`）。未配置 Key 时 BotHeart 会进入 **mock 演示模式**，可先体验完整流程。
+### 方式二：Docker Compose（跨平台）
 
-**第 2 步：启动三件套**
+前置条件：安装 Docker（任意带 compose 插件的环境）。
 
 ```bash
+# 1. 准备配置
+cp .env.example .env        # Linux / macOS
+copy .env.example .env      # Windows
+
+# 2. 启动三件套（botheart 主服务 / napcat QQ 接入 / qdrant 向量库）
 cd docker
 docker compose up -d --build
 ```
 
-这会依次拉起 `botheart`（主服务）、`napcat`（QQ 接入）、`qdrant`（向量库），数据分别持久化在宿主机 `./data` 与三个命名卷中。
+然后按上面第 2、3 步完成 QQ 扫码登录与 LLM 配置。数据持久化在宿主机 `./data`、`./docker/napcat_config` 与命名卷中，删除容器不丢登录态与记忆。
 
-**第 3 步：扫码登录 NapCat 并进入面板**
-
-1. 浏览器打开 NapCat WebUI：<http://localhost:6099>，按引导登录你的 QQ 账号。
-2. 在 WebUI 中确认已开启 **OneBot v11 WebSocket 服务器**（端口 3001）。
-3. 打开 BotHeart 面板：<http://localhost:8080>，在「设置」向导第 2 步确认 NapCat 地址（compose 部署默认已注入 `ws://napcat:3001`），然后到「测试对话」页跟你的 AI 家人聊两句吧。
-
-> 提示：群聊/私聊消息默认端口 3000（HTTP API）与 3001（WebSocket 服务器）；`BOTHEART_NAPCAT_WS_URL` 指向的是 WebSocket 服务器地址。
-
-### 方式二：原生运行
+### 方式三：原生运行
 
 前置条件：Python 3.11+，自行准备 NapCat 与 Qdrant。
 
 ```bash
-# 1. 安装依赖（含开发依赖）
 python -m pip install -e .[dev]
-
-# 2. 准备配置
-copy .env.example .env   # Windows
-# cp .env.example .env   # Linux / macOS
-
-# 3. 启动 NapCat（QQ 接入）与 Qdrant（向量库）——按各自官方方式
-docker run -d --name qdrant -p 6333:6333 -v qdrant_data:/qdrant/storage qdrant/qdrant
-
-# 4. 启动主服务
+copy .env.example .env      # Windows
 uvicorn botheart.main:app --host 0.0.0.0 --port 8080
 ```
+
+## 一键卸载
+
+双击 **`uninstall.bat`**（或右键 → 使用 PowerShell 运行）：停止并删除全部容器与数据卷（记忆 / 日志 / QQ 登录态）、删除本地 `data/` 与相关镜像。**此操作不可恢复**，项目代码与 `.env` 保留。
 
 ## Web 面板引导
 
@@ -127,7 +116,7 @@ uvicorn botheart.main:app --host 0.0.0.0 --port 8080
 
 ## 配置项
 
-所有配置通过环境变量注入（前缀 `BOTHEART_`），完整示例见 [`.env.example`](.env.example)。
+| 设置 | **分组卡片式配置**：顶部三张服务状态卡（LLM / NapCat / 向量记忆，含「测试连接」按钮），下方 LLM / QQ 接入 / 行为三组配置，保存即热生效 |
 
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -227,6 +216,9 @@ async def goodnight(ctx, msg):
 cd docker
 docker compose pull && docker compose up -d --build
 ```
+
+**Q：面板要求输入令牌（token）？**
+这是默认的安全策略：未配置 `BOTHEART_ADMIN_TOKEN` 时首次启动会**自动生成随机令牌**并写入 `data/admin_token.txt`（之后重启复用同一令牌，不会变来变去）。面板访问需输入该令牌；建议在 `.env` 里配置自己的 token 后重启。使用桌面应用（BotHeart.exe）时令牌自动注入，无需手动输入。
 
 **Q：NapCat 镜像名为什么是 `mlikiowa/napcat-docker`？**
 这是官方 [NapNeko/NapCat-Docker](https://github.com/NapNeko/NapCat-Docker) 仓库发布的镜像名。本项目开发时本地 Docker 守护进程不可用，`docker manifest inspect mlikiowa/napcat-docker:latest` 无法在线验证，故在 compose 中通过 `NAPCAT_IMAGE` 占位变量（默认 `mlikiowa/napcat-docker:latest`）引用——如需切换官方后续发布的镜像名，设置 `NAPCAT_IMAGE` 环境变量即可：

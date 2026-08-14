@@ -17,3 +17,7 @@ venv/
 build/
 dist/
 *.egg-info/
+
+# NapCat 运行时生成的配置（仅保留预置模板 onebot11.json）
+docker/napcat_config/*
+!docker/napcat_config/onebot11.json
