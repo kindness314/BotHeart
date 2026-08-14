@@ -459,6 +459,14 @@ $("#btnPersonaSave").addEventListener("click", () => {
 
 /* ---------------- 记忆页 ---------------- */
 
+
+function srcText(m) {
+  // 来源列：通道 + 来源消息数（有 source_message_id 时显示回溯）
+  const chan = m.source_channel || "";
+  const short = chan.split(":").slice(0, 2).join(":") + ":" + (chan.split(":").pop() || "");
+  const ids = (m.source_message_id || "").split(",").filter(Boolean);
+  return (short || "—") + (ids.length ? "（" + ids.length + " 条来源）" : "");
+}
 async function loadMemories() {
   const personId = $("#memPersonId").value.trim() || "global";
   const kind = $("#memKind").value;
@@ -475,6 +483,7 @@ async function loadMemories() {
       "<td class='mem-content'>" + esc(m.content) + "</td>" +
       "<td>" + esc(kindNames[m.kind] || m.kind) + "</td>" +
       "<td>" + esc(Number(m.importance || 0).toFixed(2)) + "</td>" +
+      "<td class='mem-src'>" + esc(srcText(m)) + "</td>" +
       "<td>" + esc(fmtTime(m.created_at)) + "</td>" +
       "<td>" + esc(m.person_id) + "</td>" +
       "<td><button class='btn btn-danger btn-sm' type='button'>删除</button></td>";

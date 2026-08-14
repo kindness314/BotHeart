@@ -130,6 +130,7 @@ class MemoryConsolidator:
             if not speaker and len(person_ids) == 1:
                 speaker = next(iter(person_ids))
             person_id = speaker or "global"
+            source_msg_id = str(turn.get("id") or "")
             if is_instruction:
                 entry = MemoryEntry(
                     person_id=person_id,
@@ -138,6 +139,7 @@ class MemoryConsolidator:
                     importance=importance,
                     tags=["explicit"],
                     source_channel=channel_key,
+                    source_message_id=source_msg_id,
                 )
             else:
                 entry = MemoryEntry(
@@ -147,6 +149,7 @@ class MemoryConsolidator:
                     importance=importance,
                     tags=[],
                     source_channel=channel_key,
+                    source_message_id=source_msg_id,
                 )
             await self.store.add(entry)
             created.append(entry)
@@ -170,7 +173,7 @@ class MemoryConsolidator:
 
         rows = await self.db.query(
             "SELECT id, channel_key, role, content, ts FROM messages"
-            " WHERE ts > ? ORDER BY ts ASC",
+            " WHERE ts > ? AND archived=0 ORDER BY ts ASC",
             (last_ts,),
         )
 
@@ -181,14 +184,9 @@ class MemoryConsolidator:
                 by_channel.setdefault(row["channel_key"], []).append(row)
                 max_ts = max(max_ts, row["ts"])
             for channel_key, msgs in by_channel.items():
-                transcript = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
-                created = await self._summarize_channel(channel_key, transcript)
+                created = await self._summarize_channel(channel_key, msgs)
                 stats["summarized"] += len(created)
             await self.db.kv_set("last_consolidated_ts", str(max_ts))
-        elif rows and self.llm.mock:
-            # mock 模式不产生垃圾记忆，也不推进游标，待真实模型可用时再补总结
-            log.info("LLM 为 mock 模式，跳过总结（保留 %d 条待处理消息）", len(rows))
-
         # 衰减与清理（CORE 不衰减）
         now = time.time()
         decay_rows = await self.db.query(
@@ -216,8 +214,10 @@ class MemoryConsolidator:
         )
         return stats
 
-    async def _summarize_channel(self, channel_key: str, transcript: str) -> list[MemoryEntry]:
-        """用 LLM 把一段通道对话总结成 2-4 条 SEMANTIC 记忆并落库。"""
+    async def _summarize_channel(self, channel_key: str, msgs: list[dict]) -> list[MemoryEntry]:
+        """用 LLM 把一段通道对话总结成 2-4 条 SEMANTIC 记忆并落库（带来源消息证据）。"""
+        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
+        source_ids = ",".join(str(m["id"]) for m in msgs if m.get("id"))
         prompt = _CONSOLIDATION_PROMPT.format(transcript=transcript[:8000])
         try:
             raw = await self.llm.chat(
@@ -244,6 +244,7 @@ class MemoryConsolidator:
                 importance=importance,
                 tags=["consolidated"],
                 source_channel=channel_key,
+                source_message_id=source_ids,
             )
             await self.store.add(entry)
             created.append(entry)

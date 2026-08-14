@@ -25,6 +25,7 @@ class MemoryEntry(BaseModel):
     last_access_at: float = 0.0
     access_count: int = 0
     source_channel: str = ""  # 来源通道 key
+    source_message_id: str = ""  # 来源消息 id（可多个，逗号分隔；便于回溯原文）
     embedding: list[float] | None = None  # 向量，可空（向量库不可用时降级）
 
 

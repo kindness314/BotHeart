@@ -363,11 +363,11 @@ class AgentOrchestrator:
             return None
 
     async def _maybe_compact(self, channel_key: str) -> None:
-        """异步压缩：历史超过阈值时把最旧批次总结为摘要（多级）。"""
+        """异步压缩：历史超过阈值时把最旧批次总结为摘要（多级），原文归档保留不删除。"""
         lock = self._compact_locks.setdefault(channel_key, asyncio.Lock())
         async with lock:
             count = await self.db.query_one(
-                "SELECT COUNT(*) AS c FROM messages WHERE channel_key=?",
+                "SELECT COUNT(*) AS c FROM messages WHERE channel_key=? AND archived=0",
                 (channel_key,),
             )
             if not count or count["c"] <= settings.history_compaction_threshold:
@@ -375,7 +375,7 @@ class AgentOrchestrator:
             if self.llm.mock:
                 return  # mock 模式不产生垃圾摘要
             rows = await self.db.query(
-                "SELECT role, content, ts FROM messages WHERE channel_key=? "
+                "SELECT role, content, ts FROM messages WHERE channel_key=? AND archived=0 "
                 "ORDER BY ts ASC LIMIT ?",
                 (channel_key, settings.history_compaction_batch),
             )
@@ -396,13 +396,14 @@ class AgentOrchestrator:
                 f"{_COMPACT_UPTO_PREFIX}{channel_key}",
                 json.dumps({"summary": summary, "key_messages": key_msgs}, ensure_ascii=False),
             )
-            # 已压缩的消息删除（内容已进入摘要，摘要即压缩产物）
-            for r in rows:
-                await self.db.execute(
-                    "DELETE FROM messages WHERE channel_key=? AND ts=?",
-                    (channel_key, r["ts"]),
-                )
-            log.info("已压缩 %s 条历史（摘要 %s 字，关键原话 %s 句）", len(rows), len(summary), len(key_msgs))
+            # 归档已压缩消息而非删除：原文不可变保留，摘要可回溯（借鉴 max 的不可变账本设计）
+            batch_ts = [r["ts"] for r in rows]
+            placeholders = ",".join("?" for _ in batch_ts)
+            await self.db.execute(
+                f"UPDATE messages SET archived=1 WHERE channel_key=? AND ts IN ({placeholders})",
+                (channel_key, *batch_ts),
+            )
+            log.info("已压缩并归档 %s 条历史（摘要 %s 字，关键原话 %s 句）", len(rows), len(summary), len(key_msgs))
 
     def _parse_compaction(self, raw: str) -> tuple[str, list[str]]:
         """解析压缩结果 JSON（容忍 markdown 代码围栏与多余文本）。"""
@@ -536,7 +537,6 @@ class AgentOrchestrator:
         return bool(quoted and quoted.get("is_bot"))
 
     async def _fetch_quoted(self, msg: ChatMessage, quoted_id: str) -> dict | None:
-        """查询被引用消息，标记其是否机器人所发（供触发判定与上下文注入）。"""
         adapter = self.adapters.get(msg.platform)
         if not adapter or not hasattr(adapter, "get_message"):
             return None
@@ -575,7 +575,7 @@ class AgentOrchestrator:
 
     async def _load_history(self, channel_key: str) -> list[AgentTurn]:
         rows = await self.db.query(
-            "SELECT role, content, ts FROM messages WHERE channel_key=? AND role IN ('user','assistant') "
+            "SELECT role, content, ts FROM messages WHERE channel_key=? AND role IN ('user','assistant') AND archived=0 "
             "ORDER BY ts DESC LIMIT ?",
             (channel_key, settings.history_turns * 2),
         )

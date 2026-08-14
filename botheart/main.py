@@ -81,7 +81,16 @@ class AppContext:
         self.llm = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_mock)
         self.persona = PersonaManager(settings.persona_path)
         self.emotion = EmotionEngine()
-        self.vector = VectorStore(settings.qdrant_collection, settings.qdrant_url, self.llm.embed)
+        # 嵌入引擎：本地 fastembed（离线）或 LLM 供应商嵌入 API
+        embed_fn = self.llm.embed
+        if settings.embed_engine == "local":
+            from botheart.memory.local_embed import LocalEmbedder
+
+            self.local_embedder = LocalEmbedder(settings.embed_local_model)
+            embed_fn = self.local_embedder.embed
+        else:
+            self.local_embedder = None
+        self.vector = VectorStore(settings.qdrant_collection, settings.qdrant_url, embed_fn)
         self.memory_store = MemoryStore(self.db, self.vector)
         self.recall_svc = MemoryRecallService(self.db, self.memory_store, self.vector)
         self.consolidator = MemoryConsolidator(self.db, self.memory_store, self.llm)
@@ -110,6 +119,7 @@ class AppContext:
             memory_store=self.memory_store,
             orchestrator=self.orchestrator,
             approval=self.approval,
+            consolidator=self.consolidator,
         )
 
     async def _status_watcher(self) -> None:

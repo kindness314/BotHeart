@@ -18,7 +18,6 @@ class PluginContext:
     由 main 通过 ctx_builder 构造；loader 每次分发消息前重建，
     并额外注入 commands（全部命令元数据）与 is_owner_fn（拥有者判断）。
     """
-
     def __init__(
         self,
         bus,
@@ -28,6 +27,7 @@ class PluginContext:
         memory_store,
         orchestrator=None,
         approval=None,
+        consolidator=None,
     ) -> None:
         self.bus = bus
         self.db = db
@@ -36,6 +36,7 @@ class PluginContext:
         self.memory_store = memory_store  # MemoryStore 或 None
         self.orchestrator = orchestrator
         self.approval = approval  # ApprovalService 或 None
+        self.consolidator = consolidator  # MemoryConsolidator 或 None（/梦境 手动固化用）
         # 由 PluginLoader 注入：
         self.commands: list[Command] = []  # 全部插件的 Command 元数据（help 插件使用）
         self.is_owner_fn: Callable[[ChatMessage], Awaitable[bool]] | None = None

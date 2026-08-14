@@ -7,10 +7,10 @@ BotHeart 是一个可自托管的 AI 家人机器人：它不只回消息，还�
 ## 功能特性
 
 - **跨平台接入**：基于 OneBot v11 协议，通过 NapCat 接入 QQ 私聊与群聊；适配器架构为 Discord / Telegram 等平台预留扩展位。
-- **长期记忆**：对话自动固化为记忆（SQLite + Qdrant 向量检索），支持语义召回、重要性排序与自然遗忘（衰减清理）。
+- **长期记忆**：对话自动固化为记忆（SQLite + Qdrant 向量检索），支持语义召回、重要性排序与自然遗忘（衰减清理）；历史压缩归档保留原文（摘要可回溯，不丢数据）；记忆带来源证据链接，可在面板回溯
 - **人格系统**：YAML 人设卡片 + 情感引擎，回复风格、语气、情绪随人设与对话内容变化，支持热编辑。
 - **主动对话**：在设定的时间段内主动发起问候 / 关心，自带每日次数与冷却限制。
-- **插件系统**：内置骰子 / 时间 / 便签 / 记住 / 计算 / 帮助等插件；用户插件目录热加载，也可为 LLM 暴露工具调用。
+- **插件系统**：内置骰子 / 时间 / 便签 / 记住 / 计算 / 帮助 / 身份查询（/whoami）/ 梦境（/梦境 手动整理记忆）等插件；用户插件目录热加载，也可为 LLM 暴露工具调用
 - **代码沙箱**：可选 Docker 沙箱（`--network none` 断网隔离）安全执行用户代码，让 AI 真正"动手算"。
 - **大上下文**：长会话自动压缩为「摘要 + 关键原话」，多级压缩让历史容量远超单次模型窗口，久聊不"失忆"。
 - **敏感操作审批**：高风险工具（如沙箱执行）调用需主人批准，Web 面板与 QQ 私聊均可审批，全程留痕审计。
@@ -186,7 +186,7 @@ async def goodnight(ctx, msg):
 - **权限**：`permission="owner"` 的命令只对拥有者开放（`BOTHEART_OWNER_BINDING` 指定的人）。
 - **工具**：`@plugin.tool("name", description=..., parameters={...})` 可把函数暴露为 LLM 工具，让 AI 在对话中调用。
 - **规则优先级**：`@plugin.on_message(pattern=..., priority=n)`，数字越大越先执行。
-- 内置插件列表：`/roll`（骰子）、`/time`、`/note`（便签）、`/notes`、`/记住`、`/忘了`、`/calc`（安全计算）、`/help`。
+- 内置插件列表：`/roll`（骰子）、`/time`、`/note`（便签）、`/notes`、`/记住`、`/忘了`、`/calc`（安全计算）、`/help`、`/whoami`（查看身份）、`/梦境`（主人手动触发记忆整理）
 
 ## 常见问题（FAQ）
 
@@ -223,9 +223,13 @@ docker compose pull && docker compose up -d --build
 **Q：NapCat 镜像名为什么是 `mlikiowa/napcat-docker`？**
 这是官方 [NapNeko/NapCat-Docker](https://github.com/NapNeko/NapCat-Docker) 仓库发布的镜像名。本项目开发时本地 Docker 守护进程不可用，`docker manifest inspect mlikiowa/napcat-docker:latest` 无法在线验证，故在 compose 中通过 `NAPCAT_IMAGE` 占位变量（默认 `mlikiowa/napcat-docker:latest`）引用——如需切换官方后续发布的镜像名，设置 `NAPCAT_IMAGE` 环境变量即可：
 
+
 ```bash
 NAPCAT_IMAGE=<新镜像名> docker compose up -d
 ```
+
+**Q：供应商没有嵌入模型（如 OpenCode Go），向量记忆用不了？**
+把 `.env` 的 `BOTHEART_EMBED_ENGINE` 改为 `local` 即可启用本地嵌入（fastembed + bge 中文小模型，约 55MB，首次使用自动下载；国内网络可先设 `HF_ENDPOINT=https://hf-mirror.com`）。离线向量化，不依赖任何外部嵌入 API。
 **Q：国内网络拉取镜像超时 / 失败？**
 Docker Hub 在国内经常连接超时。两种解法：
 1. 提前用国内镜像源手动拉取并打标签（推荐）：

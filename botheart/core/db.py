@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS messages (
   sender_id TEXT,
   sender_name TEXT,
   segments_json TEXT,
-  ts REAL
+  ts REAL,
+  archived INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
@@ -46,7 +47,8 @@ CREATE TABLE IF NOT EXISTS memories (
   created_at REAL,
   last_access_at REAL DEFAULT 0,
   access_count INTEGER DEFAULT 0,
-  source_channel TEXT DEFAULT ''
+  source_channel TEXT DEFAULT '',
+  source_message_id TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS channels (
   key TEXT PRIMARY KEY,
@@ -95,6 +97,15 @@ class DB:
         self._conn = await aiosqlite.connect(self.path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(_SCHEMA)
+        # 兼容旧库：新增列在旧库中不存在时补上
+        for alter in (
+            "ALTER TABLE messages ADD COLUMN archived INTEGER DEFAULT 0",
+            "ALTER TABLE memories ADD COLUMN source_message_id TEXT DEFAULT ''",
+        ):
+            try:
+                await self._conn.execute(alter)
+            except aiosqlite.OperationalError:
+                pass  # 列已存在
         await self._conn.commit()
         log.info("数据库就绪: %s", self.path)
 

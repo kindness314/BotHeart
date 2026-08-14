@@ -124,9 +124,13 @@ async def test_compaction_summarizes_and_prunes(db, tmp_path):
     assert compacted is not None
     assert "聊了很久" in compacted["summary"]
     assert compacted["key_messages"] == ["她喜欢年糕"]
-    # 压缩后旧消息被删除，剩余未压缩的（70 - batch 30 = 40）
+    # 压缩后原文归档保留（不再删除）：70 条全在，其中 batch 30 条标记 archived
     rows = await db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_key=?", (ch,))
-    assert rows[0]["c"] <= 70 - 30
+    archived = await db.query(
+        "SELECT COUNT(*) AS c FROM messages WHERE channel_key=? AND archived=1", (ch,)
+    )
+    assert rows[0]["c"] == 70
+    assert archived[0]["c"] == 30
 
 
 async def test_compaction_parses_fenced_json(db, tmp_path):

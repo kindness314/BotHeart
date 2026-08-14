@@ -26,6 +26,7 @@ def entry_from_row(row: dict[str, Any]) -> MemoryEntry:
         last_access_at=row["last_access_at"] or 0.0,
         access_count=row["access_count"] or 0,
         source_channel=row.get("source_channel") or "",
+        source_message_id=row.get("source_message_id") or "",
     )
 
 
@@ -64,8 +65,8 @@ class MemoryStore:
         """写入一条记忆：先落 SQLite，再尝试向量化并 upsert。"""
         await self.db.execute(
             "INSERT INTO memories (id, person_id, kind, content, importance, tags_json,"
-            " created_at, last_access_at, access_count, source_channel)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " created_at, last_access_at, access_count, source_channel, source_message_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (
                 entry.id,
                 entry.person_id,
@@ -77,6 +78,7 @@ class MemoryStore:
                 entry.last_access_at,
                 entry.access_count,
                 entry.source_channel,
+                entry.source_message_id,
             ),
         )
         await self._embed_and_upsert(entry)
@@ -90,7 +92,7 @@ class MemoryStore:
         """更新记忆内容；向量库中对应的向量同步刷新。"""
         await self.db.execute(
             "UPDATE memories SET person_id=?, kind=?, content=?, importance=?,"
-            " tags_json=?, source_channel=? WHERE id=?",
+            " tags_json=?, source_channel=?, source_message_id=? WHERE id=?",
             (
                 entry.person_id,
                 entry.kind.value,
@@ -98,6 +100,7 @@ class MemoryStore:
                 entry.importance,
                 dumps_json(entry.tags),
                 entry.source_channel,
+                entry.source_message_id,
                 entry.id,
             ),
         )

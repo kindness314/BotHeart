@@ -44,7 +44,10 @@ class Settings(BaseSettings):
     # ---- 向量记忆 ----
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "botheart_memories"
-
+    # 嵌入引擎："api" 用 LLM 供应商的嵌入接口；"local" 用 fastembed 本地模型（无需外部 API）
+    embed_engine: str = "api"
+    # 本地嵌入模型名（fastembed 支持：BAAI/bge-small-zh-v1.5 等；首次使用自动下载）
+    embed_local_model: str = "BAAI/bge-small-zh-v1.5"
     # ---- 代码沙箱 ----
     sandbox_enabled: bool = False
     sandbox_image: str = "botheart-sandbox:latest"
