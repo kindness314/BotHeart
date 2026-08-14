@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **版本**：0.1.0（工作区含一批未提交改动：触发机制 + 日志系统）
+- **版本**：0.1.0（git 共 17 个提交，工作区干净，全部已推送 GitHub）
 - **测试**：64 个全绿（`pytest tests/`）
 - **部署**：Docker Compose 三服务运行中（botheart / napcat / qdrant）
 - **QQ 接入**：已连通并稳定（NapCat WS 3001，token 认证通过）
@@ -24,6 +24,8 @@
 | Web 面板 | 10 页：状态(含数据导出)/设置/人设/记忆(主题+状态筛选)/人物(画像卡)/插件/审批/QQ 接入/测试对话(支持插件命令)/日志 |
 | 日志系统 | botheart.log 按天轮转（保留 14 天）、独立 chat.log 聊天记录（收发+戳一戳）、面板可查看 |
 | 部署 | compose 三件套、.env 共享挂载持久化、国内镜像源说明、admin_token 自动生成 |
+| 部署体验 | NapCat 预置 onebot11.json 开箱即用 + 登录态卷持久化免重复扫码、start.bat/ps1 一键部署、uninstall.bat/ps1 一键卸载 |
+| 桌面应用 | desktop/desktop_app.py：pywebview 外壳自动拉起后端 + token 注入免登录；build.ps1 打包 BotHeart.exe |
 
 ## 架构要点（记忆锚点）
 
@@ -36,7 +38,7 @@
 ## 已知问题
 
 1. ~~QQ 消息"有的能回有的不能"~~（已解决：三类触发已实现——群聊被 @ / 回复引用机器人消息 / 戳一戳；其余群消息不回复为设计行为）
-2. **Go 订阅无嵌入模型**：向量记忆降级 SQLite（已优雅处理，日志已优化）；如需向量检索需另配嵌入模型（Ollama/硅基流动等）
+2. ~~Go 订阅无嵌入模型~~（已解决：`BOTHEART_EMBED_ENGINE=local` 启用 fastembed 本地 bge 中文向量，离线可用）
 3. **面板保存 NapCat 配置热重连**：代码已加 `reconnect()`，需下次 `docker compose up -d --build` 后生效
 4. **embed 404 曾刷日志**：已修复（vector init 降级日志去 traceback）
 
@@ -65,6 +67,7 @@
 ## 待办
 
 - [x] ~~确认 QQ 消息不回复的具体场景~~（已按三类触发实现并测试）
-- [ ] `docker compose up -d --build` 应用最新代码（热重连、日志优化）
-- [ ] 实测「心」回复质感，按反馈调注入层
+- [ ] `docker compose up -d --build` 应用全部改动（唯一未实际部署的环节）
+- [ ] 实测「心」回复质感与画像卡效果，按反馈调注入层
+- [ ] 桌面应用 BotHeart.exe 本机打包验证（headless 环境无法开窗）
 - [ ] （远期）opencode serve 作为深度工具接入（非 LLM 供应商）
