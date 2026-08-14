@@ -73,6 +73,11 @@ class Settings(BaseSettings):
 
     # ---- 主动对话 ----
     initiator_enabled: bool = False
+    # ---- 记忆容量 ----
+    # 记忆召回条数
+    memory_recall_k: int = 6
+    # CORE 记忆条数上限：超过后归档最旧（保留不召回，防无限膨胀）
+    memory_core_max: int = 200
     initiator_interval_min: int = 30
     initiator_max_per_day: int = 4
     initiator_wake_hour: int = 8

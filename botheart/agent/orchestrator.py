@@ -163,15 +163,24 @@ class AgentOrchestrator:
             await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": channel.key(), "text": text})
 
     # ---------------------------------------------------------------- 核心回复
-
     async def _reply(self, msg: ChatMessage, person) -> None:
-        if await self._rate_limited(msg.channel.key()):
+        if msg.trigger != "poke" and await self._rate_limited(msg.channel.key()):
             log.info("限流：跳过 %s 的回复", msg.channel.key())
             return
         await self.bus.emit(EVENT_AGENT_STARTED, {"channel": msg.channel.key()})
         t0 = time.time()
         parts: list[str] = []
         sent_any = False
+        try:
+            await self._reply_inner(msg, person, t0, parts, sent_any)
+        finally:
+            # 引用缓存用完即删，防止无限增长
+            self._quoted.pop(msg.msg_id, None)
+
+    async def _reply_inner(
+        self, msg: ChatMessage, person, t0: float, parts: list[str], sent_any: bool
+    ) -> None:
+        """原 _reply 主体：流式生成、发送、历史落库。"""
 
 
         async def on_part(text: str) -> None:

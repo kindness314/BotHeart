@@ -171,10 +171,10 @@ class MemoryConsolidator:
 
     # ---- 定期固化 ----
     async def run_consolidation(self) -> dict[str, int]:
-        """1) 新消息按通道分组交给 LLM 总结成 SEMANTIC 记忆（mock 模式跳过）；
-        2) 非 CORE 记忆整体衰减，过弱过旧的删除；
+        """1) 新消息启发式摄取（CORE/EPISODIC）+ LLM 语义总结（SEMANTIC，按说话人归属）；
+        2) 非 CORE 记忆整体衰减，过弱过旧的删除，CORE 超上限归档最旧；
         3) 最近活跃人物的画像卡重新生成。返回统计。"""
-        stats = {"summarized": 0, "decayed": 0, "deleted": 0, "profiles": 0}
+        stats = {"ingested": 0, "summarized": 0, "decayed": 0, "deleted": 0, "profiles": 0}
 
         last_ts = 0.0
         raw_ts = await self.db.kv_get("last_consolidated_ts")
@@ -186,7 +186,7 @@ class MemoryConsolidator:
 
         rows = await self.db.query(
             "SELECT id, channel_key, role, sender_id, content, ts FROM messages"
-            " WHERE ts > ? AND archived=0 ORDER BY ts ASC",
+            " WHERE ts > ? AND archived=0 AND channel_key NOT LIKE 'console:%' ORDER BY ts ASC",
             (last_ts,),
         )
 
@@ -204,6 +204,12 @@ class MemoryConsolidator:
                 by_group.setdefault((row["channel_key"], sender), []).append(row)
             for (channel_key, sender), msgs in by_group.items():
                 person_id = await self._resolve_person(channel_key, sender)
+                # 启发式摄取：高价值消息直接落库为 CORE/EPISODIC（归属说话人）
+                for m in msgs:
+                    m["sender_id"] = person_id
+                ingested = await self.ingest_conversation(channel_key, msgs, {person_id})
+                stats["ingested"] += len(ingested)
+                # LLM 语义总结（SEMANTIC）
                 created = await self._summarize_channel(channel_key, msgs, person_id)
                 stats["summarized"] += len(created)
             await self.db.kv_set("last_consolidated_ts", str(max_ts))
@@ -227,6 +233,21 @@ class MemoryConsolidator:
                 )
                 stats["decayed"] += 1
 
+        # CORE 容量上限：超过上限归档最旧的核心记忆（保留但不参与召回）
+        core_rows = await self.db.query(
+            "SELECT id FROM memories WHERE kind=? AND status='active'"
+            " ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+            (MemoryKind.CORE.value, settings.memory_core_max),
+        )
+        if core_rows:
+            ids = [r["id"] for r in core_rows]
+            placeholders = ",".join("?" for _ in ids)
+            await self.db.execute(
+                f"UPDATE memories SET status='archived' WHERE id IN ({placeholders})",
+                tuple(ids),
+            )
+            log.info("CORE 记忆超上限，归档 %d 条最旧", len(ids))
+
         # 画像卡更新：最近 7 天活跃且拥有记忆的人物
         active = await self.db.query(
             "SELECT id FROM persons WHERE last_active_at > ?", (now - 7 * 86400,)
@@ -239,7 +260,8 @@ class MemoryConsolidator:
                 log.warning("画像卡更新失败", exc_info=True)
 
         log.info(
-            "记忆固化完成：总结 %d 条，衰减 %d 条，删除 %d 条，画像 %d 张",
+            "记忆固化完成：摄取 %d 条，总结 %d 条，衰减 %d 条，删除 %d 条，画像 %d 张",
+            stats["ingested"],
             stats["summarized"],
             stats["decayed"],
             stats["deleted"],

@@ -160,9 +160,16 @@ async function loadStatus() {
     card.innerHTML = html;
     grid.appendChild(card);
   }
+  const d = st.data || {};
+  const warn = d.db_size_mb > 100 ? " <span class='badge badge-warn'>库体较大</span>" : "";
   $("#statusExtra").innerHTML =
     "<h3>概览</h3><p>版本 <code>" + esc(st.version || "-") +
-    "</code> ｜ 当前人设：" + esc(st.persona_name || "（未设置）") + "</p>";
+    "</code> ｜ 当前人设：" + esc(st.persona_name || "（未设置）") + "</p>" +
+    (d.db_size_mb !== undefined
+      ? "<p>数据库 <code>" + esc(String(d.db_size_mb)) + " MB</code>" + warn +
+        " ｜ 记忆 <code>" + esc(String(d.memories || 0)) + "</code> 条" +
+        " ｜ 已归档消息 <code>" + esc(String(d.archived_messages || 0)) + "</code> 条" +
+      : "");
   const badge = $("#connStatus");
   badge.textContent = "已连接";
   badge.classList.remove("error");

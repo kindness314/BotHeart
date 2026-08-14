@@ -334,7 +334,21 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             "initiator": {"enabled": deps.settings.initiator_enabled},
         }
         status: dict[str, Any] = {"services": services, "version": VERSION, "persona_name": ""}
-        # 人设名
+        # 数据体积（防膨胀告警）
+        try:
+            db_path = Path(deps.settings.data_dir) / "botheart.db"
+            db_size_mb = round(db_path.stat().st_size / 1048576, 2) if db_path.exists() else 0.0
+            archived = await deps.db.query_one(
+                "SELECT COUNT(*) AS c FROM messages WHERE archived=1"
+            )
+            memory_count = await deps.db.query_one("SELECT COUNT(*) AS c FROM memories")
+            status["data"] = {
+                "db_size_mb": db_size_mb,
+                "archived_messages": int(archived["c"]) if archived else 0,
+                "memories": int(memory_count["c"]) if memory_count else 0,
+            }
+        except Exception:
+            log.exception("读取数据统计失败")
         if deps.persona is not None:
             try:
                 status["persona_name"] = deps.persona.get().name

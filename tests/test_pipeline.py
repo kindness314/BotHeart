@@ -240,3 +240,20 @@ async def test_rate_limit_skips_second_reply(db, tmp_path, llm_mock, vector_offl
     assert first >= 1
     await orch.handle_message(msg)
     assert len(qq.sent) == first, "冷却期内第二条消息应被限流跳过"
+
+async def test_poke_not_rate_limited(db, tmp_path, llm_mock, vector_offline, monkeypatch):
+    """戳一戳豁免冷却限流：连续戳两次都应回复。"""
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "rate_cool_down_s", 60.0)
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[text_segment("张三戳了戳你")], raw_text="张三戳了戳你",
+        trigger="poke",
+    )
+    await orch.handle_message(msg)
+    await orch.handle_message(msg)
+    assert len(qq.sent) >= 2, "戳一戳不受冷却限流影响"
