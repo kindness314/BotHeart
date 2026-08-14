@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+from collections import deque
 from datetime import datetime
 
 from botheart.agent.prompts import COMPACTION_PROMPT, INITIATOR_PROMPT
@@ -78,7 +79,8 @@ class AgentOrchestrator:
         self._quoted: dict[str, dict] = {}  # msg_id -> 引用消息信息（含 is_bot），防重复查询
         self._compact_locks: dict[str, asyncio.Lock] = {}
         self._channel_locks: dict[str, asyncio.Lock] = {}  # 同通道串行处理，防并发回复错乱
-
+        self._last_reply_ts: dict[str, float] = {}  # 通道 -> 最近回复时间（冷却限流）
+        self._reply_history: dict[str, "collections.deque"] = {}  # 通道 -> 最近回复时间戳（分钟限流）
     async def start(self) -> None:
         self.bus.subscribe(EVENT_MESSAGE_RECEIVED, self.handle_message)
         self.bus.subscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
@@ -163,10 +165,14 @@ class AgentOrchestrator:
     # ---------------------------------------------------------------- 核心回复
 
     async def _reply(self, msg: ChatMessage, person) -> None:
+        if await self._rate_limited(msg.channel.key()):
+            log.info("限流：跳过 %s 的回复", msg.channel.key())
+            return
         await self.bus.emit(EVENT_AGENT_STARTED, {"channel": msg.channel.key()})
         t0 = time.time()
         parts: list[str] = []
         sent_any = False
+
 
         async def on_part(text: str) -> None:
             """人话化推送：流式产出即发送，按节奏拆条。"""
@@ -217,6 +223,20 @@ class AgentOrchestrator:
 
         # 大上下文：回复完成后异步压缩超长历史（不阻塞本次回复）
         asyncio.create_task(self._maybe_compact(msg.channel.key()))
+
+    async def _rate_limited(self, channel_key: str) -> bool:
+        """限流检查：冷却间隔 + 每分钟上限（0=不限）。防刷 API 额度。"""
+        now = time.time()
+        if now - self._last_reply_ts.get(channel_key, 0.0) < settings.rate_cool_down_s:
+            return True
+        hist = self._reply_history.setdefault(channel_key, deque())
+        while hist and now - hist[0] >= 60:
+            hist.popleft()
+        if settings.rate_limit_per_min > 0 and len(hist) >= settings.rate_limit_per_min:
+            return True
+        self._last_reply_ts[channel_key] = now
+        hist.append(now)
+        return False
 
     async def _generate_reply(self, msg: ChatMessage, person, on_part=None) -> AgentResult:
         """构建上下文并驱动 LLM（流式 + 工具循环）。

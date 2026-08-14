@@ -5,7 +5,7 @@
 ## 当前状态
 
 - **版本**：0.1.0（工作区含一批未提交改动：触发机制 + 日志系统）
-- **测试**：59 个全绿（`pytest tests/`）
+- **测试**：63 个全绿（`pytest tests/`）
 - **部署**：Docker Compose 三服务运行中（botheart / napcat / qdrant）
 - **QQ 接入**：已连通并稳定（NapCat WS 3001，token 认证通过）
 - **LLM**：OpenCode Go 订阅（`https://opencode.ai/zen/go/v1`，模型 `deepseek-v4-flash`）
@@ -59,6 +59,7 @@
 | 会话策略 | 群白/黑名单、私聊策略（all/owner/none）、撤回消息归档不引用 |
 | 测试台走命令通道 | 面板测试对话支持 /whoami、/梦境 等插件命令 |
 | 数据导出备份 | /api/export 一键导出全部数据为 JSON |
+| 安全加固 | 记忆按说话人隔离（私聊绝不写 global）、入站消息截断、回复限流、数据目录权限收紧、面板默认 127.0.0.1 |
 
 ## 待办
 

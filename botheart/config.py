@@ -46,6 +46,15 @@ class Settings(BaseSettings):
     qdrant_collection: str = "botheart_memories"
     # 图片视觉：开启后图片消息会附带图片地址发给 LLM（需模型支持视觉）
     image_vision: bool = False
+    # ---- 安全与限流 ----
+    # Web 面板监听地址（原生运行时生效；Docker 内固定 0.0.0.0）
+    web_host: str = "127.0.0.1"
+    # 入站消息文本最大长度（防超长消息打爆上下文/消耗额度）
+    max_message_chars: int = 3000
+    # 同通道连续回复最小间隔（秒）：间隔内新消息静默忽略（防刷额度）
+    rate_cool_down_s: float = 3.0
+    # 同通道每分钟 LLM 回复上限（0=不限制）
+    rate_limit_per_min: int = 10
     # ---- 会话策略 ----
     # 群聊白名单：逗号分隔群号，空=全部群允许回复；黑名单优先级更高
     group_allow: str = ""

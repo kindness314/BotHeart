@@ -181,6 +181,18 @@ def _ensure_admin_token() -> None:
 
 async def _build(ctx: AppContext) -> None:
     """异步初始化所有组件。"""
+    # 收紧运行时数据目录权限（POSIX 生效；Windows 忽略），防止同机其他用户读取数据库
+    try:
+        import os
+
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(settings.data_dir, 0o700)
+        for f in ("botheart.db", "admin_token.txt"):
+            p = settings.data_dir / f
+            if p.exists():
+                os.chmod(p, 0o600)
+    except OSError:
+        pass
     await ctx.db.init()
     _ensure_admin_token()
     await ctx.identity.init()

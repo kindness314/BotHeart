@@ -222,3 +222,21 @@ async def test_group_blocklist_ignored(db, tmp_path, llm_mock, vector_offline, m
     )
     await orch.handle_message(msg)
     assert qq.sent == [], "黑名单群不应回复"
+
+async def test_rate_limit_skips_second_reply(db, tmp_path, llm_mock, vector_offline, monkeypatch):
+    """限流：冷却间隔内同通道第二条消息被跳过（防刷额度）。"""
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "rate_cool_down_s", 60.0)
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+        sender_id="10001", sender_name="张三",
+        segments=[text_segment("在吗")], raw_text="在吗",
+    )
+    await orch.handle_message(msg)
+    first = len(qq.sent)
+    assert first >= 1
+    await orch.handle_message(msg)
+    assert len(qq.sent) == first, "冷却期内第二条消息应被限流跳过"

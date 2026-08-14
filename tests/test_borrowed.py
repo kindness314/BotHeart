@@ -3,7 +3,7 @@ from botheart.adapters.base import Adapter, AdapterRegistry
 from botheart.core.bus import EventBus
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore
 from botheart.plugins import PluginContext, PluginLoader
-from botheart.schemas.memory import MemoryEntry, MemoryKind
+from botheart.schemas.memory import MemoryEntry, MemoryKind, MemoryRecall
 from botheart.schemas.message import (
     ChannelType,
     ChatChannel,
@@ -163,3 +163,57 @@ async def test_profile_generation_and_storage(db, llm_mock, vector_offline):
     assert row is not None
     assert "小明" in row["summary"]
     assert "preferences" in row["profile_json"]
+
+class SummaryStubLLM:
+    """返回结构化记忆列表的假 LLM（含 subject）。"""
+
+    mock = False
+
+    async def chat(self, messages, model=None):
+        return (
+            '[{"content": "用户透露了银行卡密码", "subject": "银行卡", "importance": 0.9}]'
+        )
+
+
+async def test_consolidation_memory_isolated_by_person(db, llm_mock, vector_offline):
+    """安全：私聊固化的记忆归属说话人，绝不写 global（防跨人泄露）。"""
+    from botheart.memory import MemoryConsolidator
+
+    await db.execute(
+        "INSERT INTO bindings(platform, external_id, person_id, name, is_owner)"
+        " VALUES('qq','10001','p_A','A',0)"
+    )
+    store = MemoryStore(db, vector_offline)
+    con = MemoryConsolidator(db, store, SummaryStubLLM())
+    person_id = await con._resolve_person("qq:private:10001", "10001")
+    assert person_id == "p_A", "私聊对象应解析为绑定人物"
+    created = await con._summarize_channel(
+        "qq:private:10001",
+        [{"id": "m1", "role": "user", "content": "我的银行卡密码是 123456", "ts": 1.0}],
+        person_id,
+    )
+    assert created, "应生成记忆"
+    assert all(e.person_id == "p_A" for e in created), "记忆必须归属说话人，而非 global"
+    # 未绑定账号兜底为平台 id（也不写 global）
+    fallback = await con._resolve_person("qq:private:99999", "99999")
+    assert fallback == "qq:99999"
+
+
+async def test_recall_does_not_leak_other_person_memory(db, llm_mock, vector_offline):
+    """安全：B 的召回不包含 A 的记忆。"""
+    from botheart.memory import MemoryConsolidator, MemoryRecallService
+
+    store = MemoryStore(db, vector_offline)
+    recall = MemoryRecallService(db, store, vector_offline)
+    con = MemoryConsolidator(db, store, llm_mock)
+    await con._resolve_person("qq:private:10001", "10001")
+    a_entry = MemoryEntry(
+        person_id="p_A", kind=MemoryKind.SEMANTIC, content="A 的秘密",
+        importance=0.9, source_channel="qq:private:10001",
+    )
+    await store.add(a_entry)
+    hits = await recall.recall(MemoryRecall(query="秘密", person_id="p_B", limit=10))
+    assert all(e.person_id != "p_A" for e in hits), "B 的召回不得包含 A 的记忆"
+    assert hits == []
+
+

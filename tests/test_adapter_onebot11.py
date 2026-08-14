@@ -105,3 +105,23 @@ async def test_get_message_normalized():
         "sender_name": "心",
         "text": "今天天气不错",
     }
+
+async def test_long_message_truncated():
+    """安全：超长消息按 max_message_chars 截断，防打爆上下文。"""
+    from botheart.config import settings
+
+    bus, adapter = make_adapter()
+    got = await _collect(bus)
+    long = "啊" * 5000
+    await adapter._on_event(
+        {
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 10001,
+            "message_id": 1,
+            "sender": {"nickname": "张三", "card": "张三"},
+            "message": [{"type": "text", "data": {"text": long}}],
+        }
+    )
+    assert len(got) == 1
+    assert len(got[0].raw_text) <= settings.max_message_chars

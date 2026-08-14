@@ -108,7 +108,7 @@ class OneBot11Adapter(Adapter):
             sender_id=user_id,
             sender_name=str(sender.get("card") or sender.get("nickname") or user_id),
             segments=segments,
-            raw_text=extract_text(segments),
+            raw_text=extract_text(segments)[: settings.max_message_chars],
             msg_id=str(data.get("message_id") or ""),
             is_self=bool(self._self_id and user_id == self._self_id),
         )

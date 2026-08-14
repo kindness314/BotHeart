@@ -185,21 +185,29 @@ class MemoryConsolidator:
                 last_ts = 0.0
 
         rows = await self.db.query(
-            "SELECT id, channel_key, role, content, ts FROM messages"
+            "SELECT id, channel_key, role, sender_id, content, ts FROM messages"
             " WHERE ts > ? AND archived=0 ORDER BY ts ASC",
             (last_ts,),
         )
 
         if rows and not self.llm.mock:
             max_ts = last_ts
-            by_channel: dict[str, list[dict]] = {}
+            # 按 (通道, 说话人) 分组：记忆归属说话人，私聊内容绝不写 global（防跨人泄露）
+            by_group: dict[tuple[str, str], list[dict]] = {}
             for row in rows:
-                by_channel.setdefault(row["channel_key"], []).append(row)
                 max_ts = max(max_ts, row["ts"])
-            for channel_key, msgs in by_channel.items():
-                created = await self._summarize_channel(channel_key, msgs)
+                if str(row.get("role") or "").lower() not in ("user", "human"):
+                    continue  # 只总结用户消息（assistant 回复不参与归属）
+                sender = str(row.get("sender_id") or "")
+                if not sender:
+                    continue
+                by_group.setdefault((row["channel_key"], sender), []).append(row)
+            for (channel_key, sender), msgs in by_group.items():
+                person_id = await self._resolve_person(channel_key, sender)
+                created = await self._summarize_channel(channel_key, msgs, person_id)
                 stats["summarized"] += len(created)
             await self.db.kv_set("last_consolidated_ts", str(max_ts))
+
         # 衰减与清理（CORE 不衰减）
         now = time.time()
         decay_rows = await self.db.query(
@@ -239,6 +247,26 @@ class MemoryConsolidator:
         )
         return stats
 
+    async def _resolve_person(self, channel_key: str, sender_id: str) -> str:
+        """把平台账号解析为 person_id；解析不到时用平台 id 兜底（绝不回退 global）。"""
+        parts = channel_key.split(":")
+        platform = parts[0] if parts else ""
+        if len(parts) >= 3 and parts[1] == "private":
+            ext = parts[2]
+            row = await self.db.query_one(
+                "SELECT person_id FROM bindings WHERE platform=? AND external_id=?",
+                (platform, ext),
+            )
+            if row:
+                return row["person_id"]
+        row = await self.db.query_one(
+            "SELECT person_id FROM bindings WHERE platform=? AND external_id=?",
+            (platform, sender_id),
+        )
+        if row:
+            return row["person_id"]
+        return f"{platform}:{sender_id}"  # 平台 id 兜底，隔离安全
+
     async def _supersede_same_subject(self, person_id: str, kind: MemoryKind, subject: str) -> str:
         """同人同主题的旧 active 记忆标记 superseded（新代旧，保证不错乱），返回最新旧记忆 id。"""
         if not subject:
@@ -258,8 +286,10 @@ class MemoryConsolidator:
         )
         return ids[0]
 
-    async def _summarize_channel(self, channel_key: str, msgs: list[dict]) -> list[MemoryEntry]:
-        """用 LLM 把一段通道对话总结成 2-4 条 SEMANTIC 记忆并落库（带主题与来源证据）。"""
+    async def _summarize_channel(
+        self, channel_key: str, msgs: list[dict], person_id: str
+    ) -> list[MemoryEntry]:
+        """用 LLM 把一段对话总结成 2-4 条 SEMANTIC 记忆并落库（归属说话人，带主题与来源证据）。"""
         transcript = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
         source_ids = ",".join(str(m["id"]) for m in msgs if m.get("id"))
         prompt = _CONSOLIDATION_PROMPT.format(transcript=transcript[:8000])
@@ -282,9 +312,9 @@ class MemoryConsolidator:
                 importance = 0.5
             importance = max(0.0, min(1.0, importance))
             subject = str(item.get("subject") or "").strip()
-            superseded_id = await self._supersede_same_subject("global", MemoryKind.SEMANTIC, subject)
+            superseded_id = await self._supersede_same_subject(person_id, MemoryKind.SEMANTIC, subject)
             entry = MemoryEntry(
-                person_id="global",
+                person_id=person_id,
                 kind=MemoryKind.SEMANTIC,
                 content=content,
                 importance=importance,
