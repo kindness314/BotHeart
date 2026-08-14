@@ -27,6 +27,11 @@ def entry_from_row(row: dict[str, Any]) -> MemoryEntry:
         access_count=row["access_count"] or 0,
         source_channel=row.get("source_channel") or "",
         source_message_id=row.get("source_message_id") or "",
+        subject=row.get("subject") or "",
+        status=row.get("status") or "active",
+        supersedes_id=row.get("supersedes_id") or "",
+        source_type=row.get("source_type") or "",
+        confidence=row.get("confidence") or 1.0,
     )
 
 
@@ -65,8 +70,9 @@ class MemoryStore:
         """写入一条记忆：先落 SQLite，再尝试向量化并 upsert。"""
         await self.db.execute(
             "INSERT INTO memories (id, person_id, kind, content, importance, tags_json,"
-            " created_at, last_access_at, access_count, source_channel, source_message_id)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " created_at, last_access_at, access_count, source_channel, source_message_id,"
+            " subject, status, supersedes_id, source_type, confidence)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 entry.id,
                 entry.person_id,
@@ -79,9 +85,13 @@ class MemoryStore:
                 entry.access_count,
                 entry.source_channel,
                 entry.source_message_id,
+                entry.subject,
+                entry.status,
+                entry.supersedes_id,
+                entry.source_type,
+                entry.confidence,
             ),
         )
-        await self._embed_and_upsert(entry)
         return entry
 
     async def get(self, id: str) -> MemoryEntry | None:
@@ -89,10 +99,10 @@ class MemoryStore:
         return entry_from_row(row) if row else None
 
     async def update(self, entry: MemoryEntry) -> None:
-        """更新记忆内容；向量库中对应的向量同步刷新。"""
         await self.db.execute(
             "UPDATE memories SET person_id=?, kind=?, content=?, importance=?,"
-            " tags_json=?, source_channel=?, source_message_id=? WHERE id=?",
+            " tags_json=?, source_channel=?, source_message_id=?, subject=?, status=?,"
+            " supersedes_id=?, source_type=?, confidence=? WHERE id=?",
             (
                 entry.person_id,
                 entry.kind.value,
@@ -101,6 +111,11 @@ class MemoryStore:
                 dumps_json(entry.tags),
                 entry.source_channel,
                 entry.source_message_id,
+                entry.subject,
+                entry.status,
+                entry.supersedes_id,
+                entry.source_type,
+                entry.confidence,
                 entry.id,
             ),
         )
@@ -125,11 +140,13 @@ class MemoryStore:
         kind: MemoryKind | str | None = None,
         limit: int = 50,
         min_importance: float = 0.0,
+        status: str = "active",
     ) -> list[MemoryEntry]:
         """按条件查询记忆（按创建时间倒序）。
 
-        指定具体 person_id 时同时包含该人的记忆与 global 记忆（关于 bot 自身的
-        记忆对所有对话方都相关）；person_id 为 "global" 时只查 global。
+        默认只查 active 记忆（版本链中当前有效版本）；status 传空串可查全部
+        （含 superseded/archived，供审计回溯）。指定具体 person_id 时同时包含
+        该人的记忆与 global 记忆。
         """
         where: list[str] = []
         params: list[Any] = []
@@ -146,6 +163,9 @@ class MemoryStore:
         if min_importance > 0:
             where.append("importance>=?")
             params.append(min_importance)
+        if status:
+            where.append("status=?")
+            params.append(status)
         params.append(limit)
         rows = await self.db.query(
             "SELECT * FROM memories WHERE "

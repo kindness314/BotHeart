@@ -791,3 +791,14 @@ code {
   border-radius: 8px;
   background: #fff;
 }
+
+/* 人物画像摘要 */
+.profile-summary {
+  margin: 6px 0 4px;
+  padding: 8px 12px;
+  background: rgba(91, 140, 255, 0.08);
+  border-left: 3px solid var(--primary);
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+}

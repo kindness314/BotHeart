@@ -191,13 +191,19 @@
             <option value="semantic">语义</option>
           </select>
         </label>
+        <label>状态
+          <select id="memStatus">
+            <option value="active">当前有效</option>
+            <option value="all">全部（含被取代/归档）</option>
+          </select>
+        </label>
         <label>条数 <input type="number" id="memLimit" value="50" min="1" max="500"></label>
         <button id="btnMemoryQuery" class="btn btn-primary" type="button">查询</button>
       </div>
       <div class="card">
         <table class="table">
           <thead>
-            <tr><th>内容</th><th>类型</th><th>重要性</th><th>来源</th><th>时间</th><th>人物</th><th>操作</th></tr>
+            <tr><th>内容</th><th>类型</th><th>主题</th><th>重要性</th><th>来源</th><th>时间</th><th>人物</th><th>操作</th></tr>
           </thead>
           <tbody id="memRows"></tbody>
         </table>

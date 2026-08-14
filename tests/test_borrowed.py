@@ -96,3 +96,70 @@ async def test_memory_source_message_link(db, llm_mock, vector_offline):
     assert got.source_message_id == "m1,m2"
     rows = await store.query(person_id="global", limit=10)
     assert any(r.id == entry.id for r in rows)
+
+class ProfileStubLLM:
+    """返回画像 JSON 的假 LLM（非 mock，用于触发画像生成）。"""
+
+    mock = False
+
+    async def chat(self, messages, model=None):
+        return (
+            '{"summary": "小明的画像：喜欢年糕，最近在找工作", '
+            '"preferences": ["喜欢年糕"], "relationships": [], '
+            '"important_facts": ["喜欢年糕"], "recent_status": ["最近在找工作"]}'
+        )
+
+
+async def test_memory_version_chain_supersedes(db, llm_mock, vector_offline):
+    """同主题新记忆取代旧记忆：旧记忆 superseded，默认查询只返回新版本。"""
+    from botheart.memory import MemoryConsolidator
+    from botheart.schemas.memory import MemoryKind
+
+    store = MemoryStore(db, vector_offline)
+    con = MemoryConsolidator(db, store, llm_mock)
+    e1 = MemoryEntry(
+        person_id="global", kind=MemoryKind.SEMANTIC, content="张三喜欢年糕",
+        importance=0.7, subject="张三", source_type="summary",
+    )
+    await store.add(e1)
+    superseded_id = await con._supersede_same_subject("global", MemoryKind.SEMANTIC, "张三")
+    assert superseded_id == e1.id
+    e2 = MemoryEntry(
+        person_id="global", kind=MemoryKind.SEMANTIC, content="张三现在不喜欢年糕了",
+        importance=0.8, subject="张三", source_type="summary", supersedes_id=e1.id,
+    )
+    await store.add(e2)
+    # 默认 active：只有新版本
+    active = await store.query(person_id="global", limit=10)
+    active_ids = {e.id for e in active}
+    assert e2.id in active_ids and e1.id not in active_ids
+    # status 空串：全量（版本链可审计回溯）
+    all_rows = await store.query(person_id="global", limit=10, status="")
+    all_ids = {e.id for e in all_rows}
+    assert e1.id in all_ids and e2.id in all_ids
+    got = await store.get(e1.id)
+    assert got.status == "superseded"
+
+
+async def test_profile_generation_and_storage(db, llm_mock, vector_offline):
+    """画像卡：LLM 聚合人物记忆生成结构化画像并落库。"""
+    from botheart.memory import MemoryConsolidator
+
+    await db.execute(
+        "INSERT INTO persons(id, name, note, created_at, last_active_at) VALUES('p1','小明','',0,0)"
+    )
+    store = MemoryStore(db, vector_offline)
+    entry = MemoryEntry(
+        person_id="p1", kind=MemoryKind.SEMANTIC, content="小明喜欢年糕",
+        importance=0.7, subject="小明", source_type="summary",
+    )
+    await store.add(entry)
+    con = MemoryConsolidator(db, store, ProfileStubLLM())
+    updated = await con.update_profiles(["p1"])
+    assert updated == 1
+    row = await db.query_one(
+        "SELECT summary, profile_json FROM person_profiles WHERE person_id='p1'"
+    )
+    assert row is not None
+    assert "小明" in row["summary"]
+    assert "preferences" in row["profile_json"]

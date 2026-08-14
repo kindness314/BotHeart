@@ -470,8 +470,9 @@ function srcText(m) {
 async function loadMemories() {
   const personId = $("#memPersonId").value.trim() || "global";
   const kind = $("#memKind").value;
+  const status = $("#memStatus").value || "active";
   const limit = Number($("#memLimit").value) || 50;
-  const qs = new URLSearchParams({ person_id: personId, limit: String(limit) });
+  const qs = new URLSearchParams({ person_id: personId, status, limit: String(limit) });
   if (kind) qs.set("kind", kind);
   const rows = await api("/api/memories?" + qs.toString());
   const tbody = $("#memRows");
@@ -479,9 +480,11 @@ async function loadMemories() {
   const kindNames = { core: "核心", episodic: "事件", semantic: "语义" };
   rows.forEach((m) => {
     const tr = document.createElement("tr");
+    const statusMark = m.status && m.status !== "active" ? " <span class='muted'>（" + esc(m.status) + "）</span>" : "";
     tr.innerHTML =
-      "<td class='mem-content'>" + esc(m.content) + "</td>" +
+      "<td class='mem-content'>" + esc(m.content) + statusMark + "</td>" +
       "<td>" + esc(kindNames[m.kind] || m.kind) + "</td>" +
+      "<td>" + (m.subject ? esc(m.subject) : "—") + "</td>" +
       "<td>" + esc(Number(m.importance || 0).toFixed(2)) + "</td>" +
       "<td class='mem-src'>" + esc(srcText(m)) + "</td>" +
       "<td>" + esc(fmtTime(m.created_at)) + "</td>" +
@@ -534,8 +537,15 @@ async function loadPersons() {
     } else {
       binds = "<span class='muted'>未绑定任何平台</span>";
     }
+    const prof = p.profile || {};
+    const profileHtml = prof.summary
+      ? "<p class='profile-summary'>🎭 " + esc(prof.summary) +
+        (prof.generated_at ? " <span class='muted'>（" + esc(fmtTime(prof.generated_at)) + " 更新）</span>" : "") +
+        "</p>"
+      : "";
     card.innerHTML =
       "<h3>" + esc(p.name) + " <span class='badge'>记忆 " + Number(p.memory_count || 0) + " 条</span></h3>" +
+      profileHtml +
       "<p class='muted'>" + esc(p.note || "无备注") + "</p>" +
       "<div class='chips'>" + binds + "</div>" +
       "<div class='row bind-row'>" +

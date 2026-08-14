@@ -471,9 +471,10 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     async def list_memories(
         person_id: str = "global",
         kind: str | None = None,
+        status: str = "active",
         limit: int = Query(50, ge=1, le=500),
     ) -> list:
-        """记忆列表（默认 global / 全部类型 / 50 条）。"""
+        """记忆列表（默认 global / 全部类型 / active 状态 / 50 条；status=all 可查版本链全量）。"""
         if deps.memory is None:
             raise HTTPException(status_code=503, detail="记忆模块未就绪")
         kind_enum: MemoryKind | None = None
@@ -482,7 +483,10 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 kind_enum = MemoryKind(kind)
             except ValueError:
                 raise HTTPException(status_code=422, detail=f"未知记忆类型: {kind}")
-        entries = await deps.memory.query(person_id=person_id, kind=kind_enum, limit=limit)
+        status_filter = "" if status == "all" else status
+        entries = await deps.memory.query(
+            person_id=person_id, kind=kind_enum, limit=limit, status=status_filter
+        )
         return [e.model_dump(exclude={"embedding"}) for e in entries]
 
     @api.delete("/memories/{memory_id}")
@@ -516,6 +520,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             except ValueError:
                 continue  # 未知平台，跳过
             bindings_by_person.setdefault(b["person_id"], []).append(binding)
+        profile_rows = await deps.db.query("SELECT * FROM person_profiles")
+        profiles = {p["person_id"]: p for p in profile_rows}
         result: list[dict] = []
         for r in rows:
             person = Person(
@@ -528,6 +534,11 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             item = person.model_dump()
             item["bindings"] = [b.model_dump() for b in bindings_by_person.get(r["id"], [])]
             item["memory_count"] = counts.get(r["id"], 0)
+            prof = profiles.get(r["id"])
+            item["profile"] = {
+                "summary": (prof["summary"] if prof else "") or "",
+                "generated_at": float(prof["generated_at"] or 0) if prof else 0,
+            }
             result.append(item)
         return result
 

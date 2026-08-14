@@ -31,18 +31,30 @@ _DECAY_FACTOR = 0.97
 _DELETE_IMPORTANCE = 0.12
 _DELETE_AGE_DAYS = 30.0
 
-# 本地总结 prompt（模块 D 的 prompts.py 由他人并行开发，此处自带等价的简单版本）
+# 本地总结 prompt：结构化记忆（含主题 subject，支持版本仲裁与按主题提取）
 _CONSOLIDATION_PROMPT = """你是 BotHeart 的记忆整理助手。下面是一段对话记录，请从中提炼出值得长期记住的事实、偏好、习惯或重要事件，生成 2-4 条语义记忆。
 
 要求：
 1. 只输出一个 JSON 数组，不要任何额外文字或解释；
-2. 数组元素格式为 {"content": "记忆内容，一句中文，第三人称客观描述", "importance": 0.0 到 1.0 之间的数字}；
-3. 忽略寒暄、临时性话题和无关细节。
+2. 数组元素格式：{{"content": "记忆内容，一句中文，第三人称客观描述", "subject": "本条记忆关于谁/什么（人名或事物名，如\"张三\"、\"工作\"、\"猫\"；难以归类时留空字符串）", "importance": 0.0 到 1.0 之间的数字}}；
+3. 同主题的旧结论被新对话推翻时，新条目与旧条目使用相同 subject（系统会以新代旧，保证不错乱）；
+4. 忽略寒暄、临时性话题和无关细节。
 
 对话记录：
 {transcript}
 """
 
+# 画像生成 prompt：把某人的记忆聚合为结构化画像卡
+_PROFILE_PROMPT = """你是 BotHeart 的画像整理助手。下面是关于「{name}」这个人的全部记忆，请生成一张结构化画像卡。
+
+只输出一个 JSON 对象，不要任何额外文字，格式：
+{{"summary": "60字以内的整体印象概括", "preferences": ["喜好/厌恶，每项一句话"], "relationships": ["与bot或他人的关系，每项一句话"], "important_facts": ["重要事实，每项一句话"], "recent_status": ["最近动态/近况，每项一句话，无则空数组"]}}
+
+注意：只依据给出的记忆，不要臆造；没有的内容用空数组。
+
+记忆：
+{memories}
+"""
 
 def _score_text(text: str) -> tuple[float, bool, str]:
     """对单条用户消息做重要性启发式评分。
@@ -160,8 +172,9 @@ class MemoryConsolidator:
     # ---- 定期固化 ----
     async def run_consolidation(self) -> dict[str, int]:
         """1) 新消息按通道分组交给 LLM 总结成 SEMANTIC 记忆（mock 模式跳过）；
-        2) 非 CORE 记忆整体衰减，过弱过旧的删除。返回统计。"""
-        stats = {"summarized": 0, "decayed": 0, "deleted": 0}
+        2) 非 CORE 记忆整体衰减，过弱过旧的删除；
+        3) 最近活跃人物的画像卡重新生成。返回统计。"""
+        stats = {"summarized": 0, "decayed": 0, "deleted": 0, "profiles": 0}
 
         last_ts = 0.0
         raw_ts = await self.db.kv_get("last_consolidated_ts")
@@ -206,16 +219,47 @@ class MemoryConsolidator:
                 )
                 stats["decayed"] += 1
 
+        # 画像卡更新：最近 7 天活跃且拥有记忆的人物
+        active = await self.db.query(
+            "SELECT id FROM persons WHERE last_active_at > ?", (now - 7 * 86400,)
+        )
+        active_ids = [r["id"] for r in active]
+        if active_ids:
+            try:
+                stats["profiles"] = await self.update_profiles(active_ids)
+            except Exception:
+                log.warning("画像卡更新失败", exc_info=True)
+
         log.info(
-            "记忆固化完成：总结 %d 条，衰减 %d 条，删除 %d 条",
+            "记忆固化完成：总结 %d 条，衰减 %d 条，删除 %d 条，画像 %d 张",
             stats["summarized"],
             stats["decayed"],
             stats["deleted"],
+            stats["profiles"],
         )
         return stats
 
+    async def _supersede_same_subject(self, person_id: str, kind: MemoryKind, subject: str) -> str:
+        """同人同主题的旧 active 记忆标记 superseded（新代旧，保证不错乱），返回最新旧记忆 id。"""
+        if not subject:
+            return ""
+        rows = await self.db.query(
+            "SELECT id FROM memories WHERE person_id=? AND kind=? AND subject=? "
+            "AND status='active' ORDER BY created_at DESC",
+            (person_id, kind.value, subject),
+        )
+        if not rows:
+            return ""
+        ids = [r["id"] for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        await self.db.execute(
+            f"UPDATE memories SET status='superseded' WHERE id IN ({placeholders})",
+            tuple(ids),
+        )
+        return ids[0]
+
     async def _summarize_channel(self, channel_key: str, msgs: list[dict]) -> list[MemoryEntry]:
-        """用 LLM 把一段通道对话总结成 2-4 条 SEMANTIC 记忆并落库（带来源消息证据）。"""
+        """用 LLM 把一段通道对话总结成 2-4 条 SEMANTIC 记忆并落库（带主题与来源证据）。"""
         transcript = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
         source_ids = ",".join(str(m["id"]) for m in msgs if m.get("id"))
         prompt = _CONSOLIDATION_PROMPT.format(transcript=transcript[:8000])
@@ -237,6 +281,8 @@ class MemoryConsolidator:
             except (TypeError, ValueError):
                 importance = 0.5
             importance = max(0.0, min(1.0, importance))
+            subject = str(item.get("subject") or "").strip()
+            superseded_id = await self._supersede_same_subject("global", MemoryKind.SEMANTIC, subject)
             entry = MemoryEntry(
                 person_id="global",
                 kind=MemoryKind.SEMANTIC,
@@ -245,7 +291,67 @@ class MemoryConsolidator:
                 tags=["consolidated"],
                 source_channel=channel_key,
                 source_message_id=source_ids,
+                subject=subject,
+                source_type="summary",
+                confidence=importance,
+                supersedes_id=superseded_id,
             )
             await self.store.add(entry)
             created.append(entry)
         return created
+
+    # ---- 画像卡 ----
+    async def update_profiles(self, person_ids: list[str]) -> int:
+        """为给定人物生成/更新结构化画像卡（LLM 聚合其 active 记忆，带版本时间戳）。"""
+        if not person_ids or self.llm.mock:
+            return 0
+        updated = 0
+        for pid in person_ids:
+            person = await self.db.query_one("SELECT name FROM persons WHERE id=?", (pid,))
+            if not person:
+                continue
+            mem_rows = await self.db.query(
+                "SELECT content, created_at FROM memories WHERE person_id=? AND status='active' "
+                "ORDER BY created_at DESC LIMIT 40",
+                (pid,),
+            )
+            memories = "\n".join(f"- {r['content']}" for r in mem_rows)
+            if not memories.strip():
+                continue
+            try:
+                raw = await self.llm.chat(
+                    [{"role": "user", "content": _PROFILE_PROMPT.format(name=person["name"], memories=memories[:6000])}],
+                    model=settings.llm_think_model,
+                )
+            except Exception:
+                log.warning("画像生成失败（person %s）", pid, exc_info=True)
+                continue
+            profile = self._parse_profile(raw)
+            if not profile:
+                continue
+            summary = str(profile.get("summary") or "")
+            source_ts = float(mem_rows[0].get("created_at") or 0.0)
+            await self.db.execute(
+                "INSERT INTO person_profiles(person_id, profile_json, summary, generated_at, source_ts)"
+                " VALUES(?,?,?,?,?) ON CONFLICT(person_id) DO UPDATE SET"
+                " profile_json=excluded.profile_json, summary=excluded.summary,"
+                " generated_at=excluded.generated_at, source_ts=excluded.source_ts",
+                (pid, json.dumps(profile, ensure_ascii=False), summary, time.time(), source_ts),
+            )
+            updated += 1
+        return updated
+
+    @staticmethod
+    def _parse_profile(raw: str) -> dict:
+        """解析画像 JSON，容忍代码围栏与杂文。"""
+        text = raw.strip()
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                return {}
+            if isinstance(data, dict):
+                return data
+        return {}

@@ -50,6 +50,7 @@ class MemoryRecallService:
             placeholders = ",".join("?" * len(r.kinds))
             where.append(f"kind IN ({placeholders})")
             params.extend(k.value for k in r.kinds)
+        where.append("status='active'")  # 只召回当前有效版本，避免旧版本记忆错乱
         cond = " AND ".join(where)
         recent = await self.db.query(
             f"SELECT * FROM memories WHERE {cond} ORDER BY created_at DESC LIMIT ?",

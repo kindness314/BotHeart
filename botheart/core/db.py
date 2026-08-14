@@ -48,7 +48,19 @@ CREATE TABLE IF NOT EXISTS memories (
   last_access_at REAL DEFAULT 0,
   access_count INTEGER DEFAULT 0,
   source_channel TEXT DEFAULT '',
-  source_message_id TEXT DEFAULT ''
+  source_message_id TEXT DEFAULT '',
+  subject TEXT DEFAULT '',
+  status TEXT DEFAULT 'active',
+  supersedes_id TEXT DEFAULT '',
+  source_type TEXT DEFAULT '',
+  confidence REAL DEFAULT 1.0
+);
+CREATE TABLE IF NOT EXISTS person_profiles (
+  person_id TEXT PRIMARY KEY,
+  profile_json TEXT DEFAULT '',
+  summary TEXT DEFAULT '',
+  generated_at REAL DEFAULT 0,
+  source_ts REAL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS channels (
   key TEXT PRIMARY KEY,
@@ -65,10 +77,6 @@ CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT
 );
-CREATE TABLE IF NOT EXISTS plugin_state (
-  plugin TEXT PRIMARY KEY,
-  enabled INTEGER DEFAULT 1
-);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   tool_name TEXT NOT NULL,
@@ -82,16 +90,12 @@ CREATE TABLE IF NOT EXISTS approvals (
   decided_at REAL DEFAULT 0,
   decided_by TEXT DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS kv (
-  key TEXT PRIMARY KEY,
-  value TEXT
-);
 """
 class DB:
+
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
-
     async def init(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.path)
@@ -101,6 +105,11 @@ class DB:
         for alter in (
             "ALTER TABLE messages ADD COLUMN archived INTEGER DEFAULT 0",
             "ALTER TABLE memories ADD COLUMN source_message_id TEXT DEFAULT ''",
+            "ALTER TABLE memories ADD COLUMN subject TEXT DEFAULT ''",
+            "ALTER TABLE memories ADD COLUMN status TEXT DEFAULT 'active'",
+            "ALTER TABLE memories ADD COLUMN supersedes_id TEXT DEFAULT ''",
+            "ALTER TABLE memories ADD COLUMN source_type TEXT DEFAULT ''",
+            "ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0",
         ):
             try:
                 await self._conn.execute(alter)

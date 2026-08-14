@@ -243,7 +243,19 @@ class AgentOrchestrator:
             MemoryRecall(query=msg.raw_text, person_id="global", limit=3)
         )
         mem_lines = [f"- {e.content}" for e in recalls + global_recalls]
-        memory_context = hist_ctx + (("\n" + "\n".join(mem_lines)) if mem_lines else "")
+        profile_ctx = ""
+        if person.id != "global":
+            try:
+                profile_row = await self.db.query_one(
+                    "SELECT summary, generated_at FROM person_profiles WHERE person_id=?",
+                    (person.id,),
+                )
+                if profile_row and profile_row.get("summary"):
+                    gen = datetime.fromtimestamp(profile_row["generated_at"]).strftime("%m-%d")
+                    profile_ctx = f"——{person.name}的画像（{gen} 更新）——\n{profile_row['summary']}\n"
+            except Exception:
+                pass
+        memory_context = profile_ctx + hist_ctx + (("\n" + "\n".join(mem_lines)) if mem_lines else "")
 
         # 3. system prompt
         card = self.persona.get()
