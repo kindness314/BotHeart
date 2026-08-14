@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import logging
 import time
-
 from botheart.adapters.base import Adapter
 from botheart.adapters.onebot11.client import OneBot11Client
 from botheart.config import settings
-from botheart.core.bus import EventBus
+from botheart.core.bus import EVENT_MESSAGE_RECALLED, EventBus
 from botheart.schemas.message import (
     ChannelType,
     ChatChannel,
@@ -116,7 +115,12 @@ class OneBot11Adapter(Adapter):
         await self._dispatch(msg)
 
     async def _on_notice(self, data: dict) -> None:
-        """通知事件：目前只处理「戳一戳」（群内与好友，OneBot `notify/poke`）。"""
+        """通知事件：消息撤回（标记历史）+ 戳一戳（触发回复）。"""
+        if data.get("notice_type") in ("group_recall", "friend_recall"):
+            recalled_id = str(data.get("message_id") or "")
+            if recalled_id:
+                await self.bus.emit(EVENT_MESSAGE_RECALLED, {"message_id": recalled_id})
+            return
         if data.get("notice_type") != "notify" or data.get("sub_type") != "poke":
             return
         user_id = str(data.get("user_id") or "")

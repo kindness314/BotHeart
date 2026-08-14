@@ -13,6 +13,7 @@ Handler = Callable[[Any], Awaitable[None]]
 # ---- 事件名常量 ----
 EVENT_MESSAGE_RECEIVED = "message.received"
 EVENT_MESSAGE_SENT = "message.sent"
+EVENT_MESSAGE_RECALLED = "message.recalled"
 EVENT_AGENT_STARTED = "agent.started"
 EVENT_AGENT_FINISHED = "agent.finished"
 EVENT_MEMORY_CREATED = "memory.created"

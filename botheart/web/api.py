@@ -16,17 +16,17 @@ import json
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from botheart.config import settings
-from botheart.core.bus import EVENT_PERSONA_CHANGED
 from botheart.logging import get_logger
 from botheart.schemas import MemoryKind, Person, PersonaCard, Platform, PlatformBinding
+from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, text_segment
 
 log = get_logger(__name__)
 
@@ -452,20 +452,42 @@ def create_api_router(deps: WebDeps) -> APIRouter:
 
     @api.post("/chat/test")
     async def chat_test(body: ChatTestBody) -> dict:
-        """构造 CONSOLE 测试消息走编排器，返回回复文本。"""
-        if deps.orchestrator is None:
-            return {"reply": "(未就绪)"}
+        """测试对话：先走插件命令快速通道（/whoami 等可测），未消费再走 LLM。"""
         text = body.text.strip()
         if not text:
             return {"reply": "(请输入要测试的内容)"}
+        # 1) 插件命令：构造 CONSOLE 消息走 loader 分发（回复经 console 适配器捕获）
+        if deps.plugins is not None and deps.adapters is not None:
+            try:
+                msg = ChatMessage(
+                    platform=Platform.CONSOLE,
+                    channel=ChatChannel(
+                        platform=Platform.CONSOLE,
+                        channel_type=ChannelType.PRIVATE,
+                        channel_id="console",
+                    ),
+                    sender_id="console_user",
+                    sender_name="我",
+                    segments=[text_segment(text)],
+                    raw_text=text,
+                )
+                console = deps.adapters.get(Platform.CONSOLE)
+                before = len(console.last_texts) if console is not None and hasattr(console, "last_texts") else -1
+                consumed = await deps.plugins.dispatch_message(msg)
+                if consumed and console is not None and before >= 0 and len(console.last_texts) > before:
+                    return {"reply": console.last_texts[-1]}
+                if consumed:
+                    return {"reply": "(命令已执行，无文本回复)"}
+            except Exception as exc:
+                log.warning("测试对话插件分发失败（回退 LLM）: %s", exc, exc_info=True)
+        # 2) 走 LLM
+        if deps.orchestrator is None:
+            return {"reply": "(未就绪)"}
         try:
             reply = await deps.orchestrator.handle_text(text)
             return {"reply": str(reply) if reply else ""}
         except Exception as exc:
-            log.exception("测试对话失败")
             return {"reply": f"(调用失败：{exc})"}
-
-    # ------------------------------------------------------------ 记忆
 
     @api.get("/memories")
     async def list_memories(
@@ -477,6 +499,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         """记忆列表（默认 global / 全部类型 / active 状态 / 50 条；status=all 可查版本链全量）。"""
         if deps.memory is None:
             raise HTTPException(status_code=503, detail="记忆模块未就绪")
+
         kind_enum: MemoryKind | None = None
         if kind:
             try:
@@ -488,6 +511,30 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             person_id=person_id, kind=kind_enum, limit=limit, status=status_filter
         )
         return [e.model_dump(exclude={"embedding"}) for e in entries]
+
+    @api.get("/export")
+    async def export_data() -> Response:
+        """导出全部数据为 JSON 备份（人物/绑定/记忆/画像/会话/消息，含版本链全量）。"""
+        tables = {
+            "persons": await deps.db.query("SELECT * FROM persons"),
+            "bindings": await deps.db.query("SELECT * FROM bindings"),
+            "memories": await deps.db.query("SELECT * FROM memories ORDER BY created_at"),
+            "profiles": await deps.db.query("SELECT * FROM person_profiles"),
+            "channels": await deps.db.query("SELECT * FROM channels"),
+            "messages": await deps.db.query("SELECT * FROM messages ORDER BY ts"),
+            "kv": await deps.db.query("SELECT * FROM kv"),
+        }
+        payload = {
+            "exported_at": datetime.now().isoformat(),
+            "version": VERSION,
+            **tables,
+        }
+        body = json.dumps(payload, ensure_ascii=False, indent=1)
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="botheart-backup.json"'},
+        )
 
     @api.delete("/memories/{memory_id}")
     async def delete_memory(memory_id: str) -> dict:

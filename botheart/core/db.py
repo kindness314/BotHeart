@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS messages (
   sender_name TEXT,
   segments_json TEXT,
   ts REAL,
+  platform_msg_id TEXT DEFAULT '',
   archived INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS memories (
@@ -106,8 +107,8 @@ class DB:
             "ALTER TABLE messages ADD COLUMN archived INTEGER DEFAULT 0",
             "ALTER TABLE memories ADD COLUMN source_message_id TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN subject TEXT DEFAULT ''",
-            "ALTER TABLE memories ADD COLUMN status TEXT DEFAULT 'active'",
-            "ALTER TABLE memories ADD COLUMN supersedes_id TEXT DEFAULT ''",
+            "ALTER TABLE messages ADD COLUMN archived INTEGER DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN platform_msg_id TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN source_type TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0",
         ):

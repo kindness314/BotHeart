@@ -14,7 +14,7 @@ BotHeart 是一个可自托管的 AI 家人机器人：它不只回消息，还�
 - **代码沙箱**：可选 Docker 沙箱（`--network none` 断网隔离）安全执行用户代码，让 AI 真正"动手算"。
 - **大上下文**：长会话自动压缩为「摘要 + 关键原话」，多级压缩让历史容量远超单次模型窗口，久聊不"失忆"。
 - **敏感操作审批**：高风险工具（如沙箱执行）调用需主人批准，Web 面板与 QQ 私聊均可审批，全程留痕审计。
-- **Web 管理面板**：零构建、离线可用的中文面板，提供状态 / 设置向导 / 人设 / 记忆 / 人物 / 插件 / 审批 / QQ 接入 / 测试对话 / 日志十个页面（QQ 接入页内嵌 NapCat WebUI，统一管理）。
+- **Web 管理面板**：零构建、离线可用的中文面板，提供状态（一键数据导出）/ 设置 / 人设 / 记忆 / 人物（画像卡）/ 插件 / 审批 / QQ 接入 / 测试对话（可测插件命令）/ 日志十个页面
 ## 架构
 
 ```mermaid
@@ -199,11 +199,11 @@ async def goodnight(ctx, msg):
 **Q：没填 API Key 能用吗？**
 能。BotHeart 会自动进入 mock 演示模式（`BOTHEART_LLM_MOCK` 可强制开启）：对话与记忆功能可完整体验，只是回复内容为内置模板而非真实模型输出。面板「状态」页会明确显示当前是否为 mock。
 
-**Q：主动对话为什么不说话？**
-检查三点：`BOTHEART_INITIATOR_ENABLED=true`、当前时间在 `WAKE_HOUR`~`SLEEP_HOUR` 之间、以及最近 60 分钟内该会话未触发过（冷却机制）。注意主动对话只发给**最近活跃**的会话。
+**Q：群聊/私聊的回复范围怎么控制？**
+`.env` 里配置：`BOTHEART_GROUP_ALLOW`（群白名单，空=全部）、`BOTHEART_GROUP_BLOCK`（群黑名单）、`BOTHEART_PRIVATE_POLICY`（私聊：all 全部 / owner 仅主人 / none 不回复）。
 
-**Q：面板要求输入令牌（token）？**
-这是默认的安全策略：未配置 `BOTHEART_ADMIN_TOKEN` 时首次启动会**自动生成随机令牌**并写入 `data/admin_token.txt`（日志中也有提示）。面板访问需输入该令牌；建议在 `.env` 里配置自己的 token 后重启。运行中的 `docker compose` 数据目录在项目根 `data/`。
+**Q：群友撤回的消息机器人还会引用吗？**
+不会。撤回事件会把对应历史标记归档，机器人后续上下文不再包含已撤回内容。
 
 **Q：代码沙箱怎么启用？**
 原生运行：先 `docker build -f docker/Dockerfile.sandbox -t botheart-sandbox:latest .`，再设 `BOTHEART_SANDBOX_ENABLED=true`。Docker 部署下沙箱容器由宿主机的 Docker 守护进程管理，botheart 容器内需要挂载 Docker socket 才能使用（有安全风险，默认不挂载）。
@@ -230,6 +230,7 @@ NAPCAT_IMAGE=<新镜像名> docker compose up -d
 
 **Q：供应商没有嵌入模型（如 OpenCode Go），向量记忆用不了？**
 把 `.env` 的 `BOTHEART_EMBED_ENGINE` 改为 `local` 即可启用本地嵌入（fastembed + bge 中文小模型，约 55MB，首次使用自动下载；国内网络可先设 `HF_ENDPOINT=https://hf-mirror.com`）。离线向量化，不依赖任何外部嵌入 API。
+
 **Q：国内网络拉取镜像超时 / 失败？**
 Docker Hub 在国内经常连接超时。两种解法：
 1. 提前用国内镜像源手动拉取并打标签（推荐）：

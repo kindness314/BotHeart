@@ -25,9 +25,9 @@ class ConsoleAdapter(Adapter):
     platform = Platform.CONSOLE
 
     def __init__(self, bus: EventBus) -> None:
-        super().__init__(bus)
         self.running = False
         self._task: asyncio.Task | None = None
+        self.last_texts: list[str] = []  # 最近发送的文本（供 Web 测试台回显插件回复）
 
     async def start(self) -> None:
         self.running = True
@@ -75,6 +75,7 @@ class ConsoleAdapter(Adapter):
     async def send(self, channel: ChatChannel, segments: list[Segment]) -> OutgoingMessage:
         text = extract_text(segments)
         print(f"[BotHeart] {text}")
+        self.last_texts.append(text)
         return OutgoingMessage(channel=channel, segments=segments)
 
     async def get_profile(self) -> PlatformProfile:

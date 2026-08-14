@@ -173,3 +173,52 @@ async def test_poke_triggers_reply(db, tmp_path, llm_mock, vector_offline):
     )
     await orch.handle_message(msg)
     assert qq.sent, "被戳一戳应回复"
+
+async def test_recall_archives_message(db, tmp_path, llm_mock, vector_offline):
+    """撤回消息被标记归档，不再进入上下文。"""
+    orch, _ = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+        sender_id="u1", sender_name="路人",
+        segments=[text_segment("你好")], raw_text="你好", msg_id="plat-1",
+    )
+    await orch._save_history(msg, "user")
+    await orch._on_message_recalled({"message_id": "plat-1"})
+    row = await db.query_one("SELECT archived FROM messages WHERE platform_msg_id='plat-1'")
+    assert row and row["archived"] == 1
+    history = await orch._load_history("qq:private:10001")
+    assert history == []
+
+
+async def test_private_policy_owner_blocks_stranger(db, tmp_path, llm_mock, vector_offline, monkeypatch):
+    """私聊策略 owner：非主人私聊不回复。"""
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "private_policy", "owner")
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+        sender_id="10001", sender_name="路人",
+        segments=[text_segment("在吗")], raw_text="在吗",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent == [], "非主人私聊不应回复"
+
+
+async def test_group_blocklist_ignored(db, tmp_path, llm_mock, vector_offline, monkeypatch):
+    """群黑名单：即使被 @ 也不回复。"""
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "group_block", "g1")
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    at = Segment(type=SegmentType.AT, data={"qq": "bot001"})
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[at, text_segment("在吗")], raw_text="@ 在吗",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent == [], "黑名单群不应回复"

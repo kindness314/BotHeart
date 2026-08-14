@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     # ---- 向量记忆 ----
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "botheart_memories"
+    # 图片视觉：开启后图片消息会附带图片地址发给 LLM（需模型支持视觉）
+    image_vision: bool = False
+    # ---- 会话策略 ----
+    # 群聊白名单：逗号分隔群号，空=全部群允许回复；黑名单优先级更高
+    group_allow: str = ""
+    group_block: str = ""
+    # 私聊策略：all 全部回复 / owner 仅主人 / none 私聊不回复
+    private_policy: str = "all"
     # 嵌入引擎："api" 用 LLM 供应商的嵌入接口；"local" 用 fastembed 本地模型（无需外部 API）
     embed_engine: str = "api"
     # 本地嵌入模型名（fastembed 支持：BAAI/bge-small-zh-v1.5 等；首次使用自动下载）

@@ -167,9 +167,27 @@ async function loadStatus() {
   badge.textContent = "已连接";
   badge.classList.remove("error");
 }
-
 $("#btnRefreshStatus").addEventListener("click", () => {
   loadStatus().catch((e) => toast(e.message, true));
+});
+
+/* 导出数据备份：带鉴权下载 JSON */
+$("#btnExport").addEventListener("click", async () => {
+  try {
+    const r = await fetch("/api/export", { headers: token ? { Authorization: "Bearer " + token } : {} });
+    if (!r.ok) throw new Error("导出失败（HTTP " + r.status + "）");
+    const blob = await r.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "botheart-backup-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(a.href);
+    toast("已导出数据备份");
+  } catch (e) {
+    toast(e.message, true);
+  }
 });
 
 /* ---------------- 设置页 ---------------- */

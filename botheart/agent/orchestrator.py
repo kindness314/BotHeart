@@ -21,6 +21,7 @@ from botheart.core.bus import (
     EVENT_AGENT_STARTED,
     EVENT_APPROVAL_DECIDED,
     EVENT_MESSAGE_RECEIVED,
+    EVENT_MESSAGE_RECALLED,
     EVENT_MESSAGE_SENT,
     EventBus,
 )
@@ -76,16 +77,23 @@ class AgentOrchestrator:
         self._self_ids: dict[str, str] = {}  # platform -> bot id
         self._quoted: dict[str, dict] = {}  # msg_id -> 引用消息信息（含 is_bot），防重复查询
         self._compact_locks: dict[str, asyncio.Lock] = {}
+        self._channel_locks: dict[str, asyncio.Lock] = {}  # 同通道串行处理，防并发回复错乱
 
     async def start(self) -> None:
         self.bus.subscribe(EVENT_MESSAGE_RECEIVED, self.handle_message)
         self.bus.subscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
+        self.bus.subscribe(EVENT_MESSAGE_RECALLED, self._on_message_recalled)
         log.info("编排器已就绪")
-
     # ---------------------------------------------------------------- 入站
     async def handle_message(self, msg: ChatMessage) -> None:
+        """入口：同通道消息串行处理（防并发回复乱序/历史竞态），再交给内部处理。"""
         if msg.is_self:
             return
+        lock = self._channel_locks.setdefault(msg.channel.key(), asyncio.Lock())
+        async with lock:
+            await self._handle_message_locked(msg)
+
+    async def _handle_message_locked(self, msg: ChatMessage) -> None:
         try:
             person = await self.identity.resolve(msg.platform, msg.sender_id, msg.sender_name)
             await self._record_channel(msg.channel)
@@ -218,13 +226,21 @@ class AgentOrchestrator:
         # 1. 历史
         history = await self._load_history(msg.channel.key())
         messages: list[dict] = [{"role": t.role, "content": t.content} for t in history]
-        content = msg.raw_text or "…"
+        content: str | list = msg.raw_text or "…"
         if msg.trigger == "poke":
             content = f"{content}（你被戳了一下，用一句简短、自然、符合性格的话回应）"
         quoted = self._quoted.get(msg.msg_id)
         if quoted and quoted.get("is_bot") and quoted.get("text"):
             content = f"[引用了你的消息：「{quoted['text'][:120]}」]\n{content}"
+        # 图片视觉：开启且消息带可访问图片时，转为多模态内容（LLM 原生看图）
+        image_url = self._first_image_url(msg)
+        if settings.image_vision and image_url and not self.llm.mock and msg.trigger != "poke":
+            content = [
+                {"type": "text", "text": str(content)},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ]
         messages.append({"role": "user", "content": content})
+
 
         # 2. 大上下文历史摘要 + 记忆检索（本人 + 全局）
         compacted = await self._get_compacted(msg.channel.key())
@@ -345,6 +361,16 @@ class AgentOrchestrator:
         result = AgentResult(text=text, tool_calls=tool_calls_total, model=settings.llm_chat_model)
         result.parts = flushed if flushed else self._split_reply(text) if text else []
         return result
+
+    @staticmethod
+    def _first_image_url(msg: ChatMessage) -> str:
+        """取消息中第一张可用的图片地址（url 优先，退化为 file 字段）。"""
+        for seg in msg.segments:
+            if seg.type == SegmentType.IMAGE:
+                url = seg.data.get("url") or seg.data.get("file") or ""
+                if url:
+                    return url
+        return ""
 
     async def _exec_tool(self, name: str, arguments_json: str, msg: ChatMessage | None = None) -> str:
         try:
@@ -506,9 +532,15 @@ class AgentOrchestrator:
 
     async def _should_respond(self, msg: ChatMessage) -> bool:
         if msg.channel.channel_type == ChannelType.PRIVATE:
-            return True
+            return await self._private_allowed(msg)
         if msg.platform == Platform.CONSOLE:
             return True
+        # 群级开关：白名单（空=全允许）与黑名单（优先）
+        gid = msg.channel.channel_id
+        if settings.group_block and gid in [g.strip() for g in settings.group_block.split(",") if g.strip()]:
+            return False
+        if settings.group_allow and gid not in [g.strip() for g in settings.group_allow.split(",") if g.strip()]:
+            return False
         # 群聊触发条件：被 @ / 提到人设名 / 回复（引用）了机器人的消息
         if await self._is_reply_to_bot(msg):
             return True
@@ -520,6 +552,22 @@ class AgentOrchestrator:
         if name and name in msg.raw_text:
             return True
         return False
+
+    async def _private_allowed(self, msg: ChatMessage) -> bool:
+        """私聊策略：all 全部回复 / owner 仅主人 / none 私聊不回复。"""
+        policy = (settings.private_policy or "all").strip().lower()
+        if policy == "none":
+            return False
+        if policy == "owner":
+            row = await self.db.query_one(
+                "SELECT is_owner FROM bindings WHERE platform=? AND external_id=?",
+                (msg.platform.value, msg.sender_id),
+            )
+            if row and row["is_owner"]:
+                return True
+            owner_platform, _, owner_ext = settings.owner_binding.partition(":")
+            return bool(settings.owner_binding and owner_platform == msg.platform.value and owner_ext == msg.sender_id)
+        return True
 
     async def _get_self_id(self, platform: Platform) -> str:
         """查询并缓存平台侧机器人自身 id。"""
@@ -549,6 +597,7 @@ class AgentOrchestrator:
         return bool(quoted and quoted.get("is_bot"))
 
     async def _fetch_quoted(self, msg: ChatMessage, quoted_id: str) -> dict | None:
+        """查询被引用消息，标记其是否机器人所发（供触发判定与上下文注入）。"""
         adapter = self.adapters.get(msg.platform)
         if not adapter or not hasattr(adapter, "get_message"):
             return None
@@ -562,17 +611,10 @@ class AgentOrchestrator:
         info["is_bot"] = bool(self_id and info.get("sender_id") == self_id)
         return info
 
-    async def _record_channel(self, channel: ChatChannel) -> None:
-        await self.db.execute(
-            "INSERT INTO channels(key, platform, channel_type, channel_id, last_active) "
-            "VALUES(?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET last_active=excluded.last_active",
-            (channel.key(), channel.platform.value, channel.channel_type.value, channel.channel_id, time.time()),
-        )
-
     async def _save_history(self, msg: ChatMessage, role: str) -> None:
         await self.db.execute(
-            "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name, segments_json, ts) "
-            "VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name,"
+            " segments_json, ts, platform_msg_id) VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 msg.id,
                 msg.channel.key(),
@@ -582,8 +624,31 @@ class AgentOrchestrator:
                 msg.sender_name,
                 dumps_json([s.model_dump() for s in msg.segments]),
                 msg.timestamp,
+                msg.msg_id,
             ),
         )
+
+    async def _on_message_recalled(self, payload) -> None:
+        """消息撤回：把对应历史标记归档，bot 不再引用已撤回内容。"""
+        msg_id = payload.get("message_id") if isinstance(payload, dict) else None
+        if not msg_id:
+            return
+        try:
+            await self.db.execute(
+                "UPDATE messages SET archived=1 WHERE platform_msg_id=? AND archived=0",
+                (str(msg_id),),
+            )
+            log.info("消息已撤回并归档: %s", msg_id)
+        except Exception:
+            log.warning("撤回处理失败: %s", msg_id, exc_info=True)
+
+    async def _record_channel(self, channel: ChatChannel) -> None:
+        await self.db.execute(
+            "INSERT INTO channels(key, platform, channel_type, channel_id, last_active) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET last_active=excluded.last_active",
+            (channel.key(), channel.platform.value, channel.channel_type.value, channel.channel_id, time.time()),
+        )
+
 
     async def _load_history(self, channel_key: str) -> list[AgentTurn]:
         rows = await self.db.query(
