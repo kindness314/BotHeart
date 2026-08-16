@@ -76,6 +76,9 @@ class ConsoleAdapter(Adapter):
         text = extract_text(segments)
         print(f"[BotHeart] {text}")
         self.last_texts.append(text)
+        # 防无界增长：只保留最近 200 条（供 Web 测试台回显）
+        if len(self.last_texts) > 200:
+            del self.last_texts[:-200]
         return OutgoingMessage(channel=channel, segments=segments)
 
     async def get_profile(self) -> PlatformProfile:

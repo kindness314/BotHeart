@@ -57,6 +57,8 @@
 18. ~~超长消息原样进记忆库~~（已修复 2026-08-16：EPISODIC/CORE 记忆直接存整条用户消息（最长 3000 字符），污染向量与召回；截断到 300 字符）
 19. ~~主动问候不进历史~~（已修复 2026-08-16：`proactive_message` 发送后不落库，用户回复时上下文缺失 bot 自己刚发的问候；现落库为 assistant 历史）
 20. ~~db.py ALTER 列表重复~~（已清理：`messages ADD COLUMN archived` 出现两次）
+21. ~~测试台 last_texts 无界增长~~（已修复 2026-08-16：`ConsoleAdapter.last_texts` 每次插件回复 append 永不清理，只保留最近 200 条）
+22. ~~限流历史队列 key 累积~~（已修复 2026-08-16：`_reply_history` 按通道存 deque 永不移除 key，通道数超 500 时清理空队列）
 
 ## 关键决策记录
 

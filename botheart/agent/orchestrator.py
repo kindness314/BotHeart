@@ -265,6 +265,11 @@ class AgentOrchestrator:
         now = time.time()
         if now - self._last_reply_ts.get(channel_key, 0.0) < settings.rate_cool_down_s:
             return True
+        # 防无界增长：通道数超阈值时清掉已空的历史队列（key 不再累积）
+        if len(self._reply_history) > 500:
+            empty = [k for k, q in self._reply_history.items() if not q]
+            for k in empty:
+                self._reply_history.pop(k, None)
         hist = self._reply_history.setdefault(channel_key, deque())
         while hist and now - hist[0] >= 60:
             hist.popleft()
