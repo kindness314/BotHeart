@@ -123,6 +123,7 @@ class AgentOrchestrator:
 
     async def handle_text(self, text: str) -> str:
         """供 Web 测试台 / 控制台使用：返回完整回复文本（不发送）。"""
+        text = (text or "")[: settings.max_message_chars]
         msg = ChatMessage(
             platform=Platform.CONSOLE,
             channel=ChatChannel(

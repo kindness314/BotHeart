@@ -72,6 +72,7 @@
 33. ~~web_host / web_port 配置形同虚设~~（已修复 2026-08-16：全仓仅 Dockerfile 硬编码 8080，两个配置字段无任何消费者，用户改 `BOTHEART_WEB_PORT` 无效；main.py 加 `python -m botheart.main` 入口按配置监听，README 同步更新）
 34. ~~reconnect 后 self_id 不刷新~~（已修复 2026-08-16：热重连后不重新拉取登录账号，换号/首次未登录时 `_self_id` 保持旧值/空，@ 剥离、is_self、戳一戳判定全部失效；reconnect 后补 get_profile 刷新）
 35. ~~/calc 幂运算 DoS~~（已修复 2026-08-16：`9**9**9` 产生天文数字，Python 大整数运算耗尽 CPU/内存；指数上限 100、结果上限 10^12，超限拒绝）
+36. ~~测试台消息不截断~~（已修复 2026-08-16：`handle_text` 未按 `max_message_chars` 截断，超长输入打爆 LLM 上下文；与 OneBot 适配器行为对齐）
 
 ## 关键决策记录
 
