@@ -41,10 +41,11 @@ class VectorStore:
     保证记忆系统在无向量库环境下仍可完整工作。
     """
 
-    def __init__(self, collection: str, url: str, embed_fn: EmbedFn) -> None:
+    def __init__(self, collection: str, url: str, embed_fn: EmbedFn, probe_timeout: float = 10.0) -> None:
         self.collection = collection
         self.url = url
         self.embed_fn = embed_fn
+        self.probe_timeout = probe_timeout
         self.client: Any = None
         self.available = False
         self._dim = 0
@@ -61,8 +62,7 @@ class VectorStore:
         client: Any = None
         try:
             client = AsyncQdrantClient(url=self.url, timeout=3.0)
-            # 用探针文本探测向量维度（与后续写入使用同一个 embed_fn，保证维度一致）
-            probe = await asyncio.wait_for(self.embed_fn(["记忆维度探针"]), timeout=10.0)
+            probe = await asyncio.wait_for(self.embed_fn(["记忆维度探针"]), timeout=self.probe_timeout)
             dim = len(probe[0]) if probe else 0
             if dim <= 0:
                 raise RuntimeError("embed 探针返回空向量")

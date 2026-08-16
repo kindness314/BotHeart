@@ -90,7 +90,10 @@ class AppContext:
             embed_fn = self.local_embedder.embed
         else:
             self.local_embedder = None
-        self.vector = VectorStore(settings.qdrant_collection, settings.qdrant_url, embed_fn)
+        # 本地嵌入首次使用需下载模型（55MB，慢网可能数分钟），探针超时放宽到 10 分钟；
+        # API 嵌入保持默认 10s，快速失败降级
+        probe_timeout = 600.0 if settings.embed_engine == "local" else 10.0
+        self.vector = VectorStore(settings.qdrant_collection, settings.qdrant_url, embed_fn, probe_timeout=probe_timeout)
         self.memory_store = MemoryStore(self.db, self.vector)
         self.recall_svc = MemoryRecallService(self.db, self.memory_store, self.vector)
         self.consolidator = MemoryConsolidator(self.db, self.memory_store, self.llm)
