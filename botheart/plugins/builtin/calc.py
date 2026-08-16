@@ -19,6 +19,11 @@ _BIN_OPS = {
 # 允许的 AST 节点集合（含运算符节点本身）
 _ALLOWED_NODES = {ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.UAdd, ast.USub} | set(_BIN_OPS.keys())
 
+# 幂运算保护：指数上限，避免 9**9**9 这类天文数字耗尽 CPU/内存
+_POW_EXP_MAX = 100
+# 结果值上限：超过则拒绝（防大整数运算卡死）
+_RESULT_MAX = 10**12
+
 plugin = BotPlugin(
     name="calc",
     description="安全计算器",
@@ -32,7 +37,14 @@ def _eval_node(node: ast.AST) -> float:
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
         return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-        return _BIN_OPS[type(node.op)](_eval_node(node.left), _eval_node(node.right))
+        left = _eval_node(node.left)
+        right = _eval_node(node.right)
+        if type(node.op) is ast.Pow and (right > _POW_EXP_MAX or abs(left) > _RESULT_MAX):
+            raise ValueError("幂运算指数过大")
+        result = _BIN_OPS[type(node.op)](left, right)
+        if isinstance(result, (int, float)) and abs(result) > _RESULT_MAX:
+            raise ValueError("结果超出可计算范围")
+        return result
     if isinstance(node, ast.UnaryOp):
         value = _eval_node(node.operand)
         return -value if isinstance(node.op, ast.USub) else value

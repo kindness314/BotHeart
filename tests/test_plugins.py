@@ -171,3 +171,18 @@ async def test_plugin_events_emitted_when_ctx_builder_late(db):
     await loader.load_all()
     assert got, "插件加载事件应被广播（惰性获取总线后）"
     assert "dice" in got or any("dice" in g for g in got)
+
+async def test_calc_rejects_huge_power(db):
+    """幂运算指数过大会被拒绝（防 9**9**9 耗尽 CPU）。"""
+    loader, cap = await make_loader(db)
+    await loader.dispatch_message(make_msg("/calc 9**9**9"))
+    joined = "\n".join(cap.sent)
+    assert "没法算" in joined or "超出" in joined or "过大" in joined
+
+
+async def test_calc_rejects_huge_result(db):
+    """结果超上限被拒绝（防大整数运算卡死）。"""
+    loader, cap = await make_loader(db)
+    await loader.dispatch_message(make_msg("/calc 999999999999999999*999999999999999999"))
+    joined = "\n".join(cap.sent)
+    assert "没法算" in joined or "超出" in joined or "过大" in joined
