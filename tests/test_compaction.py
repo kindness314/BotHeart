@@ -181,3 +181,55 @@ async def test_approval_approved_auto_executes(db, tmp_path):
     await orch.approval.decide(aid, "approve", "主人")
     assert cap.sent, "批准后应主动告知"
     assert "主人批准了" in cap.sent[-1]
+
+async def test_compaction_persists_summary_memory(db, tmp_path):
+    """压缩摘要落为 SEMANTIC 记忆（私聊按绑定归属 person，可检索/画像聚合）。"""
+    import json
+
+    reply = json.dumps({"summary": "他们聊了很久的天", "key_messages": ["她喜欢年糕"]}, ensure_ascii=False)
+    orch, _ = await make_orch(db, tmp_path, StubLLM(reply))
+    # 绑定 10001 到 person p1
+    await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    ch = "qq:private:10001"
+    for i in range(70):
+        await orch._save_history(
+            ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+                sender_id="10001", sender_name="小明",
+                raw_text=f"第 {i} 句话", timestamp=time.time() + i,
+            ),
+            "user",
+        )
+    await orch._maybe_compact(ch)
+    rows = await db.query(
+        "SELECT person_id, content, source_type, status FROM memories WHERE source_type='compaction'"
+    )
+    assert len(rows) == 1
+    assert rows[0]["person_id"] != "global"
+    assert "聊了很久" in rows[0]["content"]
+    assert "她喜欢年糕" in rows[0]["content"]
+
+
+async def test_compaction_group_chat_no_memory(db, tmp_path):
+    """群聊压缩摘要不落记忆（跨说话人内容防泄露到其他人物召回）。"""
+    import json
+
+    reply = json.dumps({"summary": "群里聊了很多", "key_messages": []}, ensure_ascii=False)
+    orch, _ = await make_orch(db, tmp_path, StubLLM(reply))
+    ch = "qq:group:20001"
+    for i in range(70):
+        await orch._save_history(
+            ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="20001"),
+                sender_id="10001", sender_name="小明",
+                raw_text=f"第 {i} 句话", timestamp=time.time() + i,
+            ),
+            "user",
+        )
+    await orch._maybe_compact(ch)
+    rows = await db.query("SELECT COUNT(*) AS c FROM memories")
+    assert rows[0]["c"] == 0
+    # 但 kv 摘要仍保留（供群聊上下文注入）
+    assert await orch._get_compacted(ch) is not None

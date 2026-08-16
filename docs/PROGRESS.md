@@ -43,6 +43,7 @@
 4. ~~embed 404 曾刷日志~~（已修复：vector init 降级日志去 traceback）
 5. ~~新增记忆不进向量库~~（已修复 2026-08-16：`MemoryStore.add()` 漏调 `_embed_and_upsert`，向量召回实际退化为纯 SQLite；补向量路径测试）
 6. ~~mock 模式固化游标不推进~~（已修复 2026-08-16：`run_consolidation` 把启发式摄取也挡在 `not llm.mock` 之外，切回真实模式会重复处理积压；现仅跳过 LLM 总结，游标照常推进）
+7. ~~压缩历史蒸发出记忆系统~~（已修复 2026-08-16：压缩归档消息后固化查询 `archived=0` 跳过它们，既无启发式摄取也无 LLM 总结，只剩 kv 摘要；现压缩摘要落为 SEMANTIC 记忆 `source_type=compaction`，私聊按绑定归属 person、群聊不落防跨人泄露，可被向量检索/画像聚合）
 
 ## 关键决策记录
 

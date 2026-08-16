@@ -471,6 +471,54 @@ class AgentOrchestrator:
                 (channel_key, *batch_ts),
             )
             log.info("已压缩并归档 %s 条历史（摘要 %s 字，关键原话 %s 句）", len(rows), len(summary), len(key_msgs))
+        # 摘要落记忆：私聊通道按绑定归属 person，群聊不落（跨人内容防泄露），
+        # 使压缩历史可被向量检索 / 画像聚合，不再只存在于 kv 摘要
+        try:
+            await self._persist_compaction_memory(channel_key, summary, key_msgs)
+        except Exception:
+            log.warning("压缩摘要落记忆失败（不影响压缩）: %s", channel_key, exc_info=True)
+
+    async def _persist_compaction_memory(self, channel_key: str, summary: str, key_msgs: list[str]) -> None:
+        """把压缩摘要落为一条 SEMANTIC 记忆（source_type=compaction）。"""
+        parts = channel_key.split(":")
+        if len(parts) < 3 or parts[1] != "private":
+            return  # 群聊摘要跨说话人，不落记忆（避免泄露给其他人物召回）
+        row = await self.db.query_one(
+            "SELECT person_id FROM bindings WHERE platform=? AND external_id=?",
+            (parts[0], parts[2]),
+        )
+        if not row:
+            return  # 私聊账号尚未绑定 person，跳过（后续固化仍可摄取原文）
+        content = summary
+        if key_msgs:
+            content += "\n重要的话：\n" + "\n".join(f"- 「{m}」" for m in key_msgs)
+        # 同一通道的旧压缩摘要标记 superseded（版本链新代旧）
+        old_rows = await self.db.query(
+            "SELECT id FROM memories WHERE source_type='compaction' AND source_channel=?"
+            " AND status='active' ORDER BY created_at DESC",
+            (channel_key,),
+        )
+        supersedes_id = ""
+        if old_rows:
+            ids = [r["id"] for r in old_rows]
+            placeholders = ",".join("?" for _ in ids)
+            await self.db.execute(
+                f"UPDATE memories SET status='superseded' WHERE id IN ({placeholders})",
+                tuple(ids),
+            )
+            supersedes_id = ids[0]
+        entry = MemoryEntry(
+            person_id=row["person_id"],
+            kind=MemoryKind.SEMANTIC,
+            importance=0.6,
+            tags=["compacted"],
+            source_type="compaction",
+            source_channel=channel_key,
+            content=content[:4000],
+            confidence=0.7,
+            supersedes_id=supersedes_id,
+        )
+        await self.memory_store.add(entry)
 
     def _parse_compaction(self, raw: str) -> tuple[str, list[str]]:
         """解析压缩结果 JSON（容忍 markdown 代码围栏与多余文本）。"""
