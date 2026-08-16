@@ -4,8 +4,7 @@
 
 ## 当前状态
 
-- **版本**：0.1.0（git 共 17 个提交，工作区干净，全部已推送 GitHub）
-- **测试**：67 个全绿（`pytest tests/`）
+- **测试**：92 个全绿（`pytest tests/`，覆盖记忆/编排器/插件/适配器/前端工具/并发/安全）
 - **部署**：Docker Compose 三服务运行中（botheart / napcat / qdrant）
 - **QQ 接入**：已连通并稳定（NapCat WS 3001，token 认证通过）
 - **LLM**：OpenCode Go 订阅（`https://opencode.ai/zen/go/v1`，模型 `deepseek-v4-flash`）
@@ -105,4 +104,3 @@
 - [ ] `docker compose up -d --build` 应用全部改动（唯一未实际部署的环节）
 - [ ] 实测「心」回复质感与画像卡效果，按反馈调注入层
 - [ ] 桌面应用 BotHeart.exe 本机打包验证（headless 环境无法开窗）
-- [ ] （远期）opencode serve 作为深度工具接入（非 LLM 供应商）
