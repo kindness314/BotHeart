@@ -256,6 +256,9 @@ class OneBot11Adapter(Adapter):
                 out.append({"type": "reply", "data": {"id": d.get("id", "")}})
             elif seg.type == SegmentType.FACE:
                 out.append({"type": "face", "data": {"id": d.get("id", "")}})
+            elif seg.type in (SegmentType.VOICE, SegmentType.RECORD):
+                # OneBot v11 语音段类型固定为 record（无 voice 段，发错会被忽略）
+                out.append({"type": "record", "data": dict(d)})
             else:
                 out.append({"type": seg.type.value, "data": dict(d)})
         return out

@@ -144,3 +144,14 @@ async def test_reconnect_refreshes_self_id():
     assert profile.connected
     assert profile.bot_id == "12345"
     assert adapter._self_id == "12345"  # get_profile 副作用：刷新 _self_id
+
+async def test_voice_segment_maps_to_record():
+    """OneBot v11 语音段固定为 record（voice 非法会被 NapCat 忽略）。"""
+    from botheart.schemas.message import Segment, SegmentType, text_segment
+
+    bus, adapter = make_adapter()
+    onebot = adapter._to_onebot(
+        [text_segment("hi"), Segment(type=SegmentType.VOICE, data={"file": "voice.amr"})]
+    )
+    assert onebot[0] == {"type": "text", "data": {"text": "hi"}}
+    assert onebot[1] == {"type": "record", "data": {"file": "voice.amr"}}
