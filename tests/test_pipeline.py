@@ -268,3 +268,16 @@ async def test_poke_not_rate_limited(db, tmp_path, llm_mock, vector_offline, mon
     await orch.handle_message(msg)
     await orch.handle_message(msg)
     assert len(qq.sent) >= 2, "戳一戳不受冷却限流影响"
+
+async def test_proactive_message_saved_to_history(db, tmp_path, llm_mock, vector_offline):
+    """主动问候落库为 assistant 历史：用户回复时上下文包含 bot 的问候。"""
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    person = await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001")
+    await orch.proactive_message(person, channel)
+    assert qq.sent, "主动消息应发送"
+    rows = await db.query(
+        "SELECT role, content FROM messages WHERE channel_key='qq:private:10001' AND role='assistant'"
+    )
+    assert len(rows) == 1
+    assert "模拟回复" in rows[0]["content"]

@@ -176,6 +176,18 @@ class AgentOrchestrator:
         if adapter:
             await adapter.send(channel, [text_segment(text)])
             await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": channel.key(), "text": text})
+        # 落库为 assistant 历史：用户回复时上下文里有 bot 的主动问候（连贯性）
+        await self._save_history(
+            ChatMessage(
+                platform=channel.platform,
+                channel=channel,
+                sender_id=person.id,
+                sender_name=person.name,
+                raw_text=text,
+                is_self=True,
+            ),
+            "assistant",
+        )
 
     # ---------------------------------------------------------------- 核心回复
     async def _reply(self, msg: ChatMessage, person) -> None:

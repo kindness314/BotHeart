@@ -55,6 +55,8 @@
 16. ~~昵称缓存无界增长~~（已修复 2026-08-16：`OneBot11Adapter._name_cache` 只查过期从不清理，长期运行累积所有戳过 bot 的用户条目；超 500 条时清理过期项）
 17. ~~探测 LLM 阻塞事件循环~~（已修复 2026-08-16：`_probe_llm` 用同步 `urllib.request` 在 async 端点内最多阻塞 8 秒，测试连接期间整个 bot 卡住；改 `asyncio.to_thread`）
 18. ~~超长消息原样进记忆库~~（已修复 2026-08-16：EPISODIC/CORE 记忆直接存整条用户消息（最长 3000 字符），污染向量与召回；截断到 300 字符）
+19. ~~主动问候不进历史~~（已修复 2026-08-16：`proactive_message` 发送后不落库，用户回复时上下文缺失 bot 自己刚发的问候；现落库为 assistant 历史）
+20. ~~db.py ALTER 列表重复~~（已清理：`messages ADD COLUMN archived` 出现两次）
 
 ## 关键决策记录
 

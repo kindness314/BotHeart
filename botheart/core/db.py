@@ -105,10 +105,9 @@ class DB:
         # 兼容旧库：新增列在旧库中不存在时补上
         for alter in (
             "ALTER TABLE messages ADD COLUMN archived INTEGER DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN platform_msg_id TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN source_message_id TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN subject TEXT DEFAULT ''",
-            "ALTER TABLE messages ADD COLUMN archived INTEGER DEFAULT 0",
-            "ALTER TABLE messages ADD COLUMN platform_msg_id TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN source_type TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0",
         ):
