@@ -76,12 +76,16 @@ class AgentOrchestrator:
         self.adapters = adapters
         self.approval = approval
         self._self_ids: dict[str, str] = {}  # platform -> bot id
+        self._started = False
         self._quoted: dict[str, dict] = {}  # msg_id -> 引用消息信息（含 is_bot），防重复查询
         self._compact_locks: dict[str, asyncio.Lock] = {}
         self._channel_locks: dict[str, asyncio.Lock] = {}  # 同通道串行处理，防并发回复错乱
         self._last_reply_ts: dict[str, float] = {}  # 通道 -> 最近回复时间（冷却限流）
         self._reply_history: dict[str, "collections.deque"] = {}  # 通道 -> 最近回复时间戳（分钟限流）
     async def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
         self.bus.subscribe(EVENT_MESSAGE_RECEIVED, self.handle_message)
         self.bus.subscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
         self.bus.subscribe(EVENT_MESSAGE_RECALLED, self._on_message_recalled)

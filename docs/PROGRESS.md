@@ -59,6 +59,8 @@
 20. ~~db.py ALTER 列表重复~~（已清理：`messages ADD COLUMN archived` 出现两次）
 21. ~~测试台 last_texts 无界增长~~（已修复 2026-08-16：`ConsoleAdapter.last_texts` 每次插件回复 append 永不清理，只保留最近 200 条）
 22. ~~限流历史队列 key 累积~~（已修复 2026-08-16：`_reply_history` 按通道存 deque 永不移除 key，通道数超 500 时清理空队列）
+23. ~~插件事件总线构造时序脆弱~~（已修复 2026-08-16：main 先以 `ctx_builder=None` 构造 PluginLoader 后赋值，`__init__` 里 `_fetch_bus()` 必失败导致 `_bus` 恒为 None、插件生命周期事件全被丢弃；`_emit` 改惰性重取）
+24. ~~编排器 start 非幂等~~（已修复 2026-08-16：重复调用会重复订阅事件，每条消息触发多次回复；加 `_started` 保护）
 
 ## 关键决策记录
 

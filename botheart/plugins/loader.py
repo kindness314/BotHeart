@@ -48,7 +48,13 @@ class PluginLoader:
             return None
 
     async def _emit(self, event: str, payload: Any = None) -> None:
-        """发布插件生命周期事件（总线不可用则忽略）。"""
+        """发布插件生命周期事件（总线不可用则忽略）。
+
+        main 构造时 ctx_builder 为 None 后赋值，__init__ 阶段取不到 bus；
+        这里惰性重取，保证构造时序无关。
+        """
+        if self._bus is None:
+            self._bus = self._fetch_bus()
         if self._bus is None:
             return
         try:

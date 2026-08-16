@@ -91,6 +91,26 @@ async def test_handle_text_returns_reply(db, tmp_path, llm_mock, vector_offline)
     assert rows[0]["c"] >= 1
 
 
+async def test_start_is_idempotent(db, tmp_path, llm_mock, vector_offline, monkeypatch):
+    """start() 重复调用不重复订阅：一条消息只触发一次回复（防重复发送）。"""
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "rate_cool_down_s", 0.0)  # 关冷却，专注幂等性
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+        sender_id="10001", sender_name="张三",
+        segments=[text_segment("在吗")], raw_text="在吗",
+    )
+    await orch.handle_message(msg)
+    first = len(qq.sent)
+    qq.sent.clear()
+    await orch.start()  # make_orch 已 start 一次，这里再 start（重复订阅）
+    await orch.handle_message(msg)
+    assert len(qq.sent) == first, "重复 start 不应导致重复回复"
+
+
 async def test_handle_text_saves_assistant_history(db, tmp_path, llm_mock, vector_offline):
     """测试台回复也落库为 assistant 消息：多轮对话 LLM 能看到自己的上轮回复。"""
     orch, _ = await make_orch(db, tmp_path, llm_mock, vector_offline)

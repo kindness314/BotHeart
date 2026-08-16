@@ -146,3 +146,28 @@ async def test_notes_lists_by_person_id(db):
     assert "周报" in joined
     rows = await db.query("SELECT person_id FROM memories WHERE content LIKE '%周报%'")
     assert rows and rows[0]["person_id"] == person.id
+
+async def test_plugin_events_emitted_when_ctx_builder_late(db):
+    """main 构造时 ctx_builder=None 后赋值：事件总线惰性获取，插件加载事件仍发出。"""
+    from botheart.core.bus import EVENT_PLUGIN_LOADED
+
+    bus = EventBus()
+    adapters = AdapterRegistry()
+    cap = CapturingAdapter(bus)
+    adapters.register(cap)
+    store = MemoryStore(db, VectorStore("t", "http://127.0.0.1:1", lambda texts: None))
+
+    def ctx_builder():
+        return PluginContext(
+            bus=bus, db=db, llm=LLMClient("", "", mock=True),
+            adapters=adapters, memory_store=store,
+        )
+
+    # 模拟 main 装配顺序：先以 None 构造，再赋值 ctx_builder
+    loader = PluginLoader(db, None)
+    loader.ctx_builder = ctx_builder
+    got: list[str] = []
+    bus.subscribe(EVENT_PLUGIN_LOADED, lambda name: got.append(name))
+    await loader.load_all()
+    assert got, "插件加载事件应被广播（惰性获取总线后）"
+    assert "dice" in got or any("dice" in g for g in got)
