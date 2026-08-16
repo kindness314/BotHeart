@@ -91,7 +91,6 @@ class Settings(BaseSettings):
     reply_min_interval_s: float = 1.2
     # 上下文携带的完整历史轮数（大上下文：更多完整消息）
     history_turns: int = 20
-    memory_recall_k: int = 6
     memory_consolidate_interval_min: int = 10
 
     # ---- 大上下文（长会话压缩）----

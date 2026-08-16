@@ -133,6 +133,43 @@ async def test_compaction_summarizes_and_prunes(db, tmp_path):
     assert archived[0]["c"] == 30
 
 
+async def test_compaction_archives_by_id_not_ts(db, tmp_path):
+    """同秒多条消息时只归档进摘要的 batch，避免 ts IN 误归档未摘要消息。"""
+    import json
+
+    reply = json.dumps({"summary": "同秒测试", "key_messages": []}, ensure_ascii=False)
+    orch, _ = await make_orch(db, tmp_path, StubLLM(reply))
+    ch = "qq:private:10001"
+    t0 = time.time()
+    # 前 35 条共用同一 ts（模拟同秒连发），再补 35 条递增 ts，共 70 条
+    for i in range(35):
+        await orch._save_history(
+            ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+                sender_id="10001", sender_name="小明",
+                raw_text=f"同秒第 {i} 句", timestamp=t0,
+            ),
+            "user",
+        )
+    for i in range(35):
+        await orch._save_history(
+            ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+                sender_id="10001", sender_name="小明",
+                raw_text=f"后续第 {i} 句", timestamp=t0 + 1 + i,
+            ),
+            "user",
+        )
+    await orch._maybe_compact(ch)
+    archived = await db.query(
+        "SELECT COUNT(*) AS c FROM messages WHERE channel_key=? AND archived=1", (ch,)
+    )
+    # 恰好归档 30 条（batch 上限），同 ts 的第 31~35 条不被连带归档
+    assert archived[0]["c"] == 30
+
+
 async def test_compaction_parses_fenced_json(db, tmp_path):
     """容忍 LLM 输出带 ```json 围栏。"""
     orch, _ = await make_orch(db, tmp_path, StubLLM("```json\n{\"summary\": \"有围栏的摘要\"}\n```"))
@@ -233,3 +270,42 @@ async def test_compaction_group_chat_no_memory(db, tmp_path):
     assert rows[0]["c"] == 0
     # 但 kv 摘要仍保留（供群聊上下文注入）
     assert await orch._get_compacted(ch) is not None
+
+async def test_should_respond_short_name_no_substring(db, tmp_path):
+    """单字人设名不做子串匹配：含「心」的普通群消息不触发，@ 与引用仍触发。"""
+    orch, _ = await make_orch(db, tmp_path, StubLLM())
+    # 人设名「心」是单字（data/persona.yaml），「开心」不应误触发
+    m = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="20001"),
+        sender_id="10001", sender_name="小明",
+        segments=[text_segment("今天很开心")],
+        raw_text="今天很开心",
+    )
+    assert not await orch._should_respond(m)
+    # 被 @ 时仍触发（AT 段指向机器人）
+    m2 = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="20001"),
+        sender_id="10001", sender_name="小明",
+        segments=[text_segment("在吗"), __import__("botheart.schemas.message", fromlist=["Segment"]).Segment(type=__import__("botheart.schemas.message", fromlist=["SegmentType"]).SegmentType.AT, data={"qq": "bot001"})],
+        raw_text="在吗",
+    )
+    assert await orch._should_respond(m2)
+
+
+async def test_should_respond_long_name_substring(db, tmp_path):
+    """多字人设名保留子串匹配。"""
+    orch, _ = await make_orch(db, tmp_path, StubLLM())
+    # 临时把名字改成双字验证子串匹配仍生效
+    card = orch.persona.get()
+    card.name = "小芯"
+    await orch.persona.save(card)
+    m = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="20001"),
+        sender_id="10001", sender_name="小明",
+        segments=[text_segment("小芯在吗")],
+        raw_text="小芯在吗",
+    )
+    assert await orch._should_respond(m)

@@ -442,7 +442,7 @@ class AgentOrchestrator:
             if self.llm.mock:
                 return  # mock 模式不产生垃圾摘要
             rows = await self.db.query(
-                "SELECT role, content, ts FROM messages WHERE channel_key=? AND archived=0 "
+                "SELECT id, role, content, ts FROM messages WHERE channel_key=? AND archived=0 "
                 "ORDER BY ts ASC LIMIT ?",
                 (channel_key, settings.history_compaction_batch),
             )
@@ -464,11 +464,12 @@ class AgentOrchestrator:
                 json.dumps({"summary": summary, "key_messages": key_msgs}, ensure_ascii=False),
             )
             # 归档已压缩消息而非删除：原文不可变保留，摘要可回溯（借鉴 max 的不可变账本设计）
-            batch_ts = [r["ts"] for r in rows]
-            placeholders = ",".join("?" for _ in batch_ts)
+            # 用 id 精确匹配（ts 可能同秒重复，ts IN 会把未进摘要的同 ts 消息一并归档）
+            batch_ids = [r["id"] for r in rows]
+            placeholders = ",".join("?" for _ in batch_ids)
             await self.db.execute(
-                f"UPDATE messages SET archived=1 WHERE channel_key=? AND ts IN ({placeholders})",
-                (channel_key, *batch_ts),
+                f"UPDATE messages SET archived=1 WHERE channel_key=? AND id IN ({placeholders})",
+                (channel_key, *batch_ids),
             )
             log.info("已压缩并归档 %s 条历史（摘要 %s 字，关键原话 %s 句）", len(rows), len(summary), len(key_msgs))
         # 摘要落记忆：私聊通道按绑定归属 person，群聊不落（跨人内容防泄露），
@@ -626,7 +627,9 @@ class AgentOrchestrator:
             if seg.type == SegmentType.AT and self_id and str(seg.data.get("qq", "")) == self_id:
                 return True
         name = self.persona.get().name
-        if name and name in msg.raw_text:
+        # 短名字（如单字「心」）不做子串匹配：否则「开心」「中心」等群消息全触发，
+        # 违背「群聊避免打扰」的设计意图；此类人设只靠 @ / 引用触发
+        if name and len(name) >= 2 and name in msg.raw_text:
             return True
         return False
 
