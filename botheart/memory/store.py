@@ -92,6 +92,7 @@ class MemoryStore:
                 entry.confidence,
             ),
         )
+        await self._embed_and_upsert(entry)
         return entry
 
     async def get(self, id: str) -> MemoryEntry | None:

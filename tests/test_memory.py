@@ -59,3 +59,45 @@ async def test_consolidation_decay_prunes(db, llm_mock, vector_offline):
     contents = [e.content for e in remaining]
     assert "很久以前的琐事" not in contents
     assert "她叫小明" in contents
+
+async def test_add_writes_vector(db, vector_online):
+    """新增记忆必须同步写入向量库（回归：add 曾漏调 embedding）。"""
+    store = MemoryStore(db, vector_online)
+    await store.add(MemoryEntry(person_id="p1", content="她喜欢喝拿铁", importance=0.6))
+    assert len(vector_online.upserted) == 1
+    mem_id, payload = vector_online.upserted[0]
+    assert payload["content"] == "她喜欢喝拿铁"
+    assert payload["kind"] == "episodic"
+
+
+async def test_recall_ranks_vector_hits(db, vector_online):
+    """向量命中参与混合召回：相似度高 + 重要性高的记忆排前面。"""
+    from botheart.memory import MemoryRecallService
+    from botheart.schemas.memory import MemoryRecall
+
+    store = MemoryStore(db, vector_online)
+    entry = await store.add(MemoryEntry(person_id="p1", content="她最怕黑", importance=0.3))
+    # 向量库返回该记忆命中（相似度 0.9）
+    vector_online.fake_hits = [{"id": entry.id, "score": 0.9, "content": "她最怕黑"}]
+    recall = MemoryRecallService(db, store, vector_online)
+    results = await recall.recall(MemoryRecall(query="害怕", person_id="p1", limit=3))
+    assert results and results[0].content == "她最怕黑"
+
+async def test_consolidation_ingests_without_llm(db, llm_mock, vector_offline):
+    """mock 模式跳过 LLM 总结，但启发式摄取仍执行、游标仍推进。"""
+    store = MemoryStore(db, vector_offline)
+    con = MemoryConsolidator(db, store, llm_mock)
+    ts = time.time()
+    await db.execute(
+        "INSERT INTO messages (id, channel_key, role, sender_id, content, ts, archived)"
+        " VALUES (?,?,?,?,?,?,0)",
+        ("m1", "qq:private:u1", "user", "u1", "记住，我养了一只叫年糕的猫", ts),
+    )
+    await con.run_consolidation()
+    core = await store.query(person_id="qq:u1", kind=MemoryKind.CORE)
+    assert any("年糕" in e.content for e in core)
+    # 游标推进：再次运行不重复摄取
+    before = len(await store.query(person_id="qq:u1"))
+    await con.run_consolidation()
+    after = len(await store.query(person_id="qq:u1"))
+    assert after == before

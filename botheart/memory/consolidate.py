@@ -190,14 +190,14 @@ class MemoryConsolidator:
             (last_ts,),
         )
 
-        if rows and not self.llm.mock:
+        if rows:
             max_ts = last_ts
             # 按 (通道, 说话人) 分组：记忆归属说话人，私聊内容绝不写 global（防跨人泄露）
             by_group: dict[tuple[str, str], list[dict]] = {}
             for row in rows:
                 max_ts = max(max_ts, row["ts"])
                 if str(row.get("role") or "").lower() not in ("user", "human"):
-                    continue  # 只总结用户消息（assistant 回复不参与归属）
+                    continue  # 只处理用户消息（assistant 回复不参与归属）
                 sender = str(row.get("sender_id") or "")
                 if not sender:
                     continue
@@ -209,9 +209,10 @@ class MemoryConsolidator:
                     m["sender_id"] = person_id
                 ingested = await self.ingest_conversation(channel_key, msgs, {person_id})
                 stats["ingested"] += len(ingested)
-                # LLM 语义总结（SEMANTIC）
-                created = await self._summarize_channel(channel_key, msgs, person_id)
-                stats["summarized"] += len(created)
+                # LLM 语义总结（SEMANTIC）；mock 模式跳过，避免产生垃圾记忆
+                if not self.llm.mock:
+                    created = await self._summarize_channel(channel_key, msgs, person_id)
+                    stats["summarized"] += len(created)
             await self.db.kv_set("last_consolidated_ts", str(max_ts))
 
         # 衰减与清理（CORE 不衰减）

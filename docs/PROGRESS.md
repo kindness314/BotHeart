@@ -1,11 +1,11 @@
 # BotHeart 项目进度与归档
 
-最后更新：2026-08-14
+最后更新：2026-08-16
 
 ## 当前状态
 
 - **版本**：0.1.0（git 共 17 个提交，工作区干净，全部已推送 GitHub）
-- **测试**：64 个全绿（`pytest tests/`）
+- **测试**：67 个全绿（`pytest tests/`）
 - **部署**：Docker Compose 三服务运行中（botheart / napcat / qdrant）
 - **QQ 接入**：已连通并稳定（NapCat WS 3001，token 认证通过）
 - **LLM**：OpenCode Go 订阅（`https://opencode.ai/zen/go/v1`，模型 `deepseek-v4-flash`）
@@ -40,7 +40,9 @@
 1. ~~QQ 消息"有的能回有的不能"~~（已解决：三类触发已实现——群聊被 @ / 回复引用机器人消息 / 戳一戳；其余群消息不回复为设计行为）
 2. ~~Go 订阅无嵌入模型~~（已解决：`BOTHEART_EMBED_ENGINE=local` 启用 fastembed 本地 bge 中文向量，离线可用）
 3. **面板保存 NapCat 配置热重连**：代码已加 `reconnect()`，需下次 `docker compose up -d --build` 后生效
-4. **embed 404 曾刷日志**：已修复（vector init 降级日志去 traceback）
+4. ~~embed 404 曾刷日志~~（已修复：vector init 降级日志去 traceback）
+5. ~~新增记忆不进向量库~~（已修复 2026-08-16：`MemoryStore.add()` 漏调 `_embed_and_upsert`，向量召回实际退化为纯 SQLite；补向量路径测试）
+6. ~~mock 模式固化游标不推进~~（已修复 2026-08-16：`run_consolidation` 把启发式摄取也挡在 `not llm.mock` 之外，切回真实模式会重复处理积压；现仅跳过 LLM 总结，游标照常推进）
 
 ## 关键决策记录
 

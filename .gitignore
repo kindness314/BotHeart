@@ -21,3 +21,6 @@ dist/
 # NapCat 运行时生成的配置（仅保留预置模板 onebot11.json）
 docker/napcat_config/*
 !docker/napcat_config/onebot11.json
+
+# 开发工具元数据（Serena MCP）
+.serena/
