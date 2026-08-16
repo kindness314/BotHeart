@@ -62,6 +62,11 @@ class OneBot11Adapter(Adapter):
             settings.napcat_ws_url, settings.napcat_token, self._on_event
         )
         await self.client.start()
+        # 重建后重新拉取登录账号：换号或首次连接未登录时 self_id 需刷新，
+        # 否则 @ 剥离 / is_self / 戳一戳判定全部失效
+        profile = await self.get_profile()
+        if profile.connected:
+            self._self_id = profile.bot_id
         log.info("OneBot 连接已按新配置重建: %s", settings.napcat_ws_url)
 
     async def stop(self) -> None:

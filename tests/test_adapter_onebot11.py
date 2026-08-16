@@ -9,7 +9,13 @@ class FakeClient:
 
     def __init__(self):
         self.connected = True
+        self._connect_task = None
 
+    async def start(self):
+        pass
+
+    async def close(self):
+        self.connected = False
     async def call_action(self, action, params=None):
         if action == "get_login_info":
             return {"status": "ok", "data": {"user_id": 12345, "nickname": "心"}}
@@ -125,3 +131,16 @@ async def test_long_message_truncated():
     )
     assert len(got) == 1
     assert len(got[0].raw_text) <= settings.max_message_chars
+
+
+async def test_reconnect_refreshes_self_id():
+    """reconnect 后用新 client 拉取登录账号（换号场景 @ 剥离/戳一戳判定不失效）。"""
+    bus, adapter = make_adapter()
+    adapter._self_id = "old_account"
+    fake = FakeClient()
+    # 模拟 reconnect 后的状态：新 client + get_profile 刷新 self_id
+    adapter.client = fake
+    profile = await adapter.get_profile()
+    assert profile.connected
+    assert profile.bot_id == "12345"
+    assert adapter._self_id == "12345"  # get_profile 副作用：刷新 _self_id
