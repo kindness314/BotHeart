@@ -143,7 +143,71 @@
               <input type="number" id="setSleepHour" min="0" max="23">
             </div>
           </label>
+          <label>同通道冷却（秒）
+            <input type="number" id="setInitiatorCooldown" min="0" max="86400">
+          </label>
         </div>
+        <p class="hint">冷却：同一会话触发主动消息后，冷却期内不再重复触发。</p>
+      </div>
+
+      <!-- 对话行为 -->
+      <div class="card">
+        <h3>对话行为</h3>
+        <div class="grid-3">
+          <label>工具/思考轮数
+            <input type="number" id="setAgentToolRounds" min="0" max="10">
+          </label>
+          <label>历史轮数
+            <input type="number" id="setHistoryTurns" min="1" max="100">
+          </label>
+          <label>限流窗口（秒）
+            <input type="number" id="setRateWindow" min="1" max="3600">
+          </label>
+        </div>
+        <p class="hint">工具/思考轮数：LLM 调用工具后最多重入几轮（0=禁用工具）；历史轮数：上下文携带的完整对话轮数；限流窗口：每分钟回复上限的统计窗口。</p>
+      </div>
+
+      <!-- 记忆系统 -->
+      <div class="card">
+        <h3>记忆系统</h3>
+        <div class="grid-3">
+          <label>召回条数
+            <input type="number" id="setMemRecallK" min="1" max="50">
+          </label>
+          <label>CORE 记忆上限
+            <input type="number" id="setMemCoreMax" min="10" max="10000">
+          </label>
+          <label>固化间隔（分钟）
+            <input type="number" id="setMemConsolidateMin" min="1" max="1440">
+          </label>
+          <label>新鲜度半衰期（天）
+            <input type="number" id="setMemHalfLife" min="0.1" max="365" step="0.1">
+          </label>
+          <label>清理重要性阈值
+            <input type="number" id="setMemDelImportance" min="0" max="1" step="0.01">
+          </label>
+          <label>清理年龄（天）
+            <input type="number" id="setMemDelAge" min="1" max="3650">
+          </label>
+          <label>摄取内容上限（字符）
+            <input type="number" id="setMemContentMax" min="50" max="5000">
+          </label>
+        </div>
+        <p class="hint">记忆系统参数影响 Bot 记住什么、忘掉什么：召回条数越多上下文越重；半衰期越短旧记忆新鲜度衰减越快；重要性低于阈值且超龄的记忆会被清理。</p>
+      </div>
+
+      <!-- 代码沙箱 -->
+      <div class="card">
+        <h3>代码沙箱</h3>
+        <div class="grid-2">
+          <label>执行超时（秒）
+            <input type="number" id="setSandboxTimeout" min="1" max="600">
+          </label>
+          <label>失败重试次数
+            <input type="number" id="setSandboxRetry" min="0" max="5">
+          </label>
+        </div>
+        <p class="hint">沙箱需在设置中启用（BOTHEART_SANDBOX_ENABLED）且 Docker 可用；失败重试次数指超时/容器异常后自动重跑。</p>
       </div>
     </section>
 

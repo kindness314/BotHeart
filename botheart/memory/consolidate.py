@@ -26,13 +26,9 @@ _INSTRUCTION_PATTERNS = ["记住", "别忘了", "以后要"]
 
 # 重要性阈值：低于该分数的用户消息不落库
 _IMPORTANCE_THRESHOLD = 0.35
-# 记忆内容截断上限：整条消息直接落库会污染向量与召回，保留关键信息即可
-_CONTENT_MAX = 300
 
-# 衰减与清理规则：非 CORE 记忆每次 *0.97，低于 0.12 且创建超过 30 天删除
+# 衰减与清理规则：非 CORE 记忆每次 *0.97，低于阈值且创建超龄删除
 _DECAY_FACTOR = 0.97
-_DELETE_IMPORTANCE = 0.12
-_DELETE_AGE_DAYS = 30.0
 
 # 本地总结 prompt：结构化记忆（含主题 subject，支持版本仲裁与按主题提取）
 _CONSOLIDATION_PROMPT = """你是 BotHeart 的记忆整理助手。下面是一段对话记录，请从中提炼出值得长期记住的事实、偏好、习惯或重要事件，生成 2-4 条语义记忆。
@@ -151,9 +147,8 @@ class MemoryConsolidator:
                 entry = MemoryEntry(
                     person_id=person_id,
                     kind=MemoryKind.CORE,
-                    content=(instruction_text or content)[:_CONTENT_MAX],
                     importance=importance,
-                    tags=["explicit"],
+                    content=(instruction_text or content)[: settings.memory_content_max_chars],
                     source_channel=channel_key,
                     source_message_id=source_msg_id,
                 )
@@ -161,9 +156,8 @@ class MemoryConsolidator:
                 entry = MemoryEntry(
                     person_id=person_id,
                     kind=MemoryKind.EPISODIC,
-                    content=content[:_CONTENT_MAX],
                     importance=importance,
-                    tags=[],
+                    content=content[: settings.memory_content_max_chars],
                     source_channel=channel_key,
                     source_message_id=source_msg_id,
                 )
@@ -236,7 +230,7 @@ class MemoryConsolidator:
         for row in decay_rows:
             importance = (row["importance"] or 0.0) * _DECAY_FACTOR
             age = now - (row["created_at"] or 0.0)
-            if importance < _DELETE_IMPORTANCE and age > _DELETE_AGE_DAYS * 86400:
+            if importance < settings.memory_delete_importance and age > settings.memory_delete_age_days * 86400:
                 await self.store.delete(row["id"])
                 stats["deleted"] += 1
             else:

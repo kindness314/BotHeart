@@ -213,6 +213,23 @@ const SET_FIELD_IDS = {
   initiator_max_per_day: "setInitiatorMaxPerDay",
   initiator_wake_hour: "setWakeHour",
   initiator_sleep_hour: "setSleepHour",
+  // 对话行为
+  agent_tool_rounds: "setAgentToolRounds",
+  history_turns: "setHistoryTurns",
+  rate_window_s: "setRateWindow",
+  // 记忆系统
+  memory_recall_k: "setMemRecallK",
+  memory_core_max: "setMemCoreMax",
+  memory_consolidate_interval_min: "setMemConsolidateMin",
+  memory_recency_halflife_days: "setMemHalfLife",
+  memory_delete_importance: "setMemDelImportance",
+  memory_delete_age_days: "setMemDelAge",
+  memory_content_max_chars: "setMemContentMax",
+  // 沙箱
+  sandbox_timeout: "setSandboxTimeout",
+  sandbox_retry_attempts: "setSandboxRetry",
+  // 主动对话
+  initiator_channel_cooldown_s: "setInitiatorCooldown",
 };
 
 let settingsSnapshot = null;

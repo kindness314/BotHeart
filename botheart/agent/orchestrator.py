@@ -39,7 +39,6 @@ from botheart.schemas.message import (
 
 log = logging.getLogger(__name__)
 
-_MAX_TOOL_ROUNDS = 3
 _COMPACT_UPTO_PREFIX = "compacted:"
 
 
@@ -275,7 +274,7 @@ class AgentOrchestrator:
             for k in empty:
                 self._reply_history.pop(k, None)
         hist = self._reply_history.setdefault(channel_key, deque())
-        while hist and now - hist[0] >= 60:
+        while hist and now - hist[0] >= settings.rate_window_s:
             hist.popleft()
         if settings.rate_limit_per_min > 0 and len(hist) >= settings.rate_limit_per_min:
             return True
@@ -376,7 +375,7 @@ class AgentOrchestrator:
                     await on_part(sentence)
 
         tool_calls_total = 0
-        for _ in range(_MAX_TOOL_ROUNDS):
+        for _ in range(settings.agent_tool_rounds):
             round_msgs = [sys_msg] + messages
             round_content: list[str] = []
             round_tools: list[dict] = []

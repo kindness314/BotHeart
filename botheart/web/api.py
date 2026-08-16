@@ -52,6 +52,23 @@ _EDITABLE_KEYS: dict[str, str] = {
     "initiator_max_per_day": "BOTHEART_INITIATOR_MAX_PER_DAY",
     "initiator_wake_hour": "BOTHEART_INITIATOR_WAKE_HOUR",
     "initiator_sleep_hour": "BOTHEART_INITIATOR_SLEEP_HOUR",
+    # 对话行为
+    "agent_tool_rounds": "BOTHEART_AGENT_TOOL_ROUNDS",
+    "history_turns": "BOTHEART_HISTORY_TURNS",
+    "rate_window_s": "BOTHEART_RATE_WINDOW_S",
+    # 记忆系统
+    "memory_recall_k": "BOTHEART_MEMORY_RECALL_K",
+    "memory_core_max": "BOTHEART_MEMORY_CORE_MAX",
+    "memory_consolidate_interval_min": "BOTHEART_MEMORY_CONSOLIDATE_INTERVAL_MIN",
+    "memory_recency_halflife_days": "BOTHEART_MEMORY_RECENCY_HALFLIFE_DAYS",
+    "memory_delete_importance": "BOTHEART_MEMORY_DELETE_IMPORTANCE",
+    "memory_delete_age_days": "BOTHEART_MEMORY_DELETE_AGE_DAYS",
+    "memory_content_max_chars": "BOTHEART_MEMORY_CONTENT_MAX_CHARS",
+    # 沙箱
+    "sandbox_timeout": "BOTHEART_SANDBOX_TIMEOUT",
+    "sandbox_retry_attempts": "BOTHEART_SANDBOX_RETRY_ATTEMPTS",
+    # 主动对话
+    "initiator_channel_cooldown_s": "BOTHEART_INITIATOR_CHANNEL_COOLDOWN_S",
 }
 # 打码占位值：GET 返回打码，PUT 收到打码值说明前端未修改 → 保留原值
 _MASK_API_KEY = "sk-***"
@@ -150,26 +167,15 @@ def _mask(value: str, sentinel: str) -> str:
 
 
 def _settings_snapshot(deps: WebDeps) -> dict[str, Any]:
-    """当前可编辑配置快照（敏感字段打码）。"""
+    """当前可编辑配置快照（敏感字段打码），覆盖 _EDITABLE_KEYS 全部键。"""
     s = deps.settings
-    return {
-        "llm_base_url": s.llm_base_url,
-        "llm_api_key": _mask(s.llm_api_key, _MASK_API_KEY),
-        "llm_chat_model": s.llm_chat_model,
-        "llm_think_model": s.llm_think_model,
-        "llm_embed_model": s.llm_embed_model,
-        "llm_temperature": s.llm_temperature,
-        "llm_mock": s.llm_mock,
-        "napcat_ws_url": s.napcat_ws_url,
-        "napcat_token": _mask(s.napcat_token, _MASK_TOKEN),
-        "owner_binding": s.owner_binding,
-        "admin_token": _mask(s.admin_token, _MASK_TOKEN),
-        "initiator_enabled": s.initiator_enabled,
-        "initiator_interval_min": s.initiator_interval_min,
-        "initiator_max_per_day": s.initiator_max_per_day,
-        "initiator_wake_hour": s.initiator_wake_hour,
-        "initiator_sleep_hour": s.initiator_sleep_hour,
-    }
+    out: dict[str, Any] = {}
+    for key in _EDITABLE_KEYS:
+        value = getattr(s, key, None)
+        if key in _MASKED_KEYS:
+            value = _mask(value, _MASK_API_KEY if key == "llm_api_key" else _MASK_TOKEN)
+        out[key] = value
+    return out
 
 
 def _deep_merge(target: dict, extra: dict) -> None:
@@ -283,6 +289,19 @@ class SettingsUpdate(BaseModel):
     initiator_max_per_day: int | None = None
     initiator_wake_hour: int | None = None
     initiator_sleep_hour: int | None = None
+    agent_tool_rounds: int | None = None
+    history_turns: int | None = None
+    rate_window_s: int | None = None
+    memory_recall_k: int | None = None
+    memory_core_max: int | None = None
+    memory_consolidate_interval_min: int | None = None
+    memory_recency_halflife_days: float | None = None
+    memory_delete_importance: float | None = None
+    memory_delete_age_days: float | None = None
+    memory_content_max_chars: int | None = None
+    sandbox_timeout: int | None = None
+    sandbox_retry_attempts: int | None = None
+    initiator_channel_cooldown_s: int | None = None
 
 
 class ChatTestBody(BaseModel):

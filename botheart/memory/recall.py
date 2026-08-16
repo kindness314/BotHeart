@@ -15,8 +15,7 @@ from botheart.memory.vector import VectorStore
 
 log = get_logger(__name__)
 
-# recency 半衰期：7 天前创建的记忆 recency ≈ 0.37，越新越接近 1
-_RECENCY_HALF_LIFE = 7 * 86400
+# recency 半衰期：由 settings.memory_recency_halflife_days 决定
 
 
 class MemoryRecallService:
@@ -69,8 +68,9 @@ class MemoryRecallService:
 
     @staticmethod
     def _recency(created_at: float, now: float) -> float:
-        """按创建时间把记忆新鲜度归一化到 0~1。"""
-        return math.exp(-max(0.0, now - created_at) / _RECENCY_HALF_LIFE)
+        """按创建时间把记忆新鲜度归一化到 0~1（半衰期可配置）。"""
+        half_life = settings.memory_recency_halflife_days * 86400
+        return math.exp(-max(0.0, now - created_at) / half_life)
 
     async def recall(self, r: MemoryRecall) -> list[MemoryEntry]:
         limit = r.limit or settings.memory_recall_k

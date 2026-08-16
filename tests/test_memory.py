@@ -103,9 +103,10 @@ async def test_consolidation_ingests_without_llm(db, llm_mock, vector_offline):
     assert after == before
 
 async def test_ingest_truncates_long_content(db, llm_mock, vector_offline):
-    """超长消息落库时截断到 _CONTENT_MAX，避免污染向量与召回。"""
-    from botheart.memory.consolidate import _CONTENT_MAX
+    """超长消息落库时截断到 memory_content_max_chars，避免污染向量与召回。"""
+    from botheart.config import settings
 
+    max_chars = settings.memory_content_max_chars
     store = MemoryStore(db, vector_offline)
     con = MemoryConsolidator(db, store, llm_mock)
     long = "记住，今天发生了一件很重要的事：" + "很长很长的细节描述" * 30
@@ -113,10 +114,10 @@ async def test_ingest_truncates_long_content(db, llm_mock, vector_offline):
     await con.ingest_conversation("ch1", turns, {"p1"})
     rows = await db.query("SELECT content FROM memories")
     assert len(rows) == 1
-    assert len(rows[0]["content"]) <= _CONTENT_MAX
+    assert len(rows[0]["content"]) <= max_chars
     # 「记住，」前缀被提取为指令文本，落库内容是去掉前缀后的截断
     instruction_text = "今天发生了一件很重要的事：" + "很长很长的细节描述" * 30
-    assert rows[0]["content"] == instruction_text[:_CONTENT_MAX]
+    assert rows[0]["content"] == instruction_text[:max_chars]
 
 async def test_consolidation_lock_prevents_duplicate_ingest(db, llm_mock, vector_offline):
     """并发固化（定时循环 + /梦境）不重复摄取同一批消息。"""

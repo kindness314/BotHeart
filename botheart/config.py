@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     rate_cool_down_s: float = 3.0
     # 同通道每分钟 LLM 回复上限（0=不限制）
     rate_limit_per_min: int = 10
+    # 限流统计窗口（秒）：rate_limit_per_min 在窗口内生效
+    rate_window_s: int = 60
     # ---- 会话策略 ----
     # 群聊白名单：逗号分隔群号，空=全部群允许回复；黑名单优先级更高
     group_allow: str = ""
@@ -70,18 +72,33 @@ class Settings(BaseSettings):
     sandbox_image: str = "botheart-sandbox:latest"
     sandbox_pool_size: int = 2
     sandbox_timeout: int = 30
+    # 沙箱执行失败后的重试次数（超时/容器异常等；0=不重试）
+    sandbox_retry_attempts: int = 1
 
     # ---- 主动对话 ----
     initiator_enabled: bool = False
-    # ---- 记忆容量 ----
-    # 记忆召回条数
-    memory_recall_k: int = 6
-    # CORE 记忆条数上限：超过后归档最旧（保留不召回，防无限膨胀）
-    memory_core_max: int = 200
     initiator_interval_min: int = 30
     initiator_max_per_day: int = 4
     initiator_wake_hour: int = 8
     initiator_sleep_hour: int = 23
+    # 同一通道主动对话后的冷却时间（秒）：冷却内不重复触发
+    initiator_channel_cooldown_s: int = 3600
+
+    # ---- 记忆系统 ----
+    # 记忆召回条数
+    memory_recall_k: int = 6
+    # CORE 记忆条数上限：超过后归档最旧（保留不召回，防无限膨胀）
+    memory_core_max: int = 200
+    # 记忆固化（LLM 总结）间隔（分钟）
+    memory_consolidate_interval_min: int = 10
+    # 记忆召回的新鲜度半衰期（天）：越旧的记忆新鲜度越低
+    memory_recency_halflife_days: float = 7.0
+    # 非 CORE 记忆衰减后低于该重要性的清理阈值
+    memory_delete_importance: float = 0.12
+    # 记忆清理的年龄门槛（天）：重要性过低且超过该年龄才删除
+    memory_delete_age_days: float = 30.0
+    # 对话摄取时记忆内容截断上限（字符）
+    memory_content_max_chars: int = 300
 
     # ---- 对话行为 ----
     reply_max_len: int = 400
@@ -91,8 +108,8 @@ class Settings(BaseSettings):
     reply_min_interval_s: float = 1.2
     # 上下文携带的完整历史轮数（大上下文：更多完整消息）
     history_turns: int = 20
-    memory_consolidate_interval_min: int = 10
-
+    # 工具/思考轮数上限：LLM 调用工具后最多重入几轮（0=禁用工具循环）
+    agent_tool_rounds: int = 3
     # ---- 大上下文（长会话压缩）----
     # 完整历史超过该条数时触发压缩（异步后台进行）
     history_compaction_threshold: int = 60

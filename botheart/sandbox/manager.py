@@ -14,6 +14,7 @@ import asyncio
 import json
 import uuid
 from dataclasses import dataclass
+from botheart.config import settings
 from botheart.logging import get_logger
 
 log = get_logger(__name__)
@@ -235,8 +236,19 @@ class SandboxManager:
         }
 
     async def invoke(self, code: str) -> str:
-        """供 LLM 工具调用：执行代码并返回人类可读的结果字符串。"""
-        result = await self.run(code)
+        """供 LLM 工具调用：执行代码并返回人类可读的结果字符串。
+
+        失败（超时/容器异常等）时按 settings.sandbox_retry_attempts 重试。
+        """
+        attempts = 1 + getattr(settings, "sandbox_retry_attempts", 0)
+        result: SandboxResult | None = None
+        for i in range(attempts):
+            result = await self.run(code)
+            if result.ok:
+                break
+            if i < attempts - 1:
+                log.warning("沙箱执行失败（第 %d/%d 次），重试", i + 1, attempts)
+        assert result is not None
         parts = ["执行成功" if result.ok else "执行失败"]
         if result.stdout:
             parts.append(f"stdout:\n{result.stdout.rstrip()}")

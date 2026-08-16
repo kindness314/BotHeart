@@ -12,8 +12,7 @@ from botheart.schemas import ChannelType, ChatChannel, Person, Platform, Platfor
 
 log = get_logger(__name__)
 
-# 同一通道触发后的冷却时间（秒）：60 分钟内不重复触发
-CHANNEL_COOLDOWN_S = 3600
+# 同一通道触发后的冷却时间：取 settings.initiator_channel_cooldown_s（默认 3600 秒）
 
 
 class Initiator:
@@ -116,7 +115,7 @@ class Initiator:
             key = row["key"]
             # 冷却：最近 60 分钟内触发过的通道跳过
             last_trigger = await self.db.kv_get(f"init:{key}")
-            if last_trigger and now_ts - float(last_trigger) < CHANNEL_COOLDOWN_S:
+            if last_trigger and now_ts - float(last_trigger) < settings.initiator_channel_cooldown_s:
                 continue
             if row["channel_type"] == ChannelType.GROUP.value:
                 continue  # 主动对话仅面向私聊绑定的人（群聊主动发消息会打扰群友，与「群聊默认仅 @回复」一致）
