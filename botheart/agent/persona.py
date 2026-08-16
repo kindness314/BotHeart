@@ -157,9 +157,14 @@ class PersonaManager:
             log.info("默认人设已写入: %s", self.path)
 
     def _write(self, card: PersonaCard) -> None:
-        """序列化写回 yaml 文件（allow_unicode 保留中文）。"""
-        with open(self.path, "w", encoding="utf-8") as f:
+        """序列化写回 yaml 文件（allow_unicode 保留中文）。
+
+        临时文件 + 原子替换：热编辑时避免进程崩溃留下半写的 persona.yaml。
+        """
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             yaml.safe_dump(card.model_dump(), f, allow_unicode=True, sort_keys=False)
+        tmp.replace(self.path)
 
     def get(self) -> PersonaCard:
         """从文件读取当前人设卡（每次读，支持热编辑）。

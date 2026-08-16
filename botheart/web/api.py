@@ -115,7 +115,10 @@ def _env_quote(value: str) -> str:
 
 
 def _env_write(path: Path, env: dict[str, str]) -> None:
-    """把键值写回 .env：已存在键原位更新，新键追加到末尾，保留注释与空行。"""
+    """把键值写回 .env：已存在键原位更新，新键追加到末尾，保留注释与空行。
+
+    临时文件 + 原子替换：避免进程崩溃留下半写的 .env。
+    """
     lines: list[str] = []
     if path.exists():
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -134,7 +137,9 @@ def _env_write(path: Path, env: dict[str, str]) -> None:
         if key not in seen:
             out.append(f"{key}={_env_quote(val)}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 # ---------------------------------------------------------------- 工具函数

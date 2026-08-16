@@ -66,6 +66,7 @@
 27. ~~切到测试对话页报 TypeError~~（已修复 2026-08-16：`TAB_LOADERS.chat = () => {}` 返回 undefined，`switchTab` 对其调 `.catch` 抛错；改 `async () => {}`）
 28. ~~人设文件损坏致 bot 全线静默~~（已修复 2026-08-16：热编辑 persona.yaml 写坏（YAML 语法错/字段类型错）时 `PersonaManager.get()` 抛 ValidationError，所有消息处理失败且 bot 不回复；现回退默认人设并告警）
 29. ~~主动对话群聊遍历浪费~~（已修复 2026-08-16：`_run_round` 遍历群聊通道时 `_find_person` 永远查不到（channel_id 是群号非用户），静默跳过；显式过滤 GROUP 通道并注释设计意图）
+30. ~~.env / persona.yaml 非原子写入~~（已修复 2026-08-16：面板保存设置/人设直接覆盖文件，进程崩溃会留下半写文件；改临时文件 + 原子替换）
 
 ## 关键决策记录
 

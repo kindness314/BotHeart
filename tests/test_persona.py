@@ -79,3 +79,13 @@ async def test_wrong_type_persona_falls_back(tmp_path):
     bad.write_text("name: 测试\nrules: 不是列表", encoding="utf-8")
     card = pm.get()
     assert isinstance(card.rules, list)
+
+async def test_atomic_write_no_tmp_leftover(tmp_path):
+    """保存人设后无 .tmp 残留，文件内容正确。"""
+    pm = PersonaManager(tmp_path / "persona.yaml")
+    card = pm.get()
+    card.name = "原子芯"
+    await pm.save(card)
+    assert not (tmp_path / "persona.yaml.tmp").exists()
+    loaded = PersonaManager(tmp_path / "persona.yaml").get()
+    assert loaded.name == "原子芯"
