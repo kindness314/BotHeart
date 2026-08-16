@@ -168,7 +168,7 @@ async function loadStatus() {
     (d.db_size_mb !== undefined
       ? "<p>数据库 <code>" + esc(String(d.db_size_mb)) + " MB</code>" + warn +
         " ｜ 记忆 <code>" + esc(String(d.memories || 0)) + "</code> 条" +
-        " ｜ 已归档消息 <code>" + esc(String(d.archived_messages || 0)) + "</code> 条" +
+        " ｜ 已归档消息 <code>" + esc(String(d.archived_messages || 0)) + "</code> 条"
       : "");
   const badge = $("#connStatus");
   badge.textContent = "已连接";
