@@ -1,6 +1,7 @@
 """记忆固化 — 对话摄取（启发式评分）+ 定期总结与衰减。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -114,6 +115,7 @@ class MemoryConsolidator:
         self.db = db
         self.store = store
         self.llm = llm
+        self._lock = asyncio.Lock()  # 防定时循环与 /梦境 并发固化导致重复摄取
 
     # ---- 对话摄取 ----
     async def ingest_conversation(
@@ -175,7 +177,15 @@ class MemoryConsolidator:
     async def run_consolidation(self) -> dict[str, int]:
         """1) 新消息启发式摄取（CORE/EPISODIC）+ LLM 语义总结（SEMANTIC，按说话人归属）；
         2) 非 CORE 记忆整体衰减，过弱过旧的删除，CORE 超上限归档最旧；
-        3) 最近活跃人物的画像卡重新生成。返回统计。"""
+        3) 最近活跃人物的画像卡重新生成。返回统计。
+
+        防重入锁：定时循环与 /梦境 手动触发可能并发，不加锁会同时读取
+        游标、重复摄取同一批消息（重复记忆 + 重复 LLM 扣费）。
+        """
+        async with self._lock:
+            return await self._run_consolidation_locked()
+
+    async def _run_consolidation_locked(self) -> dict[str, int]:
         stats = {"ingested": 0, "summarized": 0, "decayed": 0, "deleted": 0, "profiles": 0}
 
         last_ts = 0.0

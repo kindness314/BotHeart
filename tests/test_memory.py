@@ -117,3 +117,20 @@ async def test_ingest_truncates_long_content(db, llm_mock, vector_offline):
     # 「记住，」前缀被提取为指令文本，落库内容是去掉前缀后的截断
     instruction_text = "今天发生了一件很重要的事：" + "很长很长的细节描述" * 30
     assert rows[0]["content"] == instruction_text[:_CONTENT_MAX]
+
+async def test_consolidation_lock_prevents_duplicate_ingest(db, llm_mock, vector_offline):
+    """并发固化（定时循环 + /梦境）不重复摄取同一批消息。"""
+    import asyncio
+
+    store = MemoryStore(db, vector_offline)
+    con = MemoryConsolidator(db, store, llm_mock)
+    ts = time.time()
+    await db.execute(
+        "INSERT INTO messages (id, channel_key, role, sender_id, content, ts, archived)"
+        " VALUES (?,?,?,?,?,?,0)",
+        ("m1", "qq:private:u1", "user", "u1", "记住，并发测试", ts),
+    )
+    # 并发触发两次固化
+    await asyncio.gather(con.run_consolidation(), con.run_consolidation())
+    rows = await db.query("SELECT COUNT(*) AS c FROM memories")
+    assert rows[0]["c"] == 1, "并发固化不得重复摄取"
