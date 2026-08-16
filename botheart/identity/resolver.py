@@ -42,13 +42,14 @@ class IdentityResolver:
     async def resolve(self, platform: Platform, external_id: str, name: str = "") -> Person:
         """按平台账号解析 Person：不存在则自动创建。"""
         row = await self.db.query_one(
-            "SELECT person_id, is_owner FROM bindings WHERE platform=? AND external_id=?",
+            "SELECT person_id, name, is_owner FROM bindings WHERE platform=? AND external_id=?",
             (platform.value, external_id),
         )
         now = time.time()
         if row:
             person = await self._load(row["person_id"])
-            if name and name != row.get("_name", ""):
+            # 仅在昵称实际变化时更新，避免每条消息都写库（原名 row 里已有）
+            if name and name != (row.get("name") or ""):
                 await self.db.execute(
                     "UPDATE bindings SET name=? WHERE platform=? AND external_id=?",
                     (name, platform.value, external_id),

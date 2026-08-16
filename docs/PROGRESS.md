@@ -75,6 +75,7 @@
 36. ~~测试台消息不截断~~（已修复 2026-08-16：`handle_text` 未按 `max_message_chars` 截断，超长输入打爆 LLM 上下文；与 OneBot 适配器行为对齐）
 37. ~~语音段发送类型错误~~（已修复 2026-08-16：`_to_onebot` 对 VOICE 段发 `{"type": "voice"}`，OneBot v11 无此段类型会被 NapCat 忽略，语音消息发不出去；统一映射为 `record`）
 38. ~~本地嵌入首次下载被探针超时误杀~~（已修复 2026-08-16：`VectorStore.init` 探针超时 10s，本地 fastembed 首次使用需下载 55MB 模型（慢网数分钟），超时导致 `available=False` 且 `_init_done` 已置位、本次运行全程降级 SQLite；探针超时改可配置，本地引擎放宽到 10 分钟）
+39. ~~身份解析每条消息都 UPDATE bindings~~（已修复 2026-08-16：`resolve` 的 SELECT 不含 name 列，`row.get("_name")` 恒空导致 `name != ""` 恒真，每条消息都写一次 bindings.name（即使未变）；SELECT 补 name 列，仅实际变化才更新）
 
 ## 关键决策记录
 
