@@ -34,7 +34,6 @@ from botheart.schemas.message import (
     ChatMessage,
     Platform,
     SegmentType,
-    extract_text,
     text_segment,
 )
 
@@ -42,7 +41,6 @@ log = logging.getLogger(__name__)
 
 _MAX_TOOL_ROUNDS = 3
 _COMPACT_UPTO_PREFIX = "compacted:"
-log = logging.getLogger(__name__)
 
 
 class AgentOrchestrator:

@@ -1,7 +1,7 @@
 """敏感操作审批命令：/允许 <id>、/拒绝 <id>（仅拥有者、仅私聊生效）。"""
 from __future__ import annotations
 
-from botheart.plugins.base import BotPlugin, StopProcessing
+from botheart.plugins.base import BotPlugin
 from botheart.schemas.message import ChannelType
 
 plugin = BotPlugin(
