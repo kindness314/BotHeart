@@ -118,6 +118,8 @@ class Initiator:
             last_trigger = await self.db.kv_get(f"init:{key}")
             if last_trigger and now_ts - float(last_trigger) < CHANNEL_COOLDOWN_S:
                 continue
+            if row["channel_type"] == ChannelType.GROUP.value:
+                continue  # 主动对话仅面向私聊绑定的人（群聊主动发消息会打扰群友，与「群聊默认仅 @回复」一致）
             person = await self._find_person(row["platform"], row["channel_id"])
             if person is None:
                 continue

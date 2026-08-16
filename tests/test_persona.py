@@ -62,3 +62,20 @@ def test_system_prompt_empty_memory():
     card = PersonaCard(name="小芯")
     sp = pm.build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "")
     assert "记忆片段" not in sp
+
+async def test_corrupted_persona_falls_back(tmp_path):
+    """人设文件损坏（非法 YAML / 字段类型错）回退默认人设，不抛异常。"""
+    pm = PersonaManager(tmp_path / "persona.yaml")
+    bad = tmp_path / "persona.yaml"
+    bad.write_text("name: [broken\n  rules: 123", encoding="utf-8")  # 非法 YAML
+    card = pm.get()
+    assert card.name == "心"  # 回退默认
+
+
+async def test_wrong_type_persona_falls_back(tmp_path):
+    """字段类型错（rules 为字符串）也回退默认。"""
+    pm = PersonaManager(tmp_path / "persona.yaml")
+    bad = tmp_path / "persona.yaml"
+    bad.write_text("name: 测试\nrules: 不是列表", encoding="utf-8")
+    card = pm.get()
+    assert isinstance(card.rules, list)

@@ -64,6 +64,8 @@
 25. ~~前端 app.js 语法错误~~（已修复 2026-08-16：`loadStatus` 状态概览三元表达式 `+` 后直接接 `:`，整个 app.js 解析失败、Web 面板 JS 全挂；node --check 校验通过，Python 测试不覆盖 JS 属盲区）
 26. ~~状态页容器缺失、section 未闭合~~（已修复 2026-08-16：`index.html` 状态页缺 `statusGrid`/`statusExtra` 两个容器导致 `loadStatus` 抛 null 错误、状态页全挂；且状态 section 缺 `</section>` 导致 DOM 结构错乱。无头浏览器逐 tab 实测发现）
 27. ~~切到测试对话页报 TypeError~~（已修复 2026-08-16：`TAB_LOADERS.chat = () => {}` 返回 undefined，`switchTab` 对其调 `.catch` 抛错；改 `async () => {}`）
+28. ~~人设文件损坏致 bot 全线静默~~（已修复 2026-08-16：热编辑 persona.yaml 写坏（YAML 语法错/字段类型错）时 `PersonaManager.get()` 抛 ValidationError，所有消息处理失败且 bot 不回复；现回退默认人设并告警）
+29. ~~主动对话群聊遍历浪费~~（已修复 2026-08-16：`_run_round` 遍历群聊通道时 `_find_person` 永远查不到（channel_id 是群号非用户），静默跳过；显式过滤 GROUP 通道并注释设计意图）
 
 ## 关键决策记录
 

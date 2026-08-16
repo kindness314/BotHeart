@@ -162,13 +162,21 @@ class PersonaManager:
             yaml.safe_dump(card.model_dump(), f, allow_unicode=True, sort_keys=False)
 
     def get(self) -> PersonaCard:
-        """从文件读取当前人设卡（每次读，支持热编辑）。"""
+        """从文件读取当前人设卡（每次读，支持热编辑）。
+
+        文件损坏（YAML 语法错 / 字段类型错）时回退默认人设并告警，
+        避免 bot 因手误写坏人设而全线静默。
+        """
         if not self.path.exists():
             log.warning("人设文件不存在，使用默认人设: %s", self.path)
             return default_persona()
-        with open(self.path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        return PersonaCard.model_validate(data)
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            return PersonaCard.model_validate(data)
+        except Exception:
+            log.warning("人设文件损坏（%s），回退默认人设", self.path, exc_info=True)
+            return default_persona()
 
     async def save(self, card: PersonaCard) -> None:
         """写回人设文件（await 形式，供 Web 面板等调用）。"""
