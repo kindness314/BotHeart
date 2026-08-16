@@ -96,7 +96,7 @@ const TAB_LOADERS = {
   persons: loadPersons,
   plugins: loadPlugins,
   approvals: loadApprovals,
-  chat: () => {},
+  chat: async () => {},
   qq: loadQQ,
   logs: loadLogs,
 };

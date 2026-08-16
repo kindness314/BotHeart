@@ -62,6 +62,8 @@
 23. ~~插件事件总线构造时序脆弱~~（已修复 2026-08-16：main 先以 `ctx_builder=None` 构造 PluginLoader 后赋值，`__init__` 里 `_fetch_bus()` 必失败导致 `_bus` 恒为 None、插件生命周期事件全被丢弃；`_emit` 改惰性重取）
 24. ~~编排器 start 非幂等~~（已修复 2026-08-16：重复调用会重复订阅事件，每条消息触发多次回复；加 `_started` 保护）
 25. ~~前端 app.js 语法错误~~（已修复 2026-08-16：`loadStatus` 状态概览三元表达式 `+` 后直接接 `:`，整个 app.js 解析失败、Web 面板 JS 全挂；node --check 校验通过，Python 测试不覆盖 JS 属盲区）
+26. ~~状态页容器缺失、section 未闭合~~（已修复 2026-08-16：`index.html` 状态页缺 `statusGrid`/`statusExtra` 两个容器导致 `loadStatus` 抛 null 错误、状态页全挂；且状态 section 缺 `</section>` 导致 DOM 结构错乱。无头浏览器逐 tab 实测发现）
+27. ~~切到测试对话页报 TypeError~~（已修复 2026-08-16：`TAB_LOADERS.chat = () => {}` 返回 undefined，`switchTab` 对其调 `.catch` 抛错；改 `async () => {}`）
 
 ## 关键决策记录
 
