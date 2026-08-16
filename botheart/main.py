@@ -344,3 +344,19 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
+
+def _run() -> None:
+    """原生运行入口：`python -m botheart.main`，监听 settings.web_host:web_port。"""
+    import uvicorn
+
+    uvicorn.run(
+        "botheart.main:app",
+        host=settings.web_host,
+        port=settings.web_port,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    _run()

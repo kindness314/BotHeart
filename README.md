@@ -89,7 +89,8 @@ docker compose up -d --build
 ```bash
 python -m pip install -e .[dev]
 copy .env.example .env      # Windows
-uvicorn botheart.main:app --host 0.0.0.0 --port 8080
+python -m botheart.main            # 监听 .env 中 BOTHEART_WEB_HOST / BOTHEART_WEB_PORT（默认 127.0.0.1:8080）
+# 或等价：uvicorn botheart.main:app --host 0.0.0.0 --port 8080
 ```
 
 ## 一键卸载
