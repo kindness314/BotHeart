@@ -40,6 +40,7 @@ class PluginContext:
         # 由 PluginLoader 注入：
         self.commands: list[Command] = []  # 全部插件的 Command 元数据（help 插件使用）
         self.is_owner_fn: Callable[[ChatMessage], Awaitable[bool]] | None = None
+        self.person_id_of: Callable[[ChatMessage], Awaitable[str]] | None = None
     async def send_text(self, channel: ChatChannel, text: str) -> None:
         """经适配器发送一条文本消息。"""
         if self.adapters is None:

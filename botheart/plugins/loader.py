@@ -221,7 +221,18 @@ class PluginLoader:
         if ctx is not None:
             ctx.commands = self._all_commands()
             ctx.is_owner_fn = self._is_owner
+            ctx.person_id_of = self._person_id_of
         return ctx
+
+    async def _person_id_of(self, msg: ChatMessage) -> str:
+        """把平台账号解析为内部 person_id（与固化/召回使用同一标识，保证记忆互通）。"""
+        row = await self.db.query_one(
+            "SELECT person_id FROM bindings WHERE platform=? AND external_id=?",
+            (msg.platform.value, msg.sender_id),
+        )
+        if row:
+            return row["person_id"]
+        return f"{msg.platform.value}:{msg.sender_id}"  # 与 consolidate._resolve_person 兜底一致
 
     def _all_commands(self) -> list[Command]:
         """收集全部插件注册的命令元数据（help 插件使用）。"""

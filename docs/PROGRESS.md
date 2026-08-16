@@ -47,6 +47,9 @@
 8. ~~压缩按 ts 归档误伤同秒消息~~（已修复 2026-08-16：`ts IN` 会把未进摘要的同 ts 消息一并归档，改为按 id 精确匹配）
 9. ~~单字人设名群聊误触发~~（已修复 2026-08-16：「心」等单字名子串匹配会让「开心」「中心」等群消息全触发，现长度 <2 的名字只靠 @/引用触发）
 10. ~~.env.example 缺字段~~（已修复 2026-08-16：补 `BOTHEART_OWNER_BINDING`、`BOTHEART_MEMORY_CORE_MAX`，删除 config.py 重复的 `memory_recall_k`；已脚本校验 config 字段与示例全对齐）
+11. ~~/记住 /note 记忆与召回脱节~~（已修复 2026-08-16：插件用 `msg.sender_id`（平台 id）写 CORE 记忆，而固化/召回/画像用内部 `person.id`，手动记忆对召回、画像卡、固化全部不可见；现 PluginContext 注入 `person_id_of` 解析回调，插件记忆统一归属内部 person_id）
+12. ~~桌面应用免登录 token 注入失效~~（已修复 2026-08-16：`webview.start(inject_token, window, token)` 的第三个参数会被 pywebview 当作 localization，token 传不进函数；改闭包传参）
+13. ~~prompts.py 死代码~~（已清理：`CONSOLIDATION_PROMPT` 无人引用，固化实际用 consolidate.py 的 `_CONSOLIDATION_PROMPT`）
 
 ## 关键决策记录
 

@@ -20,7 +20,8 @@ async def _note(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     content = args.strip()
     if not content:
         return "想记点什么呢？格式：/note <内容>"
-    await ctx.memory_add(person_id=msg.sender_id, content=content, kind="core")
+    person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
+    await ctx.memory_add(person_id=person_id, content=content, kind="core")
     return f"记好啦：{content}"
 
 
@@ -29,8 +30,9 @@ async def _notes(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     """列出该说话人的 CORE 记忆（按创建时间倒序）。"""
     if ctx.memory_store is None:
         return "记忆服务还没准备好，稍后再试吧~"
+    person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
     entries = await ctx.memory_store.query(
-        person_id=msg.sender_id, kind=MemoryKind.CORE, limit=_MAX_NOTES
+        person_id=person_id, kind=MemoryKind.CORE, limit=_MAX_NOTES
     )
     if not entries:
         return "你还没有便签，用 /note <内容> 记一条吧~"

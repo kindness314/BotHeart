@@ -39,18 +39,6 @@ SYSTEM_PROMPT_TEMPLATE = """{constitution}你是 {name}{avatar_emoji}，{gender}
 # 记忆区为空时，格式化结果中会出现的整段文本（用于剔除）。
 _EMPTY_MEMORY_SECTION = "\n# 相关记忆\n——相关记忆——\n\n——"
 
-# 会话总结 prompt：把一组消息总结为记忆条目 JSON 列表（供记忆模块的固化任务使用）。
-CONSOLIDATION_PROMPT = """请阅读下面的对话，提炼出 2~4 条值得长期记住的记忆条目。
-
-要求：
-- 每条用一句中文描述，内容具体、可以独立理解
-- importance 取值 0~1，越重要越高
-- 只输出 JSON 数组，格式：[{"content": "...", "importance": 0.6}, ...]
-- 不要输出任何解释、前言或多余文字
-
-对话：
-{messages}
-"""
 
 # 主动对话 prompt：生成一条主动消息（问候 / 关心 / 话题）。
 INITIATOR_PROMPT = """你叫 {bot_name}，现在要主动联系 {person_name}。

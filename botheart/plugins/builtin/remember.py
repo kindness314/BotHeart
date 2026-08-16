@@ -20,7 +20,8 @@ async def _remember(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     content = args.strip()
     if not content:
         return "想让我记住什么呢？格式：/记住 <内容>"
-    await ctx.memory_add(person_id=msg.sender_id, content=content, kind="core")
+    person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
+    await ctx.memory_add(person_id=person_id, content=content, kind="core")
     return f"好，我记住了：{content}"
 
 
@@ -32,8 +33,9 @@ async def _forget(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
         return "想忘记什么呢？格式：/忘了 <内容>"
     if ctx.memory_store is None:
         return "记忆服务还没准备好，稍后再试吧~"
+    person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
     entries = await ctx.memory_store.query(
-        person_id=msg.sender_id, kind=MemoryKind.CORE, limit=_MAX_SCAN
+        person_id=person_id, kind=MemoryKind.CORE, limit=_MAX_SCAN
     )
     matched = [e for e in entries if content in e.content]
     if not matched:

@@ -135,7 +135,9 @@ def main() -> int:
         height=840,
         min_size=(960, 640),
     )
-    webview.start(inject_token, window, token)
+    # 闭包传参：pywebview 的 start(func, args) 只支持一个位置参数，
+    # 直接把 (window, token) 传入会被解析为 (func, args, localization)，token 会丢失
+    webview.start(lambda: inject_token(window, token))
     return 0
 
 

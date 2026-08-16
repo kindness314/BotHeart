@@ -116,3 +116,33 @@ async def test_plugins_listing(db):
     plugins = loader.list_plugins()
     names = [p["name"] for p in plugins]
     assert any("dice" in n.lower() for n in names), f"内置插件应包含 dice，实际: {names}"
+
+async def test_remember_uses_person_id(db):
+    """/记住 写入的记忆归属内部 person_id，而非平台 sender_id（否则召回/画像不可见）。"""
+    loader, cap = await make_loader(db)
+    # 建立绑定：console:u1 → person p1
+    from botheart.identity import IdentityResolver
+
+    identity = IdentityResolver(db)
+    person = await identity.resolve(Platform.CONSOLE, "u1", "小明")
+    await loader.dispatch_message(make_msg("/记住 我养了一只叫年糕的猫"))
+    assert any("记住" in s or "年糕" in s for s in cap.sent)
+    rows = await db.query("SELECT person_id, kind FROM memories WHERE content LIKE '%年糕%'")
+    assert len(rows) == 1
+    assert rows[0]["person_id"] == person.id, "记忆必须归属内部 person_id"
+    assert rows[0]["kind"] == "core"
+
+
+async def test_notes_lists_by_person_id(db):
+    """/note 与 /notes 使用同一 person_id 维度（写入后能列出）。"""
+    loader, cap = await make_loader(db)
+    from botheart.identity import IdentityResolver
+
+    identity = IdentityResolver(db)
+    person = await identity.resolve(Platform.CONSOLE, "u1", "小明")
+    await loader.dispatch_message(make_msg("/note 明天交周报"))
+    await loader.dispatch_message(make_msg("/notes"))
+    joined = "\n".join(cap.sent)
+    assert "周报" in joined
+    rows = await db.query("SELECT person_id FROM memories WHERE content LIKE '%周报%'")
+    assert rows and rows[0]["person_id"] == person.id
