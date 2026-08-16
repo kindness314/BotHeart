@@ -28,7 +28,6 @@ EVENT_APPROVAL_DECIDED = "approval.decided"
 class EventBus:
     def __init__(self) -> None:
         self._subs: dict[str, list[Handler]] = defaultdict(list)
-        self._lock = asyncio.Lock()
 
     def subscribe(self, event: str, handler: Handler) -> None:
         """订阅事件。handler 接收一个 payload 参数。"""
