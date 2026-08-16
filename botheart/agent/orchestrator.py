@@ -137,6 +137,21 @@ class AgentOrchestrator:
         await self.emotion.observe(text, is_user=True)
         result = await self._generate_reply(msg, person)
         await self._save_history(msg, "user")
+        if result.text:
+            # 与 _reply_inner 一致：assistant 回复也落库并观察（否则多轮测试对话
+            # LLM 看不到自己上轮回复，上下文残缺）
+            await self._save_history(
+                ChatMessage(
+                    platform=msg.platform,
+                    channel=msg.channel,
+                    sender_id=msg.sender_id,
+                    sender_name=msg.sender_name,
+                    raw_text=result.text,
+                    is_self=True,
+                ),
+                "assistant",
+            )
+            await self.emotion.observe(result.text, is_user=False)
         return result.text
 
     async def proactive_message(self, person, channel: ChatChannel) -> None:

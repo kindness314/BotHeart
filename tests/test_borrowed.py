@@ -217,3 +217,31 @@ async def test_recall_does_not_leak_other_person_memory(db, llm_mock, vector_off
     assert hits == []
 
 
+
+async def test_embed_uses_configured_model(monkeypatch):
+    """embed 必须把模型名传给客户端（配置的 llm_embed_model 生效，而非硬编码）。"""
+    from botheart.core.llm import LLMClient
+
+    client = LLMClient("http://x/v1", "sk-test", mock=False)
+    seen: dict = {}
+
+    class FakeEmbeddings:
+        def __init__(self):
+            self.create = self._create
+
+        async def _create(self, model=None, input=None):
+            seen["model"] = model
+            return type("R", (), {"data": [type("D", (), {"embedding": [0.1, 0.2]})()]})()
+
+    client._embed_client = type(
+        "Fake", (), {"embeddings": FakeEmbeddings()}
+    )()
+    vecs = await client.embed(["你好"], model="my-embed-model")
+    assert seen["model"] == "my-embed-model"
+    assert vecs == [[0.1, 0.2]]
+
+
+async def test_embed_mock_ignores_model(llm_mock):
+    """mock 模式 embed 不要求 model 参数（保持向后兼容）。"""
+    vecs = await llm_mock.embed(["你好"])
+    assert vecs and len(vecs[0]) > 0

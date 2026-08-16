@@ -82,7 +82,7 @@ class AppContext:
         self.persona = PersonaManager(settings.persona_path)
         self.emotion = EmotionEngine()
         # 嵌入引擎：本地 fastembed（离线）或 LLM 供应商嵌入 API
-        embed_fn = self.llm.embed
+        embed_fn = lambda texts: self.llm.embed(texts, settings.llm_embed_model)
         if settings.embed_engine == "local":
             from botheart.memory.local_embed import LocalEmbedder
 

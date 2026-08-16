@@ -91,6 +91,17 @@ async def test_handle_text_returns_reply(db, tmp_path, llm_mock, vector_offline)
     assert rows[0]["c"] >= 1
 
 
+async def test_handle_text_saves_assistant_history(db, tmp_path, llm_mock, vector_offline):
+    """测试台回复也落库为 assistant 消息：多轮对话 LLM 能看到自己的上轮回复。"""
+    orch, _ = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await orch.handle_text("你好呀")
+    rows = await db.query(
+        "SELECT role, content FROM messages WHERE channel_key='console:private:console' ORDER BY ts"
+    )
+    assert [r["role"] for r in rows] == ["user", "assistant"]
+    assert "模拟回复" in rows[1]["content"]
+
+
 async def test_group_message_without_mention_skipped(db, tmp_path, llm_mock, vector_offline):
     orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
     msg = ChatMessage(

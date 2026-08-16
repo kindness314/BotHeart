@@ -50,6 +50,8 @@
 11. ~~/记住 /note 记忆与召回脱节~~（已修复 2026-08-16：插件用 `msg.sender_id`（平台 id）写 CORE 记忆，而固化/召回/画像用内部 `person.id`，手动记忆对召回、画像卡、固化全部不可见；现 PluginContext 注入 `person_id_of` 解析回调，插件记忆统一归属内部 person_id）
 12. ~~桌面应用免登录 token 注入失效~~（已修复 2026-08-16：`webview.start(inject_token, window, token)` 的第三个参数会被 pywebview 当作 localization，token 传不进函数；改闭包传参）
 13. ~~prompts.py 死代码~~（已清理：`CONSOLIDATION_PROMPT` 无人引用，固化实际用 consolidate.py 的 `_CONSOLIDATION_PROMPT`）
+14. ~~嵌入模型配置不生效~~（已修复 2026-08-16：`LLMClient.embed()` 硬编码 `text-embedding-3-small`，`llm_embed_model` 配置与面板设置从未生效；现 embed 接受 model 参数，main 注入配置）
+15. ~~测试台回复不进历史~~（已修复 2026-08-16：`handle_text` 不传 on_part 导致 parts 为空，assistant 回复不落库、emotion 不观察，多轮测试对话 LLM 看不到自己上轮回复；现与 `_reply_inner` 一致落库）
 
 ## 关键决策记录
 

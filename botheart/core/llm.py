@@ -115,11 +115,11 @@ class LLMClient:
         return {"content": msg.content or "", "tool_calls": tool_calls}
 
     # ---- 向量 ----
-    async def embed(self, texts: list[str]) -> list[list[float]]:
+    async def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
         if self.mock or self._embed_client is None:
             return [_mock_embed(t) for t in texts]
         resp = await self._embed_client.embeddings.create(
-            model="text-embedding-3-small",
+            model=model or "text-embedding-3-small",
             input=texts,
         )
         return [d.embedding for d in resp.data]
