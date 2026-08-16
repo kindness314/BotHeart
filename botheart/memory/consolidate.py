@@ -25,6 +25,8 @@ _INSTRUCTION_PATTERNS = ["记住", "别忘了", "以后要"]
 
 # 重要性阈值：低于该分数的用户消息不落库
 _IMPORTANCE_THRESHOLD = 0.35
+# 记忆内容截断上限：整条消息直接落库会污染向量与召回，保留关键信息即可
+_CONTENT_MAX = 300
 
 # 衰减与清理规则：非 CORE 记忆每次 *0.97，低于 0.12 且创建超过 30 天删除
 _DECAY_FACTOR = 0.97
@@ -147,7 +149,7 @@ class MemoryConsolidator:
                 entry = MemoryEntry(
                     person_id=person_id,
                     kind=MemoryKind.CORE,
-                    content=instruction_text or content,
+                    content=(instruction_text or content)[:_CONTENT_MAX],
                     importance=importance,
                     tags=["explicit"],
                     source_channel=channel_key,
@@ -157,7 +159,7 @@ class MemoryConsolidator:
                 entry = MemoryEntry(
                     person_id=person_id,
                     kind=MemoryKind.EPISODIC,
-                    content=content,
+                    content=content[:_CONTENT_MAX],
                     importance=importance,
                     tags=[],
                     source_channel=channel_key,

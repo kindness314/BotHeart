@@ -192,26 +192,33 @@ def _read_log_tail(path: Path, lines: int) -> str:
 
 
 async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str]:
-    """探测 LLM 连通性：GET {base_url}/models（OpenAI 兼容标准端点）。"""
+    """探测 LLM 连通性：GET {base_url}/models（OpenAI 兼容标准端点）。
+
+    同步 HTTP 调用经 asyncio.to_thread 执行，避免阻塞事件循环。
+    """
     if mock or not api_key:
         return False, "未配置 API Key，当前为演示模式（mock），保存 Key 后可测试"
     url = base_url.rstrip("/") + "/models"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return False, f"鉴权失败（HTTP {exc.code}）：请检查 API Key 是否正确"
-        if exc.code == 404:
-            return False, "该接口不支持 /models 查询（HTTP 404），可用「测试对话」页直接验证"
-        return False, f"接口返回错误（HTTP {exc.code}）"
-    except Exception as exc:
-        return False, f"连接失败：{exc}"
-    models = data.get("data") or []
-    names = [str(m.get("id")) for m in models if isinstance(m, dict) and m.get("id")][:5]
-    detail = f"：{', '.join(names)}" + ("…" if len(models) > 5 else "") if names else ""
-    return True, f"连接成功，共 {len(models)} 个模型{detail}"
+
+    def _sync_probe() -> tuple[bool, str]:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                return False, f"鉴权失败（HTTP {exc.code}）：请检查 API Key 是否正确"
+            if exc.code == 404:
+                return False, "该接口不支持 /models 查询（HTTP 404），可用「测试对话」页直接验证"
+            return False, f"接口返回错误（HTTP {exc.code}）"
+        except Exception as exc:
+            return False, f"连接失败：{exc}"
+        models = data.get("data") or []
+        names = [str(m.get("id")) for m in models if isinstance(m, dict) and m.get("id")][:5]
+        detail = f"：{', '.join(names)}" + ("…" if len(models) > 5 else "") if names else ""
+        return True, f"连接成功，共 {len(models)} 个模型{detail}"
+
+    return await asyncio.to_thread(_sync_probe)
 
 
 async def _probe_napcat(ws_url: str, token: str) -> tuple[bool, str]:

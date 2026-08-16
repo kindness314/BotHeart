@@ -52,6 +52,9 @@
 13. ~~prompts.py 死代码~~（已清理：`CONSOLIDATION_PROMPT` 无人引用，固化实际用 consolidate.py 的 `_CONSOLIDATION_PROMPT`）
 14. ~~嵌入模型配置不生效~~（已修复 2026-08-16：`LLMClient.embed()` 硬编码 `text-embedding-3-small`，`llm_embed_model` 配置与面板设置从未生效；现 embed 接受 model 参数，main 注入配置）
 15. ~~测试台回复不进历史~~（已修复 2026-08-16：`handle_text` 不传 on_part 导致 parts 为空，assistant 回复不落库、emotion 不观察，多轮测试对话 LLM 看不到自己上轮回复；现与 `_reply_inner` 一致落库）
+16. ~~昵称缓存无界增长~~（已修复 2026-08-16：`OneBot11Adapter._name_cache` 只查过期从不清理，长期运行累积所有戳过 bot 的用户条目；超 500 条时清理过期项）
+17. ~~探测 LLM 阻塞事件循环~~（已修复 2026-08-16：`_probe_llm` 用同步 `urllib.request` 在 async 端点内最多阻塞 8 秒，测试连接期间整个 bot 卡住；改 `asyncio.to_thread`）
+18. ~~超长消息原样进记忆库~~（已修复 2026-08-16：EPISODIC/CORE 记忆直接存整条用户消息（最长 3000 字符），污染向量与召回；截断到 300 字符）
 
 ## 关键决策记录
 

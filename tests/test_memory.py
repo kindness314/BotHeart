@@ -101,3 +101,19 @@ async def test_consolidation_ingests_without_llm(db, llm_mock, vector_offline):
     await con.run_consolidation()
     after = len(await store.query(person_id="qq:u1"))
     assert after == before
+
+async def test_ingest_truncates_long_content(db, llm_mock, vector_offline):
+    """超长消息落库时截断到 _CONTENT_MAX，避免污染向量与召回。"""
+    from botheart.memory.consolidate import _CONTENT_MAX
+
+    store = MemoryStore(db, vector_offline)
+    con = MemoryConsolidator(db, store, llm_mock)
+    long = "记住，今天发生了一件很重要的事：" + "很长很长的细节描述" * 30
+    turns = [{"role": "user", "content": long, "ts": time.time()}]
+    await con.ingest_conversation("ch1", turns, {"p1"})
+    rows = await db.query("SELECT content FROM memories")
+    assert len(rows) == 1
+    assert len(rows[0]["content"]) <= _CONTENT_MAX
+    # 「记住，」前缀被提取为指令文本，落库内容是去掉前缀后的截断
+    instruction_text = "今天发生了一件很重要的事：" + "很长很长的细节描述" * 30
+    assert rows[0]["content"] == instruction_text[:_CONTENT_MAX]

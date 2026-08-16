@@ -170,6 +170,11 @@ class OneBot11Adapter(Adapter):
         cached = self._name_cache.get(user_id)
         if cached and now - cached[1] < 600:
             return cached[0]
+        # 防无界增长：缓存超 500 条时清理过期项
+        if len(self._name_cache) > 500:
+            stale = [k for k, (_, t) in self._name_cache.items() if now - t >= 600]
+            for k in stale:
+                self._name_cache.pop(k, None)
         name = user_id
         try:
             resp = await self.client.call_action("get_stranger_info", {"user_id": user_id})
