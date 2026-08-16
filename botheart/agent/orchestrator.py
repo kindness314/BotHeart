@@ -170,6 +170,7 @@ class AgentOrchestrator:
         text = await self.llm.chat(
             [{"role": "system", "content": card.speech_style}, {"role": "user", "content": prompt}],
             model=settings.llm_chat_model,
+            temperature=settings.llm_temperature,
         )
         text = (text or "").strip()
         if not text:
@@ -381,7 +382,8 @@ class AgentOrchestrator:
             if tools:
                 # 有工具：内容先攒着，等本轮结束确认无工具调用再推流
                 stream = self.llm.stream_chat_with_tools(
-                    round_msgs, tools, model=settings.llm_think_model
+                    round_msgs, tools, model=settings.llm_think_model,
+                    temperature=settings.llm_temperature,
                 )
                 async for event, payload in stream:
                     if event == "content":
@@ -390,7 +392,7 @@ class AgentOrchestrator:
                         round_tools = payload
             else:
                 # 无工具：流式直通，成句即推
-                stream = self.llm.stream_chat(round_msgs, model=settings.llm_chat_model)
+                stream = self.llm.stream_chat(round_msgs, model=settings.llm_chat_model, temperature=settings.llm_temperature)
                 async for chunk in stream:
                     await feed(chunk)
             if round_tools:
@@ -484,10 +486,10 @@ class AgentOrchestrator:
                 return
             old = await self._get_compacted(channel_key)
             excerpt = f"（之前的摘要）{old['summary']}\n" if old else ""
-            excerpt += "\n".join(f"{r['role']}: {r['content']}" for r in rows)
             raw = await self.llm.chat(
                 [{"role": "user", "content": COMPACTION_PROMPT.format(messages=excerpt[:6000])}],
                 model=settings.llm_think_model,
+                temperature=settings.llm_temperature,
             )
             summary, key_msgs = self._parse_compaction(raw)
             if not summary:

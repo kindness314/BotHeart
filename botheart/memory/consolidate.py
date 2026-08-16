@@ -332,6 +332,7 @@ class MemoryConsolidator:
             raw = await self.llm.chat(
                 [{"role": "user", "content": prompt}],
                 model=settings.llm_think_model,
+                temperature=settings.llm_temperature,
             )
         except Exception:
             log.warning("LLM 总结失败（通道 %s），本次跳过", channel_key, exc_info=True)
@@ -387,6 +388,7 @@ class MemoryConsolidator:
                 raw = await self.llm.chat(
                     [{"role": "user", "content": _PROFILE_PROMPT.format(name=person["name"], memories=memories[:6000])}],
                     model=settings.llm_think_model,
+                    temperature=settings.llm_temperature,
                 )
             except Exception:
                 log.warning("画像生成失败（person %s）", pid, exc_info=True)

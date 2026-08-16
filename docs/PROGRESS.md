@@ -68,6 +68,7 @@
 29. ~~主动对话群聊遍历浪费~~（已修复 2026-08-16：`_run_round` 遍历群聊通道时 `_find_person` 永远查不到（channel_id 是群号非用户），静默跳过；显式过滤 GROUP 通道并注释设计意图）
 30. ~~.env / persona.yaml 非原子写入~~（已修复 2026-08-16：面板保存设置/人设直接覆盖文件，进程崩溃会留下半写文件；改临时文件 + 原子替换）
 31. ~~固化并发重复摄取~~（已修复 2026-08-16：定时循环与 `/梦境` 手动触发并发跑 `run_consolidation`，同时读游标导致同一批消息被两次摄取（重复记忆 + 重复 LLM 扣费）；加 asyncio.Lock 防重入）
+32. ~~llm_temperature 配置从未生效~~（已修复 2026-08-16：面板可编辑并写入 .env，但所有 LLM 调用都不传 temperature，`LLMClient.stream_chat` 硬编码 0.8 与配置 0.85 也不一致；现编排器/固化/压缩/主动对话全部传 `settings.llm_temperature`，`stream_chat_with_tools` 补 temperature 参数）
 
 ## 关键决策记录
 

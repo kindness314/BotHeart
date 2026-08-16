@@ -136,6 +136,7 @@ class LLMClient:
         messages: list[dict[str, str]],
         tools: list[dict[str, Any]],
         model: str | None = None,
+        temperature: float | None = None,
     ) -> AsyncIterator[tuple[str, Any]]:
         """流式对话 + 工具调用。
 
@@ -151,6 +152,7 @@ class LLMClient:
             model=model or "gpt-4o",
             messages=messages,
             tools=tools,
+            temperature=temperature if temperature is not None else 0.8,
             stream=True,
         )
         pending: dict[int, dict[str, str]] = {}

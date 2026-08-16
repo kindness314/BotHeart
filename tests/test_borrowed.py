@@ -102,7 +102,7 @@ class ProfileStubLLM:
 
     mock = False
 
-    async def chat(self, messages, model=None):
+    async def chat(self, messages, model=None, temperature=None):
         return (
             '{"summary": "小明的画像：喜欢年糕，最近在找工作", '
             '"preferences": ["喜欢年糕"], "relationships": [], '
@@ -169,7 +169,7 @@ class SummaryStubLLM:
 
     mock = False
 
-    async def chat(self, messages, model=None):
+    async def chat(self, messages, model=None, temperature=None):
         return (
             '[{"content": "用户透露了银行卡密码", "subject": "银行卡", "importance": 0.9}]'
         )
@@ -245,3 +245,18 @@ async def test_embed_mock_ignores_model(llm_mock):
     """mock 模式 embed 不要求 model 参数（保持向后兼容）。"""
     vecs = await llm_mock.embed(["你好"])
     assert vecs and len(vecs[0]) > 0
+
+async def test_chat_passes_temperature(monkeypatch):
+    """chat 必须把 temperature 传给客户端（llm_temperature 配置生效而非硬编码 0.8）。"""
+    from botheart.core.llm import LLMClient
+
+    client = LLMClient("http://x/v1", "sk-test", mock=False)
+    seen: dict = {}
+
+    async def fake_stream(self, messages, model=None, temperature=None):
+        seen["temperature"] = temperature
+        yield "ok"
+
+    monkeypatch.setattr(LLMClient, "stream_chat", fake_stream)
+    await client.chat([{"role": "user", "content": "hi"}], model="m", temperature=0.3)
+    assert seen["temperature"] == 0.3
