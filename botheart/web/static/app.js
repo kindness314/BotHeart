@@ -208,6 +208,7 @@ const SET_FIELD_IDS = {
   llm_mock: "setLlmMock",
   napcat_ws_url: "setNapcatWsUrl",
   napcat_token: "setNapcatToken",
+  napcat_qq: "setNapcatQq",
   initiator_enabled: "setInitiatorEnabled",
   initiator_interval_min: "setInitiatorInterval",
   initiator_max_per_day: "setInitiatorMaxPerDay",
@@ -377,7 +378,7 @@ async function saveSettings() {
   const s = await api("/api/settings", { method: "PUT", body });
   settingsSnapshot = s;
   for (const key in SET_FIELD_IDS) setVal(SET_FIELD_IDS[key], s[key]);
-  toast("设置已保存并即时生效");
+  toast("napcat_qq" in body ? "设置已保存（NapCat 免扫码需 docker compose up -d 后生效）" : "设置已保存并即时生效");
   await renderSettingsStatus();
   // 保存后自动做连通性测试，所见即所得
   if (s.llm_api_key && !s.llm_mock) testSettings("llm");

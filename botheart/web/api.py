@@ -33,6 +33,7 @@ log = get_logger(__name__)
 VERSION = "0.1.0"
 STATIC_DIR = Path(__file__).parent / "static"
 ENV_PATH = Path(".env")  # 项目根目录的 .env 文件
+NAPCAT_ENV_PATH = Path("docker") / ".env"  # 容器内由 compose 挂载（宿主机 docker/.env），存 NAPCAT_QQ
 
 # 面板可编辑的配置键 → .env 中的环境变量名
 _EDITABLE_KEYS: dict[str, str] = {
@@ -156,7 +157,11 @@ def _env_write(path: Path, env: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.replace(path)
+    except OSError:
+        # Docker 挂载（如 bind mount）不支持原子替换（Device busy）→ 直接覆盖写
+        path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -175,6 +180,7 @@ def _settings_snapshot(deps: WebDeps) -> dict[str, Any]:
         if key in _MASKED_KEYS:
             value = _mask(value, _MASK_API_KEY if key == "llm_api_key" else _MASK_TOKEN)
         out[key] = value
+    out["napcat_qq"] = _env_read(NAPCAT_ENV_PATH).get("NAPCAT_QQ", "")
     return out
 
 
@@ -282,6 +288,7 @@ class SettingsUpdate(BaseModel):
     llm_mock: bool | None = None
     napcat_ws_url: str | None = None
     napcat_token: str | None = None
+    napcat_qq: str | None = None  # NapCat 快速登录 QQ 号（写 docker/.env 的 NAPCAT_QQ，空 = 恢复扫码）
     owner_binding: str | None = None
     admin_token: str | None = None
     initiator_enabled: bool | None = None
@@ -326,12 +333,20 @@ class BindBody(BaseModel):
 
 
 def _make_require_auth(deps: WebDeps):
-    """构造 Bearer token 鉴权依赖（admin_token 为空时不鉴权）。"""
+    """构造 Bearer token 鉴权依赖。
+
+    未配置 admin_token 时仅放行回环客户端（本机访问），非回环一律 401，
+    防止面板在 0.0.0.0 / 局域网下无鉴权暴露。
+    """
+    _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
     async def require_auth(request: Request) -> None:
         admin_token = deps.settings.admin_token
         if not admin_token:
-            return
+            client_host = (request.client.host if request.client else "") or ""
+            if client_host in _LOOPBACK_HOSTS:
+                return
+            raise HTTPException(status_code=401, detail="未授权：未配置 admin_token，仅允许本机访问")
         auth = request.headers.get("Authorization", "")
         if auth != f"Bearer {admin_token}":
             raise HTTPException(status_code=401, detail="未授权：请提供正确的 Bearer Token")
@@ -456,6 +471,18 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 setattr(deps.settings, key, value)
             except Exception:
                 log.exception("热更新设置字段 %s 失败", key)
+        # NapCat 免扫码 QQ：写 docker/.env 的 NAPCAT_QQ（与主 .env 分离），需重建 napcat 容器生效
+        if "napcat_qq" in updates:
+            qq = (updates["napcat_qq"] or "").strip()
+            napcat_env = await asyncio.to_thread(_env_read, NAPCAT_ENV_PATH)
+            if qq:
+                napcat_env["NAPCAT_QQ"] = qq
+            else:
+                napcat_env["NAPCAT_QQ"] = ""  # 写空值行而非删键：0 字节写入在 Docker Desktop 挂载上不传播
+            # Docker Desktop 单文件 bind mount 不支持 os.replace 原子替换（Device busy），直接覆盖写
+            text = "".join(f"{k}={v}\n" for k, v in napcat_env.items())
+            await asyncio.to_thread(NAPCAT_ENV_PATH.write_text, text, encoding="utf-8")
+            log.info("Web 面板更新 NapCat 免扫码 QQ: %s", qq or "（已清除，恢复扫码）")
         if changed:
             await asyncio.to_thread(_env_write, ENV_PATH, env)
             log.info("Web 面板更新配置: %s", ", ".join(changed))

@@ -242,6 +242,9 @@ docker pull docker.m.daocloud.io/mlikiowa/napcat-docker:latest && docker tag doc
 ```
 2. 或给 Docker 配置 registry-mirror（在 Docker Desktop 设置 → Docker Engine 里加 `"registry-mirrors": ["https://docker.m.daocloud.io"]`），之后 `docker compose up -d` 即可。
 
+**Q：NapCat 每次重启都要重新扫码登录？**
+扫码登录成功一次后，在 `docker/.env` 写入 `NAPCAT_QQ=<你的QQ号>`（如 `NAPCAT_QQ=520060114`），再 `docker compose up -d` 重建 napcat，NapCat 会用本地登录态自动快速登录，此后重启 / 重建容器都免扫码。想恢复手动扫码就删掉这一行。
+
 ## 项目结构
 
 ```
