@@ -46,3 +46,27 @@ async def test_decay_back_to_baseline():
 def test_describe_text():
     e = EmotionEngine()
     assert "心情" in e.describe()
+
+
+async def test_anger_dim_rises():
+    e = EmotionEngine()
+    await e.observe("我好生气，气死我了", is_user=True)
+    s = e.get_state()
+    assert s.anger > 0.25, f"愤怒维度应上升，got {s.anger}"
+
+
+async def test_joy_dim_rises():
+    e = EmotionEngine()
+    await e.observe("哈哈 今天超开心", is_user=True)
+    assert e.get_state().joy > 0.25
+
+
+async def test_state_persists_across_sessions(db):
+    """跨会话：情绪状态存入 kv，新引擎可恢复。"""
+    e1 = EmotionEngine(db=db)
+    await e1.observe("哈哈 太高兴了", is_user=True)
+    joy = e1.get_state().joy
+    assert joy > 0.2
+    e2 = EmotionEngine(db=db)
+    await e2.observe("嗯", is_user=True)  # 触发 load
+    assert e2.get_state().joy > 0.2, "joy 应从持久化恢复而非默认 0.1"

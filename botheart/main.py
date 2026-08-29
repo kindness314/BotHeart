@@ -45,6 +45,7 @@ class ServiceStatus:
         self.qdrant_available: bool = False
         self.sandbox_available: bool = False
         self.initiator_enabled: bool = settings.initiator_enabled
+        self.persona_name: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -67,7 +68,7 @@ class ServiceStatus:
                 "initiator": {"enabled": self.initiator_enabled},
             },
             "version": "0.1.0",
-            "persona_name": "",
+            "persona_name": self.persona_name,
         }
 
 
@@ -80,7 +81,7 @@ class AppContext:
         self.db = DB(settings.data_dir / "botheart.db")
         self.llm = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_mock)
         self.persona = PersonaManager(settings.persona_path)
-        self.emotion = EmotionEngine()
+        self.emotion = EmotionEngine(db=self.db)
         # 嵌入引擎：本地 fastembed（离线）或 LLM 供应商嵌入 API
         embed_fn = lambda texts: self.llm.embed(texts, settings.llm_embed_model)
         if settings.embed_engine == "local":

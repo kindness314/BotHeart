@@ -47,13 +47,52 @@ class PersonaCard(BaseModel):
 
 
 class EmotionState(BaseModel):
-    """情感状态：valence(正负) + arousal(兴奋度)，随时间衰减。"""
+    """情感状态：valence/arousal 两维 + 基本情绪多维护度，随时间衰减，可跨会话持久化。"""
 
     valence: float = 0.2  # -1.0 ~ 1.0
     arousal: float = 0.3  # 0.0 ~ 1.0
+    joy: float = 0.1  # 喜悦 0.0 ~ 1.0
+    sadness: float = 0.0  # 悲伤
+    anger: float = 0.0  # 愤怒
+    fear: float = 0.0  # 焦虑/恐惧
+    surprise: float = 0.0  # 惊喜
     label: str = "平静"
     updated_at: float = 0.0
 
+    def dominant(self) -> str:
+        """当前最强的情绪标签（多维护度得分最高者；都不显著则平静）。"""
+        dims = {
+            "喜悦": self.joy,
+            "悲伤": self.sadness,
+            "愤怒": self.anger,
+            "焦虑": self.fear,
+            "惊喜": self.surprise,
+        }
+        peak = max(dims, key=dims.get)
+        return peak if dims[peak] >= 0.35 else "平静"
+
+    def to_dict(self) -> dict:
+        """供持久化/表情联动使用（跳过 pydantic 辅助字段）。"""
+        return {
+            "valence": self.valence,
+            "arousal": self.arousal,
+            "joy": self.joy,
+            "sadness": self.sadness,
+            "anger": self.anger,
+            "fear": self.fear,
+            "surprise": self.surprise,
+            "label": self.label,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "EmotionState":
+        return cls(**{k: data.get(k) for k in cls.model_fields if k in data})
+
     def describe(self) -> str:
         """转为可注入 prompt 的文字描述。"""
-        return f"当前心情：{self.label}（积极度 {self.valence:+.1f}，兴奋度 {self.arousal:.1f}）"
+        main = self.dominant()
+        detail = f"，当下处于「{main}」" if main != "平静" else ""
+        return (
+            f"当前整体心情：{main}{detail}（积极度 {self.valence:+.1f}，兴奋度 {self.arousal:.1f}）"
+        )
