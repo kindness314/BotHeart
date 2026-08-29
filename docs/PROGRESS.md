@@ -1,14 +1,16 @@
 # BotHeart 项目进度与归档
 
-最后更新：2026-08-16
+最后更新：2026-08-29
 
 ## 当前状态
 
-- **测试**：96 个全绿（`pytest tests/`，覆盖记忆/编排器/插件/适配器/前端工具/并发/安全/配置）
-- **部署**：Docker Compose 三服务运行中（botheart / napcat / qdrant）
-- **QQ 接入**：已连通并稳定（NapCat WS 3001，token 认证通过）
-- **LLM**：OpenCode Go 订阅（`https://opencode.ai/zen/go/v1`，模型 `deepseek-v4-flash`）
+- **测试**：105 个全绿（`pytest tests/`，覆盖记忆/编排器/插件/适配器/前端/情绪/并发/安全/配置）
+- **部署**：Docker Compose（项目名 botheart）三服务运行中；NapCat **免扫码**（ACCOUNT + 密码 MD5），机器/容器重启自动登录；管理面板与 NapCat 端口**全部仅本机回环绑定**（127.0.0.1），杜绝 LAN 暴露
+- **QQ 接入**：群聊 @/引用/戳一戳触发；回复首条带引用、emoji 表情贴标、多句合并降频
+- **LLM**：真实 deepseek-v4-flash（本地 512 维嵌入）
+- **情绪**：多维基本情绪（喜悦/悲伤/愤怒/焦虑/惊喜）+ 跨会话持久化，驱动表情贴标与回复风格
 - **人设**：「心」人格宪法（完整注入 system prompt 顶部，最高优先级）
+- **安全**：admin_token 空时仅回环放行（非回环 401）、NapCat WS/WebUI 强随机 token、Docker 端口回环绑定（详见「已知问题」#56-60）
 
 ## 已完成功能
 
@@ -78,6 +80,36 @@
 40. ~~embed_local_model 字段缺失致 local 嵌入启动崩溃~~（已修复 2026-08-16：`main.py` 引用 `settings.embed_local_model` 但 config.py 从未定义，`BOTHEART_EMBED_ENGINE=local` 时启动即 AttributeError，此前从未跑通；补字段并加回归测试）
 41. ~~工具/记忆/沙箱参数硬编码不可调~~（已配置化 2026-08-16：`agent_tool_rounds`（思考轮数）、`sandbox_retry_attempts`（沙箱失败重试）、`rate_window_s`、`memory_recency_halflife_days`、`memory_delete_importance/age_days`、`memory_content_max_chars`、`initiator_channel_cooldown_s` 全部开放；面板新增「对话行为/记忆系统/代码沙箱」三组设置项，快照动态覆盖全部可编辑键）
 
+### 2026-08-18 部署验证（docker compose 首次真实部署）
+
+42. ~~面板状态页人设名恒空~~（已修复：`ServiceStatus.to_dict()` 硬编码 `persona_name: ""`，watcher 赋值的实例属性从不被读取，api.py 取到的正确值又被 status_fn 的 `""` 覆盖；改读 `self.persona_name`）
+43. ~~pyproject 缺 fastembed 依赖~~（已修复：`BOTHEART_EMBED_ENGINE=local` 在容器部署时静默降级——local_embed.py 延迟导入，fastembed 从未进 pyproject，容器镜像必然没有；补 `fastembed>=0.3` 后本地嵌入可用，首次下载模型 55MB）
+44. ~~向量集合维度不匹配写入失败~~（已修复：mock 伪向量 64 维创建集合后切 local 512 维，upsert 每次 400 拒绝且只记 warning 无感知；`VectorStore.init` 现检测集合维度与当前嵌入不一致时删除重建并告警）
+45. ~~向量召回部署环境恒坏~~（已修复：qdrant-client 1.12+ 移除 `client.search`，部署环境 1.19.0 下 `search` 每次 AttributeError → 向量召回静默降级 SQLite，宿主测试因旧版/未覆盖而全绿；改 `query_points` 并 hasattr 兼容旧版）
+46. ~~mock 测试对话污染真实历史~~（已修复 2026-08-18，见 #48：mock 模式的 assistant 回复不再落库）
+47. **Docker 运维整理（2026-08-18）**：① 删除 Nekro-Agent 遗留（08-13 并行尝试的另一 QQ bot 框架：4 容器 + 2 卷 + 网络 + kromiose 镜像）；② open-design 项目改名 `omp-open-design`（数据卷迁移保留 7.5MB，omp 的 MCP 走 OD_DAEMON_URL 端口 7456 不受影响）；③ BotHeart compose 项目名 `docker` → `botheart`（顶层 `name:` + 三服务 `container_name:` + 卷固定名，NapCat 登录态与 qdrant 数据卷迁移保留，端口不变）
+48. ~~mock 测试对话污染真实上下文~~（已修复：`_save_history` 对 mock 模式的 assistant 模板回复跳过落库（用户消息照常、固化不受影响）；新增回归测试 `test_mock_reply_not_saved_to_history`，全量 97 绿）
+49. ~~SQLite 默认 journal 模式并发写锁库~~（已修复：`db.init` 加 `PRAGMA journal_mode=WAL` + `busy_timeout=5000` + `synchronous=NORMAL`，聊天写入并发不互锁）
+50. ~~面板保存配置在 Docker 部署下 500~~（已修复：`_env_write` 的 `os.replace` 原子替换在 bind mount 上报 Device busy，面板保存**任何**设置都 500 且不持久化（仅内存生效、LLM 不热更新）；改为 `os.replace` 失败时回退直接覆盖写；napcat_qq 的 docker/.env 分支同理）
+51. ~~群聊不生效（send_msg/get_login_info 全部 action 超时）~~（已修复：`OneBot11Client._run` 的 `await on_event(data)` 阻塞 WS recv 循环——消息处理要跑 LLM 数秒，期间 NapCat 回的 action 响应（发消息/查登录态）读不到全部 10s 超时，群聊/私聊回复发不出去，但事件接收正常（NapCat 侧验证 0.2s 即响应，问题在客户端）。改事件入 `asyncio.Queue` 由独立 `_event_worker` 处理，recv 循环只快速分发；修复后 action 超时归零）
+52. ~~群聊 @ 触发失效（群聊不回复）~~（已修复：`OneBot11Adapter` 为文本去噪剥离对机器人的 @ 段，但编排器 `_should_respond` 的 @ 触发判定依赖 `segments` 里的 AT——剥离后永远判定不到，单字人设名又不做子串匹配（见 #9），导致群聊 @ 不回复（引用触发正常）。`ChatMessage` 加 `mentioned` 字段，adapter 剥离 @ 时打标记，编排器据此触发；补测试 `test_group_at_other_not_mentioned`）
+53. **群聊回话优化（2026-08-18）**：① 首条回复带引用（`REPLY` 引用被回复群消息，后续拆条/合并条不带；`_reply_inner.flush_send` 用 `is_first` 只给整条回复第一条加引用）；② 短句攒到 80 字或 2 段合并发一条降频，超长按 `reply_split_len` 切分；③ 语义切分重构——`feed` 不再把**单换行**当切分符（原来动作行「（微微一愣，…）」被单独切出刷屏），只按句末标点/空行切，且**括号未闭合时不切**，动作描述与主句结为同一语义单元
+54. ~~情感引擎从两维升级为多维~~（已增强 2026-08-18：`EmotionState` 加 **joy/sadness/anger/fear/surprise** 五个基本情绪维度（保留 valence/arousal），`EmotionEngine` 关键词分别驱动各维，`dominant()` 推当前主打情绪注入 prompt；情绪状态**持久化到 kv 表跨会话/重启保持**（`EmotionEngine(db=...)`，observe 自动 load/save）；补多维与跨会话恢复测试）
+55. ~~表情贴标改按回复内容动态选~~（已改 2026-08-18：从「收到时按情绪状态三档」改为**回复生成后按回复文本基调**选（`_emoji_for_text` 扫描回复关键词→QQ 表情 id），触发仍限群聊 @/引用）
+
+### 2026-08-19 安全扫描与加固（全量 pytest 105 绿）
+
+56. ~~Docker 端口全映射 0.0.0.0，局域网直连~~（已修复：`docker-compose.yml` 把 **Web 面板 8080** 与 **napcat 3001/6099** 全部改为 `127.0.0.1:` 回环绑定；容器间仍走内部 bridge 网络（`napcat:3001`）互通，不依赖宿主映射，杜绝 LAN/公网直连。napcat **3000（HTTP API 调试口）不映射宿主**——本机 vercel dev 进程占用 127.0.0.1:3000，且 botheart 走 3001 WS 足够；如需 HTTP 调试可自行映射其它宿主端口）
+57. ~~admin_token 为空时不鉴权~~（已修复：`web/api.py` `_make_require_auth` 未配置 admin_token 时**仅放行回环客户端**（127.0.0.1/::1/localhost），非回环一律 401——即使 bind 0.0.0.0 也会拒局域网/公网请求，不再无鉴权暴露；补 2 个 auth 契约测试 `test_auth_no_token_loopback_allowed_nonloopback_denied` / `test_auth_with_token_validates_bearer`）
+58. ~~NapCat WS/WebUI 弱/空 token~~（已加固：运行时 `onebot11_520060114.json`/`onebot11_521060114.json` 的 WS token 对齐 `BOTHEART_NAPCAT_TOKEN` 保持兼容，`webui.json` token 换 24 位随机；**模板 `onebot11.json`（被 git 追踪）还原为空 token**，避免把真实 token 打进 git；仅改 gitignored 运行时文件）
+59. **安全扫描结论（无高严重硬编码）**：源码零硬编码密钥（`grep sk-/ghp_/AKIA/password=` 无命中）；`.env`/`docker/.env`/`data/`（含 admin_token.txt/botheart.db）全 gitignore 且 git 历史无 sk- 泄漏；SQL 全参数化；`/calc` 用 AST 白名单非 eval；yaml 全 safe_load；sandbox `--network none` 隔离
+60. **重建部署验证（2026-08-19）**：`docker compose up -d --build` 三服务启动；botheart 成功连上 NapCat `ws://napcat:3001`（证明新旧 token 对齐、WS 鉴权生效）；`netstat` 确认 8080/3001/6099 全部仅回环绑定，无 `0.0.0.0`/`[::]` 局域网暴露
+
+### 2026-08-29 桌面应用真机打包验证
+
+61. ~~build.ps1 在 Windows PowerShell 5.1 下解析失败~~（已修复：脚本是 UTF-8 无 BOM，`powershell -File` 按 GBK 解码中文导致 `Write-Host "[错误]…"` 报 "Array index expression is missing" 解析错误，无法打包；补 UTF-8 BOM 后 `powershell -File desktop\build.ps1` 三步骤全绿）
+62. **BotHeart.exe 本机打包验证通过（2026-08-29）**：PyInstaller 6.22.2 + Python 3.14.5 产物 18MB onefile；真机（有桌面会话）启动后弹出主窗口「BotHeart — 有心的 AI 家人」1280×840，WebView2 渲染树完整（Chrome_WidgetWin + RenderWidgetHost + D3D）；后端日志完整还原免登录链路——首次 `/api/status` 401 → localStorage 注入 token + reload → `/api/status` 200 → 面板自动拉取 settings/persona/approvals 全部 200，登录态生效
+
 ## 关键决策记录
 
 | 决策 | 理由 |
@@ -90,6 +122,9 @@
 | 三类触发：@ / 回复引用机器人消息 / 戳一戳 | 对齐常见 IM 机器人交互习惯；引用触发用 get_msg 确认发送者是 bot 再响应，避免误触发 |
 | admin_token 文件存在则复用 | 避免每次重启更换 token 导致"每次都要重新登录" |
 | 压缩归档而非删除 | 借鉴 max 的不可变账本：原文不可变保留，摘要可回溯，坏摘要不丢数据 |
+| Docker 端口回环绑定（127.0.0.1） | 管理面板/NapCat 默认仅本机访问，杜绝 LAN/公网直连；容器间内部 bridge 网络互访不依赖宿主端口映射，功能不受影响 |
+| admin_token 空时非回环拒绝 | 未配置 token 也不在 0.0.0.0/LAN 下无鉴权暴露（仅回环本机放行），Admin 面板最坏情况不裸奔 |
+| NapCat WS token 对齐 BOTHEART_NAPCAT_TOKEN | BotHeart↔NapCat 带 token 鉴权连接；模板 onebot11.json 保持空 token 不入库，运行时配置才硬化 |
 | 本地嵌入引擎（fastembed） | 借鉴 Lilara 的本地向量化：解决供应商无嵌入模型时的向量记忆降级问题 |
 | 记忆结构化与版本链 | 同主题新记忆取代旧记忆（superseded 标记，可审计回溯），召回只取当前有效版本，保证记忆不错乱 |
 | 用户画像卡 | LLM 把人物记忆聚合为结构化画像（喜好/关系/重要事实/近况），注入上下文并展示在人物页 |
@@ -100,10 +135,12 @@
 | 安全加固 | 记忆按说话人隔离（私聊绝不写 global）、入站消息截断、回复限流、数据目录权限收紧、面板默认 127.0.0.1 |
 | 遗留治理 | 引用缓存用完即删、CORE 记忆容量上限归档、测试对话不参与固化、戳一戳豁免限流、启发式摄取接入固化流程、状态页数据体积显示 |
 | 参数配置化 | 工具轮数/沙箱重试/记忆衰减等影响 Bot 效果的数字全部开放为 BOTHEART_* 配置并上面板（带中文说明），用户可调而无需改代码 |
+| 固化排除 console 通道 | 固化摄取 `WHERE channel_key NOT LIKE 'console:%'`（consolidate.py:195）：console/测试台对话参与固化会污染真实记忆与画像卡，与「测试对话不参与固化」同源设计 |
 
 ## 待办
 
 - [x] ~~确认 QQ 消息不回复的具体场景~~（已按三类触发实现并测试）
-- [ ] `docker compose up -d --build` 应用全部改动（唯一未实际部署的环节）
-- [ ] 实测「心」回复质感与画像卡效果，按反馈调注入层
-- [ ] 桌面应用 BotHeart.exe 本机打包验证（headless 环境无法开窗）
+- [x] `docker compose up -d --build` 应用全部改动（2026-08-18 已完成并验证：最新代码/真实 LLM/local 512 维嵌入/向量写入与召回/前端 10 tab 全部通过；NapCat 待扫码后验证热重连与 QQ 全链路）
+- [x] ~~实测「心」回复质感与画像卡效果~~（2026-08-19 真实 LLM `deepseek-v4-flash`：多轮情绪场景稳定符合人设——动作中文全角括号、克制不表演、共情多于分析、能把话题引回对方、跨轮连贯；画像卡经临时库模拟 `qq:private:` 会话固化验证，LLM 把三条独立事实准确聚合成一张画像卡并可注入上下文）
+- [ ] 按真实用户反馈调注入层（回复质感 / 画像卡内容可依据实际相处迭代）
+- [x] ~~桌面应用 BotHeart.exe 本机打包验证~~（2026-08-29 真机验证通过，见 #62）
