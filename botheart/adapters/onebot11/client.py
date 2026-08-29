@@ -32,9 +32,16 @@ class OneBot11Client:
         self._pending: dict[str, asyncio.Future] = {}
         self._stop = False
         self._connect_task: asyncio.Task | None = None
+        # 事件队列：recv 循环只快速分发（resolve action 响应 + 入队事件），
+        # 事件由独立 worker 异步处理；否则消息处理（跑 LLM 可能数秒）会阻塞
+        # recv 循环，导致 action 响应（send_msg 等）读不到而全部超时。
+        self._event_queue: asyncio.Queue | None = None
+        self._event_task: asyncio.Task | None = None
 
     async def start(self) -> None:
         self._stop = False
+        self._event_queue = asyncio.Queue()
+        self._event_task = asyncio.create_task(self._event_worker())
         self._connect_task = asyncio.create_task(self._run())
         log.info("OneBot11 客户端启动: %s", self.ws_url)
 
@@ -64,8 +71,8 @@ class OneBot11Client:
                             fut = self._pending.pop(str(data["echo"]), None)
                             if fut and not fut.done():
                                 fut.set_result(data)
-                        elif self.on_event is not None:
-                            await self.on_event(data)
+                        elif self.on_event is not None and self._event_queue is not None:
+                            await self._event_queue.put(data)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -81,6 +88,16 @@ class OneBot11Client:
                 break
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60.0)
+
+    async def _event_worker(self) -> None:
+        """独立消费事件队列：消息处理（可能跑 LLM）不阻塞 WS recv 循环。"""
+        while self._event_queue is not None:
+            data = await self._event_queue.get()
+            try:
+                if self.on_event is not None:
+                    await self.on_event(data)
+            except Exception:
+                log.exception("事件处理失败")
 
     async def call_action(self, action: str, params: dict | None = None) -> dict | None:
         """调用 OneBot 动作，返回响应 dict；未连接/超时返回 None。"""

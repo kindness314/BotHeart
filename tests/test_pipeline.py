@@ -7,6 +7,7 @@ from botheart.core.bus import EventBus
 from botheart.identity import IdentityResolver
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore
 from botheart.plugins import PluginContext, PluginLoader
+from botheart.core.llm import LLMClient
 from botheart.sandbox import SandboxManager
 from botheart.schemas.message import (
     ChannelType,
@@ -21,6 +22,26 @@ from botheart.schemas.message import (
     text_segment,
 )
 
+
+
+class FakeRealLLM(LLMClient):
+    """非 mock 的 LLM 桩：返回固定文本，用于验证真实路径的落库等行为。"""
+
+    def __init__(self):
+        super().__init__("http://stub/v1", "sk-stub", mock=False)
+        self._client = object()  # 绕过父类 mock=False 的 _client 断言
+
+    async def stream_chat(self, messages, model=None, temperature=None):
+        yield "（测试回复）这是真实路径的回复"
+
+    async def stream_chat_with_tools(self, messages, tools=None, model=None, temperature=None):
+        yield ("content", "（测试回复）这是真实路径的回复")
+
+    async def chat(self, messages, model=None, temperature=None):
+        return "（测试回复）这是真实路径的回复"
+
+    async def embed(self, texts, model=None):
+        return [[0.0] * 64 for _ in texts]
 
 class FakeQQAdapter(Adapter):
     platform = Platform.QQ
@@ -51,12 +72,12 @@ class FakeQQAdapter(Adapter):
         return table.get(msg_id)
 
 
-async def make_orch(db, tmp_path, llm_mock, vector_offline):
+async def make_orch(db, tmp_path, llm_mock, vector_offline, adapter_factory=FakeQQAdapter):
     from botheart.core.approval import ApprovalService
 
     bus = EventBus()
     adapters = AdapterRegistry()
-    qq = FakeQQAdapter(bus)
+    qq = adapter_factory(bus)
     adapters.register(qq)
     store = MemoryStore(db, vector_offline)
     recall = MemoryRecallService(db, store, vector_offline)
@@ -95,7 +116,7 @@ async def test_start_is_idempotent(db, tmp_path, llm_mock, vector_offline, monke
     """start() 重复调用不重复订阅：一条消息只触发一次回复（防重复发送）。"""
     from botheart.config import settings
 
-    monkeypatch.setattr(settings, "rate_cool_down_s", 0.0)  # 关冷却，专注幂等性
+    monkeypatch.setattr(settings, "rate_cool_down_s", 0.0)
     orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
     msg = ChatMessage(
         platform=Platform.QQ,
@@ -103,7 +124,7 @@ async def test_start_is_idempotent(db, tmp_path, llm_mock, vector_offline, monke
         sender_id="10001", sender_name="张三",
         segments=[text_segment("在吗")], raw_text="在吗",
     )
-    await orch.handle_message(msg)
+    await orch.handle_message(msg)  # 第一次正常回复，取基线
     first = len(qq.sent)
     qq.sent.clear()
     await orch.start()  # make_orch 已 start 一次，这里再 start（重复订阅）
@@ -111,15 +132,27 @@ async def test_start_is_idempotent(db, tmp_path, llm_mock, vector_offline, monke
     assert len(qq.sent) == first, "重复 start 不应导致重复回复"
 
 
-async def test_handle_text_saves_assistant_history(db, tmp_path, llm_mock, vector_offline):
-    """测试台回复也落库为 assistant 消息：多轮对话 LLM 能看到自己的上轮回复。"""
-    orch, _ = await make_orch(db, tmp_path, llm_mock, vector_offline)
+async def test_handle_text_saves_assistant_history(db, tmp_path, vector_offline):
+    """真实 LLM 路径：测试台回复落库为 assistant 消息（多轮对话连贯）。"""
+    orch, _ = await make_orch(db, tmp_path, FakeRealLLM(), vector_offline)
     await orch.handle_text("你好呀")
     rows = await db.query(
         "SELECT role, content FROM messages WHERE channel_key='console:private:console' ORDER BY ts"
     )
     assert [r["role"] for r in rows] == ["user", "assistant"]
-    assert "模拟回复" in rows[1]["content"]
+    assert "这是真实路径的回复" in rows[1]["content"]
+
+
+async def test_mock_reply_not_saved_to_history(db, tmp_path, llm_mock, vector_offline):
+    """mock 模式的模板回复不落库：避免污染切回真实 LLM 后的上下文（PROGRESS #46）。"""
+    orch, _ = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await orch.handle_text("你好呀")
+    rows = await db.query(
+        "SELECT role FROM messages WHERE channel_key='console:private:console' ORDER BY ts"
+    )
+    assert [r["role"] for r in rows] == ["user"], "mock 回复不应进入历史"
+
+
 
 
 async def test_group_message_without_mention_skipped(db, tmp_path, llm_mock, vector_offline):
@@ -291,7 +324,7 @@ async def test_poke_not_rate_limited(db, tmp_path, llm_mock, vector_offline, mon
 
 async def test_proactive_message_saved_to_history(db, tmp_path, llm_mock, vector_offline):
     """主动问候落库为 assistant 历史：用户回复时上下文包含 bot 的问候。"""
-    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    orch, qq = await make_orch(db, tmp_path, FakeRealLLM(), vector_offline)
     person = await orch.identity.resolve(Platform.QQ, "10001", "小明")
     channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001")
     await orch.proactive_message(person, channel)
@@ -300,4 +333,76 @@ async def test_proactive_message_saved_to_history(db, tmp_path, llm_mock, vector
         "SELECT role, content FROM messages WHERE channel_key='qq:private:10001' AND role='assistant'"
     )
     assert len(rows) == 1
-    assert "模拟回复" in rows[0]["content"]
+    assert "这是真实路径的回复" in rows[0]["content"]
+
+
+class RecAdapter(FakeQQAdapter):
+    """记录发送 segments（含 REPLY）与表情贴标的适配器桩。"""
+
+    def __init__(self, bus):
+        super().__init__(bus)
+        self.sent_parts: list[list] = []
+        self.emoji_taps: list[tuple] = []
+
+    async def send(self, channel, segments):
+        self.sent_parts.append(segments)
+        self.sent.append(extract_text(segments))
+        return OutgoingMessage(channel=channel, segments=segments)
+
+    async def add_emoji_like(self, message_id, emoji_id):
+        self.emoji_taps.append((str(message_id), int(emoji_id)))
+
+
+class MultiLLM(FakeRealLLM):
+    """返回多句的 LLM 桩：验证拆条/合并/引用/表情。"""
+
+    def __init__(self, sentences):
+        super().__init__()
+        self.sentences = sentences
+
+    async def stream_chat(self, messages, model=None, temperature=None):
+        for s in self.sentences:
+            yield s
+
+
+async def test_group_reply_reference_emoji_merge(db, tmp_path, vector_offline):
+    """群聊 @ 触发：首条带引用、按情绪贴表情、短句合并降频。"""
+    llm = MultiLLM([
+        "早上好呀今天天气不错嘛。",
+        "中午咱们去吃点什么好呢。",
+        "下午一起去海边走走吧。",
+    ])
+    orch, qq = await make_orch(db, tmp_path, llm, vector_offline, adapter_factory=RecAdapter)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[Segment(type=SegmentType.AT, data={"qq": "bot001"}), text_segment("在吗")],
+        raw_text="@ 在吗", msg_id="gm-123", mentioned=True,
+    )
+    await orch.handle_message(msg)
+    # 表情：@ 触发 → 贴标到原消息
+    assert qq.emoji_taps and qq.emoji_taps[0][0] == "gm-123", f"应贴表情，got {qq.emoji_taps}"
+    # 短句合并：3 短句（>8 字逐句推）→ 前 2 句合并一条，第 3 句结尾 flush 一条
+    assert len(qq.sent_parts) == 2, f"应合并为 2 条，got {qq.sent_parts}"
+    assert len(qq.sent_parts[1]) == 1
+    # 群聊首条带引用，后续条不带
+    assert any(s.type == SegmentType.REPLY and s.data.get("id") == "gm-123" for s in qq.sent_parts[0]), "首条应带引用"
+    assert not any(s.type == SegmentType.REPLY for s in qq.sent_parts[1]), "后续条不带引用"
+
+
+async def test_action_line_merged_with_main(db, tmp_path, vector_offline):
+    """动作描述行（括号）与主句同语义单元，不单独发出刷屏。"""
+    llm = MultiLLM(["（微微一愣，轻轻笑了下）\n你说得对，那我们去试试吧。"])
+    orch, qq = await make_orch(db, tmp_path, llm, vector_offline, adapter_factory=RecAdapter)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id="10001", sender_name="张三",
+        segments=[Segment(type=SegmentType.AT, data={"qq": "bot001"}), text_segment("在吗")],
+        raw_text="@ 在吗", msg_id="gm-abc", mentioned=True,
+    )
+    await orch.handle_message(msg)
+    assert len(qq.sent) == 1, f"动作与主句应合并为一条，got {qq.sent}"
+    assert "说得对" in qq.sent[0], "合并内容应含主句"
+    assert "微微一" in qq.sent[0], "动作描述应并入主句"

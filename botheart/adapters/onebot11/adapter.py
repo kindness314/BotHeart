@@ -100,8 +100,14 @@ class OneBot11Adapter(Adapter):
                 channel_id=user_id,
             )
         segments = self._to_segments(data.get("message") or [])
+        mentioned = False
         if message_type == "group" and self._self_id:
-            # 剥离对机器人自己的 @，避免 "@心 你好" 的 @ 噪音进入文本与历史
+            mentioned = any(
+                s.type == SegmentType.AT and str(s.data.get("qq", "")) == self._self_id
+                for s in segments
+            )
+            # 剥离对机器人自己的 @，避免 "@心 你好" 的 @ 噪音进入文本与历史；
+            # 但触发判定依赖 @，故用 mentioned 标记保留触发信息
             segments = [
                 s
                 for s in segments
@@ -116,6 +122,7 @@ class OneBot11Adapter(Adapter):
             raw_text=extract_text(segments)[: settings.max_message_chars],
             msg_id=str(data.get("message_id") or ""),
             is_self=bool(self._self_id and user_id == self._self_id),
+            mentioned=mentioned,
         )
         await self._dispatch(msg)
 
@@ -276,3 +283,17 @@ class OneBot11Adapter(Adapter):
                 connected=self.client.connected,
             )
         return PlatformProfile(platform=Platform.QQ, connected=self.client.connected)
+
+    async def add_emoji_like(self, message_id: str, emoji_id: int) -> None:
+        """给指定消息贴表情回应（QQ 长按消息表情，非发送）；失败仅告警不阻断。"""
+        if not self.client.connected:
+            return
+        try:
+            resp = await self.client.call_action(
+                "set_msg_emoji_like",
+                {"message_id": str(message_id), "emoji_id": int(emoji_id)},
+            )
+            if resp is None:
+                log.warning("表情回应无响应 message_id=%s", message_id)
+        except Exception:
+            log.warning("表情回应失败 message_id=%s", message_id, exc_info=True)

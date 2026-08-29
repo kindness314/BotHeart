@@ -33,6 +33,7 @@ from botheart.schemas.message import (
     ChatChannel,
     ChatMessage,
     Platform,
+    Segment,
     SegmentType,
     text_segment,
 )
@@ -210,28 +211,51 @@ class AgentOrchestrator:
     async def _reply_inner(
         self, msg: ChatMessage, person, t0: float, parts: list[str], sent_any: bool
     ) -> None:
-        """原 _reply 主体：流式生成、发送、历史落库。"""
+        """原 _reply 主体：流式生成、短句合并拆条发送、首条引用、情绪表情、历史落库。"""
+        is_group = msg.channel.channel_type == ChannelType.GROUP
+        quoted = self._quoted.get(msg.msg_id)
 
+
+        send_buf: list[str] = []
+
+        async def flush_send() -> None:
+            """合并缓冲发送：群聊首条带引用；超长按 reply_split_len 切分。"""
+            nonlocal sent_any
+            if not send_buf:
+                return
+            text = "".join(send_buf)
+            send_buf.clear()
+            chunks = self._split_reply(text) if len(text) > settings.reply_split_len else [text]
+            adapter = self.adapters.get(msg.platform)
+            for i, chunk in enumerate(chunks):
+                is_first = not sent_any  # 仅整条回复的第一条带引用
+                if is_first:
+                    await asyncio.sleep(min(0.3 + len(chunk) * 0.01, 1.2))
+                else:
+                    await asyncio.sleep(settings.reply_min_interval_s)
+                segs: list[Segment] = []
+                if is_group and is_first and chunk and msg.msg_id:
+                    segs.append(Segment(type=SegmentType.REPLY, data={"id": msg.msg_id}))
+                segs.append(text_segment(chunk))
+                if adapter:
+                    await adapter.send(msg.channel, segs)
+                    await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": msg.channel.key(), "text": chunk})
+                sent_any = True
 
         async def on_part(text: str) -> None:
-            """人话化推送：流式产出即发送，按节奏拆条。"""
-            nonlocal sent_any
+            """人话化推送：短句攒到 80 字或 2 段再发，降低消息频率。"""
             text = text.strip()
             if not text:
                 return
             parts.append(text)
-            adapter = self.adapters.get(msg.platform)
-            if adapter:
-                if not sent_any:
-                    await asyncio.sleep(min(0.3 + len(text) * 0.01, 1.2))
-                    sent_any = True
-                else:
-                    await asyncio.sleep(settings.reply_min_interval_s)
-                await adapter.send(msg.channel, [text_segment(text)])
-                await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": msg.channel.key(), "text": text})
+            send_buf.append(text)
+            if sum(len(t) for t in send_buf) >= 80 or len(send_buf) >= 2:
+                await flush_send()
 
         result = await self._generate_reply(msg, person, on_part=on_part)
         result.latency_ms = int((time.time() - t0) * 1000)
+        # 流结束：flush 剩余未发的短句
+        await flush_send()
 
         # 历史落库 + 情感观察（记忆摄取由 consolidator 定期完成）
         await self._save_history(msg, "user")
@@ -249,6 +273,14 @@ class AgentOrchestrator:
                 "assistant",
             )
             await self.emotion.observe(reply_text, is_user=False)
+            # 群聊被 @ 或引用机器人触发：按回复内容选情绪表情贴标（QQ 快速表情回应，非发送）
+            if is_group and msg.msg_id and (msg.mentioned or (quoted and quoted.get("is_bot"))):
+                adapter = self.adapters.get(msg.platform)
+                if adapter and hasattr(adapter, "add_emoji_like") and reply_text:
+                    try:
+                        await adapter.add_emoji_like(msg.msg_id, self._emoji_for_text(reply_text))
+                    except Exception:
+                        log.warning("表情贴标失败", exc_info=True)
 
         await self.bus.emit(
             EVENT_AGENT_FINISHED,
@@ -259,8 +291,6 @@ class AgentOrchestrator:
             },
         )
         log.info("回复完成 [%sms, tools=%d]: %s", result.latency_ms, result.tool_calls, reply_text[:60])
-
-        # 大上下文：回复完成后异步压缩超长历史（不阻塞本次回复）
         asyncio.create_task(self._maybe_compact(msg.channel.key()))
 
     async def _rate_limited(self, channel_key: str) -> bool:
@@ -358,18 +388,27 @@ class AgentOrchestrator:
         pending = ""
 
         async def feed(chunk: str) -> None:
-            """累积文本；有 on_part 时按句子边界即时推送。"""
+            """累积文本；有 on_part 时按语义单元（句/段）即时推送。
+
+            切分点：句末标点或空行（\\n\\n）。单换行不切（避免动作描述行被
+            单独切出刷屏）；括号未闭合时整段暂不切，动作/补语与主句同单元。
+            """
             nonlocal pending
             all_content.append(chunk)
             if on_part is None:
                 return
             pending += chunk
             while True:
-                m = re.search(r"[。！？!?；;\n~…]", pending)
-                if not m or len(pending[: m.end()]) < 8:
+                m = re.search(r"[。！？!?；;~…]|\n{2,}", pending)
+                if not m:
                     break
-                end = m.end()
-                sentence, pending = pending[:end], pending[end:]
+                candidate = pending[: m.end()]
+                if candidate.count("（") > candidate.count("）"):
+                    break  # 括号未闭合：动作/补语与主句同语义单元，等后续累积
+                if len(candidate) < 8:
+                    break
+                sentence = candidate
+                pending = pending[m.end():]
                 if sentence.strip():
                     flushed.append(sentence)
                     await on_part(sentence)
@@ -617,6 +656,19 @@ class AgentOrchestrator:
 
     # ---------------------------------------------------------------- 工具函数
 
+    @staticmethod
+    def _emoji_for_text(text: str) -> int:
+        """按回复文本基调映射 QQ 表情 id（set_msg_emoji_like 用，动态选）。"""
+        if any(w in text for w in ("哈哈", "开心", "好耶", "嘿嘿", "喜欢", "爱", "太好了")):
+            return 13   # 呲牙
+        if any(w in text for w in ("生气", "气死", "讨厌", "恼", "火大")):
+            return 11   # 发怒
+        if any(w in text for w in ("难过", "伤心", "哭", "失落", "委屈", "唉")):
+            return 15   # 难过
+        if any(w in text for w in ("哇", "惊", "天哪", "竟然", "没想到")):
+            return 0    # 惊讶
+        return 14       # 微笑（默认）
+
     def _split_reply(self, text: str) -> list[str]:
         """人话化拆条：按句子边界拆，单条不超过 reply_split_len。"""
         max_chunk = settings.reply_split_len
@@ -655,7 +707,9 @@ class AgentOrchestrator:
             return False
         if settings.group_allow and gid not in [g.strip() for g in settings.group_allow.split(",") if g.strip()]:
             return False
-        # 群聊触发条件：被 @ / 提到人设名 / 回复（引用）了机器人的消息
+        # 群聊触发条件：被 @（adapter 剥离 @ 段去噪后打 mentioned 标记）/ 引用机器人 / 提到人设名
+        if msg.mentioned:
+            return True
         if await self._is_reply_to_bot(msg):
             return True
         self_id = await self._get_self_id(msg.platform)
@@ -728,6 +782,9 @@ class AgentOrchestrator:
         return info
 
     async def _save_history(self, msg: ChatMessage, role: str) -> None:
+        # mock 模式回复是模板：落库会污染切回真实 LLM 后的上下文（PROGRESS #46）
+        if role == "assistant" and self.llm.mock:
+            return
         await self.db.execute(
             "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name,"
             " segments_json, ts, platform_msg_id) VALUES(?,?,?,?,?,?,?,?,?)",

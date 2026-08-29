@@ -62,6 +62,7 @@ class ChatMessage(BaseModel):
     timestamp: float = Field(default_factory=time.time)
     is_self: bool = False  # 是否机器人自己发出的消息（回声）
     trigger: str = "message"  # 触发方式："message" 普通消息 | "poke" 戳一戳
+    mentioned: bool = False  # 群聊中是否 @ 了机器人（adapter 剥离 @ 段去噪后，供触发判定）
 
 
 class OutgoingMessage(BaseModel):

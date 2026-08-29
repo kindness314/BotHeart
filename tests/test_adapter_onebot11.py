@@ -101,6 +101,29 @@ async def test_group_self_at_stripped():
         }
     )
     assert got[0].raw_text == "在吗"
+    assert got[0].mentioned is True, "@ 自己应打 mentioned 标记（供编排器触发判定）"
+
+
+async def test_group_at_other_not_mentioned():
+    """@ 别人（非机器人）：剥离不掉，mentioned 保持 False，不触发。"""
+    bus, adapter = make_adapter()
+    got = await _collect(bus)
+    await adapter._on_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 8888,
+            "user_id": 10001,
+            "message_id": 556,
+            "sender": {"nickname": "张三", "card": "张三"},
+            "message": [
+                {"type": "at", "data": {"qq": "99999"}},
+                {"type": "text", "data": {"text": "一起玩吗"}},
+            ],
+        }
+    )
+    assert got[0].mentioned is False
+    assert "@" in got[0].raw_text or "99999" in got[0].raw_text or "一起玩吗" in got[0].raw_text
 
 
 async def test_get_message_normalized():
