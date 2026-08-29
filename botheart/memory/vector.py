@@ -76,6 +76,30 @@ class VectorStore:
                     ),
                     timeout=3.0,
                 )
+            else:
+                # 嵌入引擎切换（mock→local/api）后集合维度可能不匹配：旧维度会拒绝写入，
+                # 且旧向量对当前引擎不可检索。检测到不匹配则删除重建（旧向量作废）。
+                try:
+                    info = await asyncio.wait_for(client.get_collection(self.collection), timeout=3.0)
+                    existing = info.config.params.vectors
+                    old_dim = existing.size if isinstance(existing, VectorParams) else None
+                    if old_dim is not None and old_dim != dim:
+                        log.warning(
+                            "集合 %s 维度 %d 与当前嵌入维度 %d 不匹配，删除重建（旧引擎向量作废）",
+                            self.collection,
+                            old_dim,
+                            dim,
+                        )
+                        await asyncio.wait_for(client.delete_collection(self.collection), timeout=3.0)
+                        await asyncio.wait_for(
+                            client.create_collection(
+                                collection_name=self.collection,
+                                vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+                            ),
+                            timeout=3.0,
+                        )
+                except Exception:
+                    log.warning("检查集合维度失败，沿用现有集合", exc_info=True)
             self.client = client
             self._dim = dim
             self.available = True
@@ -110,11 +134,20 @@ class VectorStore:
         if not self.available or self.client is None:
             return []
         try:
-            hits = await self.client.search(
-                collection_name=self.collection,
-                query_vector=vector,
-                limit=limit,
-            )
+            # qdrant-client 1.12+ 移除 search，改用 query_points；旧版本保留兼容
+            if hasattr(self.client, "query_points"):
+                resp = await self.client.query_points(
+                    collection_name=self.collection,
+                    query=vector,
+                    limit=limit,
+                )
+                hits = resp.points
+            else:
+                hits = await self.client.search(
+                    collection_name=self.collection,
+                    query_vector=vector,
+                    limit=limit,
+                )
             results: list[dict] = []
             for h in hits:
                 payload = dict(h.payload or {})

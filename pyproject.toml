@@ -16,6 +16,7 @@ dependencies = [
     "pyyaml>=6.0",
     "watchfiles>=0.22",
     "python-multipart>=0.0.9",
+    "fastembed>=0.3",
 ]
 
 [project.optional-dependencies]

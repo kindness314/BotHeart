@@ -101,6 +101,11 @@ class DB:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.path)
         self._conn.row_factory = aiosqlite.Row
+        # WAL：读写并发不互锁（聊天写入频繁，默认 journal 模式高并发会锁库）；
+        # busy_timeout：写锁竞争时等待而非立即报 database is locked
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute("PRAGMA busy_timeout=5000")
+        await self._conn.execute("PRAGMA synchronous=NORMAL")
         await self._conn.executescript(_SCHEMA)
         # 兼容旧库：新增列在旧库中不存在时补上
         for alter in (
