@@ -99,3 +99,74 @@ def test_config_has_embed_local_model():
 
     assert hasattr(settings, "embed_local_model")
     assert settings.embed_local_model  # 非空默认
+
+def test_auth_no_token_loopback_allowed_nonloopback_denied():
+    """未配置 admin_token 时：回环客户端放行，非回环一律 401（防止 0.0.0.0/LAN 无鉴权暴露）。"""
+    import pytest
+    from fastapi import HTTPException
+
+    from botheart.web.api import _make_require_auth
+
+    class FakeSettings:
+        admin_token = ""
+
+    class FakeDeps:
+        settings = FakeSettings()
+
+    require_auth = _make_require_auth(FakeDeps())
+
+    class FakeReq:
+        def __init__(self, host):
+            self.client = type("C", (), {"host": host})()
+
+    async def call(host):
+        try:
+            await require_auth(FakeReq(host))
+            return "ok"
+        except HTTPException:
+            return "denied"
+
+    assert asyncio_run(call("127.0.0.1")) == "ok"
+    assert asyncio_run(call("::1")) == "ok"
+    assert asyncio_run(call("192.168.1.10")) == "denied"
+
+
+def test_auth_with_token_validates_bearer():
+    """已配置 admin_token 时：正确 Bearer 放行，错误/缺失 401。"""
+    from fastapi import HTTPException
+
+    from botheart.web.api import _make_require_auth
+
+    class FakeSettings:
+        admin_token = "secret123"
+
+    class FakeDeps:
+        settings = FakeSettings()
+
+    require_auth = _make_require_auth(FakeDeps())
+
+    class FakeReq:
+        def __init__(self, auth):
+            self.client = type("C", (), {"host": "10.0.0.5"})()
+            self._auth = auth
+
+        def __getattr__(self, _):
+            # headers 只暴露 Authorization
+            return {"Authorization": self._auth}
+
+    async def call(auth):
+        try:
+            await require_auth(FakeReq(auth))
+            return "ok"
+        except HTTPException:
+            return "denied"
+
+    assert asyncio_run(call("Bearer secret123")) == "ok"
+    assert asyncio_run(call("Bearer wrong")) == "denied"
+    assert asyncio_run(call("")) == "denied"
+
+
+def asyncio_run(coro):
+    import asyncio
+
+    return asyncio.run(coro)
