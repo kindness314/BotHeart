@@ -11,6 +11,8 @@ from typing import Any, AsyncIterator
 
 from openai import AsyncOpenAI
 
+from botheart.config import settings
+
 log = logging.getLogger(__name__)
 
 _MOCK_EMBED_DIM = 64
@@ -27,17 +29,65 @@ def _mock_embed(text: str) -> list[float]:
 
 
 class LLMClient:
-    def __init__(self, base_url: str, api_key: str, mock: bool = False) -> None:
+    def __init__(self, base_url: str, api_key: str, mock: bool = False, session_id: str = "") -> None:
         self.base_url = base_url
         self.api_key = api_key
         self.mock = mock or not api_key
+        # opencode Go 端点强制 x-opencode-session(每对话一个稳定 ID),其他供应商忽略
+        self._session_id = session_id
         if self.mock:
-            log.warning("LLM 处于 MOCK 模式（未配置 API Key），回复为模拟内容")
+            log.warning("LLM 处于 MOCK 模式(未配置 API Key),回复为模拟内容")
             self._client: AsyncOpenAI | None = None
             self._embed_client: AsyncOpenAI | None = None
         else:
-            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key)
-            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
+            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
+        # token 用量累计:{model: {prompt, completion, calls}},持久化到 kv(60s 周期 + 关停落盘)
+        self.usage: dict[str, dict[str, int]] = {}
+
+    def _session_headers(self, session_id: str | None = None) -> dict[str, str]:
+        """opencode Go 需要 x-opencode-session;per-request 传值优先,兜底用全局 ID。"""
+        sid = session_id or self._session_id
+        if sid and "opencode.ai" in (self.base_url or ""):
+            return {"x-opencode-session": sid}
+        return {}
+
+
+    def _record_usage(self, model: str, usage: Any) -> None:
+        """累加一次调用的 token 用量（usage 为 SDK 的 CompletionUsage，可空）。"""
+        if usage is None:
+            return
+        bucket = self.usage.setdefault(model, {"prompt": 0, "completion": 0, "calls": 0})
+        bucket["prompt"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+        bucket["completion"] += int(getattr(usage, "completion_tokens", 0) or 0)
+        bucket["calls"] += 1
+
+    def usage_snapshot(self) -> dict[str, dict[str, int]]:
+        """用量快照（供 /api/status 展示）。"""
+        return {m: dict(b) for m, b in self.usage.items()}
+
+    def load_usage(self, data: dict[str, dict[str, int]]) -> None:
+        """启动时从持久化恢复用量（kv 表读出的 dict；字段缺失按 0 补）。"""
+        for model, bucket in (data or {}).items():
+            if not isinstance(bucket, dict):
+                continue
+            self.usage[model] = {
+                "prompt": int(bucket.get("prompt", 0) or 0),
+                "completion": int(bucket.get("completion", 0) or 0),
+                "calls": int(bucket.get("calls", 0) or 0),
+            }
+
+    async def _create_stream(self, **kwargs) -> Any:
+        """带 include_usage 的流式请求；供应商不支持 stream_options 时降级重试。"""
+        kwargs["stream"] = True
+        kwargs["stream_options"] = {"include_usage": True}
+        try:
+            return await self._client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            if "stream_options" in str(exc) or "include_usage" in str(exc):
+                kwargs.pop("stream_options", None)
+                return await self._client.chat.completions.create(**kwargs)
+            raise
 
     def reconfigure(self, base_url: str, api_key: str, mock: bool = False) -> None:
         """Web 面板热更新配置。"""
@@ -48,8 +98,8 @@ class LLMClient:
             self._client = None
             self._embed_client = None
         else:
-            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key)
-            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
+            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
 
     # ---- 对话 ----
     async def stream_chat(
@@ -57,21 +107,32 @@ class LLMClient:
         messages: list[dict[str, str]],
         model: str | None = None,
         temperature: float | None = None,
+        session_id: str | None = None,
     ) -> AsyncIterator[str]:
-        """流式对话，逐 token 产出文本增量。"""
+        """流式对话,逐 token 产出文本增量。session_id: 按对话稳定(opencode 路由/计量)。"""
         if self.mock:
             reply = self._mock_reply(messages)
             yield reply
             return
         assert self._client is not None
-        stream = await self._client.chat.completions.create(
-            model=model or "gpt-4o-mini",
+        used_model = model or settings.llm_chat_model
+        stream = await self._create_stream(
+            model=used_model,
             messages=messages,
             temperature=temperature if temperature is not None else 0.8,
-            stream=True,
+            max_tokens=settings.llm_max_tokens,
+            timeout=settings.llm_timeout_s,
+            extra_headers=self._session_headers(session_id) or None,
         )
+        usage_done = False
         async for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
+            # usage 挂载方式因供应商而异:OpenAI 在空 choices 末 chunk,DeepSeek 在 finish_reason chunk(choices 非空)
+            if not usage_done and getattr(chunk, "usage", None):
+                self._record_usage(used_model, chunk.usage)
+                usage_done = True
+            if not chunk.choices:
+                continue
+            if chunk.choices[0].delta and chunk.choices[0].delta.content:
                 yield chunk.choices[0].delta.content
 
     async def chat(
@@ -79,9 +140,10 @@ class LLMClient:
         messages: list[dict[str, str]],
         model: str | None = None,
         temperature: float | None = None,
+        session_id: str | None = None,
     ) -> str:
         parts: list[str] = []
-        async for p in self.stream_chat(messages, model=model, temperature=temperature):
+        async for p in self.stream_chat(messages, model=model, temperature=temperature, session_id=session_id):
             parts.append(p)
         return "".join(parts)
 
@@ -91,16 +153,22 @@ class LLMClient:
         messages: list[dict[str, str]],
         tools: list[dict[str, Any]],
         model: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        """一次对话，支持 function calling。返回 {content, tool_calls}。"""
+        """一次对话,支持 function calling。返回 {content, tool_calls}。"""
         if self.mock:
             return {"content": self._mock_reply(messages), "tool_calls": []}
         assert self._client is not None
+        used_model = model or settings.llm_think_model
         resp = await self._client.chat.completions.create(
-            model=model or "gpt-4o",
+            model=used_model,
             messages=messages,
             tools=tools,
+            max_tokens=settings.llm_max_tokens,
+            timeout=settings.llm_timeout_s,
+            extra_headers=self._session_headers(session_id) or None,
         )
+        self._record_usage(used_model, getattr(resp, "usage", None))
         msg = resp.choices[0].message
         tool_calls = []
         if msg.tool_calls:
@@ -119,9 +187,11 @@ class LLMClient:
         if self.mock or self._embed_client is None:
             return [_mock_embed(t) for t in texts]
         resp = await self._embed_client.embeddings.create(
-            model=model or "text-embedding-3-small",
+            model=model or settings.llm_embed_model,
             input=texts,
+            timeout=settings.llm_timeout_s,
         )
+        self._record_usage(model or settings.llm_embed_model, getattr(resp, "usage", None))
         return [d.embedding for d in resp.data]
 
     # ---- mock 回复 ----
@@ -137,6 +207,7 @@ class LLMClient:
         tools: list[dict[str, Any]],
         model: str | None = None,
         temperature: float | None = None,
+        session_id: str | None = None,
     ) -> AsyncIterator[tuple[str, Any]]:
         """流式对话 + 工具调用。
 
@@ -148,15 +219,22 @@ class LLMClient:
             yield ("content", self._mock_reply(messages))
             return
         assert self._client is not None
-        stream = await self._client.chat.completions.create(
-            model=model or "gpt-4o",
+        used_model = model or settings.llm_think_model
+        stream = await self._create_stream(
+            model=used_model,
             messages=messages,
             tools=tools,
             temperature=temperature if temperature is not None else 0.8,
-            stream=True,
+            max_tokens=settings.llm_max_tokens,
+            timeout=settings.llm_timeout_s,
+            extra_headers=self._session_headers(session_id) or None,
         )
         pending: dict[int, dict[str, str]] = {}
+        usage_done = False
         async for chunk in stream:
+            if not usage_done and getattr(chunk, "usage", None):
+                self._record_usage(used_model, chunk.usage)
+                usage_done = True
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta

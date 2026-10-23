@@ -17,6 +17,7 @@ dependencies = [
     "watchfiles>=0.22",
     "python-multipart>=0.0.9",
     "fastembed>=0.3",
+    "aiohttp>=3.9",
 ]
 
 [project.optional-dependencies]

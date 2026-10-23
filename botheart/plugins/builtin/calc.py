@@ -57,6 +57,11 @@ async def _calc(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     expr = args.strip()
     if not expr:
         return "想算什么？格式：/calc <表达式>"
+    return _safe_eval(expr)
+
+
+def _safe_eval(expr: str) -> str:
+    """安全求值入口：命令与 LLM 工具共用。表达式非法时返回人话提示。"""
     try:
         tree = ast.parse(expr, mode="eval")
         # 白名单校验：任何函数调用/属性访问/变量名都会被拒绝
@@ -69,3 +74,28 @@ async def _calc(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     if isinstance(result, float) and result.is_integer():
         result = int(result)
     return f"{expr} = {result}"
+
+
+@plugin.tool(
+    "calculate",
+    description=(
+        "精确计算数学表达式。用户问到具体数值计算（乘除、百分比、汇率换算等）"
+        "或需要校验心算结果时使用，不要自己估算。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "expression": {
+                "type": "string",
+                "description": "算术表达式，支持 + - * / // % ** 与括号，如 (3+5)*8/2",
+            }
+        },
+        "required": ["expression"],
+    },
+)
+async def _calculate_tool(ctx: PluginContext, expression: str = "") -> str:
+    """LLM 可调用的计算器工具。"""
+    expr = (expression or "").strip()
+    if not expr:
+        return "缺少表达式"
+    return _safe_eval(expr)

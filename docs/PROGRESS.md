@@ -1,13 +1,13 @@
 # BotHeart 项目进度与归档
 
-最后更新：2026-08-29
+最后更新：2026-10-05
 
 ## 当前状态
 
-- **测试**：105 个全绿（`pytest tests/`，覆盖记忆/编排器/插件/适配器/前端/情绪/并发/安全/配置）
-- **部署**：Docker Compose（项目名 botheart）三服务运行中；NapCat **免扫码**（ACCOUNT + 密码 MD5），机器/容器重启自动登录；管理面板与 NapCat 端口**全部仅本机回环绑定**（127.0.0.1），杜绝 LAN 暴露
-- **QQ 接入**：群聊 @/引用/戳一戳触发；回复首条带引用、emoji 表情贴标、多句合并降频
-- **LLM**：真实 deepseek-v4-flash（本地 512 维嵌入）
+- **测试**：115 个全绿（`pytest tests/`，覆盖记忆/编排器/插件/适配器/前端/情绪/并发/安全/配置）
+- **部署**：单容器 all-in-one（`docker/Dockerfile` 基于 `mlikiowa/napcat-docker`）：QQ NT + NapCat + Qdrant v1.19.1 + BotHeart 同容器， NapCat/QQ 进程由 BotHeart 面板统一托管（容器模式）；管理面板仅本机回环绑定（127.0.0.1:8080），3001/6333/6099 不对外
+- **QQ 接入**：群聊 @/引用/戳一戳触发；回复首条带引用、emoji 表情贴标、多句合并降频；首次登录面板扫码（登录态持久化 `data/qq/`，之后快速登录免扫码）
+- **LLM**：真实 deepseek-v4-flash（OpenCode Go 无嵌入接口，嵌入用 fastembed 本地 bge-small-zh，512 维）
 - **情绪**：多维基本情绪（喜悦/悲伤/愤怒/焦虑/惊喜）+ 跨会话持久化，驱动表情贴标与回复风格
 - **人设**：「心」人格宪法（完整注入 system prompt 顶部，最高优先级）
 - **安全**：admin_token 空时仅回环放行（非回环 401）、NapCat WS/WebUI 强随机 token、Docker 端口回环绑定（详见「已知问题」#56-60）
@@ -16,13 +16,13 @@
 
 | 模块 | 说明 |
 |---|---|
-| Agent 编排器 | 流式回复（成句即推）、工具循环（轮数可配 `agent_tool_rounds`，默认 3）、人话化拆条、三类触发（@/引用/戳一戳） |
+| Agent 编排器 | 流式回复（成句即推）、工具循环（轮数可配 `agent_tool_rounds`，默认 6）、人话化拆条、三类触发（@/引用/戳一戳） |
 | 大上下文 | 历史超 60 条异步压缩为「摘要+关键原话」，多级压缩，不卡聊天 |
 | 记忆系统 | 结构化记忆（主题/状态/版本链/置信度）+ 用户画像卡（LLM 聚合）+ Qdrant 向量（本地嵌入可用）+ 定期固化（间隔可配）+ 压缩归档保留原文 + 压缩摘要落记忆 + 来源证据链接；召回/清理/截断参数全部可配置 |
 | 审批安全 | 敏感工具需审批（沙箱默认），DB 留痕，Web 面板 + QQ 私聊 `/允许` `/拒绝`，admin_token 自动生成 |
-| 插件系统 | 声明式插件 + 9 内置（roll/time/note/记住/calc/help/审批/whoami/dream），热加载 |
+| 插件系统 | 声明式插件 + 11 内置（roll/time/note/记住/calc/help/审批/whoami/dream/reminder/web_search），热加载 |
 | 人设系统 | YAML 人设卡 + 情感引擎 + 人格宪法全文注入 + 主动对话调度 |
-| Web 面板 | 10 页：状态(含数据导出)/设置(LLM+NapCat+对话行为+记忆系统+沙箱+主动对话，29 个可编辑键)/人设/记忆(主题+状态筛选)/人物(画像卡)/插件/审批/QQ 接入/测试对话(支持插件命令)/日志 |
+| Web 面板 | 10 页：状态(含数据导出)/设置(LLM+NapCat+对话行为+记忆系统+沙箱+主动对话+搜索，41 个可编辑键)/人设/记忆(主题+状态筛选)/人物(画像卡)/插件/审批/QQ 接入/测试对话(支持插件命令)/日志 |
 | 日志系统 | botheart.log 按天轮转（保留 14 天）、独立 chat.log 聊天记录（收发+戳一戳）、面板可查看 |
 | 部署 | compose 三件套、.env 共享挂载持久化、国内镜像源说明、admin_token 自动生成 |
 | 部署体验 | NapCat 预置 onebot11.json 开箱即用 + 登录态卷持久化免重复扫码、start.bat/ps1 一键部署、uninstall.bat/ps1 一键卸载 |
@@ -38,6 +38,7 @@
 
 ## 已知问题
 
+0. **2026-10-03 架构变更：三容器 → 单容器 all-in-one**。`docker/Dockerfile` 重写为基于 `mlikiowa/napcat-docker`（含 QQ NT/NapCat/Xvfb），追加 uv 装 Python 3.12 + BotHeart + Qdrant 静态二进制；`entrypoint.sh` 编排 Xvfb/Qdrant（等就绪）/BotHeart；NapCatManager 新增容器模式（检测 `/opt/QQ/qq`）：管理 QQ 进程生命周期、写 onebot11.json、读二维码。首次登录强制扫码（新环境密码登录必触发风控验证码），登录成功写标记后启用 `-q` 快速登录。镜像 VOLUME `/app/napcat/config` 与 `/app/.config/QQ` 已显式挂到 `data/`。旧 napcat_qq/qdrant_data 卷数据已迁移，卷可手动删（docker volume rm napcat_qq qdrant_data fastembed_cache）。**QQ 登录态已过期，需在面板重新扫码一次。**
 1. ~~QQ 消息"有的能回有的不能"~~（已解决：三类触发已实现——群聊被 @ / 回复引用机器人消息 / 戳一戳；其余群消息不回复为设计行为）
 2. ~~Go 订阅无嵌入模型~~（已解决：`BOTHEART_EMBED_ENGINE=local` 启用 fastembed 本地 bge 中文向量，离线可用）
 3. **面板保存 NapCat 配置热重连**：代码已加 `reconnect()`，需下次 `docker compose up -d --build` 后生效
@@ -136,11 +137,141 @@
 | 遗留治理 | 引用缓存用完即删、CORE 记忆容量上限归档、测试对话不参与固化、戳一戳豁免限流、启发式摄取接入固化流程、状态页数据体积显示 |
 | 参数配置化 | 工具轮数/沙箱重试/记忆衰减等影响 Bot 效果的数字全部开放为 BOTHEART_* 配置并上面板（带中文说明），用户可调而无需改代码 |
 | 固化排除 console 通道 | 固化摄取 `WHERE channel_key NOT LIKE 'console:%'`（consolidate.py:195）：console/测试台对话参与固化会污染真实记忆与画像卡，与「测试对话不参与固化」同源设计 |
+| 沙箱容器加固 | 沙箱跑 LLM 生成的不可信代码：nobody 运行 + 只读根 + 唯一可写 /tmp(tmpfs 256MB) + cap_drop ALL + no-new-privileges + 无网络 + 512MB 内存/1 核/256 pids 上限；socket 只挂在主容器（起沙箱用），沙箱容器内无 socket——主容器被 RCE 才等于宿主 root，沙箱代码逃逸需先打穿容器边界 |
 
 ## 待办
+
+### 优化方向（2026-10-03 记录）
+
+1. ~~**NapCat 等一系列状态问题**~~（2026-10-04 完成）：`/api/napcat/status` 聚合为唯一状态源，新增 `phase` 状态机（stopped/starting/connected/online/error），docker 独立容器模式从适配器推导；前端 QQ 页所有状态从单端点渲染（`renderNapcatState`）
+2. ~~**QQ Bot 开放范围控制**~~（2026-10-04 完成）：后端逻辑本已有（`group_allow`/`group_block`/`private_policy`/`owner_binding`），补了面板 UI——设置页新增「开放范围」卡，`_EDITABLE_KEYS` 注册三键，保存即热更新（`setattr(deps.settings)` 与 orchestrator 同一单例）
+3. ~~**模型列表自动更新**~~（2026-10-04 完成）：新增 `/api/settings/llm_models` 代理端点（GET `{base_url}/models`）；前端 datalist 合并实时拉取+预设去重，「刷新模型列表」按钮 + 选供应商/加载设置页自动静默拉取；修复 urllib 被 Cloudflare 按 UA 403（`_HTTP_UA` 浏览器头，`_probe_llm` 同修）；embed 输入框补 datalist
+4. ~~**UI 优化：合并重复显示**~~（2026-10-04 完成）：QQ 页「NapCat 进程」+「登录状态」两卡合并为「NapCat 状态」卡；已登录自动隐藏扫码卡；docker 模式只隐藏控制按钮行（保留登录信息展示）
+5. **记忆系统优化**（准备进行）：待细化方案
+6. **沙盒工具系统优化与改进**（准备进行）：待细化方案
+
+### 2026-10-04 代码库全面优化（10 项）
+
+**bug/稳定性修复**：
+- 群聊历史带发送者名：`AgentTurn.sender_name` + 组装上下文时群聊 user 消息加「【名字】」前缀（历史+当前消息），LLM 不再分不清谁说的；私聊不加省 token
+- 工具循环末轮文本丢失：for-else 兜底推送 `last_round_content`（轮数耗尽仍在调工具时最后一轮文本不再静默丢弃）
+- LLM 显式超时：三处 create + embed 加 `timeout=settings.llm_timeout_s`（新配置，默认 120s；原 SDK 默认 600s 会把通道锁占死）
+- llm.py 硬编码默认模型（gpt-4o-mini 等）全部回退 settings 对应字段
+- onebot client `close()` 补取消 `_event_task`（原只取消连接任务，事件 worker 泄漏）；`_teardown` 对取消任务补 `gather` 收尾
+- DB 索引：messages(channel_key,ts)、memories(person_id,status,created_at)、approvals(status,created_at)、bindings(person_id)，旧库启动自动补
+- config 启动校验：30 个数值字段加 Field 范围约束，private_policy/embed_engine 加枚举 validator（非法值启动即报错）
+
+**功能增量**：
+- token 用量统计：`stream_options.include_usage`（不支持时自动降级重试）+ 非流式 resp.usage，按模型分桶累计，`/api/status` 暴露，设置页 LLM 卡展示（↑prompt ↓completion 次数）
+- 会话记录页：新 tab「会话」，/api/channels（通道+消息数）+ /api/messages（时间倒序分页），左通道列表右消息流，「加载更早」保持视口不跳
+- 语音 ASR：`botheart/core/asr.py`，get_record（NapCat 侧转 mp3，免 ffmpeg 解 silk）→ OpenAI 兼容 /audio/transcriptions；语音段转写后替换为文本段进上下文，失败降级 [语音] 占位不阻断；配置 asr_enabled/asr_base_url/asr_api_key/asr_model（空复用 LLM），设置页可编辑
+
+### 2026-10-04 用量持久化 + opencode session 修复
+
+- **token 用量持久化**：`LLMClient.load_usage()` 启动恢复 + main.py `_usage_persist_loop` 每 60s 写 kv 表(key=`llm_usage`,JSON) + `_teardown` 关停前最后落盘;崩溃最多丢一分钟用量
+- **opencode Go `x-opencode-session`**(2026-09-03 起强制,缺失直接 400 MissingSessionID):`LLMClient` 内聚 `_session_headers()`——base_url 含 opencode.ai 才附加,全局稳定 ID 存 `data/llm_session.txt`(首次生成复用),对话路径按 channel key 作 per-request session ID 覆盖(`extra_headers`);orchestrator 三处调用(工具循环/直通/压缩摘要)传 channel;非 opencode 供应商自动 no-op
+- **⚠️ 发现**:当前 opencode key 订阅失效(403 `An active OpenCode Go subscription is required`),真实 LLM 调用全部失败;header 修复已验证生效(错误从 400 变 403),续订或换供应商后即恢复,用量统计随即可见
+
+- **用量采集修复**(2026-10-04):DeepSeek 的 usage 挂在 `finish_reason` chunk(choices 非空),原逻辑只在空 choices chunk 采集导致漏记;改为任意 chunk usage 非空即记(每请求一次去重)。已切换 DeepSeek 官方 API(`deepseek-chat` 后端实为 `deepseek-flash`),热切换+真实对话+用量计数实测通过
+
+- **人格表现优化**(2026-10-04):① system prompt 模板去「主人」框架(与宪法"不刻意拉近"关系观冲突),对话示例格式改「对方/你」;② 宪法非空时省略喜好/习惯/相处/底线基础段(宪法已涵盖,双重表述稀释注意力),新增 `BASICS_TEMPLATE` 仅在无宪法人设时注入;③ 情感注入数值→行为化(`describe()` 输出"此刻心情偏向喜悦;状态偏安静,回复慢一点也自然…"+ 不外述情绪的指导),数值 LLM 无法转成语气;④ persona.yaml 补 4 条对话示例(问候/倾诉/被质疑/不知承认)——抽象原则执行力弱,示例才是语气锚点。实测:回复从"话多主动找话题"变为"动作极简、理解式提问、不急着安慰"
+
+- **人格第二轮迭代**(2026-10-04,用户反馈驱动):① 宪法身份段去「情绪陪伴与心理支持相关工作」职业暗示——该描述让模型调用"心理咨询师"图式(复述情绪+邀约提问的机械人际感);② 表达段加反咨询话术约束(不复述情绪确认/不"想说说吗"式邀约)及**口语约束**(一句话说一件事/用词具体/禁"因此然而于是"书面连接词/禁文艺表达/语气词不滥用);③ 行为段收紧动作:多数回复无动作,出现时必须可观察细微(视线/手指/呼吸),"安静了一下""笑了笑"属表演禁用;④ 对话示例重写为结构互异 4 条(无动作 3 条+轻动作 1 条,提问全部朋友式),防模型套单一句式模板。实测两轮:书面腔/文艺腔消除,动作从每条必有降为偶尔点缀
+
+- **人格第三轮迭代**(2026-10-04,三无角色参考):宪法表达段扩充克制原则("我在"式安慰/碎句/细节代替抒情/不懂直接问);行为段封禁"（X了一会儿）"句式+括号开场。实测:口语与记忆引用(拿铁细节)生效;括号开场是 flash 模型 RP 先验,prompt 负约束打不动,接受现状
+
+- **人格第四轮迭代**(2026-10-04):宪法表达段加「多气泡」(想到一句发一句,双换行拆分——利用 feed/on_part 语义切分能力)+「单次单问不出选择题」。实测:多气泡生效,内容质量最佳(记忆运用+具体建议);选择题/括号开场未压住,且暴露阅读理解失误(原文"把医生挠了"被误读)。结论:prompt 层收益已尽,残留三项(括号开场/选择题/理解力)均为 flash 模型能力边界,停止堆约束
+
+- **宪章结构重构**(2026-10-04):表达段从 900 字补丁堆拆为四层小节(原则/语言质地/交流方式/分寸/消息形态),负约束归位;行为段三个禁例提炼为可泛化原则(「描述心理状态的词不是动作」)。动机:补丁式增长导致主题混杂、负约束占比 11:4、同义重复稀释注意力。实测无退化,括号开场/选择题残留确认为模型边界
+
+- **表情现代语义**(2026-10-05):新增 `botheart/schemas/face_map.py`——QQ face id→语义文本映射,名称取自 NapCat 官方 `face_config.json`(329 条全量),现代网络语境注释叠加层(14=微笑标注"死亡微笑/呵呵/阴阳"、277=狗头保命、272=呵呵哒、264=捂脸、98=抠鼻不屑等);`extract_text` 的 face 段从 `[表情]` 占位(丢失 id)改为语义文本,未知 id 降级 `[表情#id]`。入站表情语义进上下文与历史落库
+
+- **工具调用与看图**(2026-10-05):
+  - `calculate` LLM 工具(calc.py 复用 ast 安全求值,与 /calc 命令共用 `_safe_eval`)——此前插件系统**零 LLM 工具**,工具循环空转
+  - 工具循环重构:工具常驻后改为**聊天模型 + 增量推流**(原来攒轮缓冲 + think_model 会让每条闲聊都走 deepseek-reasoner,首泡延迟 10s+;前置语如「我算算」直接发出更像真人);后定版**始终聊天模型**(沙箱代码出错靠工具轮自纠正,think 模型延迟不值)
+  - 看图:`core/vision.py` 视觉模型描述(新配置 `vision_model`/`vision_base_url`/`vision_api_key`,留空复用主 LLM 接口)→ 未配置时 NapCat `ocr_image` 兜底(只识别图中文字);描述**写回 raw_text 随历史落库**(QQ 图链会过期,后续轮次可追问"刚才那张图");取代旧 `image_vision` 内联多模态路径(deepseek 不支持视觉且图链过期)
+  - 面板暴露视觉三字段,`vision_api_key` 打码;NapCat ocr_image 端点实测可用
+  - **已启用 DeepSeek 视觉**(2026-10-05 下午):`.env` 配 `BOTHEART_VISION_MODEL=deepseek-flash`(DeepSeek 官方视觉模型,2026-08 上线,与主 LLM 同 key/接口;注意 `deepseek-chat`/`deepseek-reasoner` 本身不支持图片)。**坑:deepseek-flash 是推理模型,thinking 会烧光 max_tokens 致输出为空**(finish_reason=length)——vision.py 对 deepseek 系模型自动带 `extra_body={"thinking": {"type": "disabled"}}`。实测:描述准确,~2s
+
+
+- **定时提醒 + 联网搜索 + 沙箱完整化**(2026-10-05 晚):
+  - **定时提醒**:`core/scheduler.py`——`scheduled_tasks` 表(一次性/每天,通道绑定) + 后台循环到期经编排器送回原会话;插件 `reminder` 提供三工具:`schedule_reminder`(LLM 归一化时间:delay_minutes/run_at HH:MM/完整日期/daily HH:MM)、`list_reminders`、`cancel_reminder`(同通道才能删);`PluginContext` 新增 `scheduler`,`invoke_tool` 可传当前消息携带通道。实测:登记/查询/取消/跨通道拒删/过去时间拒绝 + 容器内到点真实送达
+  - **联网搜索**:插件 `web_search`——`search_provider`:`bing`(免 key 抓 HTML,`b_algo` 块正则解析;块内另有 `<link>` 等标签,不能用 h2 紧邻正则) 兜底 + `bocha`/`tavily`(需 key,`search_api_key` 打码进面板)。bing 实网实测出结果
+  - **沙箱完整化**:镜像升级 numpy/pandas/matplotlib + fonts-noto-cjk(中文标注);`runner.py` 收集 `SANDBOX_OUT` 目录产出文件(base64 回传,单文件 4MB/总量 8MB/5 个上限);`SandboxResult.files` + `run_with_files()`;orchestrator 直调与**审批回放**两条路径都把 image/* 产出以 base64 图片段发回会话(NapCat 收 `file: base64://...`),非图片类型仅列名;沙箱描述补能力说明;compose 挂载 `/var/run/docker.sock`(容器内控制宿主 Docker 起沙箱,此前 FileNotFoundError 停用)
+  - `agent_tool_rounds` 默认 3→6(多步链:搜索→沙箱画图→发图);全量 115 测试通过;`test_settings_snapshot_covers_all_editable_keys` 删除两处默认值钉死断言(快照覆盖才是该测试的本职)
+
+
+- **小优化 + 沙箱安全边界**(2026-10-05 深夜):
+  - **bing 链接还原**:`web_search` 结果链接是 `bing.com/ck/a?...&u=a1<base64url>` 跳转壳(且 href 里 `&amp;` 转义,需先 unescape),解码 `u=` 还原真实 URL,失败回退原样。实网验证全部真实链接
+  - **沙箱非图片文件发送**:`Adapter.send_file()` 基类默认 False,onebot11 用 NapCat `upload_group_file`/`upload_private_file`(base64 免落盘),console 记 `[文件] name`;编排器 `_send_sandbox_files` 改收 channel 统一服务直调与审批回放两路径;图片仍走图片段。实测 hello.txt 经审批回放送达
+  - **重复提醒拦截**:`schedule_reminder` 同会话同内容(去首尾空格)已有活跃提醒时返回提示而非再登记
+  - **沙箱容器加固**:nobody(65534)运行 + 只读根文件系统 + `/tmp` tmpfs(256MB,mode=1777) + `HOME=/tmp`(matplotlib 字体缓存落 tmpfs) + cap_drop ALL + no-new-privileges + mem 512MB/nano_cpus 1 核/pids 256。实测:matplotlib 出图正常、uid=65534、写根被拒、联网被拒;docker inspect 复核参数生效
+
+
+### 2026-10-05 安全审计（四片并行 security-reviewer,全部修复经实测)
+
+**确认可利用并已修复**：
+- **审批页/QQ 列表页存储型 XSS**(高危):loadApprovals 的 requester_name/tool_name/args/channel_key 与好友/群列表的 nickname/group_name 未转义直拼 innerHTML,QQ 群成员改昵称埋载荷→管理员开面板即执行,可窃取 localStorage 的 admin_token 接管面板。全部改 esc();审批 args 同时改为 details 展开全文(治盲批)
+- **沙箱结果管道注入**(高危):沙箱子进程经 /proc/ppid/fd/1 可先于 runner 向 exec 管道写伪造结果行/伪造文件清单,且 exec_start 无界缓冲可打爆宿主内存。修复组合:runner 改 Popen+start_new_session+收尾 killpg(孙进程无法存活到结果写出后,顺带修掉池化容器后台进程残留);exec 管道经 `head -c 16MB` 截断;manager 取**最后一条 id 匹配**的结果行(伪造只能在前);files 宿主侧重新校验(4MB/5个/8MB/basename)
+- **审批盲批**(高危):/审批 列表无 args、面板 args 截断 40 字符、EVENT_APPROVAL_REQUESTED 无订阅者却谎称已通知。修复:订阅事件→owner_binding 私聊推送完整参数(截 1500 字);/审批 列表带参数摘要(300 字);面板 args 全文展开
+- **.env 换行键注入**(中危):_env_quote 不拦 \n,面板字符串字段可注入新配置行(如关掉沙箱审批)。值含控制字符直接 400
+
+**理论风险已修复**:审批 decide 竞态双执行(改原子 UPDATE WHERE status='pending'+rowcount 判定,DB 新增 execute_mod)、reminder 无配额(每通道 20 条+内容截 200)、沙箱无 nofile 上限(4096)、collect_files 跟随符号链接(islink 跳过)、token 非时序安全比较(hmac.compare_digest)、回环判定(XFF 伪造:uvicorn proxy_headers=False + ipaddress.is_loopback)、LLM 无 max_tokens(llm_max_tokens 默认 4096)、ASR 下载无上限(流式截断 25MB)、热更新绕过 Field 约束(config validate_assignment=True)、面板无安全头(CSP/nosniff/DENY 中间件)、NapCat 弱 token 1234567890(轮换 32 位随机)、EVENT_PERSONA_CHANGED 未导入致广播静默失败(顺手修)
+
+**记录为后续(有行为/部署影响,需决策)**：
+- **私聊记忆在群聊被召回**(中):Alice 私聊沉淀的记忆/画像在她群里@bot时注入上下文,回复全群可见。建议群聊过滤 source_channel=私聊的记忆+群聊不注入画像——行为变更,待确认
+- **主容器 root + docker.sock**(中):entrypoint 以 root 跑 botheart;RCE 即宿主 root。缓解方向:主进程 gosu 降权/docker-socket-proxy
+- **供应链未固定**(低):基础镜像 :latest、uv/qdrant 无校验和、pip 包不固定版本
+- **QQ 密码 MD5 经 environment 注入**(低):docker inspect 可读,建议文档标注口令等价物
+- **图片 URL 未经校验传给视觉端点/OCR**(低-理论):SSRF 发生在 DeepSeek/NapCat 侧,泄露面有限
+- **自我记忆投毒**(信息):/记住 任何人可写自己 CORE 记忆,审批闸门不可被 prompt 注入绕过,影响有限
+
+**审计修复验证**:攻击代码实测——沙箱内进程经 /proc/ppid/fd/1 偷 task_id 并抢写伪造结果行(含伪造文件),manager 正确采信真实结果、丢弃伪造行与伪造文件;116 测试全绿(含新增并发 decide 原子性回归)
+
+**本次事故与教训**(2026-10-05):
+- **lifespan 赋值被误删**:加安全头中间件时 PUT 双行替换把 `app.router.lifespan_context = lifespan` 一并吃掉——uvicorn 正常启动但 _build 不跑,症状是「数据库未初始化」+ admin_token 空 + mock:true 的假正常状态。教训:PUT N.=M 替换两行以上时必须核对被替换区每一行都被新内容覆盖;FastAPI 0.142 起 include_router 会合并 lifespan_context,赋值必须在 include 之后
+- **Docker Desktop 异常**:部署中途 daemon 消失(实际安装路径 D:\Docker\Docker Desktop.exe,非默认 C 盘),容器随 unless-stopped 自动恢复;无锁依赖导致的 fastapi 0.141→0.142 升级放大了排查面(见供应链项)
+- **NapCat token 轮换**:BOTHEART_NAPCAT_TOKEN 从弱口令 1234567890 换为 32 位随机;注意 NapCat 会用账号配置(onebot11_<QQ>.json)回写 onebot11.json,账号文件的 token 需手动同步(已做);运行中 WS server 用的是 botheart 启动时写入的新 token,连接无鉴权失败
+
+### 2026-10-05 沙箱集成进 all-in-one 容器(DinD)
+
+**架构变更**:沙箱不再依赖宿主机 Docker daemon——主镜像内置 dockerd 静态二进制(27.5.1)+ 沙箱 rootfs tar,entrypoint 启动内嵌 daemon 并首启 `docker import` 为 `botheart-sandbox:latest`(447MB);compose 删 docker.sock 挂载,改 `privileged: true` + 命名卷 `dockerd-data:/var/lib/docker`。管理器代码零改动(容器内 docker.from_env 直连内层 socket)。
+
+**关键坑(全实测)**:
+- **FROM 引用的 ARG 必须在首个 FROM 之前声明**(全局作用域),否则 `base name should not be blank`
+- **Docker Desktop NAT 下 apt 管道化假死**:容器内 apt-get update 零输出卡死,必须 `-o Acquire::http::Pipeline-Depth=0`(urllib/curl 均正常,只有 apt 中招)
+- **aliyun debian 镜像未收 trixie**(Debian 13):InRelease 200 但 Packages 404,沙箱 rootfs 用默认 deb.debian.org(实测 46s 装完 fonts-noto-cjk)
+- **DinD 下 cgroup 域控制器不可用**(根因定位):mem_limit/nano_cpus/pids_limit 让内层 runc 必败("with domain controllers -- invalid state / threaded mode"),且外层委派状态会翻转,CLI 裸跑能成只是没走控制器路径。**解法:弃用 cgroup 限额,改 rlimit 等价物**(data 1G 堆顶 + cpu 90s + nproc 256 + nofile 4096);注意 NPROC 按 uid 计,同池容器共享 nobody 预算。SandboxManager 另加 `_warmup` 后台退避补起,容忍启动窗口期失败
+- **OpenBLAS 在 RLIMIT_DATA 下分配失败**:容器可见全部宿主核,按核数配线程缓冲;解法 `OPENBLAS_NUM_THREADS=4`/`OMP_NUM_THREADS=4` 注入容器环境(沙箱不需要 BLAS 并行)
+- **docker import 丢元数据**:WORKDIR 用 `--change` 补;rootfs tar 须排除 proc/sys/dev/run/tmp 内容但保留空目录(/tmp 是 runner 的 HOME)
+
+**验证**:内层 daemon 27.5.1 overlay2 就绪、沙箱镜像自动导入、宿主机零沙箱容器残留
+
+### 历史待办
 
 - [x] ~~确认 QQ 消息不回复的具体场景~~（已按三类触发实现并测试）
 - [x] `docker compose up -d --build` 应用全部改动（2026-08-18 已完成并验证：最新代码/真实 LLM/local 512 维嵌入/向量写入与召回/前端 10 tab 全部通过；NapCat 待扫码后验证热重连与 QQ 全链路）
 - [x] ~~实测「心」回复质感与画像卡效果~~（2026-08-19 真实 LLM `deepseek-v4-flash`：多轮情绪场景稳定符合人设——动作中文全角括号、克制不表演、共情多于分析、能把话题引回对方、跨轮连贯；画像卡经临时库模拟 `qq:private:` 会话固化验证，LLM 把三条独立事实准确聚合成一张画像卡并可注入上下文）
 - [ ] 按真实用户反馈调注入层（回复质感 / 画像卡内容可依据实际相处迭代）
 - [x] ~~桌面应用 BotHeart.exe 本机打包验证~~（2026-08-29 真机验证通过，见 #62）
+
+### 2026-10-01 NapCat 原生托管（去 Docker 化）
+
+- **新增 `botheart/napcat/` 模块**：`NapCatManager` 进程管理器，支持 native 模式（BotHeart 直接启动 NapCat Shell 进程）和 docker 模式（仅管理配置）
+- **核心能力**：
+  - 自动下载 NapCat Shell（GitHub Releases，缓存到 `data/napcat_runtime/`）
+  - 配置管理（生成 `onebot11.json`，WS/HTTP/WebUI 端口可配）
+  - 进程生命周期（启动/停止/状态/健康检查）
+  - WebUI 集成（扫码登录 API 调用，二维码前端展示）
+  - 好友/群列表查询（通过 WebSocket 调 OneBot API）
+- **Web 面板**：QQ 接入页改为自研 UI（不再嵌 NapCat WebUI iframe），加扫码登录卡片（二维码展示+自动轮询登录状态）、好友/群列表加载
+- **API**：`/api/napcat/status` `/api/napcat/start` `/api/napcat/stop` `/api/napcat/qrcode` `/api/napcat/login_status` `/api/napcat/friends` `/api/napcat/groups`
+- **配置**：新增 `BOTHEART_NAPCAT_WEBUI_URL`、`BOTHEART_NAPCAT_WEBUI_TOKEN` 环境变量
+- **依赖**：新增 `aiohttp>=3.9`（调 NapCat WebUI API）
+- **测试**：115 全绿
+
+## 2026-10-23 消息链路修复与掉线恢复
+- 入站消息全部落库（含群聊未触发、被限流跳过的），`_save_history` 按 `platform_msg_id`（无则内部 id）去重，离线重推/恢复不重复入库
+- 掉线恢复：适配器重连（断开 ≥ `recovery_min_gap_s`）后 `fetch_history` 补拉漏收消息；补回筛选——只回本次掉线窗口内、对方收尾的通道，群聊仍需触发，私聊尊重 private_policy，回复走正常限流；参数 `recovery_enabled/recovery_min_gap_s/recovery_settle_s`
+- 面板 `/api/messages` 返回归一化 segments，前端气泡渲染图片缩略图与非文本占位；会话页通道点击补错误处理
+- 测试 139 passed（新增掉线恢复行为测试）

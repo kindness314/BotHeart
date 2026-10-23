@@ -1,10 +1,16 @@
 # ============================================================
-# BotHeart 一键部署：botheart（主服务）+ napcat（QQ 接入）+ qdrant（向量库）
-# 三个服务位于同一默认 bridge 网络，通过服务名互相访问。
+# BotHeart 一键部署：单容器 all-in-one
+#   容器内含:QQ NT + NapCat(QQ 接入)+ Qdrant(向量库)+ 内嵌 dockerd(代码沙箱 DinD)+ BotHeart(主服务 + 管理面板)
+#   QQ 接入的启动/停止/扫码登录全部在 BotHeart 面板(http://127.0.0.1:8080)操作。
 # 使用方式：
 #   cd docker
 #   docker compose up -d --build
-# 首次使用请先复制 .env.example 为项目根目录下的 .env 并填写配置。
+# 国内构建加速（按需取消注释或写入 docker/.env）：
+#   NAPCAT_IMAGE=docker.m.daocloud.io/mlikiowa/napcat-docker:latest
+#   APT_MIRROR=http://mirrors.aliyun.com（仅主机部分，/debian 路径自动保留；不要加 /ubuntu）
+#   PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+#   GITHUB_MIRROR=https://gh.m.daocloud.io/https://github.com
+# 首次使用请先复制项目根目录 .env.example 为 .env 并填写配置。
 # ============================================================
 name: botheart
 
@@ -15,70 +21,47 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      args:
+        NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        GITHUB_MIRROR: ${GITHUB_MIRROR:-https://github.com}
+        APT_MIRROR: ${APT_MIRROR:-}
+        QDRANT_MIRROR: ${QDRANT_MIRROR:-https://github.com}
+        DOCKER_CE_MIRROR: ${DOCKER_CE_MIRROR:-https://download.docker.com/linux/static}
     env_file:
       # 项目根目录的 .env（首次运行不存在时跳过，用默认配置 + 面板向导）
       - path: ../.env
         required: false
     environment:
-      # 容器内互相访问：向量库走 qdrant 服务名
-      BOTHEART_QDRANT_URL: http://qdrant:6333
-      # QQ 接入走 napcat 服务名（NapCat 的 OneBot v11 WebSocket 服务器端口 3001）
-      BOTHEART_NAPCAT_WS_URL: ws://napcat:3001
-      # fastembed 模型缓存目录（默认 /tmp/fastembed_cache 重建即失；改到挂载卷持久化）
-      FASTEMBED_CACHE_PATH: /root/.cache/fastembed
-      # 数据目录固定在容器内 /app/data（宿主机 ../data 挂载）
+      # 单容器内回环：NapCat 与 BotHeart 同容器（覆盖根 .env 里旧三容器模式的 ws://napcat:3001）
+      BOTHEART_NAPCAT_WS_URL: ws://127.0.0.1:3001
+      BOTHEART_QDRANT_URL: http://127.0.0.1:6333
+      # 面板须监听容器全部网卡，宿主机端口映射才可达
+      BOTHEART_WEB_HOST: 0.0.0.0
+      # fastembed 模型下载走国内镜像（已缓存则不下载）
+      HF_ENDPOINT: https://hf-mirror.com
+      # NapCat 快速登录（免扫码，需先扫码登录成功过一次）；值在 docker/.env 里维护
+      NAPCAT_QQ: ${NAPCAT_QQ:-}
+      NAPCAT_QUICK_PASSWORD_MD5: ${NAPCAT_QUICK_PASSWORD_MD5:-}
     volumes:
-      # 运行时数据持久化到宿主机项目根目录的 data/
+      # 运行时数据（botheart.db / qdrant / fastembed 模型缓存）持久化到宿主机 data/
       - ../data:/app/data
-      # fastembed 本地嵌入模型缓存（重建容器免重复下载 55MB 模型）
-      - fastembed_cache:/root/.cache
-      # docker/.env：面板「免扫码 QQ 号」写 NAPCAT_QQ 用（compose 插值变量）
-      - ../docker/.env:/app/docker/.env
+      # QQ 登录数据（登录态持久化：扫码一次，重启/重建容器无需重新登录）
+      - ../data/qq:/app/.config/QQ
+      # NapCat 配置（镜像声明了 VOLUME；不挂则落匿名卷，容器删除即丢）
+      - ../data/napcat_config:/app/napcat/config
       # .env 共享挂载：面板保存的配置直接写宿主机 .env（持久化）
       - ../.env:/app/.env
+      # docker/.env：面板「免扫码 QQ 号」写 NAPCAT_QQ 用（compose 插值变量）
+      - ../docker/.env:/app/docker/.env
+      # 内嵌 dockerd 数据(沙箱镜像/容器):命名卷提供 POSIX 文件系统并跨重建持久化
+      - dockerd-data:/var/lib/docker
+    # 沙箱 DinD:容器内嵌套 dockerd 需要特权(替代原 docker.sock 挂载,沙箱不再依赖宿主 daemon)
+    privileged: true
     ports:
       # 管理面板仅绑定本机回环，避免 LAN/公网直接暴露；如需远程访问请自行设为强 token 后改回 0.0.0.0
       - "127.0.0.1:8080:8080"
-
-  napcat:
-    container_name: napcat
-    # 官方镜像：NapNeko/NapCat-Docker 仓库发布的 mlikiowa/napcat-docker
-    # （本机未连网验证，已通过官方仓库文档确认镜像名；如需切换，
-    #   NAPCAT_IMAGE=xxx/napcat:latest docker compose up -d）
-    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
-    environment:
-      ACCOUNT: ${NAPCAT_QQ:-} # 填 QQ 号启用快速登录（免扫码，需先扫码登录成功过一次）
-      NAPCAT_QUICK_PASSWORD_MD5: ${NAPCAT_QUICK_PASSWORD_MD5:-} # QQ 密码 MD5（免扫码稳定登录）
-      NAPCAT_UID: 1000 # 容器内运行 UID
-      NAPCAT_GID: 1000 # 容器内运行 GID
-    ports:
-      # OneBot v11 HTTP API / WS 服务器 / WebUI——均仅绑定本机回环：
-      # BotHeart 容器经内部 bridge 网络（napcat:3001）访问，不依赖宿主端口映射；
-      # 暴露到宿主回环仅供本机调试/运维，杜绝 LAN 直连。
-      # 注：3000（HTTP API 调试口）不映射到宿主——本机另一开发进程占用了 127.0.0.1:3000，
-      #     且容器内 botheart 走 3001 WS 足够；如需 HTTP 调试可自行映射到其它宿主端口。
-      - "127.0.0.1:3001:3001" # OneBot v11 WebSocket 服务器（BotHeart 连接此端口）
-      - "127.0.0.1:6099:6099" # NapCat WebUI 配置面板（官方推荐端口）
-    volumes:
-      # NapCat 配置文件：预置 onebot11.json（WS 3001 + array 消息格式）开箱即用；
-      # NapCat 生成的其余配置也写入此目录（docker/napcat_config/，其余文件已被 gitignore）
-      - ../docker/napcat_config:/app/napcat/config
-      # QQ 登录数据（登录态持久化：扫码一次，重启/重建容器无需重新登录）
-      - napcat_qq:/app/.config/QQ
-    restart: unless-stopped
-
-  qdrant:
-    container_name: qdrant
-    image: qdrant/qdrant
-    volumes:
-      # 向量数据持久化
-      - qdrant_data:/qdrant/storage
     restart: unless-stopped
 
 volumes:
-  napcat_qq:
-    name: napcat_qq
-  qdrant_data:
-    name: qdrant_data
-  fastembed_cache:
-    name: fastembed_cache
+  dockerd-data:

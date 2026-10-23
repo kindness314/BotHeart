@@ -90,9 +90,15 @@ class EmotionState(BaseModel):
         return cls(**{k: data.get(k) for k in cls.model_fields if k in data})
 
     def describe(self) -> str:
-        """转为可注入 prompt 的文字描述。"""
+        """转为可注入 prompt 的行为化描述（不给数值——数值 LLM 无法转成语气，只会被复述）。"""
         main = self.dominant()
-        detail = f"，当下处于「{main}」" if main != "平静" else ""
-        return (
-            f"当前整体心情：{main}{detail}（积极度 {self.valence:+.1f}，兴奋度 {self.arousal:.1f}）"
-        )
+        parts = ["此刻心情平静" if main == "平静" else f"此刻心情偏向{main}"]
+        if self.arousal >= 0.65:
+            parts.append("情绪强度偏高，表达可以更直接一些")
+        elif self.arousal <= 0.25:
+            parts.append("状态偏安静，回复慢一点、短一点也自然")
+        if self.valence <= -0.4:
+            parts.append("心情不太好，不用勉强自己热情")
+        elif self.valence >= 0.5:
+            parts.append("心情不错，可以轻松一些")
+        return "；".join(parts) + "。（让情绪自然渗进语气和节奏，不要直接说出这些描述）"

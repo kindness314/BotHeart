@@ -40,6 +40,10 @@ class Adapter(ABC):
     async def get_profile(self) -> PlatformProfile:
         """返回平台侧 bot 账号信息与连接状态。"""
 
+    async def send_file(self, channel: ChatChannel, name: str, b64: str) -> bool:
+        """发送文件附件（沙箱产出等）。不支持的平台保持默认返回 False。"""
+        return False
+
 
 class AdapterRegistry:
     def __init__(self) -> None:

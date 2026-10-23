@@ -7,6 +7,8 @@ from enum import Enum
 
 from pydantic import BaseModel, Field
 
+from botheart.schemas.face_map import face_text
+
 
 class Platform(str, Enum):
     QQ = "qq"
@@ -100,7 +102,7 @@ def extract_text(segments: list[Segment]) -> str:
         elif seg.type in (SegmentType.VOICE, SegmentType.RECORD):
             parts.append("[语音]")
         elif seg.type == SegmentType.FACE:
-            parts.append("[表情]")
+            parts.append(face_text(seg.data.get("id", "")))
         elif seg.type == SegmentType.VIDEO:
             parts.append("[视频]")
         elif seg.type == SegmentType.FILE:

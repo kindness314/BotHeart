@@ -46,6 +46,51 @@ async def _collect(bus):
     return got
 
 
+async def test_image_segment_with_int_fields():
+    """NapCat 图片段 data 含 int 字段（sub_type=0）：不炸 pydantic，值转 str。"""
+    bus, adapter = make_adapter()
+    got = await _collect(bus)
+    await adapter._on_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 8888,
+            "user_id": 10001,
+            "sender": {"nickname": "张三"},
+            "message": [{"type": "image", "data": {"file": "a.jpg", "sub_type": 0, "url": "http://x/a.jpg"}}],
+        }
+    )
+    assert len(got) == 1
+    seg = got[0].segments[0]
+    assert seg.type == SegmentType.IMAGE
+    assert seg.data["sub_type"] == "0" and seg.data["url"] == "http://x/a.jpg"
+
+
+async def test_friend_request_event_emitted():
+    """好友申请 request 事件：归一化后上总线（面板申请列表的数据源）。"""
+    from botheart.core.bus import EVENT_QQ_REQUEST
+
+    bus, adapter = make_adapter()
+    got = []
+    bus.subscribe(EVENT_QQ_REQUEST, lambda p: got.append(p))
+    await adapter._on_event(
+        {
+            "post_type": "request",
+            "request_type": "friend",
+            "user_id": 10001,
+            "comment": "加个好友",
+            "flag": "flag-abc",
+            "time": 1700000000,
+        }
+    )
+    assert len(got) == 1
+    assert got[0]["kind"] == "friend" and got[0]["flag"] == "flag-abc"
+    assert got[0]["user_id"] == "10001" and got[0]["comment"] == "加个好友"
+    # 缺 flag 的事件丢弃
+    await adapter._on_event({"post_type": "request", "request_type": "friend", "user_id": 1})
+    assert len(got) == 1
+
+
 async def test_poke_notice_dispatches():
     bus, adapter = make_adapter()
     got = await _collect(bus)
@@ -65,7 +110,6 @@ async def test_poke_notice_dispatches():
     assert msg.platform == Platform.QQ
     assert msg.channel.channel_id == "8888"
     assert "张三戳了戳你" in msg.raw_text
-
 
 async def test_poke_other_target_ignored():
     bus, adapter = make_adapter()
@@ -178,3 +222,64 @@ async def test_voice_segment_maps_to_record():
     )
     assert onebot[0] == {"type": "text", "data": {"text": "hi"}}
     assert onebot[1] == {"type": "record", "data": {"file": "voice.amr"}}
+
+
+class AccountFakeClient:
+    """记录账号形象 action 调用参数并返回 ok 的桩。"""
+
+    def __init__(self):
+        self.connected = True
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call_action(self, action, params=None):
+        self.calls.append((action, params or {}))
+        return {"status": "ok", "data": {}}
+
+
+async def test_account_avatar_apis_call_expected_actions():
+    """账号形象方法按 NapCat 扩展 API 规范传参：昵称/签名/在线状态/头像。"""
+    bus, adapter = make_adapter()
+    fake = AccountFakeClient()
+    adapter.client = fake
+
+    assert await adapter.set_nickname("心心") is True
+    assert await adapter.set_signature("今天也要开心") is True
+    assert await adapter.set_online_status(10) is True
+    assert await adapter.set_avatar("https://example.com/a.png") is True
+
+    actions = {a: p for a, p in fake.calls}
+    assert actions["set_qq_profile"] == {"nickname": "心心"}
+    assert actions["set_self_longnick"] == {"longNick": "今天也要开心"}
+    assert actions["set_online_status"] == {"status": 10, "ext_status": 0, "battery_status": 0}
+    assert actions["set_qq_avatar"] == {"file": "https://example.com/a.png"}
+
+
+async def test_account_properties_reflect_login_identity():
+    """connected/bot_id/bot_name 属性暴露登录态，供状态卡与账号卡读取。"""
+    bus, adapter = make_adapter()
+    fake = AccountFakeClient()
+    adapter.client = fake
+    assert adapter.connected is True
+    assert adapter.bot_id == ""
+    assert adapter.bot_name == ""
+    # get_profile 拉取登录态后 bot_id/bot_name 刷新
+    adapter._self_id = "520060114"
+    adapter._bot_name = "心"
+    assert adapter.bot_id == "520060114"
+    assert adapter.bot_name == "心"
+
+
+async def test_account_apis_return_false_on_failure():
+    """账号形象 action 失败（非 ok）时返回 False 而非抛异常。"""
+    bus, adapter = make_adapter()
+
+    class FailingClient:
+        connected = True
+
+        async def call_action(self, action, params=None):
+            return {"status": "failed"}
+
+    adapter.client = FailingClient()
+    assert await adapter.set_nickname("x") is False
+    assert await adapter.set_signature("y") is False
+    assert await adapter.set_online_status(10) is False

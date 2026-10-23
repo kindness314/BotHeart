@@ -78,6 +78,19 @@ CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT
 );
+CREATE TABLE IF NOT EXISTS qq_requests (
+  flag TEXT PRIMARY KEY,         -- OneBot request flag
+  kind TEXT NOT NULL,            -- friend / group
+  sub_type TEXT DEFAULT '',      -- group: add / invite
+  user_id TEXT DEFAULT '',
+  nickname TEXT DEFAULT '',
+  group_id TEXT DEFAULT '',
+  comment TEXT DEFAULT '',
+  req_time REAL DEFAULT 0,
+  status TEXT DEFAULT 'pending', -- pending / handled
+  note TEXT DEFAULT '',
+  created_at REAL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   tool_name TEXT NOT NULL,
@@ -91,6 +104,23 @@ CREATE TABLE IF NOT EXISTS approvals (
   decided_at REAL DEFAULT 0,
   decided_by TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+  id TEXT PRIMARY KEY,
+  channel_key TEXT NOT NULL,
+  kind TEXT NOT NULL,              -- once / daily
+  run_at REAL DEFAULT 0,           -- once：触发时间戳
+  time_of_day TEXT DEFAULT '',     -- daily：HH:MM
+  last_fired_date TEXT DEFAULT '', -- daily：上次触发的 YYYY-MM-DD（防重复）
+  content TEXT NOT NULL,
+  created_by TEXT DEFAULT '',
+  status TEXT DEFAULT 'active',    -- active / done / cancelled
+  created_at REAL
+);
+-- 高频查询索引（IF NOT EXISTS：旧库启动时自动补齐）
+CREATE INDEX IF NOT EXISTS idx_messages_channel_ts ON messages(channel_key, ts);
+CREATE INDEX IF NOT EXISTS idx_memories_person_status ON memories(person_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_bindings_person ON bindings(person_id);
 """
 class DB:
 
@@ -139,6 +169,12 @@ class DB:
         cur = await self.conn.execute(sql, params)
         await self.conn.commit()
         return cur.lastrowid or 0
+
+    async def execute_mod(self, sql: str, params: tuple = ()) -> int:
+        """执行写操作，返回受影响行数（条件更新判成败用）。"""
+        cur = await self.conn.execute(sql, params)
+        await self.conn.commit()
+        return cur.rowcount
 
     async def execute_many(self, sql: str, seq: list[tuple]) -> None:
         await self.conn.executemany(sql, seq)

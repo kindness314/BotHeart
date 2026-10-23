@@ -18,15 +18,20 @@ from botheart.agent.prompts import COMPACTION_PROMPT, INITIATOR_PROMPT
 from botheart.agent.types import AgentResult, AgentTurn
 from botheart.config import settings
 from botheart.core.bus import (
+    EVENT_ADAPTER_CONNECTED,
+    EVENT_ADAPTER_DISCONNECTED,
     EVENT_AGENT_FINISHED,
     EVENT_AGENT_STARTED,
     EVENT_APPROVAL_DECIDED,
+    EVENT_APPROVAL_REQUESTED,
     EVENT_MESSAGE_RECEIVED,
     EVENT_MESSAGE_RECALLED,
     EVENT_MESSAGE_SENT,
+    EVENT_QQ_REQUEST,
     EventBus,
 )
 from botheart.core.db import DB, dumps_json
+from botheart.core.vision import describe_image
 from botheart.schemas.memory import MemoryEntry, MemoryKind, MemoryRecall
 from botheart.schemas.message import (
     ChannelType,
@@ -80,13 +85,19 @@ class AgentOrchestrator:
         self._channel_locks: dict[str, asyncio.Lock] = {}  # 同通道串行处理，防并发回复错乱
         self._last_reply_ts: dict[str, float] = {}  # 通道 -> 最近回复时间（冷却限流）
         self._reply_history: dict[str, "collections.deque"] = {}  # 通道 -> 最近回复时间戳（分钟限流）
+        self._disconnected_at: dict[str, float] = {}  # platform -> 最近一次断开时间（掉线恢复窗口起点）
+        self._recovery_task: asyncio.Task | None = None  # 掉线恢复单飞
     async def start(self) -> None:
         if self._started:
             return
         self._started = True
         self.bus.subscribe(EVENT_MESSAGE_RECEIVED, self.handle_message)
         self.bus.subscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
+        self.bus.subscribe(EVENT_APPROVAL_REQUESTED, self._on_approval_requested)
         self.bus.subscribe(EVENT_MESSAGE_RECALLED, self._on_message_recalled)
+        self.bus.subscribe(EVENT_QQ_REQUEST, self._on_qq_request)
+        self.bus.subscribe(EVENT_ADAPTER_CONNECTED, self._on_adapter_connected)
+        self.bus.subscribe(EVENT_ADAPTER_DISCONNECTED, self._on_adapter_disconnected)
         log.info("编排器已就绪")
     # ---------------------------------------------------------------- 入站
     async def handle_message(self, msg: ChatMessage) -> None:
@@ -101,6 +112,10 @@ class AgentOrchestrator:
         try:
             person = await self.identity.resolve(msg.platform, msg.sender_id, msg.sender_name)
             await self._record_channel(msg.channel)
+            # 入站即落库（含不触发回复的群消息与被限流跳过的消息）：
+            # 会话记录/压缩/恢复都以 messages 表为准，漏存会导致面板显示不全、上下文残缺。
+            # _save_history 按 platform_msg_id 去重，_reply_inner 不再重复保存 user 消息。
+            await self._save_history(msg, "user")
 
             # 戳一戳：直接触发回复（不经过插件/群聊门槛），像真人被戳一样回应
             if msg.trigger == "poke":
@@ -258,7 +273,7 @@ class AgentOrchestrator:
         await flush_send()
 
         # 历史落库 + 情感观察（记忆摄取由 consolidator 定期完成）
-        await self._save_history(msg, "user")
+        # user 消息已在 _handle_message_locked 入站时落库（platform_msg_id 去重），这里只存 assistant 回复
         reply_text = "".join(parts)
         if reply_text:
             await self._save_history(
@@ -291,7 +306,7 @@ class AgentOrchestrator:
             },
         )
         log.info("回复完成 [%sms, tools=%d]: %s", result.latency_ms, result.tool_calls, reply_text[:60])
-        asyncio.create_task(self._maybe_compact(msg.channel.key()))
+        asyncio.create_task(self._safe_compact(msg.channel.key()))
 
     async def _rate_limited(self, channel_key: str) -> bool:
         """限流检查：冷却间隔 + 每分钟上限（0=不限）。防刷 API 额度。"""
@@ -319,20 +334,31 @@ class AgentOrchestrator:
         """
         # 1. 历史
         history = await self._load_history(msg.channel.key())
-        messages: list[dict] = [{"role": t.role, "content": t.content} for t in history]
+        is_group = msg.channel.channel_type == ChannelType.GROUP
+        messages: list[dict] = []
+        for t in history:
+            hcontent = t.content
+            # 群聊：历史消息带说话人名字，LLM 才能分清谁说的（私聊单人不加，省 token）
+            if is_group and t.role == "user" and t.sender_name:
+                hcontent = f"【{t.sender_name}】{hcontent}"
+            messages.append({"role": t.role, "content": hcontent})
         content: str | list = msg.raw_text or "…"
+        # 当前消息同样带名字（群聊）：否则 LLM 知道历史谁说的，不知道这句谁说的
+        if is_group and msg.sender_name:
+            content = f"【{msg.sender_name}】{content}"
         if msg.trigger == "poke":
             content = f"{content}（你被戳了一下，用一句简短、自然、符合性格的话回应）"
         quoted = self._quoted.get(msg.msg_id)
         if quoted and quoted.get("is_bot") and quoted.get("text"):
             content = f"[引用了你的消息：「{quoted['text'][:120]}」]\n{content}"
-        # 图片视觉：开启且消息带可访问图片时，转为多模态内容（LLM 原生看图）
+        # 图片理解：视觉模型描述（配置 vision_model 时）或 NapCat OCR 兜底。
+        # 描述写回 raw_text：随历史落库，后续轮次仍能引用图片内容（QQ 图链会过期）
         image_url = self._first_image_url(msg)
-        if settings.image_vision and image_url and not self.llm.mock and msg.trigger != "poke":
-            content = [
-                {"type": "text", "text": str(content)},
-                {"type": "image_url", "image_url": {"url": image_url}},
-            ]
+        if image_url and not self.llm.mock and msg.trigger != "poke":
+            desc = await self._look_image(msg.platform, image_url)
+            if desc:
+                content = f"{content}\n（图片内容：{desc}）"
+                msg.raw_text = f"{msg.raw_text}（图片内容：{desc}）"
         messages.append({"role": "user", "content": content})
 
 
@@ -381,6 +407,14 @@ class AgentOrchestrator:
             sandbox_tool = self.sandbox.as_tool()
             if sandbox_tool:
                 tools.append(sandbox_tool)
+        if tools:
+            # 工具纪律:人格系统提示只讲人设不讲工具,模型会在完整上下文里口头声称
+            # 「已执行」而不真调工具(2026-10-06 实测两次);须显式禁止
+            system += (
+                "\n\n## 工具\n需要计算、画图、执行代码或查询时,直接调用对应工具完成;"
+                "禁止在未真正调用工具的情况下声称已经完成该动作。"
+            )
+            sys_msg = {"role": "system", "content": system}
 
         # 5. 流式 + 工具循环
         all_content: list[str] = []
@@ -414,24 +448,28 @@ class AgentOrchestrator:
                     await on_part(sentence)
 
         tool_calls_total = 0
+        # 工具轮模型：工具常驻后工具轮即主对话路径，统一走聊天模型（think 模型会让
+        # 每条闲聊都付出推理延迟；沙箱代码出错可靠工具轮自纠正，不需要强模型）
+        tool_model = settings.llm_chat_model
         for _ in range(settings.agent_tool_rounds):
             round_msgs = [sys_msg] + messages
-            round_content: list[str] = []
             round_tools: list[dict] = []
             if tools:
-                # 有工具：内容先攒着，等本轮结束确认无工具调用再推流
+                # 有工具：同样增量推流（「我算算」这类前置语直接发出，像真人）；
+                # 内容与工具调用同轮出现时以工具调用为准（内容已推不回收，罕见）
                 stream = self.llm.stream_chat_with_tools(
-                    round_msgs, tools, model=settings.llm_think_model,
+                    round_msgs, tools, model=tool_model,
                     temperature=settings.llm_temperature,
+                    session_id=msg.channel.key(),
                 )
                 async for event, payload in stream:
                     if event == "content":
-                        round_content.append(payload)
+                        await feed(payload)
                     elif event == "tool_calls":
                         round_tools = payload
             else:
                 # 无工具：流式直通，成句即推
-                stream = self.llm.stream_chat(round_msgs, model=settings.llm_chat_model, temperature=settings.llm_temperature)
+                stream = self.llm.stream_chat(round_msgs, model=settings.llm_chat_model, temperature=settings.llm_temperature, session_id=msg.channel.key())
                 async for chunk in stream:
                     await feed(chunk)
             if round_tools:
@@ -454,8 +492,6 @@ class AgentOrchestrator:
                     tool_result = await self._exec_tool(tc["name"], tc["arguments"], msg)
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_result})
                 continue  # 执行工具后重入
-            if round_content:
-                await feed("".join(round_content))
             break  # 无工具调用：完成
         if pending.strip() and on_part is not None:
             flushed.append(pending.strip())
@@ -476,6 +512,18 @@ class AgentOrchestrator:
                     return url
         return ""
 
+    async def _look_image(self, platform: Platform, image_url: str) -> str:
+        """看图：视觉模型描述优先；未配置时 NapCat OCR 兜底（只识别图中文字）。"""
+        desc = await describe_image(image_url)
+        if desc:
+            return desc
+        adapter = self.adapters.get(platform)
+        ocr = getattr(adapter, "ocr_image", None)
+        if ocr is None:
+            return ""
+        text = await ocr(image_url)
+        return f"图中文字：{text}" if text else ""
+
     async def _exec_tool(self, name: str, arguments_json: str, msg: ChatMessage | None = None) -> str:
         try:
             args = json.loads(arguments_json or "{}")
@@ -492,8 +540,28 @@ class AgentOrchestrator:
                 name, args, msg.channel, msg.sender_id, msg.sender_name
             )
         if name == "sandbox_exec" and self.sandbox.available:
-            return await self.sandbox.invoke(args.get("code", ""))
-        return await self.plugins.invoke_tool(name, arguments_json)
+            text, files = await self.sandbox.run_with_files(args.get("code", ""))
+            if files and msg is not None:
+                await self._send_sandbox_files(msg.channel, files)
+            return text
+        return await self.plugins.invoke_tool(name, arguments_json, msg=msg)
+
+    async def _send_sandbox_files(self, channel: ChatChannel, files: list[dict]) -> None:
+        """把沙箱产出文件发到来源会话:图片走图片段(NapCat 支持 base64),其余走文件上传。"""
+        adapter = self.adapters.get(channel.platform)
+        if adapter is None:
+            return
+        for f in files:
+            try:
+                if str(f.get("mime", "")).startswith("image/"):
+                    await adapter.send(
+                        channel,
+                        [Segment(type=SegmentType.IMAGE, data={"file": f"base64://{f['b64']}"})],
+                    )
+                elif not await adapter.send_file(channel, f.get("name") or "file", f.get("b64") or ""):
+                    log.info("沙箱文件无法发送(平台不支持),仅列名: %s", f.get("name"))
+            except Exception:
+                log.warning("沙箱文件发送失败: %s", f.get("name"), exc_info=True)
 
     async def _get_compacted(self, channel_key: str) -> dict | None:
         raw = await self.db.kv_get(f"{_COMPACT_UPTO_PREFIX}{channel_key}")
@@ -503,6 +571,13 @@ class AgentOrchestrator:
             return json.loads(raw)
         except json.JSONDecodeError:
             return None
+
+    async def _safe_compact(self, channel_key: str) -> None:
+        """压缩任务兜底：LLM 失败只记日志，不留 Task exception was never retrieved。"""
+        try:
+            await self._maybe_compact(channel_key)
+        except Exception:
+            log.warning("历史压缩失败: %s", channel_key, exc_info=True)
 
     async def _maybe_compact(self, channel_key: str) -> None:
         """异步压缩：历史超过阈值时把最旧批次总结为摘要（多级），原文归档保留不删除。"""
@@ -529,6 +604,7 @@ class AgentOrchestrator:
                 [{"role": "user", "content": COMPACTION_PROMPT.format(messages=excerpt[:6000])}],
                 model=settings.llm_think_model,
                 temperature=settings.llm_temperature,
+                session_id=channel_key,
             )
             summary, key_msgs = self._parse_compaction(raw)
             if not summary:
@@ -644,15 +720,48 @@ class AgentOrchestrator:
             return
         try:
             if tool_name == "sandbox_exec" and self.sandbox.available:
-                result = await self.sandbox.invoke(args.get("code", ""))
+                result, files = await self.sandbox.run_with_files(args.get("code", ""))
+                if files:
+                    await self._send_sandbox_files(channel, files)
             else:
                 result = await self.plugins.invoke_tool(
-                    tool_name, json.dumps(args, ensure_ascii=False)
+                    tool_name, json.dumps(args, ensure_ascii=False), msg=None
                 )
             text = f"主人批准了，我来帮你执行：\n{result}"
         except Exception as exc:
             text = f"主人批准了，但我执行失败了：{exc}"
         await adapter.send(channel, [text_segment(text)])
+
+    async def _on_approval_requested(self, payload: dict) -> None:
+        """审批请求主动私聊通知主人(带完整参数,审批不再是盲批)。无 owner_binding 时跳过。"""
+        binding = settings.owner_binding
+        if not binding:
+            return
+        platform_s, _, ext_id = binding.partition(":")
+        if not platform_s or not ext_id:
+            return
+        try:
+            platform = Platform(platform_s)
+        except ValueError:
+            return
+        adapter = self.adapters.get(platform)
+        if not adapter:
+            return
+        args_text = json.dumps(payload.get("args") or {}, ensure_ascii=False, indent=1)
+        if len(args_text) > 1500:
+            args_text = args_text[:1500] + "\n…(截断,完整见面板审批页)"
+        text = (
+            f"🔔 审批请求 {payload.get('id')}\n"
+            f"工具: {payload.get('tool_name')}\n"
+            f"来自: {payload.get('requester_name') or payload.get('requester_id')}({payload.get('channel_key')})\n"
+            f"参数:\n{args_text}\n"
+            f"私聊回复 /允许 {payload.get('id')} 或 /拒绝 {payload.get('id')}"
+        )
+        channel = ChatChannel(platform=platform, channel_type=ChannelType.PRIVATE, channel_id=ext_id)
+        try:
+            await adapter.send(channel, [text_segment(text)])
+        except Exception:
+            log.warning("审批通知发送失败: %s", payload.get("id"), exc_info=True)
 
     # ---------------------------------------------------------------- 工具函数
 
@@ -785,9 +894,32 @@ class AgentOrchestrator:
         # mock 模式回复是模板：落库会污染切回真实 LLM 后的上下文（PROGRESS #46）
         if role == "assistant" and self.llm.mock:
             return
+        if msg.msg_id:
+            # 有平台消息 id 的入站消息按 id 去重：离线重推与掉线恢复可能重复投递同一条
+            await self.db.execute(
+                "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name,"
+                " segments_json, ts, platform_msg_id)"
+                " SELECT ?,?,?,?,?,?,?,?,?"
+                " WHERE NOT EXISTS (SELECT 1 FROM messages WHERE platform_msg_id = ?)",
+                (
+                    msg.id,
+                    msg.channel.key(),
+                    role,
+                    msg.raw_text,
+                    msg.sender_id,
+                    msg.sender_name,
+                    dumps_json([s.model_dump() for s in msg.segments]),
+                    msg.timestamp,
+                    msg.msg_id,
+                    msg.msg_id,
+                ),
+            )
+            return
+        # 无平台 id（控制台/测试台）：按内部 id 去重，重复处理同一消息不撞主键
         await self.db.execute(
             "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name,"
-            " segments_json, ts, platform_msg_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            " segments_json, ts, platform_msg_id)"
+            " SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM messages WHERE id = ?)",
             (
                 msg.id,
                 msg.channel.key(),
@@ -798,6 +930,7 @@ class AgentOrchestrator:
                 dumps_json([s.model_dump() for s in msg.segments]),
                 msg.timestamp,
                 msg.msg_id,
+                msg.id,
             ),
         )
 
@@ -815,6 +948,112 @@ class AgentOrchestrator:
         except Exception:
             log.warning("撤回处理失败: %s", msg_id, exc_info=True)
 
+    async def _on_qq_request(self, payload) -> None:
+        """好友/群申请事件落库：面板申请列表读取（NapCat 部分版本不支持好友申请查询，只能靠事件持久化）。
+
+        INSERT OR IGNORE：同 flag 重复事件不覆盖 status（面板可能已标记 handled）。
+        """
+        if not isinstance(payload, dict) or not payload.get("flag"):
+            return
+        try:
+            await self.db.execute(
+                "INSERT OR IGNORE INTO qq_requests"
+                "(flag, kind, sub_type, user_id, nickname, group_id, comment, req_time, status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (
+                    str(payload["flag"]),
+                    str(payload.get("kind") or ""),
+                    str(payload.get("sub_type") or ""),
+                    str(payload.get("user_id") or ""),
+                    str(payload.get("nickname") or ""),
+                    str(payload.get("group_id") or ""),
+                    str(payload.get("comment") or ""),
+                    payload.get("req_time") or 0,
+                    time.time(),
+                ),
+            )
+        except Exception:
+            log.warning("QQ 申请落库失败: %s", payload.get("flag"), exc_info=True)
+
+    async def _on_adapter_connected(self, payload) -> None:
+        """适配器（重）连：断开超过 recovery_min_gap_s 才补拉掉线窗口内漏收的消息。
+
+        首次连接（进程启动）不触发：QQ 自身的离线消息重推已兜底，避免与重推重复处理。
+        """
+        if not isinstance(payload, dict) or not payload.get("platform"):
+            return
+        platform = str(payload["platform"])
+        disconnected_at = self._disconnected_at.pop(platform, None)
+        if disconnected_at is None:
+            return
+        gap = time.time() - disconnected_at
+        if not settings.recovery_enabled or gap < settings.recovery_min_gap_s:
+            return
+        if self._recovery_task is not None and not self._recovery_task.done():
+            return  # 单飞：上次恢复还在跑
+        log.info("连接恢复（断开 %.0fs），%.0fs 后补拉漏收消息", gap, settings.recovery_settle_s)
+        try:
+            self._recovery_task = asyncio.create_task(self._recover_missed(platform, disconnected_at))
+        except RuntimeError:
+            pass  # 事件循环已关闭（进程退出中）
+
+    async def _on_adapter_disconnected(self, payload) -> None:
+        if isinstance(payload, dict) and payload.get("platform"):
+            self._disconnected_at[str(payload["platform"])] = time.time()
+
+    async def _recover_missed(self, platform: str, since: float) -> None:
+        """补拉掉线窗口内漏收的消息：先落库，再对该回的补回一句。
+
+        不回复不该恢复的：
+        - 只处理本次掉线窗口（since 之后）的消息，旧对话不翻案；
+        - 通道里 bot 已说最后一句 → 对方没新话，不回；
+        - 群聊仍要满足触发条件（@/引用 bot/提名），私聊尊重 private_policy；
+        - 回复走正常限流，被限就只落库不回。
+        """
+        await asyncio.sleep(settings.recovery_settle_s)
+        try:
+            plat = Platform(platform)
+        except ValueError:
+            return
+        adapter = self.adapters.get(plat)
+        if adapter is None or not hasattr(adapter, "fetch_history"):
+            return
+        try:
+            rows = await self.db.query(
+                "SELECT key, channel_type, channel_id FROM channels WHERE platform=? "
+                "ORDER BY last_active DESC LIMIT 50",
+                (platform,),
+            )
+        except Exception:
+            log.warning("掉线恢复：读取通道列表失败", exc_info=True)
+            return
+        saved_total, replied = 0, 0
+        for row in rows:
+            try:
+                channel = ChatChannel(
+                    platform=plat,
+                    channel_type=ChannelType(row["channel_type"]),
+                    channel_id=row["channel_id"],
+                )
+                history = await adapter.fetch_history(channel, limit=50)
+                if not history or history[-1].is_self:
+                    continue  # bot 说了最后一句 → 无需补回
+                missed = [m for m in history if not m.is_self and m.timestamp > since - 30]
+                if not missed:
+                    continue
+                for m in missed:
+                    await self._save_history(m, "user")  # platform_msg_id 去重
+                saved_total += len(missed)
+                target = missed[-1]
+                person = await self.identity.resolve(plat, target.sender_id, target.sender_name)
+                if await self._should_respond(target):
+                    await self._reply(target, person)
+                    replied += 1
+            except Exception:
+                log.warning("掉线恢复：通道 %s 处理失败", row.get("key"), exc_info=True)
+        if saved_total or replied:
+            log.info("掉线恢复完成：补拉 %d 条入站，补回 %d 个通道", saved_total, replied)
+
     async def _record_channel(self, channel: ChatChannel) -> None:
         await self.db.execute(
             "INSERT INTO channels(key, platform, channel_type, channel_id, last_active) "
@@ -825,10 +1064,10 @@ class AgentOrchestrator:
 
     async def _load_history(self, channel_key: str) -> list[AgentTurn]:
         rows = await self.db.query(
-            "SELECT role, content, ts FROM messages WHERE channel_key=? AND role IN ('user','assistant') AND archived=0 "
+            "SELECT role, content, ts, sender_name FROM messages WHERE channel_key=? AND role IN ('user','assistant') AND archived=0 "
             "ORDER BY ts DESC LIMIT ?",
             (channel_key, settings.history_turns * 2),
         )
-        turns = [AgentTurn(role=r["role"], content=r["content"] or "", ts=r["ts"]) for r in rows]
+        turns = [AgentTurn(role=r["role"], content=r["content"] or "", ts=r["ts"], sender_name=r["sender_name"] or "") for r in rows]
         turns.reverse()
         return turns

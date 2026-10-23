@@ -19,13 +19,13 @@ class StubLLM:
     def __init__(self, reply: str = "（stub 回复）"):
         self._reply = reply
 
-    async def chat(self, messages, model=None, temperature=None):
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
         return self._reply
 
-    async def stream_chat(self, messages, model=None, temperature=None):
+    async def stream_chat(self, messages, model=None, temperature=None, session_id=None):
         yield self._reply
 
-    async def stream_chat_with_tools(self, messages, tools, model=None):
+    async def stream_chat_with_tools(self, messages, tools, model=None, session_id=None):
         yield ("content", self._reply)
 
     async def embed(self, texts):

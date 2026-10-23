@@ -12,6 +12,7 @@ class AgentTurn:
     role: Literal["user", "assistant", "system"]
     content: str
     ts: float = 0.0
+    sender_name: str = ""  # 群聊中区分说话人（私聊为空）
 
 
 @dataclass

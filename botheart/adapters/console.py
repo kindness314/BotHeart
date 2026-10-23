@@ -81,6 +81,13 @@ class ConsoleAdapter(Adapter):
             del self.last_texts[:-200]
         return OutgoingMessage(channel=channel, segments=segments)
 
+    async def send_file(self, channel: ChatChannel, name: str, b64: str) -> bool:
+        """测试通道无文件能力，记录占位文本表示已收到。"""
+        text = f"[文件] {name}"
+        print(f"[BotHeart] {text}")
+        self.last_texts.append(text)
+        return True
+
     async def get_profile(self) -> PlatformProfile:
         return PlatformProfile(
             platform=Platform.CONSOLE,

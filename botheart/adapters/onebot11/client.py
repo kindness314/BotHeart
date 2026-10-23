@@ -23,10 +23,15 @@ class OneBot11Client:
         ws_url: str,
         token: str = "",
         on_event: Callable[[dict], Awaitable[None]] | None = None,
+        on_connect: Callable[[], None] | None = None,
+        on_disconnect: Callable[[], None] | None = None,
     ) -> None:
         self.ws_url = ws_url
         self.token = token
         self.on_event = on_event
+        # 连接状态回调（同步可调用，内部自行 create_task）：供掉线恢复等编排用
+        self.on_connect = on_connect
+        self.on_disconnect = on_disconnect
         self.connected = False
         self._ws: Any = None
         self._pending: dict[str, asyncio.Future] = {}
@@ -61,6 +66,11 @@ class OneBot11Client:
                     self.connected = True
                     log.info("已连接 NapCat: %s", self.ws_url)
                     backoff = 1.0
+                    if self.on_connect is not None:
+                        try:
+                            self.on_connect()
+                        except Exception:
+                            log.exception("on_connect 回调失败")
                     async for raw in ws:
                         try:
                             data = json.loads(raw)
@@ -84,6 +94,11 @@ class OneBot11Client:
                     if not fut.done():
                         fut.set_exception(ConnectionClosed(None, None))
                 self._pending.clear()
+                if self.on_disconnect is not None:
+                    try:
+                        self.on_disconnect()
+                    except Exception:
+                        log.exception("on_disconnect 回调失败")
             if self._stop:
                 break
             await asyncio.sleep(backoff)
@@ -125,6 +140,14 @@ class OneBot11Client:
                 await self._connect_task
             except asyncio.CancelledError:
                 pass
+        # 事件 worker 也要收：否则 queue.get() 永远阻塞，任务泄漏
+        if self._event_task:
+            self._event_task.cancel()
+            try:
+                await self._event_task
+            except asyncio.CancelledError:
+                pass
+            self._event_task = None
         if self._ws is not None:
             try:
                 await self._ws.close()

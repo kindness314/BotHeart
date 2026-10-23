@@ -65,7 +65,14 @@ class ApprovalService:
         )
         await self.bus.emit(
             EVENT_APPROVAL_REQUESTED,
-            {"id": aid, "tool_name": tool_name, "args": args},
+            {
+                "id": aid,
+                "tool_name": tool_name,
+                "args": args,
+                "channel_key": channel.key(),
+                "requester_id": requester_id,
+                "requester_name": requester_name,
+            },
         )
         log.info("审批请求 %s: %s %s", aid, tool_name, str(args)[:80])
         return f"[审批中] 该操作需要主人批准（审批号 {aid}），已通知主人，请等待结果"
@@ -75,15 +82,16 @@ class ApprovalService:
     async def decide(self, approval_id: str, action: str, decided_by: str) -> bool:
         """批准/拒绝审批单。action: approve | reject。返回是否成功。"""
         await self._expire_stale()
+        status = "approved" if action == "approve" else "rejected"
+        # 原子决策:并发批准时只有先把 pending 翻走的那个成功(防同一审批单被执行两次)
+        changed = await self.db.execute_mod(
+            "UPDATE approvals SET status=?, decided_at=?, decided_by=? WHERE id=? AND status='pending'",
+            (status, time.time(), decided_by, approval_id),
+        )
+        if changed != 1:
+            return False
         row = await self.db.query_one(
             "SELECT * FROM approvals WHERE id=?", (approval_id,)
-        )
-        if not row or row["status"] != "pending":
-            return False
-        status = "approved" if action == "approve" else "rejected"
-        await self.db.execute(
-            "UPDATE approvals SET status=?, decided_at=?, decided_by=? WHERE id=?",
-            (status, time.time(), decided_by, approval_id),
         )
         await self.bus.emit(
             EVENT_APPROVAL_DECIDED,

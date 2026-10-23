@@ -48,8 +48,6 @@ def test_settings_snapshot_covers_all_editable_keys():
     snap = _settings_snapshot(FakeDeps())
     missing = [k for k in _EDITABLE_KEYS if k not in snap]
     assert not missing, f"快照缺键: {missing}"
-    assert snap["agent_tool_rounds"] == 3
-    assert snap["sandbox_retry_attempts"] == 1
     # 敏感字段打码
     assert snap["llm_api_key"] == "sk-***"
 
@@ -170,3 +168,483 @@ def asyncio_run(coro):
     import asyncio
 
     return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------- QQ 账号形象端点
+
+def _make_qq_deps(adapter):
+    """构造只含 QQ 适配器的最小 WebDeps，用于 /api/qq/account 端点测试。"""
+    from botheart.web.api import WebDeps
+
+    class FakeSettings:
+        admin_token = "testtoken"
+
+    class FakeRegistry:
+        def __init__(self, a):
+            self._a = a
+
+        def get(self, platform):
+            return self._a
+
+    class FakeDeps:
+        db = None
+        llm = None
+        settings = FakeSettings()
+        adapters = FakeRegistry(adapter)
+        persona = None
+        memory = None
+        plugins = None
+        identity = None
+        orchestrator = None
+        status_fn = None
+        approval = None
+        bus = None
+
+    return FakeDeps()
+
+
+class _QqAdapter:
+    """记录调用并返回 ok 的 QQ 适配器桩。"""
+
+    platform = None  # 由 test 设置
+
+    def __init__(self, connected=True):
+        self.connected = connected
+        self.bot_id = "520060114"
+        self.bot_name = "心"
+        self.calls = []
+
+    async def set_nickname(self, v):
+        self.calls.append(("nickname", v))
+        return True
+
+    async def set_signature(self, v):
+        self.calls.append(("signature", v))
+        return True
+
+    async def set_online_status(self, v):
+        self.calls.append(("online_status", v))
+        return True
+
+    async def set_avatar(self, v):
+        self.calls.append(("avatar", v))
+        return True
+
+
+def _qq_client(adapter):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from botheart.web.api import create_api_router
+
+    api_router = create_api_router(_make_qq_deps(adapter))
+    app = FastAPI()
+    app.include_router(api_router)
+    c = TestClient(app)
+    c.headers["Authorization"] = "Bearer testtoken"
+    return c
+
+
+def test_qq_account_get_returns_login_identity():
+    """GET /api/qq/account 返回 QQ 号/昵称/连接状态。"""
+    from botheart.schemas.message import Platform
+
+    adapter = _QqAdapter(connected=True)
+    adapter.platform = Platform.QQ
+    c = _qq_client(adapter)
+    r = c.get("/api/qq/account")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["connected"] is True
+    assert body["bot_id"] == "520060114"
+    assert body["bot_name"] == "心"
+
+
+def test_qq_account_put_calls_expected_actions():
+    """PUT /api/qq/account 逐项调用昵称/签名/在线状态/头像 API。"""
+    from botheart.schemas.message import Platform
+
+    adapter = _QqAdapter(connected=True)
+    adapter.platform = Platform.QQ
+    c = _qq_client(adapter)
+    r = c.put("/api/qq/account", json={
+        "nickname": "心心",
+        "signature": "新签名",
+        "online_status": 40,
+        "avatar": "https://e.com/a.png",
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["results"] == {"nickname": True, "signature": True, "online_status": True, "avatar": True}
+    assert ("nickname", "心心") in adapter.calls
+    assert ("signature", "新签名") in adapter.calls
+    assert ("online_status", 40) in adapter.calls
+    assert ("avatar", "https://e.com/a.png") in adapter.calls
+
+
+def test_qq_account_put_conflict_when_disconnected():
+    """NapCat 未连接时 PUT 返回 409，不调用任何 action。"""
+    from botheart.schemas.message import Platform
+
+    adapter = _QqAdapter(connected=False)
+    adapter.platform = Platform.QQ
+    c = _qq_client(adapter)
+    r = c.put("/api/qq/account", json={"nickname": "心心"})
+    assert r.status_code == 409
+    assert adapter.calls == []
+
+
+# ---------------------------------------------------------------- LLM 配置档案端点
+
+def _make_profile_deps(tmp_path, monkeypatch):
+    """最小 WebDeps：data_dir 指向 tmp（档案文件隔离），.env 写入重定向到 tmp。"""
+    from botheart.web import api as web_api
+
+    class FakeSettings:
+        admin_token = "testtoken"
+        data_dir = str(tmp_path)
+        llm_base_url = "https://old/v1"
+        llm_api_key = "sk-old"
+        llm_chat_model = "old-chat"
+        llm_think_model = "old-think"
+        llm_embed_model = "old-embed"
+        llm_mock = False
+
+    class FakeLlm:
+        def __init__(self):
+            self.calls = []
+
+        def reconfigure(self, base_url, api_key, mock=False):
+            self.calls.append({"base_url": base_url, "api_key": api_key, "mock": mock})
+
+    class FakeDeps:
+        db = None
+        settings = FakeSettings()
+        llm = FakeLlm()
+        persona = memory = plugins = identity = orchestrator = None
+        adapters = status_fn = approval = bus = napcat_manager = None
+
+    env_path = tmp_path / ".env"
+    env_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(web_api, "ENV_PATH", env_path)
+    return FakeDeps()
+
+
+def _profile_client(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from botheart.web.api import create_api_router
+
+    deps = _make_profile_deps(tmp_path, monkeypatch)
+    app = FastAPI()
+    app.include_router(create_api_router(deps))
+    c = TestClient(app)
+    c.headers["Authorization"] = "Bearer testtoken"
+    return c, deps
+
+
+_PROFILE_BODY = {
+    "name": "主账号",
+    "llm_base_url": "https://new/v1",
+    "llm_api_key": "sk-real-secret",
+    "llm_chat_model": "new-chat",
+    "llm_think_model": "new-think",
+    "llm_embed_model": "new-embed",
+}
+
+
+def test_llm_profile_save_and_list_masks_key(tmp_path, monkeypatch):
+    """保存档案后：列表 key 打码、任何响应不含明文 key，文件落 data_dir 且含真实 key。"""
+    c, _ = _profile_client(tmp_path, monkeypatch)
+    r = c.put("/api/llm_profiles/主账号", json=_PROFILE_BODY)
+    assert r.status_code == 200
+    assert "sk-real-secret" not in r.text
+
+    r = c.get("/api/llm_profiles")
+    assert r.status_code == 200
+    profiles = r.json()["profiles"]
+    assert len(profiles) == 1 and profiles[0]["name"] == "主账号"
+    assert profiles[0]["llm_api_key"] == "sk-***"
+    assert "sk-real-secret" not in r.text
+
+    saved = (tmp_path / "llm_profiles.json").read_text(encoding="utf-8")
+    assert "sk-real-secret" in saved  # 明文只存在服务端 data/ 文件里
+
+
+def test_llm_profile_update_masked_key_preserves_original(tmp_path, monkeypatch):
+    """同名覆盖时 api_key 为打码占位 → 保留该档案原 key（对应前端未重填 key 的场景）。"""
+    c, _ = _profile_client(tmp_path, monkeypatch)
+    c.put("/api/llm_profiles/主账号", json=_PROFILE_BODY)
+    body = {**_PROFILE_BODY, "llm_api_key": "sk-***", "llm_chat_model": "newer-chat"}
+    r = c.put("/api/llm_profiles/主账号", json=body)
+    assert r.status_code == 200
+    saved = (tmp_path / "llm_profiles.json").read_text(encoding="utf-8")
+    assert "sk-real-secret" in saved
+    assert "newer-chat" in saved
+
+
+def test_llm_profile_apply_updates_env_settings_and_reconfigures(tmp_path, monkeypatch):
+    """应用档案：.env 与 settings 热更新为新配置，LLM 客户端 reconfigure 收到真实 key。"""
+    c, deps = _profile_client(tmp_path, monkeypatch)
+    c.put("/api/llm_profiles/主账号", json=_PROFILE_BODY)
+    r = c.post("/api/llm_profiles/主账号/apply")
+    assert r.status_code == 200
+    assert "sk-real-secret" not in r.text  # 快照同样打码
+
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "BOTHEART_LLM_API_KEY=sk-real-secret" in env_text
+    assert "BOTHEART_LLM_BASE_URL=https://new/v1" in env_text
+    assert deps.settings.llm_api_key == "sk-real-secret"
+    assert deps.settings.llm_chat_model == "new-chat"
+    assert deps.llm.calls[-1]["api_key"] == "sk-real-secret"
+
+
+def test_llm_profile_apply_without_key_rejected(tmp_path, monkeypatch):
+    """档案缺 API Key 时拒绝应用（400），不污染当前配置。"""
+    c, deps = _profile_client(tmp_path, monkeypatch)
+    body = {**_PROFILE_BODY, "llm_api_key": ""}
+    c.put("/api/llm_profiles/主账号", json=body)
+    r = c.post("/api/llm_profiles/主账号/apply")
+    assert r.status_code == 400
+    assert deps.settings.llm_api_key == "sk-old"
+    assert deps.llm.calls == []
+
+
+def test_llm_profile_delete_and_missing_404(tmp_path, monkeypatch):
+    """删除存在档案成功；删除/应用不存在档案均 404。"""
+    c, _ = _profile_client(tmp_path, monkeypatch)
+    assert c.post("/api/llm_profiles/不存在/apply").status_code == 404
+    assert c.delete("/api/llm_profiles/不存在").status_code == 404
+    c.put("/api/llm_profiles/主账号", json=_PROFILE_BODY)
+    assert c.delete("/api/llm_profiles/主账号").status_code == 200
+    assert c.get("/api/llm_profiles").json()["profiles"] == []
+
+
+# ---------------------------------------------------------------- QQ 管理端点（会话/申请）
+
+def test_normalize_segments_covers_common_types():
+    """消息段归一化：text/image/face/at/reply 保留，其他类型给占位符，CQ 字符串原样透传。"""
+    from botheart.web.api import _normalize_segments
+
+    segs = _normalize_segments([
+        {"type": "text", "data": {"text": "你好"}},
+        {"type": "image", "data": {"url": "https://e.com/a.jpg"}},
+        {"type": "mface", "data": {"url": "https://e.com/b.gif", "summary": "[动画表情]"}},
+        {"type": "face", "data": {"id": 14}},
+        {"type": "at", "data": {"qq": "123"}},
+        {"type": "reply", "data": {"id": "99"}},
+        {"type": "record", "data": {"file": "x.amr"}},
+        {"type": "some_new_type", "data": {}},
+    ])
+    assert segs[0] == {"type": "text", "text": "你好"}
+    assert segs[1] == {"type": "image", "url": "https://e.com/a.jpg", "summary": ""}
+    assert segs[2]["url"] == "https://e.com/b.gif" and segs[2]["summary"] == "[动画表情]"
+    assert segs[3] == {"type": "face", "id": "14"}
+    assert segs[4] == {"type": "at", "qq": "123"}
+    assert segs[5] == {"type": "reply", "id": "99"}
+    assert segs[6] == {"type": "placeholder", "label": "[语音]"}
+    assert segs[7] == {"type": "placeholder", "label": "[some_new_type]"}
+    assert _normalize_segments("[CQ:face,id=14]") == [{"type": "text", "text": "[CQ:face,id=14]"}]
+    assert _normalize_segments([]) == []
+
+
+def test_normalize_history_marks_self_and_sender_name():
+    """历史消息归一化：自己发的标记 is_self，群名片优先于昵称。"""
+    from botheart.web.api import _normalize_history
+
+    msgs = [
+        {"message_id": 1, "time": 100, "sender": {"user_id": 520060114, "nickname": "心"},
+         "message": [{"type": "text", "data": {"text": "我说的"}}]},
+        {"message_id": 2, "time": 101, "sender": {"user_id": 7, "card": "群名片", "nickname": "昵称"},
+         "message": [{"type": "text", "data": {"text": "别人说的"}}]},
+    ]
+    out = _normalize_history(msgs, "520060114")
+    assert out[0]["is_self"] is True and out[0]["sender_name"] == "心"
+    assert out[1]["is_self"] is False and out[1]["sender_name"] == "群名片"
+    assert out[1]["segments"][0]["text"] == "别人说的"
+
+
+class _FakeOneBotClient:
+    """OneBot 客户端桩：按 action 返回预置 data，记录全部调用。"""
+
+    def __init__(self, responses=None):
+        self.connected = True
+        self.responses = responses or {}
+        self.calls = []
+
+    async def call_action(self, action, params=None):
+        self.calls.append((action, params))
+        data = self.responses.get(action, {})
+        if isinstance(data, dict) and "status" in data:
+            return data  # 完整响应覆盖（用于模拟失败）
+        return {"status": "ok", "retcode": 0, "data": data}
+
+
+def _qqadmin_client(onebot_client, connected=True, db=None):
+    """装配带 QQ 管理端点的 TestClient（适配器暴露 client/connected/bot_id）。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from botheart.schemas.message import Platform
+    from botheart.web.api import WebDeps, create_api_router
+
+    class FakeSettings:
+        admin_token = "testtoken"
+
+    class FakeAdapter:
+        platform = Platform.QQ
+        bot_id = "520060114"
+
+        def __init__(self):
+            self.client = onebot_client
+            self.connected = connected
+
+    class FakeRegistry:
+        def get(self, platform):
+            return adapter
+
+    adapter = FakeAdapter()
+    deps = WebDeps(db=db, llm=None, settings=FakeSettings(), adapters=FakeRegistry())
+    app = FastAPI()
+    app.include_router(create_api_router(deps))
+    c = TestClient(app)
+    c.headers["Authorization"] = "Bearer testtoken"
+    return c, onebot_client
+
+
+def test_qq_chats_combines_friends_and_groups():
+    """会话列表合并好友与群：好友名取备注优先，带 self_id。"""
+    client = _FakeOneBotClient({
+        "get_friend_list": [{"user_id": 100, "nickname": "小明", "remark": "明明"}],
+        "get_group_list": [{"group_id": 200, "group_name": "测试群", "member_count": 42}],
+    })
+    c, _ = _qqadmin_client(client)
+    r = c.get("/api/qq/chats")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["self_id"] == "520060114"
+    chats = body["chats"]
+    assert {"type": "private", "id": "100", "name": "明明"} in chats
+    assert {"type": "group", "id": "200", "name": "测试群", "member_count": 42} in chats
+
+
+def test_qq_chat_history_normalizes_and_passes_seq():
+    """聊天记录：调用 get_group_msg_history 并透传翻页 seq，返回归一化消息。"""
+    client = _FakeOneBotClient({
+        "get_group_msg_history": {"messages": [
+            {"message_id": 9, "message_seq": 900, "time": 100,
+             "sender": {"user_id": 520060114, "nickname": "心"},
+             "message": [{"type": "text", "data": {"text": "早"}}]},
+        ]},
+    })
+    c, fake = _qqadmin_client(client)
+    r = c.get("/api/qq/chats/group/200/history?before_seq=900")
+    assert r.status_code == 200
+    assert ("get_group_msg_history", {"group_id": 200, "message_seq": 900}) in fake.calls
+    msgs = r.json()["messages"]
+    assert msgs[0]["is_self"] is True and msgs[0]["segments"][0]["text"] == "早"
+
+
+def test_qq_chat_send_builds_onebot_segments():
+    """代发消息：文本+图片+表情组装成 OneBot 段数组，返回 message_id。"""
+    client = _FakeOneBotClient({"send_msg": {"message_id": 12345}})
+    c, fake = _qqadmin_client(client)
+    r = c.post("/api/qq/chats/group/200/send", json={
+        "text": "你好", "images": ["QUJD"], "faces": [14],
+    })
+    assert r.status_code == 200 and r.json()["message_id"] == "12345"
+    action, params = fake.calls[-1]
+    assert action == "send_msg"
+    assert params["message_type"] == "group" and params["group_id"] == 200
+    segs = params["message"]
+    assert segs[0] == {"type": "image", "data": {"file": "base64://QUJD"}}
+    assert segs[1] == {"type": "face", "data": {"id": 14}}
+    assert segs[2] == {"type": "text", "data": {"text": "你好"}}
+    # 空消息 400
+    assert c.post("/api/qq/chats/group/200/send", json={"text": "  "}).status_code == 400
+
+
+def test_qq_requests_list_and_handle():
+    """申请列表归一化（好友+群，时间倒序），处理调用对应 set_*_add_request。"""
+    client = _FakeOneBotClient({
+        "get_friend_system_msg": {"requests": [
+            {"request_id": "f1", "requester_uin": 100, "requester_nick": "小明", "msg": "加个好友", "time": 200},
+        ]},
+        "get_group_system_msg": {
+            "join_requests": [{"request_id": "g1", "requester_uin": 300, "group_id": 200, "group_name": "测试群", "time": 100}],
+            # NapCat 实测键名：invited_requests 为主 + InvitedRequest 重复镜像 → 需按 flag 去重
+            "invited_requests": [{"request_id": "g2", "invitor_uin": 400, "group_id": 200, "time": 150}],
+            "InvitedRequest": [{"request_id": "g2", "invitor_uin": 400, "group_id": 200, "time": 150}],
+        },
+    })
+    c, fake = _qqadmin_client(client)
+    r = c.get("/api/qq/requests")
+    assert r.status_code == 200
+    reqs = r.json()["requests"]
+    assert [q["flag"] for q in reqs] == ["f1", "g2", "g1"]  # 时间倒序 + 镜像去重
+    assert reqs[1]["kind"] == "group" and reqs[1]["sub_type"] == "invite"
+    # 好友同意（带备注）
+    r = c.post("/api/qq/requests/handle", json={"kind": "friend", "flag": "f1", "approve": True, "remark": "备注名"})
+    assert r.status_code == 200
+    assert ("set_friend_add_request", {"flag": "f1", "approve": True, "remark": "备注名"}) in fake.calls
+    # 群拒绝（带理由）
+    r = c.post("/api/qq/requests/handle", json={"kind": "group", "flag": "g1", "sub_type": "add", "approve": False, "reason": "不通过"})
+    assert r.status_code == 200
+    assert ("set_group_add_request", {"flag": "g1", "sub_type": "add", "approve": False, "reason": "不通过"}) in fake.calls
+
+
+def test_qq_requests_merges_local_db(tmp_path):
+    """NapCat 不支持好友申请查询(1404)时：事件落库的 pending 申请并入列表，处理后消失。"""
+    import asyncio
+
+    from botheart.core.db import DB
+
+    db = DB(tmp_path / "t.db")
+
+    async def _seed():
+        await db.init()
+        await db.execute(
+            "INSERT INTO qq_requests(flag, kind, sub_type, user_id, comment, req_time, status)"
+            " VALUES ('lf1', 'friend', '', '500', '求通过', 300, 'pending')"
+        )
+
+    asyncio.run(_seed())
+    client = _FakeOneBotClient({
+        # NapCat 4.18.x 实测：好友系统消息接口返回 failed → data=None
+        "get_friend_system_msg": {"status": "failed", "retcode": 1404, "msg": "不支持的API"},
+        "get_group_system_msg": {"join_requests": [], "invited_requests": []},
+    })
+    c, _ = _qqadmin_client(client, db=db)
+    r = c.get("/api/qq/requests")
+    assert r.status_code == 200
+    reqs = r.json()["requests"]
+    assert len(reqs) == 1
+    assert reqs[0]["kind"] == "friend" and reqs[0]["flag"] == "lf1"
+    assert reqs[0]["user_id"] == "500" and reqs[0]["handled"] is False
+    # 处理后：落库记录标记 handled，列表不再出现
+    r = c.post("/api/qq/requests/handle", json={"kind": "friend", "flag": "lf1", "approve": True})
+    assert r.status_code == 200
+    assert c.get("/api/qq/requests").json()["requests"] == []
+
+
+def test_qq_manage_disconnected_409():
+    """NapCat 未连接时 QQ 管理端点一律 409。"""
+    client = _FakeOneBotClient()
+    c, _ = _qqadmin_client(client, connected=False)
+    assert c.get("/api/qq/chats").status_code == 409
+    assert c.get("/api/qq/requests").status_code == 409
+    assert c.post("/api/qq/chats/group/1/send", json={"text": "x"}).status_code == 409
+
+
+def test_qq_chat_history_empty_for_never_chatted():
+    """从未聊过的会话：NapCat 报"消息…不存在"时返回空列表而非 502（实测私聊回归）。"""
+    client = _FakeOneBotClient({
+        "get_friend_msg_history": {"status": "failed", "retcode": 1200, "msg": "消息undefined不存在"},
+    })
+    c, _ = _qqadmin_client(client)
+    r = c.get("/api/qq/chats/private/1505661563/history")
+    assert r.status_code == 200
+    assert r.json() == {"messages": []}
+

@@ -65,18 +65,114 @@ def backend_ready(timeout: float) -> bool:
         time.sleep(1)
     return False
 
+def _docker_cli() -> str | None:
+    """定位 docker 命令路径（找不到返回 None）。"""
+    import shutil
+
+    return shutil.which("docker")
+
+
+def _docker_desktop_paths() -> list[str]:
+    """候选 Docker Desktop.exe 路径（按优先级，去重后仅保留存在的）。
+
+    优先注册表 App Paths，其次从 docker CLI 反推（docker.exe 位于
+    ``<根目录>\\resources\\bin\\docker.exe``），最后是常见默认路径——
+    不写死路径，适配 Docker Desktop 装到非 C 盘的机器。
+    """
+    cands: list[str] = []
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Docker Desktop.exe",
+        ) as key:
+            val = winreg.QueryValue(key, None)
+            if val:
+                cands.append(val)
+    except OSError:
+        pass
+    docker = _docker_cli()
+    if docker:
+        # <root>/resources/bin/docker.exe → <root>/Docker Desktop.exe
+        root = Path(docker).resolve().parent.parent.parent
+        cands.append(str(root / "Docker Desktop.exe"))
+    import os
+
+    cands += [
+        r"C:\Program Files\Docker\Docker\Docker Desktop.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Docker\Docker Desktop.exe"),
+    ]
+    seen: list[str] = []
+    for c in cands:
+        if c and c not in seen and Path(c).exists():
+            seen.append(c)
+    return seen
+
+
+def _docker_daemon_ready(timeout: float) -> bool:
+    """docker info 成功即视为 daemon 就绪。"""
+    docker = _docker_cli()
+    if not docker:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            subprocess.run([docker, "info"], capture_output=True, timeout=10, check=True)
+            return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def _ensure_docker_daemon(timeout: float) -> tuple[bool, str]:
+    """探测 docker daemon；未运行则启动 Docker Desktop 并等待就绪。
+
+    只装 CLI 而没起 daemon 时（Docker Desktop 未登录/未开机自启），
+    ``docker compose`` 会直接连不上；这里补上「自动拉起桌面端」，
+    实现真正的一键启动。返回 (是否就绪, 提示文本)。
+    """
+    if _docker_daemon_ready(8):
+        return True, ""
+    if not _docker_cli():
+        return False, "未检测到 Docker。请先安装 Docker Desktop 后重试。"
+    launched = False
+    for exe in _docker_desktop_paths():
+        try:
+            # GUI 程序：启动后立即返回，不阻塞等待
+            subprocess.Popen([exe], cwd=str(Path(exe).parent))
+            launched = True
+            break
+        except Exception:
+            continue
+    if not launched:
+        return (
+            False,
+            "检测到 Docker CLI，但 daemon 未运行且找不到 Docker Desktop。"
+            "请手动启动 Docker Desktop 后重试。",
+        )
+    if _docker_daemon_ready(timeout):
+        return True, ""
+    return (
+        False,
+        "已启动 Docker Desktop，但 daemon 在等待时间内未就绪，"
+        "请稍后手动点击重试。",
+    )
+
+
 def ensure_backend() -> tuple[bool, str]:
-    """探测后端；未运行则通过 docker compose 一键拉起。返回 (是否就绪, 提示文本)。"""
+    """探测后端；未运行则自动拉起 Docker Desktop → docker compose 一键启动。返回 (是否就绪, 提示文本)。"""
     if backend_ready(5):
         return True, ""
     root = app_root()
     compose_dir = root / "docker"
     if not (compose_dir / "docker-compose.yml").exists():
         return False, "未找到 docker/docker-compose.yml（请从完整项目目录运行）"
-    try:
-        subprocess.run(["docker", "--version"], capture_output=True, timeout=10, check=True)
-    except Exception:
-        return False, "未检测到 Docker。请先安装 Docker Desktop 后重试。"
+    # 自动拉起 daemon（含 Docker Desktop 冷启动，最多等 180s）
+    ok, hint = _ensure_docker_daemon(180.0)
+    if not ok:
+        return False, hint
     try:
         proc = subprocess.run(
             ["docker", "compose", "up", "-d", "--build"],

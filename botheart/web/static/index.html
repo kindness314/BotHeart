@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BotHeart 管理面板</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -24,7 +25,9 @@
     <button class="tab" data-tab="plugins" type="button">插件</button>
     <button class="tab" data-tab="approvals" type="button">审批</button>
     <button class="tab" data-tab="qq" type="button">QQ 接入</button>
+    <button class="tab" data-tab="qqadmin" type="button">QQ 管理</button>
     <button class="tab" data-tab="chat" type="button">测试对话</button>
+    <button class="tab" data-tab="history" type="button">会话</button>
     <button class="tab" data-tab="logs" type="button">日志</button>
   </nav>
 
@@ -80,6 +83,13 @@
       <div class="card">
         <h3>大模型（LLM）</h3>
         <p class="hint">选择供应商自动填好接口地址与推荐模型（可再修改）；也可选「自定义」填任意 OpenAI 兼容接口。未配置 API Key 时为演示模式（mock）。</p>
+        <div class="row">
+          <select id="llmProfileSelect"><option value="">配置档案（一键切换）…</option></select>
+          <button class="btn" id="btnProfileApply" type="button">应用档案</button>
+          <button class="btn" id="btnProfileSave" type="button">存为档案</button>
+          <button class="btn" id="btnProfileDelete" type="button">删除档案</button>
+        </div>
+        <p class="hint" id="profileHint">档案保存当前 LLM 全部配置（含 Key），换 key/换供应商一键切换；Key 只存在服务器上，页面不回传明文。</p>
         <div class="grid-2">
           <label>供应商
             <select id="setLlmProvider">
@@ -101,11 +111,46 @@
             <input type="text" id="setLlmThinkModel" placeholder="gpt-4o" list="modelList">
           </label>
           <label>向量模型
-            <input type="text" id="setLlmEmbedModel" placeholder="text-embedding-3-small">
+            <input type="text" id="setLlmEmbedModel" placeholder="text-embedding-3-small" list="modelList">
           </label>
         </div>
         <datalist id="modelList"></datalist>
+        <div class="row">
+          <button class="btn" id="btnRefreshModels" type="button">刷新模型列表</button>
+          <span class="hint" id="modelListHint">模型候选来自预设；点刷新可从供应商 /models 实时拉取。</span>
+        </div>
         <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
+        <label class="inline"><input type="checkbox" id="setAsrEnabled"> 语音转文字（ASR，需供应商支持 /audio/transcriptions）</label>
+        <div class="grid-3">
+          <label>ASR 接口地址（空=复用 LLM）
+            <input type="text" id="setAsrBaseUrl" placeholder="https://api.openai.com/v1">
+          </label>
+          <label>ASR API Key（空=复用 LLM）
+            <input type="password" id="setAsrApiKey" placeholder="留空复用 LLM Key">
+          </label>
+          <label>ASR 模型
+            <input type="text" id="setAsrModel" placeholder="whisper-1">
+          </label>
+        </div>
+        <div class="grid-3">
+          <label>视觉模型（空=OCR 兜底）
+            <input type="text" id="setVisionModel" placeholder="qwen-vl-plus / glm-4v-flash">
+          </label>
+          <label>视觉接口地址（空=复用 LLM）
+            <input type="text" id="setVisionBaseUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
+          </label>
+          <label>视觉 API Key（空=复用 LLM）
+            <input type="password" id="setVisionApiKey" placeholder="留空复用 LLM Key">
+          </label>
+        </div>
+        <div class="grid-3">
+          <label>搜索引擎（bing 免 key / bocha / tavily）
+            <input type="text" id="setSearchProvider" placeholder="bing">
+          </label>
+          <label>搜索 API Key（bocha/tavily 需要）
+            <input type="password" id="setSearchApiKey" placeholder="bing 可留空">
+          </label>
+        </div>
       </div>
 
       <!-- NapCat 配置 -->
@@ -154,6 +199,32 @@
           </label>
         </div>
         <p class="hint">冷却：同一会话触发主动消息后，冷却期内不再重复触发。</p>
+      </div>
+
+      <!-- 开放范围 -->
+      <div class="card">
+        <h3>开放范围</h3>
+        <div class="grid-2">
+          <label>私聊策略
+            <select id="setPrivatePolicy">
+              <option value="all">全部私聊都回复</option>
+              <option value="owner">仅回复主人</option>
+              <option value="none">私聊不回复</option>
+            </select>
+          </label>
+          <label>主人绑定（platform:QQ号）
+            <input type="text" id="setOwnerBinding" placeholder="qq:123456789">
+          </label>
+        </div>
+        <div class="grid-2">
+          <label>群白名单（逗号分隔群号，空=全部群）
+            <input type="text" id="setGroupAllow" placeholder="如 123456,789012">
+          </label>
+          <label>群黑名单（优先于白名单）
+            <input type="text" id="setGroupBlock" placeholder="如 345678">
+          </label>
+        </div>
+        <p class="hint">群白名单非空时，只有名单内的群会触发回复；私聊选「仅回复主人」需先填主人绑定（人物页设为「主人」的绑定同样生效）。</p>
       </div>
 
       <!-- 对话行为 -->
@@ -342,27 +413,176 @@
     </section>
 
 
-    <!-- QQ 接入（内嵌 NapCat WebUI） -->
+    <!-- QQ 接入（自研 UI，不嵌 NapCat WebUI） -->
     <section class="page hidden" id="page-qq">
       <div class="page-head">
-        <h2>QQ 接入（NapCat）</h2>
+        <h2>QQ 接入</h2>
         <div class="row">
           <span class="badge badge-unknown" id="qqBadge">检测中…</span>
           <span class="hint" id="qqHint"></span>
-          <a class="btn" href="http://localhost:6099/webui" target="_blank" rel="noopener">新窗口打开</a>
         </div>
       </div>
-      <div class="card hint">
-        使用说明：
-        <b>首次使用</b>——点击上方「扫码登录」进入 NapCat WebUI，登录你的 QQ（登录态自动保存，以后重启容器无需重新扫码）；
-        <b>已配置模板</b>——OneBot v11 WebSocket 服务器（3001 端口）已由预置配置自动开启，无需手动设置。
-        若下方页面空白，请确认 NapCat 容器已启动。
+
+      <!-- NapCat 状态（进程 + 登录信息合一） -->
+      <div class="card" id="napcatProcessCard">
+        <h3>NapCat 状态</h3>
+        <div class="grid-3">
+          <label>状态
+            <input type="text" id="napcatProcessStatus" readonly disabled value="检测中…">
+          </label>
+          <label>模式
+            <input type="text" id="napcatProcessMode" readonly disabled value="检测中…">
+          </label>
+          <label>PID
+            <input type="text" id="napcatProcessPid" readonly disabled placeholder="-">
+          </label>
+          <label>QQ 号
+            <input type="text" id="qqBotId" readonly disabled placeholder="未登录">
+          </label>
+          <label>昵称
+            <input type="text" id="qqBotName" readonly disabled placeholder="未登录">
+          </label>
+          <label>连接
+            <input type="text" id="qqConnState" readonly disabled value="检测中…">
+          </label>
+        </div>
+        <div class="row" id="napcatProcessControls">
+          <button class="btn" id="btnNapcatStart" type="button">启动 NapCat</button>
+          <button class="btn" id="btnNapcatStop" type="button">停止</button>
+          <button class="btn" id="btnNapcatRestart" type="button">重启</button>
+          <button class="btn" id="btnNapcatRefresh" type="button">刷新状态</button>
+        </div>
+        <p class="hint" id="napcatProcessError" style="color: var(--err, #e74c3c);"></p>
       </div>
-      <iframe id="napcatFrame" class="napcat-frame" src="http://localhost:6099/webui"
-        title="NapCat 管理界面"></iframe>
+
+      <!-- 扫码登录 -->
+      <div class="card" id="qrLoginCard">
+        <h3>扫码登录</h3>
+        <p class="hint">首次接入需用手机 QQ 扫码登录。二维码 2 分钟过期，可点击刷新。</p>
+        <div class="row" style="justify-content: center; padding: 12px 0;">
+          <div id="qrcodeContainer" style="width: 200px; height: 200px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--border, #333); border-radius: 8px; background: #fff;">
+            <span class="hint">点击「获取二维码」</span>
+          </div>
+        </div>
+        <div class="row" style="justify-content: center;">
+          <button class="btn" id="btnGetQrcode" type="button">获取二维码</button>
+          <button class="btn" id="btnRefreshQrcode" type="button" disabled>刷新</button>
+          <span class="hint" id="qrcodeStatus"></span>
+        </div>
+      </div>
+
+      <!-- QQ 账号形象卡 -->
+      <div class="card">
+        <h3>QQ 账号形象</h3>
+        <p class="hint">直接在这里改 QQ 账号的昵称 / 签名 / 在线状态 / 头像，立即对 QQ 生效。</p>
+        <div class="grid-2">
+          <label>昵称
+            <input type="text" id="qqNickname" placeholder="修改后的 QQ 昵称">
+          </label>
+          <label>个性签名
+            <input type="text" id="qqSignature" placeholder="修改后的个性签名">
+          </label>
+        </div>
+        <div class="grid-2">
+          <label>在线状态
+            <select id="qqOnlineStatus">
+              <option value="">（不改）</option>
+              <option value="10">在线</option>
+              <option value="30">离开</option>
+              <option value="40">隐身</option>
+              <option value="50">忙碌</option>
+              <option value="60">Q 我吧</option>
+              <option value="70">请勿打扰</option>
+            </select>
+          </label>
+          <label>头像图片 URL
+            <input type="text" id="qqAvatar" placeholder="https://…（可选）">
+          </label>
+        </div>
+        <div class="row">
+          <button class="btn" id="btnQqAccountSave" type="button">保存账号形象</button>
+          <span class="hint" id="qqAccountHint">留空的字段不修改；需 NapCat 已登录。</span>
+        </div>
+      </div>
+
+      <!-- 好友列表 -->
+      <div class="card">
+        <div class="row">
+          <h3 style="margin:0">好友列表</h3>
+          <button class="btn" id="btnLoadFriends" type="button">加载好友</button>
+        </div>
+        <div id="friendsList" class="list-container">
+          <p class="hint">点击「加载好友」查看（需 NapCat 已登录）。</p>
+        </div>
+      </div>
+
+      <!-- 群列表 -->
+      <div class="card">
+        <div class="row">
+          <h3 style="margin:0">群列表</h3>
+          <button class="btn" id="btnLoadGroups" type="button">加载群</button>
+        </div>
+        <div id="groupsList" class="list-container">
+          <p class="hint">点击「加载群」查看（需 NapCat 已登录）。</p>
+        </div>
+      </div>
     </section>
 
     <!-- 测试对话 -->
+    <!-- QQ 管理（以机器人身份直接管理 QQ） -->
+    <section class="page hidden" id="page-qqadmin">
+      <div class="page-head">
+        <h2>QQ 管理</h2>
+        <button id="btnQqAdminRefresh" class="btn" type="button">刷新</button>
+      </div>
+
+      <!-- 好友 / 群申请 -->
+      <div class="card">
+        <h3>好友 / 群申请</h3>
+        <p class="hint" id="qqReqHint">—</p>
+        <div id="qqReqList" class="channel-list"></div>
+      </div>
+
+      <!-- 会话聊天 -->
+      <div class="card">
+        <h3>会话聊天</h3>
+        <p class="hint">以机器人身份直接收发 QQ 消息（不经过 bot 回复管线）。</p>
+        <div class="grid-2" style="align-items:start">
+          <div>
+            <input type="text" id="qqChatFilter" placeholder="搜索好友 / 群…">
+            <div id="qqChatList" class="channel-list"></div>
+          </div>
+          <div class="chat-box">
+            <div class="row" style="padding:8px 12px 0">
+              <span class="hint" id="qqChatTitle">未选择会话</span>
+              <button id="btnQqHistoryMore" class="btn hidden" type="button">更早消息</button>
+            </div>
+            <div id="qqChatMessages" class="chat-messages" style="height:44vh"></div>
+            <div class="chat-input">
+              <input type="text" id="qqChatText" placeholder="选择左侧会话后输入消息…" autocomplete="off">
+              <select id="qqFaceSelect" title="插入 QQ 表情">
+                <option value="">表情…</option>
+                <option value="14">🙂 微笑</option>
+                <option value="13">😁 呲牙</option>
+                <option value="12">😜 调皮</option>
+                <option value="4">😏 得意</option>
+                <option value="6">☺️ 害羞</option>
+                <option value="5">😢 流泪</option>
+                <option value="9">😭 大哭</option>
+                <option value="11">😠 发怒</option>
+                <option value="16">😎 酷</option>
+                <option value="8">😴 睡</option>
+              </select>
+              <input type="file" id="qqChatImage" accept="image/*" style="display:none">
+              <button id="btnQqChatImage" class="btn" type="button">图片</button>
+              <button id="btnQqChatSend" class="btn btn-primary" type="button">发送</button>
+            </div>
+            <p class="hint" id="qqPendingHint" style="padding:0 12px 8px"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="page hidden" id="page-chat">
       <div class="page-head">
         <h2>测试对话</h2>
@@ -373,6 +593,28 @@
         <div class="chat-input">
           <input type="text" id="chatText" placeholder="输入一句话，测试 bot 如何回应…" autocomplete="off">
           <button id="btnChatSend" class="btn btn-primary" type="button">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 会话记录 -->
+    <section class="page hidden" id="page-history">
+      <div class="page-head">
+        <h2>会话记录</h2>
+        <button id="btnHistoryRefresh" class="btn" type="button">刷新</button>
+      </div>
+      <div class="row" style="align-items: flex-start; gap: 12px;">
+        <div class="card" style="min-width: 260px; max-width: 320px; flex-shrink: 0;">
+          <h3>通道</h3>
+          <div id="historyChannels" class="channel-list"></div>
+        </div>
+        <div class="card chat-box" style="flex: 1;">
+          <div id="historyMessages" class="chat-messages">
+            <p class="hint">选择左侧通道查看聊天记录</p>
+          </div>
+          <div class="row" style="justify-content: center;">
+            <button id="btnHistoryMore" class="btn hidden" type="button">加载更早</button>
+          </div>
         </div>
       </div>
     </section>
@@ -409,7 +651,5 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-
-  <script src="/static/app.js"></script>
 </body>
 </html>

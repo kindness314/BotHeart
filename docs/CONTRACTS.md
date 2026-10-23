@@ -239,6 +239,8 @@ rules:
    - `await invoke(code: str) -> str`：包装 run 结果为字符串。
    - 全部 docker SDK 调用必须 `await asyncio.to_thread(...)`。
    - 测试环境 `enabled=False` → `available=False`，start/run 都安全 no-op。
+   - Docker 部署(2026-10-05 起):沙箱镜像由主镜像内置(rootfs tar 首启 `docker import`),容器由内嵌 dockerd(DinD,`privileged: true`)管理,不再挂载宿主 docker.sock;原生运行仍需宿主 Docker + 手动构建 `docker/Dockerfile.sandbox`。
+   - 资源限额用 rlimit(nofile/data/cpu/nproc),不用 cgroup(mem_limit/nano_cpus/pids_limit 在 DinD 下必败,2026-10-06 实测);启动失败的容器由 `_warmup` 后台退避补起。
 
 ---
 

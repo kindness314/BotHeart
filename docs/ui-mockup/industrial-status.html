@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>BotHeart 面板 — 工业科幻风样张（状态页）</title>
+<style>
+/* ============ 设计基调 ============
+   整洁浅灰工业纸面 + 黑矩形信息块 + 亮黄点缀
+   矩形/细线/刻度制造机械感，斜切仅小面积克制使用
+   动效：入场交错滑入、tab 指示器滑动、斜切扫场转场、跑马灯 ticker
+*/
+:root {
+  --bg: #e9ebed;
+  --bg-grid: rgba(17, 20, 24, 0.05);
+  --panel: #f5f6f7;
+  --ink: #14171c;
+  --ink-2: #3a3f47;
+  --muted: #7a808a;
+  --line: #14171c;
+  --line-thin: rgba(20, 23, 28, 0.18);
+  --accent: #f5c518;
+  --accent-dim: rgba(245, 197, 24, 0.25);
+  --ok: #1f9d55;
+  --warn: #d9822b;
+  --err: #d33a3a;
+  --mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Courier New", monospace;
+  --sans: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  /* 细网格底纹：机械图纸感 */
+  background-image:
+    linear-gradient(var(--bg-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
+  background-size: 48px 48px;
+  min-height: 100vh;
+}
+
+/* ============ 顶部 ticker（跑马灯） ============ */
+.ticker {
+  background: var(--ink);
+  color: #d8dbe0;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  overflow: hidden;
+  white-space: nowrap;
+  border-bottom: 3px solid var(--accent);
+}
+.ticker-inner {
+  display: inline-block;
+  padding: 6px 0;
+  animation: ticker-scroll 30s linear infinite;
+}
+.ticker-inner span { margin: 0 28px; }
+.ticker-inner b { color: var(--accent); font-weight: 600; }
+@keyframes ticker-scroll {
+  from { transform: translateX(100vw); }
+  to { transform: translateX(-100%); }
+}
+
+/* ============ 顶栏 ============ */
+.topbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 18px 32px 0;
+}
+.brand { display: flex; align-items: center; gap: 14px; }
+.brand-mark {
+  width: 34px; height: 34px;
+  background: var(--ink);
+  position: relative;
+  /* 小斜切角——克制的几何感 */
+  clip-path: polygon(0 0, 100% 0, 100% 70%, 70% 100%, 0 100%);
+}
+.brand-mark::after {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 100% 70%, 70% 100%, 0 100%);
+  animation: mark-pulse 2.4s ease-in-out infinite;
+}
+@keyframes mark-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.brand-name { font-size: 20px; font-weight: 800; letter-spacing: 0.04em; }
+.brand-sub {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.22em;
+}
+.conn {
+  font-family: var(--mono);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1.5px solid var(--line);
+  background: var(--panel);
+}
+.conn-dot {
+  width: 8px; height: 8px;
+  background: var(--ok);
+  animation: mark-pulse 1.6s ease-in-out infinite;
+}
+
+/* ============ Tab 导航（矩形段 + 滑动指示器） ============ */
+.tabs {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  margin: 20px 32px 0;
+  border: 2px solid var(--line);
+  background: var(--panel);
+  overflow-x: auto;
+}
+.tab {
+  border: none;
+  background: transparent;
+  padding: 10px 18px;
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  color: var(--ink-2);
+  cursor: pointer;
+  position: relative;
+  z-index: 1;
+  white-space: nowrap;
+  transition: color 0.25s;
+}
+.tab:hover { color: var(--ink); }
+.tab.active { color: #f5f6f7; }
+/* 滑动的黑色指示块 */
+.tab-ink {
+  position: absolute;
+  top: 0; bottom: 0;
+  background: var(--ink);
+  z-index: 0;
+  transition: left 0.35s cubic-bezier(0.22, 1, 0.36, 1), width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tab-ink::after {
+  content: "";
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  height: 3px;
+  background: var(--accent);
+}
+
+/* ============ 页面容器 ============ */
+.container { padding: 24px 32px 64px; max-width: 1200px; }
+.page-head {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  margin-bottom: 18px;
+  border-bottom: 2px solid var(--line);
+  padding-bottom: 10px;
+}
+.page-head h2 { font-size: 22px; font-weight: 800; letter-spacing: 0.02em; }
+.page-head .en {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 0.25em;
+}
+.page-head .no {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink);
+  background: var(--accent);
+  padding: 2px 8px;
+  letter-spacing: 0.15em;
+}
+
+/* ============ 卡片（矩形 + 硬阴影 + 角标） ============ */
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 18px;
+}
+.card {
+  background: var(--panel);
+  border: 2px solid var(--line);
+  box-shadow: 5px 5px 0 rgba(20, 23, 28, 0.9);
+  padding: 16px 18px;
+  position: relative;
+  transition: transform 0.2s, box-shadow 0.2s;
+  /* 入场交错滑入 */
+  opacity: 0;
+  transform: translateX(-28px);
+  animation: card-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.card:nth-child(1) { animation-delay: 0.05s; }
+.card:nth-child(2) { animation-delay: 0.15s; }
+.card:nth-child(3) { animation-delay: 0.25s; }
+@keyframes card-in {
+  to { opacity: 1; transform: translateX(0); }
+}
+.card:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 7px 7px 0 rgba(20, 23, 28, 0.9);
+}
+/* 左上/右下机械角标 */
+.card::before, .card::after {
+  content: "";
+  position: absolute;
+  width: 10px; height: 10px;
+  border: 2px solid var(--line);
+  transition: border-color 0.2s;
+}
+.card::before { top: -2px; left: -2px; border-right: none; border-bottom: none; }
+.card::after { bottom: -2px; right: -2px; border-left: none; border-top: none; }
+.card:hover::before, .card:hover::after { border-color: var(--accent); }
+
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.card-head h3 { font-size: 15px; font-weight: 700; }
+.card-head .code {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 0.15em;
+}
+.badge {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  padding: 3px 10px;
+  border: 1.5px solid var(--line);
+  color: var(--ink);
+}
+.badge-ok { background: var(--ink); color: var(--accent); }
+.badge-warn { background: var(--warn); color: #fff; border-color: var(--warn); }
+.badge-err { background: var(--err); color: #fff; border-color: var(--err); }
+.card-desc { font-size: 13px; color: var(--ink-2); line-height: 1.6; }
+.card-desc b { font-family: var(--mono); }
+
+/* 数据刻度条 */
+.meter {
+  margin-top: 12px;
+  height: 8px;
+  border: 1.5px solid var(--line);
+  background:
+    repeating-linear-gradient(90deg, transparent 0 9px, var(--line-thin) 9px 10px);
+  position: relative;
+}
+.meter-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--accent);
+  transform-origin: left;
+  animation: meter-grow 1s cubic-bezier(0.22, 1, 0.36, 1) 0.4s both;
+}
+@keyframes meter-grow {
+  from { transform: scaleX(0); }
+}
+
+/* ============ 信息块（黑色矩形 + 黄色标题条） ============ */
+.block {
+  margin-top: 22px;
+  border: 2px solid var(--line);
+  background: var(--panel);
+  box-shadow: 5px 5px 0 rgba(20, 23, 28, 0.9);
+  opacity: 0;
+  transform: translateX(-28px);
+  animation: card-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) 0.35s forwards;
+}
+.block-head {
+  background: var(--ink);
+  color: #f5f6f7;
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.block-head::before {
+  content: "";
+  width: 14px; height: 14px;
+  background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 100%, 0 50%);
+}
+.block-head h3 { font-size: 14px; font-weight: 700; letter-spacing: 0.06em; }
+.block-head .en {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: rgba(245, 246, 247, 0.5);
+  letter-spacing: 0.25em;
+}
+.block-body { padding: 16px; }
+.kv {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  row-gap: 10px;
+  font-size: 13px;
+}
+.kv dt { color: var(--muted); font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em; padding-top: 2px; }
+.kv dd { color: var(--ink); font-family: var(--mono); }
+.rule {
+  border: none;
+  border-top: 1px dashed var(--line-thin);
+  margin: 14px 0;
+}
+
+/* ============ 斜切扫场转场遮罩（点 tab 时触发） ============ */
+.wipe {
+  position: fixed;
+  inset: -20% -60%;
+  background: var(--ink);
+  transform: translateX(-120%) skewX(-12deg);
+  z-index: 99;
+  pointer-events: none;
+}
+.wipe::after {
+  content: "";
+  position: absolute;
+  top: 0; bottom: 0;
+  left: 24px;
+  width: 8px;
+  background: var(--accent);
+}
+.wipe.run {
+  animation: wipe-sweep 0.6s cubic-bezier(0.65, 0, 0.35, 1) forwards;
+}
+@keyframes wipe-sweep {
+  from { transform: translateX(-120%) skewX(-12deg); }
+  to { transform: translateX(120%) skewX(-12deg); }
+}
+
+/* ============ 按钮 ============ */
+.btn {
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  padding: 8px 18px;
+  border: 2px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  cursor: pointer;
+  box-shadow: 3px 3px 0 rgba(20, 23, 28, 0.9);
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+.btn:hover { transform: translate(-1px, -1px); box-shadow: 4px 4px 0 rgba(20, 23, 28, 0.9); }
+.btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 rgba(20, 23, 28, 0.9); }
+.btn-primary { background: var(--ink); color: var(--accent); }
+</style>
+</head>
+<body>
+
+<div class="ticker"><div class="ticker-inner" id="tickerInner"></div></div>
+
+<div class="topbar">
+  <div class="brand">
+    <div class="brand-mark"></div>
+    <div>
+      <div class="brand-name">BotHeart</div>
+      <div class="brand-sub">OPERATION CONSOLE</div>
+    </div>
+  </div>
+  <div class="conn"><span class="conn-dot"></span>LINK STABLE // 12ms</div>
+</div>
+
+<nav class="tabs" id="tabs">
+  <div class="tab-ink" id="tabInk"></div>
+  <button class="tab active" type="button">状态 STATUS</button>
+  <button class="tab" type="button">设置 CONFIG</button>
+  <button class="tab" type="button">人设 PERSONA</button>
+  <button class="tab" type="button">记忆 MEMORY</button>
+  <button class="tab" type="button">QQ 管理 QQ-OPS</button>
+  <button class="tab" type="button">日志 LOGS</button>
+</nav>
+
+<main class="container">
+  <div class="page-head">
+    <h2>运行状态</h2>
+    <span class="en">SYSTEM STATUS</span>
+    <span class="no">No.01</span>
+  </div>
+
+  <div class="card-grid">
+    <div class="card">
+      <div class="card-head">
+        <h3>大模型</h3>
+        <span class="code">SVC-LLM</span>
+      </div>
+      <span class="badge badge-ok">已配置</span>
+      <p class="card-desc" style="margin-top:10px">
+        模型 <b>deepseek-chat</b>，Key 已配置<br>
+        用量 <b>↑12.4k ↓38.1k</b>（96 次调用）
+      </p>
+      <div class="meter"><div class="meter-fill" style="width:62%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>QQ 接入</h3>
+        <span class="code">SVC-QQ</span>
+      </div>
+      <span class="badge badge-ok">已连接</span>
+      <p class="card-desc" style="margin-top:10px">
+        WebSocket <b>ws://127.0.0.1:3001</b><br>
+        在线账号 <b>心（520060114）</b>
+      </p>
+      <div class="meter"><div class="meter-fill" style="width:100%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>向量库</h3>
+        <span class="code">SVC-VEC</span>
+      </div>
+      <span class="badge badge-warn">降级运行</span>
+      <p class="card-desc" style="margin-top:10px">
+        Qdrant 未响应，记忆检索<br>切换至 <b>SQLite</b> 备用通道
+      </p>
+      <div class="meter"><div class="meter-fill" style="width:34%"></div></div>
+    </div>
+  </div>
+
+  <div class="block">
+    <div class="block-head">
+      <h3>实例信息</h3>
+      <span class="en">INSTANCE INFO</span>
+    </div>
+    <div class="block-body">
+      <dl class="kv">
+        <dt>VERSION</dt><dd>v0.1.0 / build 2026-10-22</dd>
+        <dt>HOST</dt><dd>fedora @ 100.89.221.13（Tailscale 直连）</dd>
+        <dt>DATA</dt><dd>记忆 1,332 条 · 人物 47 位 · 数据 808MB</dd>
+      </dl>
+      <hr class="rule">
+      <dl class="kv">
+        <dt>UPTIME</dt><dd>17h 42m — restart: unless-stopped</dd>
+      </dl>
+      <div style="margin-top:16px">
+        <button class="btn btn-primary" type="button">重启服务</button>
+        <button class="btn" type="button" style="margin-left:10px">导出诊断</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div class="wipe" id="wipe"></div>
+
+<script>
+// ticker 内容（重复两遍保证无缝滚动）
+const items = [
+  "SYSTEM <b>NORMAL</b>", "心跳 60s", "QQ <b>ONLINE</b>", "记忆固化 03:00",
+  "沙箱 <b>READY</b>", "DERP nue 289ms", "BUILD <b>a4f67f3</b>", "面板 v0.1.0",
+];
+const half = items.map((t) => `<span>${t} //</span>`).join("");
+document.getElementById("tickerInner").innerHTML = half + half;
+
+// tab 指示器滑动 + 斜切扫场转场
+const tabs = Array.from(document.querySelectorAll(".tab"));
+const ink = document.getElementById("tabInk");
+const wipe = document.getElementById("wipe");
+function moveInk(tab) {
+  ink.style.left = tab.offsetLeft + "px";
+  ink.style.width = tab.offsetWidth + "px";
+}
+tabs.forEach((tab) => {
+  tab.addEventListener("click", () => {
+    if (tab.classList.contains("active")) return;
+    tabs.forEach((t) => t.classList.remove("active"));
+    tab.classList.add("active");
+    moveInk(tab);
+    // 扫场转场（明日方舟式斜切 wipe）
+    wipe.classList.remove("run");
+    void wipe.offsetWidth;
+    wipe.classList.add("run");
+  });
+});
+moveInk(tabs[0]);
+window.addEventListener("resize", () => moveInk(document.querySelector(".tab.active")));
+</script>
+</body>
+</html>

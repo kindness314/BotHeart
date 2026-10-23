@@ -374,9 +374,11 @@ class PluginLoader:
                     return bool(tool.sensitive)
         return False
 
-    async def invoke_tool(self, name: str, arguments_json: str) -> str:
-        """调用 LLM 工具；异常返回错误字符串，不抛出。"""
+    async def invoke_tool(self, name: str, arguments_json: str, msg: ChatMessage | None = None) -> str:
+        """调用 LLM 工具；异常返回错误字符串，不抛出。msg 注入 ctx 供工具感知当前会话。"""
         ctx = self._build_ctx()
+        if ctx is not None:
+            ctx.msg = msg
         for plugin in self._enabled_plugins():
             for tool in plugin.tools:
                 if tool.name != name:

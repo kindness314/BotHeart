@@ -1,0 +1,152 @@
+"""联网搜索插件：web_search 工具。
+
+供应商：
+- bing（默认）：免 key，抓取 bing.com 结果页 HTML。免配置即可用，但页面结构
+  变动会失效（此时改配 bocha/tavily）。
+- bocha（博查）：中文优化，POST api.bochaai.com，需 search_api_key。
+- tavily：POST api.tavily.com，需 search_api_key。
+
+结果以紧凑文本返回给 LLM（标题/摘要/链接），由 LLM 组织回答并注明来源。
+"""
+from __future__ import annotations
+
+import html
+import re
+
+import httpx
+
+from botheart.config import settings
+from botheart.plugins.base import BotPlugin, PluginContext
+
+plugin = BotPlugin(
+    name="web_search",
+    description="联网搜索",
+    version="1.0",
+    author="BotHeart",
+)
+
+_TIMEOUT = 15.0
+_MAX_RESULTS = 5
+_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+_TAG_RE = re.compile(r"<[^>]+>")
+_BING_BLOCK_RE = re.compile(r'<li class="b_algo".*?</li>', re.DOTALL)
+_BING_TITLE_RE = re.compile(r'<h2[^>]*><a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL)
+_BING_SNIPPET_RE = re.compile(r'<p[^>]*>(.*?)</p>', re.DOTALL)
+
+
+def _strip_tags(html: str) -> str:
+    return _TAG_RE.sub("", html).strip()
+
+def _unwrap_bing_url(url: str) -> str:
+    """bing 结果链接是跳转壳（/ck/a?...&u=a1<base64url>），解码 u= 还原原始 URL；失败返回原样。"""
+    url = html.unescape(url)  # href 里的查询串是 &amp; 转义的
+    if "bing.com/ck/" not in url:
+        return url
+    try:
+        from urllib.parse import parse_qs, urlparse
+
+        u = parse_qs(urlparse(url).query).get("u", [""])[0]
+        if u.startswith("a1"):
+            import base64
+
+            raw = u[2:]
+            raw += "=" * (-len(raw) % 4)
+            real = base64.urlsafe_b64decode(raw).decode("utf-8", errors="strict")
+            if real.startswith(("http://", "https://")):
+                return real
+    except Exception:
+        pass
+    return url
+
+
+def _format(results: list[tuple[str, str, str]]) -> str:
+    """(title, snippet, url) 列表 → 紧凑文本。"""
+    if not results:
+        return "没搜到结果"
+    lines = []
+    for i, (title, snippet, url) in enumerate(results[:_MAX_RESULTS], 1):
+        line = f"{i}. {title}"
+        if snippet:
+            line += f" — {snippet[:150]}"
+        lines.append(f"{line}\n   {url}")
+    return "\n".join(lines)
+
+
+async def _search_bing(query: str) -> list[tuple[str, str, str]]:
+    """免 key 抓取必应结果页。"""
+    async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
+        resp = await client.get(
+            "https://www.bing.com/search",
+            params={"q": query, "setlang": "zh-CN"},
+            headers={"User-Agent": _UA},
+        )
+        resp.raise_for_status()
+    out = []
+    for block in _BING_BLOCK_RE.findall(resp.text):
+        m = _BING_TITLE_RE.search(block)
+        if not m:
+            continue
+        url, title_html = m.group(1), m.group(2)
+        p = _BING_SNIPPET_RE.search(block)
+        out.append((_strip_tags(title_html), _strip_tags(p.group(1)) if p else "", _unwrap_bing_url(url)))
+    return out
+
+
+async def _search_bocha(query: str) -> list[tuple[str, str, str]]:
+    """博查 Web Search API（中文优化）。"""
+    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        resp = await client.post(
+            "https://api.bochaai.com/v1/web-search",
+            json={"query": query, "count": _MAX_RESULTS, "summary": True},
+            headers={"Authorization": f"Bearer {settings.search_api_key}"},
+        )
+        resp.raise_for_status()
+    pages = ((resp.json().get("data") or {}).get("webPages") or {}).get("value") or []
+    return [(p.get("name", ""), p.get("summary") or p.get("snippet", ""), p.get("url", "")) for p in pages]
+
+
+async def _search_tavily(query: str) -> list[tuple[str, str, str]]:
+    """Tavily Search API。"""
+    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        resp = await client.post(
+            "https://api.tavily.com/search",
+            json={"query": query, "max_results": _MAX_RESULTS},
+            headers={"Authorization": f"Bearer {settings.search_api_key}"},
+        )
+        resp.raise_for_status()
+    return [(r.get("title", ""), r.get("content", ""), r.get("url", "")) for r in resp.json().get("results") or []]
+
+
+@plugin.tool(
+    "web_search",
+    description=(
+        "联网搜索最新信息。用户问到时事、天气、汇率、新番、版本号等「可能变化/你不确定」"
+        "的信息时使用；返回标题/摘要/链接，回答时用口语转述并可以说出来源。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "搜索关键词，精炼一点"},
+        },
+        "required": ["query"],
+    },
+)
+async def _web_search(ctx: PluginContext, query: str = "") -> str:
+    q = (query or "").strip()
+    if not q:
+        return "缺少搜索关键词"
+    provider = settings.search_provider
+    try:
+        if provider == "bocha":
+            if not settings.search_api_key:
+                return "bocha 搜索需要配置 search_api_key"
+            results = await _search_bocha(q)
+        elif provider == "tavily":
+            if not settings.search_api_key:
+                return "tavily 搜索需要配置 search_api_key"
+            results = await _search_tavily(q)
+        else:
+            results = await _search_bing(q)
+    except Exception as exc:
+        return f"搜索失败：{exc}"
+    return _format(results)

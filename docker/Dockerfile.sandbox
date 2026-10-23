@@ -1,12 +1,22 @@
-# BotHeart 代码沙箱镜像（无网络，隔离执行用户代码）
-# 构建方式（构建上下文必须是项目根目录）：
+# BotHeart 代码沙箱镜像(无网络,隔离执行 LLM 生成的代码)
+# 仅供原生(非 Docker)部署手动构建;Docker 部署下沙箱镜像由主镜像内置
+# (docker/Dockerfile 的 sandbox-rootfs 阶段,内容须与本文件保持一致)。
+# 构建方式(构建上下文必须是项目根目录):
 #   docker build -f docker/Dockerfile.sandbox -t botheart-sandbox:latest .
 FROM python:3.12-slim
+
+# 中文字体：matplotlib 画图的中文标注需要（不然是方块）
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+# 常用数据/绘图库；无网络环境下 pip 不可用，依赖必须在镜像里备好
+RUN pip install --no-cache-dir numpy pandas matplotlib
 
 WORKDIR /app
 
 # 沙箱内运行的独立脚本：不 import botheart 任何东西
 COPY botheart/sandbox/runner.py /app/runner.py
 
-# 从 stdin 读取任务 JSON，执行后把结果 JSON 写到 stdout，循环处理
+# 从 argv/stdin 读取任务 JSON，执行后把结果 JSON（含产出文件 base64）写到 stdout
 CMD ["python", "/app/runner.py"]

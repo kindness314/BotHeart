@@ -5,8 +5,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 
@@ -22,6 +25,7 @@ from botheart.core.approval import ApprovalService
 from botheart.core.bus import EVENT_MESSAGE_RECEIVED, EVENT_MESSAGE_SENT, EventBus
 from botheart.core.db import DB
 from botheart.core.llm import LLMClient
+from botheart.core.scheduler import SchedulerService
 from botheart.identity import IdentityResolver
 from botheart.logging import get_logger, setup_chat_log, setup_logging
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore, VectorStore
@@ -72,6 +76,24 @@ class ServiceStatus:
         }
 
 
+def _ensure_llm_session() -> str:
+    """opencode Go 要求的稳定会话 ID(x-opencode-session);首次生成后落盘复用,重启不换。"""
+    import secrets
+
+    f = settings.data_dir / "llm_session.txt"
+    try:
+        if f.exists():
+            existing = f.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+        sid = secrets.token_hex(16)
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        f.write_text(sid, encoding="utf-8")
+        return sid
+    except OSError:
+        return ""
+
+
 class AppContext:
     """运行期组件容器。"""
 
@@ -79,7 +101,7 @@ class AppContext:
         self.status = ServiceStatus()
         self.bus = EventBus()
         self.db = DB(settings.data_dir / "botheart.db")
-        self.llm = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_mock)
+        self.llm = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_mock, session_id=_ensure_llm_session())
         self.persona = PersonaManager(settings.persona_path)
         self.emotion = EmotionEngine(db=self.db)
         # 嵌入引擎：本地 fastembed（离线）或 LLM 供应商嵌入 API
@@ -108,6 +130,7 @@ class AppContext:
             pool_size=settings.sandbox_pool_size,
             timeout=settings.sandbox_timeout,
         )
+        self.scheduler = SchedulerService(self.db, self.adapters)
         self.orchestrator: AgentOrchestrator | None = None
         self.initiator: Initiator | None = None
         self._tasks: list[asyncio.Task] = []
@@ -124,6 +147,7 @@ class AppContext:
             orchestrator=self.orchestrator,
             approval=self.approval,
             consolidator=self.consolidator,
+            scheduler=self.scheduler,
         )
 
     async def _status_watcher(self) -> None:
@@ -153,6 +177,31 @@ class AppContext:
                 await self.consolidator.run_consolidation()
             except Exception:
                 log.exception("记忆固化失败")
+
+    async def _usage_persist_loop(self) -> None:
+        """每 60s 把 LLM token 用量持久化到 kv 表（崩溃最多丢一分钟用量）。"""
+        while True:
+            await asyncio.sleep(60)
+            await self._persist_usage()
+
+    async def _persist_usage(self) -> None:
+        try:
+            await self.db.execute(
+                "INSERT OR REPLACE INTO kv(key, value) VALUES('llm_usage', ?)",
+                (json.dumps(self.llm.usage_snapshot(), ensure_ascii=False),),
+            )
+        except Exception:
+            log.debug("用量持久化失败", exc_info=True)
+
+    async def _restore_usage(self) -> None:
+        """启动时从 kv 表恢复累计用量。"""
+        try:
+            row = await self.db.query_one("SELECT value FROM kv WHERE key='llm_usage'")
+            if row and row["value"]:
+                self.llm.load_usage(json.loads(row["value"]))
+                log.info("LLM 用量已恢复: %d 个模型", len(self.llm.usage))
+        except Exception:
+            log.debug("用量恢复失败", exc_info=True)
 
 
 def _ensure_admin_token() -> None:
@@ -198,6 +247,7 @@ async def _build(ctx: AppContext) -> None:
     except OSError:
         pass
     await ctx.db.init()
+    await ctx._restore_usage()
     _ensure_admin_token()
     await ctx.identity.init()
     await ctx.vector.init()
@@ -251,20 +301,58 @@ async def _build(ctx: AppContext) -> None:
     for adapter in ctx.adapters.all():
         ctx._tasks.append(asyncio.create_task(_adapter_runner(adapter)))
 
+    # NapCat 进程管理
+    # - all-in-one 容器（/opt/QQ/qq 存在）：容器模式，BotHeart 管理 QQ NT/NapCat 进程
+    # - Windows native：native 模式，BotHeart 管理 NapCat Shell 进程
+    # - BOTHEART_DOCKER 且无内置 QQ：旧三容器模式，NapCat 由独立容器托管，manager 为 None
+    _embedded_qq = Path("/opt/QQ/qq").exists()
+    if _embedded_qq or not os.environ.get("BOTHEART_DOCKER"):
+        try:
+            from botheart.napcat import NapCatManager
+
+            napcat_dir = Path("/app") if _embedded_qq else settings.data_dir / "napcat_runtime"
+            ctx.napcat_manager = NapCatManager(
+                install_dir=napcat_dir,
+                ws_url=settings.napcat_ws_url,
+                token=settings.napcat_token,
+                webui_url=os.environ.get("BOTHEART_NAPCAT_WEBUI_URL", "http://127.0.0.1:6099"),
+                webui_token=os.environ.get("BOTHEART_NAPCAT_WEBUI_TOKEN", ""),
+            )
+            log.info("NapCat 管理器已初始化（%s）: %s", "容器模式" if _embedded_qq else "native 模式", napcat_dir)
+            # 容器模式自动启动 NapCat（可用 BOTHEART_NAPCAT_AUTOSTART=0 关闭）
+            if _embedded_qq and os.environ.get("BOTHEART_NAPCAT_AUTOSTART", "1") != "0":
+                try:
+                    if await ctx.napcat_manager.ensure_installed():
+                        await ctx.napcat_manager.start()
+                except Exception:
+                    log.exception("NapCat 自动启动失败（可在面板手动启动）")
+        except Exception:
+            log.exception("NapCat 管理器初始化失败")
+            ctx.napcat_manager = None
+    else:
+        ctx.napcat_manager = None
+        log.info("Docker 模式：NapCat 由独立容器托管")
+
     # 沙箱
     if settings.sandbox_enabled:
         try:
             await ctx.sandbox.start()
         except Exception:
             log.exception("沙箱启动失败（可禁用 BOTHEART_SANDBOX_ENABLED）")
-
     # 主动对话
     if settings.initiator_enabled:
         await ctx.initiator.start()
 
+    # 定时提醒
+    await ctx.scheduler.start()
+
     # 后台任务
     ctx._tasks.append(asyncio.create_task(ctx._status_watcher()))
     ctx._tasks.append(asyncio.create_task(ctx._consolidation_loop()))
+    ctx._tasks.append(asyncio.create_task(ctx._usage_persist_loop()))
+    # 模型自检：换供应商后模型名失效时自动适配（后台跑，不阻塞启动）
+    if not ctx.llm.mock:
+        ctx._tasks.append(asyncio.create_task(_probe_models(ctx)))
     if hasattr(ctx.plugins, "watch"):
         ctx._tasks.append(asyncio.create_task(_safe_watch(ctx.plugins)))
 
@@ -287,11 +375,33 @@ async def _safe_watch(plugins) -> None:
         log.debug("插件热更新监听已停止", exc_info=True)
 
 
+async def _probe_models(ctx: AppContext) -> None:
+    """启动自检：供应商/模型名失效时自动改用端点上的可用模型，并回写状态。"""
+    from botheart.core.model_probe import probe_and_apply
+
+    try:
+        report = await probe_and_apply(settings)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("模型自检失败（不影响运行）", exc_info=True)
+        return
+    # 状态面板读的是缓存值，自检后同步一次，避免显示旧模型名
+    ctx.status.llm_model = settings.llm_chat_model
+    for w in report.get("warnings") or []:
+        log.warning("模型自检: %s", w)
+
+
 async def _teardown(ctx: AppContext) -> None:
     for t in ctx._tasks:
         t.cancel()
+    # await 被取消的任务收尾：否则它们的 finally 可能在 db/adapter 关闭后才执行
+    if ctx._tasks:
+        await asyncio.gather(*ctx._tasks, return_exceptions=True)
+        ctx._tasks.clear()
     if ctx.initiator:
         await ctx.initiator.stop()
+    await ctx.scheduler.stop()
     if ctx.sandbox:
         try:
             await ctx.sandbox.stop()
@@ -302,6 +412,12 @@ async def _teardown(ctx: AppContext) -> None:
             await adapter.stop()
         except Exception:
             log.debug("适配器停止异常", exc_info=True)
+    if ctx.napcat_manager is not None:
+        try:
+            await ctx.napcat_manager.stop()
+        except Exception:
+            log.debug("NapCat 停止异常", exc_info=True)
+    await ctx._persist_usage()  # 关停前最后落盘一次
     await ctx.db.close()
 
 
@@ -317,6 +433,19 @@ class _OrchestratorRef:
         if orch is None:
             return "(未就绪)"
         return await orch.handle_text(text)
+
+
+class _NapCatManagerRef:
+    """NapCatManager 惰性引用：create_app 时 NapCat 尚未装配（lifespan 后才就绪）。"""
+
+    def __init__(self, ctx: "AppContext") -> None:
+        self._ctx = ctx
+
+    def __getattr__(self, name: str):
+        mgr = getattr(self._ctx, 'napcat_manager', None)
+        if mgr is None:
+            raise RuntimeError("NapCat 管理器未初始化")
+        return getattr(mgr, name)
 
 
 def create_app() -> FastAPI:
@@ -341,8 +470,20 @@ def create_app() -> FastAPI:
         status_fn=ctx.status.to_dict,
         approval=ctx.approval,
         bus=ctx.bus,
+        napcat_manager=_NapCatManagerRef(ctx),
     )
     app = create_web_app(deps)
+
+    @app.middleware("http")
+    async def _security_headers(request, call_next):
+        """面板安全响应头:CSP 抬高度存储型 XSS 利用门槛(纵深防御)。"""
+        resp = await call_next(request)
+        resp.headers.setdefault("Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        return resp
     app.router.lifespan_context = lifespan
     return app
 
@@ -359,6 +500,8 @@ def _run() -> None:
         host=settings.web_host,
         port=settings.web_port,
         log_level="info",
+        # 面板默认不前置代理:不信任 X-Forwarded-For,防伪造回环绕过鉴权
+        proxy_headers=False,
     )
 
 

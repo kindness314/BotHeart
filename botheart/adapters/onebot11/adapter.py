@@ -1,12 +1,19 @@
 """OneBot v11 适配器（QQ / NapCat）。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from botheart.adapters.base import Adapter
 from botheart.adapters.onebot11.client import OneBot11Client
 from botheart.config import settings
-from botheart.core.bus import EVENT_MESSAGE_RECALLED, EventBus
+from botheart.core.bus import (
+    EVENT_ADAPTER_CONNECTED,
+    EVENT_ADAPTER_DISCONNECTED,
+    EVENT_MESSAGE_RECALLED,
+    EVENT_QQ_REQUEST,
+    EventBus,
+)
 from botheart.schemas.message import (
     ChannelType,
     ChatChannel,
@@ -41,12 +48,23 @@ class OneBot11Adapter(Adapter):
 
     def __init__(self, bus: EventBus) -> None:
         super().__init__(bus)
-        self.client = OneBot11Client(
-            settings.napcat_ws_url, settings.napcat_token, self._on_event
-        )
+        self.client = self._make_client()
         self._self_id: str = ""
         self._bot_name: str = ""
         self._name_cache: dict[str, tuple[str, float]] = {}  # qq -> (昵称, 获取时间)，10 分钟 TTL
+
+    def _make_client(self) -> OneBot11Client:
+        return OneBot11Client(
+            settings.napcat_ws_url,
+            settings.napcat_token,
+            self._on_event,
+            on_connect=lambda: asyncio.create_task(
+                self.bus.emit(EVENT_ADAPTER_CONNECTED, {"platform": self.platform.value})
+            ),
+            on_disconnect=lambda: asyncio.create_task(
+                self.bus.emit(EVENT_ADAPTER_DISCONNECTED, {"platform": self.platform.value})
+            ),
+        )
 
     async def start(self) -> None:
         await self.client.start()
@@ -58,9 +76,7 @@ class OneBot11Adapter(Adapter):
     async def reconnect(self) -> None:
         """按最新配置（ws 地址/token）重建连接：面板保存设置后热生效。"""
         await self.client.close()
-        self.client = OneBot11Client(
-            settings.napcat_ws_url, settings.napcat_token, self._on_event
-        )
+        self.client = self._make_client()
         await self.client.start()
         # 重建后重新拉取登录账号：换号或首次连接未登录时 self_id 需刷新，
         # 否则 @ 剥离 / is_self / 戳一戳判定全部失效
@@ -77,6 +93,9 @@ class OneBot11Adapter(Adapter):
     async def _on_event(self, data: dict) -> None:
         if data.get("post_type") == "notice":
             await self._on_notice(data)
+            return
+        if data.get("post_type") == "request":
+            await self._on_request(data)
             return
         if data.get("post_type") != "message":
             return
@@ -100,6 +119,9 @@ class OneBot11Adapter(Adapter):
                 channel_id=user_id,
             )
         segments = self._to_segments(data.get("message") or [])
+        # 语音转写：ASR 开启时把语音段替换为文本段（失败保留原段 → [语音] 占位）
+        if settings.asr_enabled and any(s.type == SegmentType.VOICE for s in segments):
+            segments = await self._transcribe_voice_segments(segments)
         mentioned = False
         if message_type == "group" and self._self_id:
             mentioned = any(
@@ -125,6 +147,50 @@ class OneBot11Adapter(Adapter):
             mentioned=mentioned,
         )
         await self._dispatch(msg)
+
+    async def _transcribe_voice_segments(self, segments: list[Segment]) -> list[Segment]:
+        """语音段 → ASR 转写文本段；失败保留原段（extract_text 输出 [语音] 占位）。"""
+        from botheart.core.asr import transcribe_voice
+
+        out: list[Segment] = []
+        for s in segments:
+            if s.type != SegmentType.VOICE:
+                out.append(s)
+                continue
+            text = await transcribe_voice(self.client, str(s.data.get("file") or ""))
+            if text:
+                out.append(Segment(type=SegmentType.TEXT, data={"text": f"[语音] {text}"}))
+            else:
+                out.append(s)
+        return out
+
+    async def _on_request(self, data: dict) -> None:
+        """好友/群申请事件：归一化后发总线（编排器落库，面板申请列表读取）。
+
+        NapCat 4.18.x 不支持好友申请查询接口（get_friend_system_msg 1404），
+        只能依赖事件持久化覆盖 bot 在线期间到达的申请；群申请另有 get_group_system_msg 兜底。
+        """
+        request_type = str(data.get("request_type") or "")
+        flag = str(data.get("flag") or "")
+        if not flag or request_type not in ("friend", "group"):
+            return
+        user_id = str(data.get("user_id") or "")
+        nickname = str(data.get("nickname") or (data.get("sender") or {}).get("nickname") or "")
+        if not nickname and user_id:
+            try:
+                nickname = await self._nickname(user_id)  # 10 分钟缓存
+            except Exception:
+                nickname = ""
+        await self.bus.emit(EVENT_QQ_REQUEST, {
+            "flag": flag,
+            "kind": request_type,
+            "sub_type": str(data.get("sub_type") or "") if request_type == "group" else "",
+            "user_id": user_id,
+            "nickname": nickname,  # 消费端落库显示用
+            "group_id": str(data.get("group_id") or ""),
+            "comment": str(data.get("comment") or ""),
+            "req_time": data.get("time") or 0,
+        })
 
     async def _on_notice(self, data: dict) -> None:
         """通知事件：消息撤回（标记历史）+ 戳一戳（触发回复）。"""
@@ -216,11 +282,76 @@ class OneBot11Adapter(Adapter):
             text = str(raw or "")
         return {"sender_id": sender_id, "sender_name": sender_name, "text": text}
 
+
+    async def fetch_history(self, channel: ChatChannel, limit: int = 50) -> list[ChatMessage]:
+        """拉取通道最近消息（掉线恢复用），按时间正序返回；失败返回空列表。"""
+        try:
+            if channel.channel_type == ChannelType.PRIVATE:
+                resp = await self.client.call_action(
+                    "get_friend_msg_history", {"user_id": int(channel.channel_id), "count": limit}
+                )
+            else:
+                resp = await self.client.call_action(
+                    "get_group_msg_history", {"group_id": int(channel.channel_id), "count": limit}
+                )
+        except Exception:
+            log.warning("拉取历史失败: %s", channel.key(), exc_info=True)
+            return []
+        if not resp or resp.get("status") != "ok":
+            return []
+        raws = (resp.get("data") or {}).get("messages") or []
+        out: list[ChatMessage] = []
+        for raw in raws:
+            sender = raw.get("sender") or {}
+            user_id = str(raw.get("user_id") or sender.get("user_id") or "")
+            segments = self._to_segments(raw.get("message") or [])
+            mentioned = False
+            if channel.channel_type == ChannelType.GROUP and self._self_id:
+                mentioned = any(
+                    s.type == SegmentType.AT and str(s.data.get("qq", "")) == self._self_id
+                    for s in segments
+                )
+                # 与 _on_event 一致：剥离 @bot 段去噪，mentioned 标记保留触发信息
+                segments = [
+                    s
+                    for s in segments
+                    if not (s.type == SegmentType.AT and str(s.data.get("qq", "")) == self._self_id)
+                ]
+            out.append(
+                ChatMessage(
+                    platform=Platform.QQ,
+                    channel=channel,
+                    sender_id=user_id,
+                    sender_name=str(sender.get("card") or sender.get("nickname") or user_id),
+                    segments=segments,
+                    raw_text=extract_text(segments)[: settings.max_message_chars],
+                    msg_id=str(raw.get("message_id") or ""),
+                    timestamp=float(raw.get("time") or 0),
+                    is_self=bool(self._self_id and user_id == self._self_id),
+                    mentioned=mentioned,
+                )
+            )
+        out.sort(key=lambda m: m.timestamp)
+        return out
+
+    async def ocr_image(self, image_ref: str) -> str:
+        """NapCat OCR：识别图中文字；失败/无文字返回空串。"""
+        try:
+            resp = await self.client.call_action("ocr_image", {"image": image_ref})
+            if not resp or resp.get("status") != "ok":
+                return ""
+            texts = (resp.get("data") or {}).get("texts") or []
+            return "".join(t.get("text", "") for t in texts).strip()
+        except Exception:
+            log.warning("OCR 识别失败", exc_info=True)
+            return ""
+
     def _to_segments(self, raw: list) -> list[Segment]:
         out: list[Segment] = []
         for item in raw:
             t = item.get("type", "text")
-            data = dict(item.get("data") or {})
+            # NapCat 部分字段给 int（如 image 的 sub_type=0），Segment.data 是 dict[str,str]，统一转 str
+            data = {k: str(v) for k, v in (item.get("data") or {}).items()}
             seg_type = _TYPE_MAP.get(t)
             if seg_type is None:
                 continue
@@ -247,6 +378,25 @@ class OneBot11Adapter(Adapter):
         if resp and resp.get("status") == "ok" and resp.get("data"):
             group_msg_id = str(resp["data"].get("message_id") or "")
         return OutgoingMessage(channel=channel, segments=segments, group_msg_id=group_msg_id)
+
+    async def send_file(self, channel: ChatChannel, name: str, b64: str) -> bool:
+        """经 NapCat 上传文件到群/私聊（base64 免落盘）。"""
+        if not self.client.connected:
+            return False
+        try:
+            if channel.channel_type == ChannelType.GROUP:
+                action, params = "upload_group_file", {"group_id": int(channel.channel_id)}
+            else:
+                action, params = "upload_private_file", {"user_id": int(channel.channel_id)}
+        except ValueError:
+            log.error("非法 channel_id: %s", channel.channel_id)
+            return False
+        params.update({"file": f"base64://{b64}", "name": name})
+        resp = await self.client.call_action(action, params)
+        ok = bool(resp and resp.get("status") == "ok")
+        if not ok:
+            log.warning("文件上传失败: %s %s", action, name)
+        return ok
 
     def _to_onebot(self, segments: list[Segment]) -> list[dict]:
         out: list[dict] = []
@@ -283,6 +433,62 @@ class OneBot11Adapter(Adapter):
                 connected=self.client.connected,
             )
         return PlatformProfile(platform=Platform.QQ, connected=self.client.connected)
+
+    # ---------------------------------------------------------------- 账号形象（供 Web 面板直接读改，脱离 NapCat WebUI）
+
+    @property
+    def connected(self) -> bool:
+        """NapCat WS 是否已连接（供状态页/账号卡直接读取）。"""
+        return self.client.connected
+
+    @property
+    def bot_id(self) -> str:
+        """当前登录的 QQ 号（未登录/未连接时为空串）。"""
+        return self._self_id
+
+    @property
+    def bot_name(self) -> str:
+        """当前登录账号的昵称。"""
+        return self._bot_name
+
+    async def set_online_status(self, status_num: int) -> bool:
+        """设置在线状态（10 在线 / 30 离开 / 40 隐身 / 50 忙碌 / 60 Q 我吧 / 70 请勿打扰）。"""
+        try:
+            resp = await self.client.call_action(
+                "set_online_status",
+                {"status": status_num, "ext_status": 0, "battery_status": 0},
+            )
+            return bool(resp and resp.get("status") == "ok")
+        except Exception:
+            log.warning("设置在线状态失败", exc_info=True)
+            return False
+
+    async def set_nickname(self, nickname: str) -> bool:
+        """修改当前账号昵称（set_qq_profile）。"""
+        try:
+            resp = await self.client.call_action("set_qq_profile", {"nickname": nickname})
+            return bool(resp and resp.get("status") == "ok")
+        except Exception:
+            log.warning("修改昵称失败", exc_info=True)
+            return False
+
+    async def set_signature(self, long_nick: str) -> bool:
+        """修改个性签名（set_self_longnick）。"""
+        try:
+            resp = await self.client.call_action("set_self_longnick", {"longNick": long_nick})
+            return bool(resp and resp.get("status") == "ok")
+        except Exception:
+            log.warning("修改签名失败", exc_info=True)
+            return False
+
+    async def set_avatar(self, file_ref: str) -> bool:
+        """修改头像（set_qq_avatar，file 为图片 URL 或路径）。"""
+        try:
+            resp = await self.client.call_action("set_qq_avatar", {"file": file_ref})
+            return bool(resp and resp.get("status") == "ok")
+        except Exception:
+            log.warning("修改头像失败", exc_info=True)
+            return False
 
     async def add_emoji_like(self, message_id: str, emoji_id: int) -> None:
         """给指定消息贴表情回应（QQ 长按消息表情，非发送）；失败仅告警不阻断。"""

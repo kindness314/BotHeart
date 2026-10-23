@@ -8,6 +8,9 @@ docker/.env
 
 # 运行时数据（数据库 / 日志 / 人设文件 / 用户插件）
 data/
+# 本机开发专用：空 QQ 登录态目录 + compose 覆盖（防与服务器实例互踢，勿入库勿上服务器）
+data_dev/
+docker/docker-compose.override.yml
 
 # 测试与虚拟环境
 .pytest_cache/
@@ -25,3 +28,16 @@ docker/napcat_config/*
 
 # 开发工具元数据（Serena MCP）
 .serena/
+
+# 本机工具与临时状态（不入库）
+tools/
+.hallmark/
+.mesh/
+.tmp-upgrade/
+
+# 部署笔记（含服务器 IP/账号，仅本机保留）
+deploy-resume.md
+
+# UI mockup 的技能工作区（成品 html 在外层）
+docs/ui-mockup/_akds/
+docs/ui-mockup/_ref/

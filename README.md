@@ -207,7 +207,7 @@ async def goodnight(ctx, msg):
 不会。撤回事件会把对应历史标记归档，机器人后续上下文不再包含已撤回内容。
 
 **Q：代码沙箱怎么启用？**
-原生运行：先 `docker build -f docker/Dockerfile.sandbox -t botheart-sandbox:latest .`，再设 `BOTHEART_SANDBOX_ENABLED=true`。Docker 部署下沙箱容器由宿主机的 Docker 守护进程管理，botheart 容器内需要挂载 Docker socket 才能使用（有安全风险，默认不挂载）。
+原生运行:先 `docker build -f docker/Dockerfile.sandbox -t botheart-sandbox:latest .`,再设 `BOTHEART_SANDBOX_ENABLED=true`。Docker 部署下沙箱镜像已内置在主镜像里,由容器内嵌套的 dockerd(DinD)管理,不依赖宿主机 Docker socket;compose 需 `privileged: true`(默认已带),沙箱容器全部无网络、只读根、nobody 运行。
 
 **Q：数据都存在哪里？**
 所有运行时数据（SQLite 数据库、日志、人设、用户插件、NapCat 与 Qdrant 卷）都在项目根目录 `data/` 与命名卷中，备份该目录即可完整迁移。

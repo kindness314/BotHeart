@@ -4,18 +4,42 @@
 任务来源：优先取命令行参数 argv[1]（docker exec 经 argv 传递，跨平台可靠）；
 无参数时从 stdin 逐行读取（兼容旧协议/手工测试）。
 任务格式（一行 JSON）：{"id": "...", "code": "...", "timeout": 30}
-结果格式（一行 JSON）：{"id": ..., "ok": bool, "stdout": str, "stderr": str, "error": str|None}
+结果格式（一行 JSON）：{"id": ..., "ok": bool, "stdout": str, "stderr": str,
+  "error": str|None, "files": [{"name", "b64", "mime"}]}
+
+产出文件：代码把要给用户的文件保存到环境变量 SANDBOX_OUT 指向的目录
+（每任务独立，执行后收集并清空）；图片由上层直接发到会话。
 
 注意：本文件不 import botheart 的任何模块，只依赖 Python 标准库，
 由 docker/Dockerfile.sandbox 复制进镜像（/app/runner.py）作为容器入口。
 """
 
+import base64
 import json
+import mimetypes
+import os
+import shutil
 import subprocess
 import sys
 
 # 各输出流截断上限（字节）
 MAX_OUTPUT = 64 * 1024
+# 产出文件：单文件 / 总量 / 数量上限（base64 前）
+MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_TOTAL_BYTES = 8 * 1024 * 1024
+MAX_FILES = 5
+OUT_ROOT = "/tmp/sandbox_out"
+
+# 执行前注入：matplotlib 无头后端与中文字体（库不存在则跳过；输出目录由 run_task 建好）
+_PREAMBLE = (
+    "try:\n"
+    "    import matplotlib\n"
+    "    matplotlib.use('Agg')\n"
+    "    matplotlib.rcParams['font.sans-serif'] = ['Noto Sans CJK SC', 'DejaVu Sans']\n"
+    "    matplotlib.rcParams['axes.unicode_minus'] = False\n"
+    "except ImportError:\n"
+    "    pass\n"
+)
 
 
 def truncate(text: str) -> str:
@@ -26,44 +50,90 @@ def truncate(text: str) -> str:
     return data[:MAX_OUTPUT].decode("utf-8", errors="ignore")
 
 
+def collect_files(out_dir: str) -> list[dict]:
+    """收集任务产出文件为 base64 列表；超限文件跳过。"""
+    files: list[dict] = []
+    total = 0
+    if not os.path.isdir(out_dir):
+        return files
+    for name in sorted(os.listdir(out_dir)):
+        if len(files) >= MAX_FILES or total >= MAX_TOTAL_BYTES:
+            break
+        path = os.path.join(out_dir, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            # islink 先拦:符号链接可把容器内任意文件(/proc、/etc)打包外带
+            continue
+        size = os.path.getsize(path)
+        if size == 0 or size > MAX_FILE_BYTES or total + size > MAX_TOTAL_BYTES:
+            continue
+        with open(path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        files.append({"name": name, "b64": b64, "mime": mime})
+        total += size
+    return files
+
+
 def run_task(task: dict) -> dict:
-    """执行单个任务：用子进程跑 code，捕获输出与错误。"""
+    """执行单个任务：用子进程跑 code，捕获输出、错误与产出文件。"""
     task_id = task.get("id")
     code = task.get("code") or ""
     timeout = float(task.get("timeout") or 30)
+    # 每任务独立输出目录：执行后收集并删除，池化容器复用不串文件
+    out_dir = os.path.join(OUT_ROOT, str(task_id))
+    os.makedirs(out_dir, exist_ok=True)
+    env = dict(os.environ, SANDBOX_OUT=out_dir)
+    proc = None
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True,
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _PREAMBLE + code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            env=env,
+            start_new_session=True,  # 独立进程组：结束时整组清理，孙进程不残留
         )
-        return {
-            "id": task_id,
-            "ok": proc.returncode == 0,
-            "stdout": truncate(proc.stdout),
-            "stderr": truncate(proc.stderr),
-            "error": None,
-        }
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "id": task_id,
-            "ok": False,
-            "stdout": truncate(exc.stdout or ""),
-            "stderr": truncate(exc.stderr or ""),
-            "error": f"执行超时（{timeout:.0f}s）",
-        }
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            result = {
+                "id": task_id,
+                "ok": proc.returncode == 0,
+                "stdout": truncate(out),
+                "stderr": truncate(err),
+                "error": None,
+            }
+        except subprocess.TimeoutExpired:
+            result = {
+                "id": task_id,
+                "ok": False,
+                "stdout": "",
+                "stderr": "",
+                "error": f"执行超时（{timeout:.0f}s）",
+            }
     except Exception as exc:
         # 兜底：任何异常都作为失败结果返回，不让容器内脚本崩溃
-        return {
+        result = {
             "id": task_id,
             "ok": False,
             "stdout": "",
             "stderr": "",
             "error": f"{type(exc).__name__}: {exc}",
         }
+    finally:
+        # 清理整个进程组：double-fork/setsid 留下的孙进程也一并杀掉，
+        # 防止跨任务残留窥探后续任务的产出目录
+        if proc is not None:
+            try:
+                import signal
+
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
+    result["files"] = collect_files(out_dir)
+    shutil.rmtree(out_dir, ignore_errors=True)
+    return result
 
 
 def main() -> int:

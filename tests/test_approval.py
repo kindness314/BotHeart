@@ -48,6 +48,23 @@ async def test_decide_unknown_returns_false(db):
     assert not await svc.decide("ap_nonexist", "approve", "主人")
 
 
+async def test_decide_concurrent_only_one_wins(db):
+    """并发批准同一审批单只有一个成功(原子 UPDATE):防同一敏感工具被执行两次。"""
+    import asyncio
+
+    bus = EventBus()
+    fired = []
+    from botheart.core.bus import EVENT_APPROVAL_DECIDED
+
+    bus.subscribe(EVENT_APPROVAL_DECIDED, lambda p: fired.append(p))
+    svc = ApprovalService(db, bus)
+    await svc.request("tool_x", {}, make_channel(), "u1", "小明")
+    aid = (await svc.list(status="pending"))[0]["id"]
+    results = await asyncio.gather(*[svc.decide(aid, "approve", "主人") for _ in range(5)])
+    assert results.count(True) == 1
+    assert len(fired) == 1  # 只执行一次
+
+
 async def test_expire_stale_marks_timeout(db):
     """超过时限的 pending 在读取路径上被惰性标记为 timeout。"""
     svc = ApprovalService(db, EventBus())

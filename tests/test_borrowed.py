@@ -102,7 +102,7 @@ class ProfileStubLLM:
 
     mock = False
 
-    async def chat(self, messages, model=None, temperature=None):
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
         return (
             '{"summary": "小明的画像：喜欢年糕，最近在找工作", '
             '"preferences": ["喜欢年糕"], "relationships": [], '
@@ -169,7 +169,7 @@ class SummaryStubLLM:
 
     mock = False
 
-    async def chat(self, messages, model=None, temperature=None):
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
         return (
             '[{"content": "用户透露了银行卡密码", "subject": "银行卡", "importance": 0.9}]'
         )
@@ -229,7 +229,7 @@ async def test_embed_uses_configured_model(monkeypatch):
         def __init__(self):
             self.create = self._create
 
-        async def _create(self, model=None, input=None):
+        async def _create(self, model=None, input=None, **_kwargs):
             seen["model"] = model
             return type("R", (), {"data": [type("D", (), {"embedding": [0.1, 0.2]})()]})()
 
@@ -253,7 +253,7 @@ async def test_chat_passes_temperature(monkeypatch):
     client = LLMClient("http://x/v1", "sk-test", mock=False)
     seen: dict = {}
 
-    async def fake_stream(self, messages, model=None, temperature=None):
+    async def fake_stream(self, messages, model=None, temperature=None, session_id=None):
         seen["temperature"] = temperature
         yield "ok"
 

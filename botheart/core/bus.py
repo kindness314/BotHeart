@@ -14,6 +14,7 @@ Handler = Callable[[Any], Awaitable[None]]
 EVENT_MESSAGE_RECEIVED = "message.received"
 EVENT_MESSAGE_SENT = "message.sent"
 EVENT_MESSAGE_RECALLED = "message.recalled"
+EVENT_QQ_REQUEST = "qq.request"  # OneBot request 事件（好友/群申请），payload 为归一化 dict
 EVENT_AGENT_STARTED = "agent.started"
 EVENT_AGENT_FINISHED = "agent.finished"
 EVENT_MEMORY_CREATED = "memory.created"
@@ -23,6 +24,8 @@ EVENT_PLUGIN_UNLOADED = "plugin.unloaded"
 EVENT_INITIATOR_TRIGGER = "initiator.trigger"
 EVENT_APPROVAL_REQUESTED = "approval.requested"
 EVENT_APPROVAL_DECIDED = "approval.decided"
+EVENT_ADAPTER_CONNECTED = "adapter.connected"  # payload: {"platform": "qq"}
+EVENT_ADAPTER_DISCONNECTED = "adapter.disconnected"  # payload: {"platform": "qq"}
 
 
 class EventBus:

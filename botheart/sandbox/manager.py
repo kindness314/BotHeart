@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import uuid
 from dataclasses import dataclass
 from botheart.config import settings
@@ -22,12 +24,13 @@ log = get_logger(__name__)
 
 @dataclass
 class SandboxResult:
-    """一次沙箱执行的结果。"""
+    """一次沙箱执行的结果。files: [{"name", "b64", "mime"}]，代码产出给用户看的文件。"""
 
     ok: bool
     stdout: str = ""
     stderr: str = ""
     error: str | None = None
+    files: list[dict] | None = None
 
 
 class SandboxManager:
@@ -37,6 +40,13 @@ class SandboxManager:
     RUNNER_CMD = ["python", "/app/runner.py"]
     # 容器名前缀
     CONTAINER_PREFIX = "botheart-sandbox-"
+    # exec 输出硬上限(16MB):子进程可经 /proc/ppid/fd/1 向结果管道注入数据,
+    # 无上限会被用来打爆宿主内存;管道经 head -c 截断,超限任务以失败处理
+    MAX_EXEC_OUTPUT = 16 * 1024 * 1024
+    # 产出文件复核上限(与 runner.py 一致):结果管道可能被伪造,宿主侧不信 runner 自报
+    MAX_FILE_BYTES = 4 * 1024 * 1024
+    MAX_TOTAL_BYTES = 8 * 1024 * 1024
+    MAX_FILES = 5
 
     def __init__(self, enabled: bool, image: str, pool_size: int, timeout: int):
         self.enabled = enabled
@@ -48,6 +58,7 @@ class SandboxManager:
         self._containers: list = []  # 池中容器（docker Container 对象）
         self._busy: set = set()  # 忙碌中的容器（按对象 id 记录）
         self._lock = asyncio.Lock()  # 保护容器池的互斥锁
+        self._warmup_task: asyncio.Task | None = None  # 启动失败容器的后台补起任务
 
     # ---- 状态 ----
 
@@ -87,7 +98,10 @@ class SandboxManager:
         except Exception as exc:
             log.warning("检查沙箱镜像失败：%s", exc)
 
-        # 启动容器池
+        # 启动容器池;失败的交给 _warmup 后台退避补起——
+        # DinD 下 dockerd ping 通≠能建容器(外层 cgroup 委派异步就绪,
+        # 已实测头几分钟建容器失败、之后自愈),不能因启动时失败就放弃
+        failed: list[str] = []
         for i in range(self.pool_size):
             name = f"{self.CONTAINER_PREFIX}{i}"
             try:
@@ -95,10 +109,36 @@ class SandboxManager:
                 self._containers.append(container)
                 log.info("已启动沙箱容器 %s", name)
             except Exception as exc:
-                log.warning("启动沙箱容器 %s 失败：%s", name, exc)
+                log.warning("启动沙箱容器 %s 失败(后台退避补起): %s", name, exc)
+                failed.append(name)
+        if failed:
+            self._warmup_task = asyncio.create_task(self._warmup(failed))
+
+    async def _warmup(self, names: list[str]) -> None:
+        """后台补起启动失败的沙箱容器(退避重试,窗口约 5 分钟)。"""
+        pending = list(names)
+        for attempt in range(1, 11):
+            if not pending or self._docker is None:
+                return
+            await asyncio.sleep(min(15 * attempt, 45))
+            still: list[str] = []
+            for name in pending:
+                try:
+                    container = await self._create_container(name)
+                    self._containers.append(container)
+                    log.info("沙箱容器 %s 补起成功(第 %d 次重试)", name, attempt)
+                except Exception as exc:
+                    log.warning("沙箱容器 %s 补起失败(第 %d 次): %s", name, attempt, exc)
+                    still.append(name)
+            pending = still
+        if pending:
+            log.warning("沙箱容器补起最终失败: %s", pending)
 
     async def stop(self) -> None:
         """删除所有沙箱容器并关闭 docker 客户端。未启动时安全 no-op。"""
+        if self._warmup_task is not None:
+            self._warmup_task.cancel()
+            self._warmup_task = None
         for container in list(self._containers):
             try:
                 await asyncio.to_thread(container.remove, force=True)
@@ -149,16 +189,21 @@ class SandboxManager:
         """通过 docker exec 执行任务；超时/容器异常时杀掉重建。
 
         任务 JSON 经 argv 传给容器内的 runner（Windows 命名管道不支持
-        半关闭写端，stdin 协议不可靠）；exec_start 直接返回输出字节。
+        半关闭写端，stdin 协议不可靠）。输出经 `head -c` 截断:沙箱子进程
+        可经 /proc/ppid/fd/1 向结果管道注入数据,无上限会被用来打爆宿主内存。
         """
         payload = {"id": task_id, "code": code, "timeout": int(timeout)}
         payload_json = json.dumps(payload, ensure_ascii=False)
+        cmd = [
+            "sh", "-c",
+            f'python /app/runner.py "$1" 2>&1 | head -c {self.MAX_EXEC_OUTPUT}',
+            "sh", payload_json,
+        ]
 
         def _sync_run() -> bytes:
             api = self._docker.api
-            exec_id = api.exec_create(
-                container.id, [*self.RUNNER_CMD, payload_json]
-            )["Id"]
+            # exec 默认以 root 运行（不继承 run 的 user），必须显式指定非 root
+            exec_id = api.exec_create(container.id, cmd, user="65534:65534")["Id"]
             return api.exec_start(exec_id)
 
         try:
@@ -180,17 +225,50 @@ class SandboxManager:
             if isinstance(output, (bytes, bytearray))
             else str(output)
         )
-        line = next((ln for ln in text.splitlines() if ln.strip()), "")
-        try:
-            data = json.loads(line) if line else {}
-        except json.JSONDecodeError:
+        # 取最后一条 id 匹配的结果行:沙箱代码可在真实结果之前向管道写入伪造行,
+        # 但 runner 收尾已 killpg 杀掉整个进程组,真实结果之后无人能再写
+        data = None
+        for ln in text.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                cand = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(cand, dict) and cand.get("id") == task_id:
+                data = cand
+        if data is None:
             return SandboxResult(ok=False, error=f"沙箱输出无法解析：{text[:200]}")
         return SandboxResult(
             ok=bool(data.get("ok")),
             stdout=data.get("stdout") or "",
             stderr=data.get("stderr") or "",
             error=data.get("error"),
+            files=self._sanitize_files(data.get("files") or []),
         )
+
+    @classmethod
+    def _sanitize_files(cls, files: list) -> list[dict]:
+        """宿主侧复核产出文件上限(结果管道可能被伪造,不信 runner 自报)。"""
+        out: list[dict] = []
+        total = 0
+        for f in files:
+            if len(out) >= cls.MAX_FILES or not isinstance(f, dict):
+                break
+            name = os.path.basename(str(f.get("name") or ""))
+            b64 = str(f.get("b64") or "")
+            if not name or not b64:
+                continue
+            try:
+                raw_len = len(base64.b64decode(b64, validate=True))
+            except Exception:
+                continue
+            if raw_len == 0 or raw_len > cls.MAX_FILE_BYTES or total + raw_len > cls.MAX_TOTAL_BYTES:
+                continue
+            total += raw_len
+            out.append({"name": name, "b64": b64, "mime": str(f.get("mime") or "application/octet-stream")})
+        return out
 
 
     async def _rebuild(self, container) -> None:
@@ -221,7 +299,12 @@ class SandboxManager:
             "type": "function",
             "function": {
                 "name": "sandbox_exec",
-                "description": "在隔离沙箱中执行 Python 代码",
+                "description": (
+                    "在隔离沙箱中执行 Python 代码（无网络）。可用：标准库 + numpy/pandas/matplotlib。"
+                    "适合数据处理、复杂计算、画图。要给用户看的图表/文件：保存到环境变量 "
+                    "SANDBOX_OUT 指向的目录（png/jpg 图片会直接发到会话）。代码出错时读取"
+                    " stderr 修正后重试。"
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -235,8 +318,8 @@ class SandboxManager:
             },
         }
 
-    async def invoke(self, code: str) -> str:
-        """供 LLM 工具调用：执行代码并返回人类可读的结果字符串。
+    async def run_with_files(self, code: str) -> tuple[str, list[dict]]:
+        """执行代码，返回 (人类可读结果文本, 产出文件列表)。
 
         失败（超时/容器异常等）时按 settings.sandbox_retry_attempts 重试。
         """
@@ -256,12 +339,21 @@ class SandboxManager:
             parts.append(f"stderr:\n{result.stderr.rstrip()}")
         if result.error:
             parts.append(f"错误: {result.error}")
-        return "\n".join(parts)
+        files = result.files or []
+        if files:
+            parts.append(f"产出文件: {', '.join(f['name'] for f in files)}（图片/文件将由 bot 发送给用户）")
+        return "\n".join(parts), files
+
+    async def invoke(self, code: str) -> str:
+        """供 LLM 工具调用：执行代码并返回结果文本（文件由编排器单独发送）。"""
+        text, _ = await self.run_with_files(code)
+        return text
 
     # ---- 内部工具 ----
 
     async def _create_container(self, name: str):
         """创建沙箱容器（先清理可能残留的同名容器）。"""
+        from docker.types import Ulimit  # 延迟导入:docker 不可用时不影响主程序
         try:
             old = await asyncio.to_thread(self._docker.containers.get, name)
             await asyncio.to_thread(old.remove, force=True)
@@ -276,4 +368,27 @@ class SandboxManager:
             name=name,
             network_mode="none",  # 禁用网络，沙箱代码无法访问外网
             stdin_open=True,
+            # ---- 安全边界:沙箱内跑的是 LLM 生成的不可信代码 ----
+            user="65534:65534",  # nobody:不持 root,写不了镜像内文件
+            cap_drop=["ALL"],  # 无内核能力
+            security_opt=["no-new-privileges"],  # 禁提权(setuid 等)
+            read_only=True,  # 根文件系统只读
+            tmpfs={"/tmp": "rw,nosuid,nodev,mode=1777,size=256m"},  # 唯一可写处(产出目录在 /tmp/sandbox_out)
+            environment={
+                "HOME": "/tmp",  # matplotlib 字体缓存等落 tmpfs
+                # BLAS 线程封顶:容器可见全部宿主核,OpenBLAS 按核数配线程缓冲,
+                # 在 RLIMIT_DATA 下会分配失败(实测);沙箱代码不需要 BLAS 并行
+                "OPENBLAS_NUM_THREADS": "4",
+                "OMP_NUM_THREADS": "4",
+            },
+            # ---- 资源限额(rlimit 而非 cgroup:DinD 下外层委派不支持内层域控制器,
+            # mem/cpu/pids 限额会让 runc 必败,已实测;rlimit 按进程生效,不碰 cgroup) ----
+            # 注意:DATA 限堆(共享库/mmap 不计,不会因 numpy 导入误杀);CPU 是秒级硬顶;
+            # NPROC 按 uid 计,同池容器共享 65534 的预算——仍能挡住 fork 炸弹的总量
+            ulimits=[
+                Ulimit(name="nofile", soft=4096, hard=4096),  # fd 上限,防 pipe/socketpair 压宿主内核内存
+                Ulimit(name="data", soft=1024**3, hard=1024**3),  # 堆上限 1G,防跑飞分配
+                Ulimit(name="cpu", soft=90, hard=90),  # CPU 秒数硬顶(执行超时 30s 先到)
+                Ulimit(name="nproc", soft=256, hard=256),  # 防 fork 炸弹
+            ],
         )

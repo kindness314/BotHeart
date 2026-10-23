@@ -31,13 +31,13 @@ class FakeRealLLM(LLMClient):
         super().__init__("http://stub/v1", "sk-stub", mock=False)
         self._client = object()  # 绕过父类 mock=False 的 _client 断言
 
-    async def stream_chat(self, messages, model=None, temperature=None):
+    async def stream_chat(self, messages, model=None, temperature=None, session_id=None):
         yield "（测试回复）这是真实路径的回复"
 
-    async def stream_chat_with_tools(self, messages, tools=None, model=None, temperature=None):
+    async def stream_chat_with_tools(self, messages, tools=None, model=None, temperature=None, session_id=None):
         yield ("content", "（测试回复）这是真实路径的回复")
 
-    async def chat(self, messages, model=None, temperature=None):
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
         return "（测试回复）这是真实路径的回复"
 
     async def embed(self, texts, model=None):
@@ -360,9 +360,14 @@ class MultiLLM(FakeRealLLM):
         super().__init__()
         self.sentences = sentences
 
-    async def stream_chat(self, messages, model=None, temperature=None):
+    async def stream_chat(self, messages, model=None, temperature=None, session_id=None):
         for s in self.sentences:
             yield s
+
+    async def stream_chat_with_tools(self, messages, tools=None, model=None, temperature=None, session_id=None):
+        # 工具常驻后对话走工具轮；桩不产生工具调用，等价于 stream_chat
+        for s in self.sentences:
+            yield ("content", s)
 
 
 async def test_group_reply_reference_emoji_merge(db, tmp_path, vector_offline):
@@ -406,3 +411,77 @@ async def test_action_line_merged_with_main(db, tmp_path, vector_offline):
     assert len(qq.sent) == 1, f"动作与主句应合并为一条，got {qq.sent}"
     assert "说得对" in qq.sent[0], "合并内容应含主句"
     assert "微微一" in qq.sent[0], "动作描述应并入主句"
+
+
+class _HistoryAdapter(FakeQQAdapter):
+    """带 fetch_history 的桩：返回预置历史，供掉线恢复测试。"""
+
+    def __init__(self, bus, history):
+        super().__init__(bus)
+        self._history = history
+
+    async def fetch_history(self, channel, limit=50):
+        return self._history
+
+
+async def test_recovery_replies_private_only_when_bot_not_last(db, tmp_path, llm_mock, vector_offline, monkeypatch):
+    """掉线恢复：窗口内消息落库；对方说了最后一句才补回；bot 收尾则不回。"""
+    import time as _time
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "recovery_enabled", True)
+    monkeypatch.setattr(settings, "recovery_min_gap_s", 0)
+    monkeypatch.setattr(settings, "recovery_settle_s", 0.0)
+    monkeypatch.setattr(settings, "rate_cool_down_s", 0.0)
+
+    def hist(last_is_bot: bool):
+        base = [
+            ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="20001"),
+                sender_id="20001", sender_name="王五",
+                segments=[text_segment("掉线期间的消息")], raw_text="掉线期间的消息",
+                msg_id="m-rec-1", timestamp=_time.time() - 60,
+            ),
+        ]
+        if last_is_bot:
+            base.append(ChatMessage(
+                platform=Platform.QQ,
+                channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="20001"),
+                sender_id="bot001", sender_name="小芯",
+                segments=[text_segment("（已回）")], raw_text="（已回）",
+                msg_id="m-rec-2", timestamp=_time.time() - 30, is_self=True,
+            ))
+        return base
+
+    # 场景一：对方说了最后一句 → 落库 + 补回
+    orch, qq = await make_orch(
+        db, tmp_path, llm_mock, vector_offline,
+        adapter_factory=lambda bus: _HistoryAdapter(bus, hist(last_is_bot=False)),
+    )
+    await db.execute(
+        "INSERT INTO channels(key, platform, channel_type, channel_id, last_active) VALUES(?,?,?,?,?)",
+        ("qq:private:20001", "qq", "private", "20001", _time.time() - 120),
+    )
+    orch._disconnected_at["qq"] = _time.time() - 120
+    await orch._on_adapter_connected({"platform": "qq"})
+    assert orch._recovery_task is not None
+    await orch._recovery_task
+    rows = await db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_key='qq:private:20001' AND role='user'")
+    assert rows[0]["c"] >= 1, "窗口内消息应落库"
+    assert len(qq.sent) == 1, "对方收尾应补回一句"
+
+    # 场景二：bot 已说最后一句 → 只落库不回
+    db2 = db  # 同库不同通道
+    orch2, qq2 = await make_orch(
+        db, tmp_path, llm_mock, vector_offline,
+        adapter_factory=lambda bus: _HistoryAdapter(bus, hist(last_is_bot=True)),
+    )
+    await db.execute(
+        "INSERT INTO channels(key, platform, channel_type, channel_id, last_active) VALUES(?,?,?,?,?)",
+        ("qq:private:20002", "qq", "private", "20002", _time.time() - 120),
+    )
+    orch2._disconnected_at["qq"] = _time.time() - 120
+    await orch2._on_adapter_connected({"platform": "qq"})
+    await orch2._recovery_task
+    assert len(qq2.sent) == 0, "bot 收尾的通道不应补回"
