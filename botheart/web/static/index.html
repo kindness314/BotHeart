@@ -4,51 +4,101 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BotHeart 管理面板</title>
+  <link rel="preload" href="/static/fonts/cinzel-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/jetbrainsmono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/navigation.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
+  <div class="bg-layers" id="bg">
+    <div class="grad"></div>
+    <div class="bands"><i></i><i></i><i></i></div>
+    <canvas id="story" aria-hidden="true"></canvas>
+    <div class="halo" id="halo"></div>
+    <div class="frame"><i class="t"></i><i class="r"></i><i class="b"></i><i class="l"></i></div>
+    <div class="ghost" id="ghost" aria-hidden="true">芯</div>
+    <div class="vig"></div>
+  </div>
+
+  <div id="boot">
+    <div class="mask"><div class="logo">BOTHEART</div></div>
+    <div class="bar"><i id="bootbar"></i></div>
+    <div class="num" id="bootnum">建立连接 000</div>
+  </div>
+
   <header class="topbar">
-    <div class="brand">BotHeart 管理面板</div>
+    <div class="brand"><b>BOTHEART</b></div>
+    <nav id="tabbar">
+      <button class="tab active" data-group="0" type="button"><span class="zh">状态</span></button>
+      <button class="tab" data-group="1" type="button"><span class="zh">会话</span></button>
+      <button class="tab" data-group="2" type="button"><span class="zh">记忆</span></button>
+      <button class="tab" data-group="3" type="button"><span class="zh">配置</span></button>
+      <span class="nav-fill" id="navfill"></span>
+    </nav>
     <div class="topbar-right">
-      <span id="connStatus" class="conn-badge">连接中…</span>
-      <button id="btnLogin" class="btn btn-ghost" type="button">重新登录</button>
+      <div class="chrono">
+        <div class="c-main">
+          <div class="c-top"><span class="c-label">本地时间</span><span id="connStatus" class="conn-badge">连接中…</span></div>
+          <div class="c-time" id="clock"><span id="c-h">--</span><em>:</em><span id="c-m">--</span><em>:</em><span id="c-s">--</span></div>
+          <div class="c-bar"><i id="cbar"></i></div>
+          <div class="c-date" id="cdate">----</div>
+        </div>
+      </div>
+      <div class="res">
+        <div class="cell"><i>人设</i><b id="resPersona">-</b></div>
+        <div class="cell"><i>记忆</i><b id="resMemories">-</b></div>
+        <button id="btnLogin" class="btn btn-ghost" type="button">登录</button>
+      </div>
     </div>
   </header>
 
-  <nav class="tabs" id="tabbar">
-    <button class="tab active" data-tab="status" type="button">状态</button>
-    <button class="tab" data-tab="settings" type="button">设置</button>
-    <button class="tab" data-tab="persona" type="button">人设</button>
-    <button class="tab" data-tab="memories" type="button">记忆</button>
-    <button class="tab" data-tab="persons" type="button">人物</button>
-    <button class="tab" data-tab="plugins" type="button">插件</button>
-    <button class="tab" data-tab="approvals" type="button">审批</button>
-    <button class="tab" data-tab="qq" type="button">QQ 接入</button>
-    <button class="tab" data-tab="qqadmin" type="button">QQ 管理</button>
-    <button class="tab" data-tab="chat" type="button">测试对话</button>
-    <button class="tab" data-tab="history" type="button">会话</button>
-    <button class="tab" data-tab="logs" type="button">日志</button>
-  </nav>
+  <div class="news">
+    <span class="label">状态</span>
+    <span class="text" id="errtext">读取中</span>
+  </div>
 
-  <main class="container">
+  <main class="viewport" id="viewport">
+    <div class="subbar" id="subbar" role="tablist" aria-label="子页"></div>
+    <div class="pageStage" id="pageStage">
     <!-- 状态 -->
-    <section class="page" id="page-status">
-      <div class="page-head">
-        <h2>运行状态</h2>
+    <section class="panel" id="page-status"><div class="panel-in">
+      <div class="banner rv" id="banner">
+        <div class="plate">
+          <div class="glitch" aria-hidden="true"></div>
+          <div class="sweep" aria-hidden="true"></div>
+          <span class="br2" aria-hidden="true"></span>
+          <div class="halo-ring" id="haloRing" aria-hidden="true"><i class="r1"></i><i class="r2"></i></div>
+          <span class="spark" style="left:38%;top:16%;animation-delay:.2s" aria-hidden="true">✦</span>
+          <span class="spark o" style="left:54%;top:58%;animation-delay:1.2s" aria-hidden="true">✦</span>
+          <span class="spark c" style="left:30%;top:66%;animation-delay:2.1s" aria-hidden="true">✦</span>
+          <div class="bn-main">
+            <div class="bn-eyebrow">Runtime status</div>
+            <h1 class="bn-title">运行状态</h1>
+            <div class="bn-rule" aria-hidden="true"></div>
+            <div class="sh-state"><i class="dot" aria-hidden="true"></i><span id="shState">检查中</span></div>
+            <p class="sh-line" id="shLine">正在读取服务状态。</p>
+            <p class="sh-sub" id="shSub"></p>
+          </div>
+          <div class="sh-kpis" id="shKpis"></div>
+          <div class="side"><b aria-hidden="true">No.01</b></div>
+        </div>
+      </div>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">01</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>运行状态</h2>
         <div class="row">
           <button id="btnExport" class="btn" type="button">导出数据备份</button>
           <button id="btnRefreshStatus" class="btn" type="button">刷新</button>
         </div>
       </div>
-      <div class="card-grid" id="statusGrid"></div>
+      <div class="services" id="statusGrid"></div>
+      <div class="diag rv" id="statusDiag" aria-hidden="true"></div>
+      <div class="usage" id="statusUsage"></div>
       <div class="card" id="statusExtra"></div>
-    </section>
+    </div></section>
 
     <!-- 设置 -->
-    <section class="page hidden" id="page-settings">
-      <div class="page-head">
-        <h2>设置</h2>
+    <section class="panel" id="page-settings"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">02</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>设置</h2>
         <button id="btnSettingsSave" class="btn btn-primary" type="button">保存设置</button>
       </div>
 
@@ -80,7 +130,8 @@
       </div>
 
       <!-- LLM 配置 -->
-      <div class="card">
+      <div class="settings-grid">
+      <div class="card settings-span">
         <h3>大模型（LLM）</h3>
         <p class="hint">选择供应商自动填好接口地址与推荐模型（可再修改）；也可选「自定义」填任意 OpenAI 兼容接口。未配置 API Key 时为演示模式（mock）。</p>
         <div class="row">
@@ -119,6 +170,7 @@
           <button class="btn" id="btnRefreshModels" type="button">刷新模型列表</button>
           <span class="hint" id="modelListHint">模型候选来自预设；点刷新可从供应商 /models 实时拉取。</span>
         </div>
+        <label class="inline"><input type="checkbox" id="setLlmBlockPro" checked> 禁用 pro 模型（防高单价模型烧钱；对话/思考/视觉与档案保存全部拦截，取消勾选即解除）</label>
         <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
         <label class="inline"><input type="checkbox" id="setAsrEnabled"> 语音转文字（ASR，需供应商支持 /audio/transcriptions）</label>
         <div class="grid-3">
@@ -286,12 +338,12 @@
         </div>
         <p class="hint">沙箱需在设置中启用（BOTHEART_SANDBOX_ENABLED）且 Docker 可用；失败重试次数指超时/容器异常后自动重跑。</p>
       </div>
-    </section>
+      </div><!-- /settings-grid -->
+    </div></section>
 
     <!-- 人设 -->
-    <section class="page hidden" id="page-persona">
-      <div class="page-head">
-        <h2>人设编辑</h2>
+    <section class="panel" id="page-persona"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">03</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>人设编辑</h2>
         <button id="btnPersonaSave" class="btn btn-primary" type="button">保存人设</button>
       </div>
       <div class="card grid-2">
@@ -301,6 +353,7 @@
         <label>年龄 <input type="text" id="pAge"></label>
       </div>
       <div class="card">
+        <h3>基础设定</h3>
         <label>背景故事 <textarea id="pBackground" rows="2"></textarea></label>
         <label>性格（逗号分隔）<input type="text" id="pPersonality"></label>
         <label>说话风格 <textarea id="pSpeechStyle" rows="2"></textarea></label>
@@ -310,6 +363,7 @@
         <label>关系描述 <textarea id="pRelationship" rows="2"></textarea></label>
         <label>规则（每行一条）<textarea id="pRules" rows="4"></textarea></label>
         <label>人格宪法（最高优先级，完整覆盖其余设定）<textarea id="pConstitution" rows="12" placeholder="粘贴人格宪法全文，留空则只用上方字段"></textarea></label>
+      </div>
       <div class="card">
         <div class="page-head">
           <h3>对话示例</h3>
@@ -317,12 +371,11 @@
         </div>
         <div id="exampleList"></div>
       </div>
-    </section>
+    </div></section>
 
     <!-- 记忆 -->
-    <section class="page hidden" id="page-memories">
-      <div class="page-head">
-        <h2>记忆库</h2>
+    <section class="panel" id="page-memories"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">04</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>记忆库</h2>
         <button id="btnMemoryRefresh" class="btn" type="button">刷新</button>
       </div>
       <div class="card filters">
@@ -345,20 +398,14 @@
         <button id="btnMemoryQuery" class="btn btn-primary" type="button">查询</button>
       </div>
       <div class="card">
-        <table class="table">
-          <thead>
-            <tr><th>内容</th><th>类型</th><th>主题</th><th>重要性</th><th>来源</th><th>时间</th><th>人物</th><th>操作</th></tr>
-          </thead>
-          <tbody id="memRows"></tbody>
-        </table>
-        <p id="memEmpty" class="muted hidden">暂无记忆</p>
+        <div id="memRows"></div>
+        <p id="memEmpty" class="mem-empty hidden">暂无记忆，试试调整筛选条件，或与 bot 多聊几句积累记忆</p>
       </div>
-    </section>
+    </div></section>
 
     <!-- 人物 -->
-    <section class="page hidden" id="page-persons">
-      <div class="page-head">
-        <h2>人物管理</h2>
+    <section class="panel" id="page-persons"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">05</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>人物管理</h2>
         <button id="btnPersonsRefresh" class="btn" type="button">刷新</button>
       </div>
       <div class="card">
@@ -370,24 +417,22 @@
         </div>
       </div>
       <div id="personList" class="card-grid"></div>
-    </section>
+    </div></section>
 
     <!-- 插件 -->
-    <section class="page hidden" id="page-plugins">
-      <div class="page-head">
-        <h2>插件管理</h2>
+    <section class="panel" id="page-plugins"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">06</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>插件管理</h2>
         <button id="btnPluginsRefresh" class="btn" type="button">刷新</button>
       </div>
       <div class="card">
         <ul id="pluginList" class="plugin-list"></ul>
       </div>
-    </section>
+    </div></section>
 
 
     <!-- 审批 -->
-    <section class="page hidden" id="page-approvals">
-      <div class="page-head">
-        <h2>敏感操作审批</h2>
+    <section class="panel" id="page-approvals"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">07</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>敏感操作审批</h2>
         <div class="row">
           <label class="inline">状态
             <select id="apprStatus">
@@ -408,15 +453,14 @@
           </thead>
           <tbody id="apprRows"></tbody>
         </table>
-        <p id="apprEmpty" class="muted hidden">暂无审批记录</p>
+        <p id="apprEmpty" class="empty-state table-empty hidden">暂无审批记录，敏感操作触发时会出现在这里</p>
       </div>
-    </section>
+    </div></section>
 
 
     <!-- QQ 接入（自研 UI，不嵌 NapCat WebUI） -->
-    <section class="page hidden" id="page-qq">
-      <div class="page-head">
-        <h2>QQ 接入</h2>
+    <section class="panel" id="page-qq"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">08</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>QQ 接入</h2>
         <div class="row">
           <span class="badge badge-unknown" id="qqBadge">检测中…</span>
           <span class="hint" id="qqHint"></span>
@@ -526,13 +570,12 @@
           <p class="hint">点击「加载群」查看（需 NapCat 已登录）。</p>
         </div>
       </div>
-    </section>
+    </div></section>
 
     <!-- 测试对话 -->
     <!-- QQ 管理（以机器人身份直接管理 QQ） -->
-    <section class="page hidden" id="page-qqadmin">
-      <div class="page-head">
-        <h2>QQ 管理</h2>
+    <section class="panel" id="page-qqadmin"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">09</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>QQ 管理</h2>
         <button id="btnQqAdminRefresh" class="btn" type="button">刷新</button>
       </div>
 
@@ -547,7 +590,7 @@
       <div class="card">
         <h3>会话聊天</h3>
         <p class="hint">以机器人身份直接收发 QQ 消息（不经过 bot 回复管线）。</p>
-        <div class="grid-2" style="align-items:start">
+        <div class="chat-layout card-inner-split">
           <div>
             <input type="text" id="qqChatFilter" placeholder="搜索好友 / 群…">
             <div id="qqChatList" class="channel-list"></div>
@@ -581,11 +624,10 @@
           </div>
         </div>
       </div>
-    </section>
+    </div></section>
 
-    <section class="page hidden" id="page-chat">
-      <div class="page-head">
-        <h2>测试对话</h2>
+    <section class="panel" id="page-chat"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">10</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>测试对话</h2>
         <button id="btnChatClear" class="btn" type="button">清空</button>
       </div>
       <div class="card chat-box">
@@ -595,20 +637,19 @@
           <button id="btnChatSend" class="btn btn-primary" type="button">发送</button>
         </div>
       </div>
-    </section>
+    </div></section>
 
     <!-- 会话记录 -->
-    <section class="page hidden" id="page-history">
-      <div class="page-head">
-        <h2>会话记录</h2>
+    <section class="panel" id="page-history"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">11</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>会话记录</h2>
         <button id="btnHistoryRefresh" class="btn" type="button">刷新</button>
       </div>
-      <div class="row" style="align-items: flex-start; gap: 12px;">
-        <div class="card" style="min-width: 260px; max-width: 320px; flex-shrink: 0;">
+      <div class="chat-layout">
+        <div class="card chat-side">
           <h3>通道</h3>
           <div id="historyChannels" class="channel-list"></div>
         </div>
-        <div class="card chat-box" style="flex: 1;">
+        <div class="card chat-box chat-main">
           <div id="historyMessages" class="chat-messages">
             <p class="hint">选择左侧通道查看聊天记录</p>
           </div>
@@ -617,12 +658,72 @@
           </div>
         </div>
       </div>
-    </section>
+    </div></section>
+
+    <!-- 任务板 -->
+    <section class="panel" id="page-tasks"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">12</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>任务板</h2>
+        <div class="row">
+          <button id="btnTaskRefresh" class="btn" type="button">刷新</button>
+          <button id="btnTaskBoard" class="btn" type="button">下载任务板</button>
+          <button id="btnTaskTemplate" class="btn" type="button">下载模板</button>
+          <button id="btnTaskImport" class="btn" type="button">导入 Markdown</button>
+          <input id="taskImportFile" type="file" accept=".md,.markdown,text/markdown" class="hidden">
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content: space-between; align-items: center;">
+          <div class="row" style="margin: 0;">
+            <label class="inline">状态
+              <select id="taskStatusFilter">
+                <option value="">全部</option>
+                <option value="todo">待认领</option>
+                <option value="claimed">已认领</option>
+                <option value="in_progress">进行中</option>
+                <option value="blocked">阻塞</option>
+                <option value="done">已完成</option>
+                <option value="cancelled">已取消</option>
+              </select>
+            </label>
+            <label class="inline">搜索
+              <input id="taskSearch" type="search" placeholder="编号 / 标题 / 描述">
+            </label>
+            <button id="btnTaskFilter" class="btn" type="button">筛选</button>
+          </div>
+          <p id="taskStats" class="hint" style="margin: 0;"></p>
+        </div>
+        <table class="table">
+          <thead>
+            <tr><th>编号</th><th>标题</th><th>状态</th><th>优先级</th><th>认领人</th><th>截止</th><th>操作</th></tr>
+          </thead>
+          <tbody id="taskRows"></tbody>
+        </table>
+        <p id="taskEmpty" class="empty-state table-empty hidden">暂无任务。可导入固定格式 Markdown，或在 QQ 里发送“/任务 添加 标题”。</p>
+      </div>
+
+      <div class="card">
+        <h3>快速新建</h3>
+        <div class="row">
+          <label>标题<input id="taskNewTitle" type="text" placeholder="任务标题"></label>
+          <label>优先级
+            <select id="taskNewPriority">
+              <option value="high">高</option>
+              <option value="normal" selected>中</option>
+              <option value="low">低</option>
+            </select>
+          </label>
+          <label>截止<input id="taskNewDue" type="date"></label>
+          <label>认领人<input id="taskNewAssignee" type="text" placeholder="qq:账号 / person_id / 姓名"></label>
+          <button id="btnTaskCreate" class="btn" type="button">新建</button>
+        </div>
+        <p class="hint">导入格式：每个任务以 <code>## T-0001 标题</code> 开头，字段写作 <code>- 状态: 待认领</code>。下载模板可直接填写。</p>
+      </div>
+    </div></section>
 
     <!-- 日志 -->
-    <section class="page hidden" id="page-logs">
-      <div class="page-head">
-        <h2>日志</h2>
+    <section class="panel" id="page-logs"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">13</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>日志</h2>
         <div class="row">
           <div class="seg" id="logTabs">
             <button type="button" class="btn seg-btn active" data-kind="run">运行日志</button>
@@ -632,9 +733,20 @@
           <button id="btnLogsRefresh" class="btn" type="button">刷新</button>
         </div>
       </div>
-      <pre id="logContent" class="log-view"></pre>
-    </section>
+      <div class="card log-card">
+        <pre id="logContent" class="log-view"></pre>
+      </div>
+    </div></section>
+    </div><!-- /pageStage -->
   </main>
+
+  <div class="pager">
+    <button class="arrow" id="prev" type="button">上一页</button>
+    <button class="arrow" id="next" type="button">下一页</button>
+    <div class="dots" id="dots" role="tablist" aria-label="分页"></div>
+    <span class="idx" id="idx">01 / 13</span>
+    <span class="src">数据来自本机</span>
+  </div>
 
   <!-- 登录弹窗 -->
   <div class="modal-backdrop hidden" id="loginModal">
@@ -650,6 +762,44 @@
     </div>
   </div>
 
+  <!-- 任务编辑弹窗 -->
+  <div class="modal-backdrop hidden" id="taskEditModal">
+    <div class="modal" style="width:620px;max-height:88vh;overflow:auto;">
+      <h3 id="taskEditHeading">编辑任务</h3>
+      <p id="taskEditMeta" class="hint"></p>
+      <label>标题<input id="taskEditTitle" type="text" maxlength="200"></label>
+      <label>描述<textarea id="taskEditDesc" rows="4" placeholder="详情、验收标准等"></textarea></label>
+      <div class="row">
+        <label>状态<select id="taskEditStatus"></select></label>
+        <label>优先级
+          <select id="taskEditPriority">
+            <option value="high">高</option>
+            <option value="normal">中</option>
+            <option value="low">低</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <label>认领人<input id="taskEditAssignee" type="text" placeholder="qq:账号 / person_id / 姓名"></label>
+        <label>截止<input id="taskEditDue" type="date"></label>
+      </div>
+      <label>标签<input id="taskEditTags" type="text" placeholder="逗号分隔"></label>
+      <label>链接<input id="taskEditUrl" type="url" placeholder="https://github.com/owner/repo/issues/1"></label>
+      <div class="modal-actions">
+        <button id="btnTaskEditCancel" class="btn" type="button">取消</button>
+        <button id="btnTaskEditSave" class="btn btn-primary" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
+
+  <noscript><style>
+    #boot { display: none; }
+    .rv { opacity: 1; transform: none; }
+  .panel { height: auto; }
+  main.viewport { height: auto; overflow: visible; }
+  #pageStage { display: block; }
+  </style></noscript>
 </body>
 </html>

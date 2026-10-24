@@ -2,6 +2,8 @@
 
 /* BotHeart 管理面板前端 —— 原生 JS + fetch，无构建、无外部 CDN */
 
+document.documentElement.classList.add("js");
+
 const TOKEN_KEY = "botheart_admin_token";
 let token = localStorage.getItem(TOKEN_KEY) || "";
 
@@ -72,21 +74,757 @@ function splitList(s) {
   return String(s || "").split(/[，,]/).map((x) => x.trim()).filter(Boolean);
 }
 
-/* ---------------- Tab 切换 ---------------- */
+/* ---------------- 开场 / 时钟 / 光环 / 报错条 / 数字滚动（demo 移植） ---------------- */
+
+const REDUCE = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* 开场计数（demo：800ms 计数 + 完成后 countUp + reveal） */
+(function boot() {
+  const bar = $("#bootbar"), num = $("#bootnum"), boot = $("#boot");
+  if (!boot) return;
+  if (REDUCE) {
+    bar.style.width = "100%";
+    num.textContent = "建立连接 100";
+    boot.classList.add("gone");
+    countUp();
+    revealSeen($("#page-status"));
+    return;
+  }
+  const t0 = performance.now(), DUR = 800;
+  (function tick(t) {
+    const p = Math.min(1, (t - t0) / DUR), v = Math.floor(p * 100);
+    num.textContent = "建立连接 " + (v < 10 ? "00" : v < 100 ? "0" : "") + v;
+    bar.style.width = v + "%";
+    if (p < 1) requestAnimationFrame(tick);
+    else setTimeout(() => { boot.classList.add("gone"); countUp(); revealSeen($("#page-status")); }, 160);
+  })(performance.now());
+})();
+
+/* 光环刻度 + orb（#haloRing 内注入） */
+(function halo() {
+  const ring = $("#haloRing");
+  if (!ring || ring.dataset.done) return;
+  ring.dataset.done = "1";
+  const ticks = document.createElement("div");
+  ticks.className = "ticks";
+  for (let i = 0; i < 36; i++) {
+    const t = document.createElement("i");
+    t.style.transform = "rotate(" + i * 10 + "deg)";
+    if (i % 9 === 0) { t.style.height = "11px"; t.style.background = "rgba(255,255,255,.45)"; }
+    ticks.appendChild(t);
+  }
+  ring.appendChild(ticks);
+  const orb = document.createElement("div");
+  orb.className = "orb";
+  ring.appendChild(orb);
+})();
+
+/* 数字滚动 */
+function countUp() {
+  document.querySelectorAll("[data-count]").forEach((el) => {
+    const target = +el.dataset.count, t0 = performance.now(), DUR = 700;
+    (function tick(t) {
+      const p = Math.min(1, (t - t0) / DUR), e = 1 - Math.pow(1 - p, 3);
+      el.textContent = Math.floor(target * e).toLocaleString();
+      if (p < 1) requestAnimationFrame(tick);
+      else el.textContent = target.toLocaleString();
+    })(performance.now());
+  });
+}
+
+/* 字符扰动 */
+const GLYPHS = "ABCDEF0123456789#$%&/<>+-=~";
+function scramble(el, text, dur) {
+  dur = dur || 550;
+  const t0 = performance.now();
+  (function tick(t) {
+    const p = Math.min(1, (t - t0) / dur);
+    const reveal = Math.floor(p * text.length);
+    let out = "";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      out += (i < reveal || /[ :/]/.test(ch)) ? ch : GLYPHS[Math.floor(Math.random() * GLYPHS.length)];
+    }
+    el.textContent = out;
+    if (p < 1) requestAnimationFrame(tick);
+  })(performance.now());
+}
+
+/* 报错条：/api/logs 过滤错误行取最近 3-5 条轮播；loadStatus 后 refreshNews(st) 触发 */
+let newsTimer = null;
+function refreshNews() {
+  const el = $("#errtext");
+  if (!el) return;
+  api("/api/logs?lines=200")
+    .then((r) => {
+      const bad = (r.lines || "")
+        .split("\n")
+        .filter((l) => /失败|错误|ERROR|WARN/i.test(l))
+        .slice(-5);
+      const items = bad.length ? bad : ["所有服务正常"];
+      let i = 0;
+      const next = () => scramble(el, items[i % items.length].trim(), 500);
+      next();
+      clearInterval(newsTimer);
+      if (items.length > 1) newsTimer = setInterval(next, 6000);
+    })
+    .catch(() => scramble(el, "日志读取失败", 500));
+}
+
+/* 时钟（rAF：跳秒 tick + 进度条 + 日期） */
+(function clock() {
+  const h = $("#c-h"), m = $("#c-m"), s = $("#c-s"), bar = $("#cbar"), date = $("#cdate"), tEl = $("#clock");
+  if (!h || !m || !s || !bar || !date) return;
+  let lastS = -1;
+  const z = (n) => (n < 10 ? "0" : "") + n;
+  (function tick() {
+    const d = new Date();
+    h.textContent = z(d.getHours());
+    m.textContent = z(d.getMinutes());
+    s.textContent = z(d.getSeconds());
+    bar.style.width = ((d.getSeconds() + d.getMilliseconds() / 1000) / 60) * 100 + "%";
+    date.textContent = d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + " " + "日一二三四五六"[d.getDay()];
+    if (d.getSeconds() !== lastS) {
+      lastS = d.getSeconds();
+      if (tEl) { tEl.classList.add("tick"); setTimeout(() => tEl.classList.remove("tick"), 90); }
+    }
+    requestAnimationFrame(tick);
+  })();
+})();
+
+/* ---------------- 背景叙事画布：光信号贯穿四幕（母板→与人→与爱→年轮） ---------------- */
+
+(function story() {
+  const cv = document.getElementById("story");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  let W = 0, H = 0;
+  function resize() {
+    W = cv.clientWidth;
+    H = cv.clientHeight;
+    cv.width = W * dpr;
+    cv.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  resize();
+  addEventListener("resize", resize);
+
+  /* ---------- ECG 波形（同 demo） ---------- */
+  const ECG = [[0, 0], [.10, 0], [.14, .07], [.18, 0], [.24, 0], [.26, -.05], [.28, .62], [.31, -.38], [.34, .10], [.38, 0], [.5, 0], [.56, .14], [.63, 0], [1, 0]];
+  function ecgAt(u) {
+    for (let i = 0; i < ECG.length - 1; i++) {
+      const a = ECG[i], b = ECG[i + 1];
+      if (u >= a[0] && u <= b[0]) {
+        const t = (u - a[0]) / ((b[0] - a[0]) || 1);
+        return a[1] + (b[1] - a[1]) * t;
+      }
+    }
+    return 0;
+  }
+
+  /* ---------- 人物剪影（Twemoji 站立人物 CC-BY 4.0，mask 染色 + 扫描线） ---------- */
+  const maskCv = document.createElement("canvas");
+  const MW = 300, MH = Math.round(300 * 1106.8 / 426);
+  maskCv.width = MW; maskCv.height = MH;
+  const tintCv = document.createElement("canvas");
+  tintCv.width = MW; tintCv.height = MH;
+  const tctx = tintCv.getContext("2d");
+  let maskReady = false;
+  (function () {
+    const img = new Image();
+    img.onload = function () {
+      const mctx = maskCv.getContext("2d");
+      mctx.clearRect(0, 0, MW, MH);
+      mctx.drawImage(img, 0, 0, MW, MH);
+      mctx.globalCompositeOperation = "source-in";
+      mctx.fillStyle = "#fff";
+      mctx.fillRect(0, 0, MW, MH);
+      maskReady = true;
+    };
+    img.src = "/static/human-figure.svg";
+  })();
+
+  function mkRand(s) {
+    return function () {
+      s = (s * 1103515245 + 12345) % 2147483648;
+      return s / 2147483648;
+    };
+  }
+
+  /* ---------- 第一幕：芯片母板（曼哈顿走线 + 焊盘 + 光信号脉冲，比随机折线更"电路"） ---------- */
+  /* 走线从左右两侧缘向画面中部汇聚，终点吸附到网格交叉点——机器的"神经束"指向中心 */
+  const traces = [];
+  (function () {
+    const rnd = mkRand(7);
+    const GW = 26; /* 网格间距 */
+    for (let i = 0; i < 16; i++) {
+      const fromLeft = i % 2 === 0;
+      let x = fromLeft ? -20 : W + 20;
+      let y = Math.round((rnd() * H) / GW) * GW;
+      const cx0 = W * (.40 + rnd() * .3), cy0 = H * (.30 + rnd() * .42);
+      const segs = [];
+      let horiz = fromLeft;
+      for (let j = 0; j < 6 && (fromLeft ? x < cx0 : x > cx0); j++) {
+        const step = GW * (2 + Math.floor(rnd() * 6));
+        let nx, ny;
+        if (horiz) {
+          nx = fromLeft ? Math.min(cx0, x + step) : Math.max(cx0, x - step);
+          ny = y;
+        } else {
+          nx = x;
+          ny = Math.max(8, Math.min(H - 8, y + (rnd() > .5 ? step : -step)));
+        }
+        segs.push([x, y, nx, ny]);
+        x = nx; y = ny;
+        horiz = !horiz;
+      }
+      /* 末段接到锚点 */
+      segs.push([x, y, cx0, cy0]);
+      traces.push({ segs, anchor: [cx0, cy0], speed: .12 + rnd() * .22, off: rnd() });
+    }
+  })();
+
+  /* 焊盘：网格交点上的小方块（母板质感），带闪烁 hash */
+  const pads = [];
+  (function () {
+    const rnd = mkRand(23);
+    const GW = 26;
+    for (let gx = 1; gx < 34; gx++) for (let gy = 1; gy < 20; gy++) {
+      if (rnd() < .12) pads.push([gx * GW, gy * GW, rnd()]);
+    }
+  })();
+
+  /* 数据雨：p<.6 在母板边缘下落的数据流（机器在自检） */
+  const rain = [];
+  (function () {
+    const rnd = mkRand(91);
+    for (let i = 0; i < 12; i++) rain.push({ x: rnd(), y: rnd(), v: .06 + rnd() * .14, len: 3 + Math.floor(rnd() * 4) });
+  })();
+
+  function smooth(a, b, x) {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  }
+
+  /* ---------- 贯穿四幕的光信号 ---------- */
+  /* 一颗光点：p∈[0,1] 沿某条 trace 走向锚点；p∈[1,1.4] 从锚点飞向剪影胸口；p>1.4 融入心跳 */
+  function sparkPos(p, ti, t) {
+    const tr = traces[ti % traces.length];
+    const a = tr.anchor;
+    if (p < 1) {
+      const kk = ((t * tr.speed + tr.off) % 1 + 1) % 1;
+      const segs = tr.segs;
+      const f = kk * segs.length;
+      const si = Math.min(segs.length - 1, Math.floor(f));
+      const g = f - si, sg = segs[si];
+      return [sg[0] + (sg[2] - sg[0]) * g, sg[1] + (sg[3] - sg[1]) * g, 1];
+    }
+    if (p < 1.5) {
+      /* 飞向胸口（人物右 71% 处），抛物线弧 */
+      const u = (p - 1) / .5;
+      const fh = Math.min(H * .82, 640), fw = fh * (MW / MH);
+      const chest = [W * .71 + fw * .5 * 0, H - 20 - fh * .73];
+      const x = a[0] + (chest[0] - a[0]) * u;
+      const y = a[1] + (chest[1] - a[1]) * u - Math.sin(u * Math.PI) * 60;
+      return [x, y, 1 - u * .3];
+    }
+    return null;
+  }
+
+  const T0 = performance.now();
+  function frame(now) {
+    const t = Math.max(0, (now - T0) / 1000);
+    const p = window.__storyP || 0;
+    ctx.clearRect(0, 0, W, H);
+    const m = window.__themeRGB || [24, 209, 255];
+    const warm = smooth(.7, 1.5, p);
+    const col = (a) => {
+      const r = m[0] + (255 - m[0]) * warm * .5, g = m[1] + (148 - m[1]) * warm * .5, b = m[2] + (51 - m[2]) * warm * .5;
+      return "rgba(" + (r | 0) + "," + (g | 0) + "," + (b | 0) + "," + a.toFixed(3) + ")";
+    };
+    const colRaw = (a) => "rgba(" + m[0] + "," + m[1] + "," + m[2] + "," + a.toFixed(3) + ")";
+
+    /* ===== 第一幕：母板 ===== */
+    const circuitA = .16 * (1 - smooth(.1, .95, p));
+    if (circuitA > .002) {
+      ctx.lineWidth = 1.1;
+      traces.forEach(function (tr, ti) {
+        ctx.strokeStyle = col(circuitA);
+        ctx.beginPath();
+        tr.segs.forEach(function (s, i) {
+          if (i) ctx.lineTo(s[0], s[1]);
+          else ctx.moveTo(s[0], s[1]);
+          ctx.lineTo(s[2], s[3]);
+        });
+        ctx.stroke();
+        /* 走线终点的焊盘 */
+        const e = tr.segs[tr.segs.length - 1];
+        ctx.fillStyle = col(circuitA * 2.2);
+        ctx.fillRect(e[2] - 1.8, e[3] - 1.8, 3.6, 3.6);
+        /* 锚点随呼吸微光 */
+        const glow = .5 + .5 * Math.sin(t * 2 + ti * 1.7);
+        ctx.fillStyle = col(circuitA * (1.2 + glow * 2));
+        ctx.fillRect(tr.anchor[0] - 2.4, tr.anchor[1] - 2.4, 4.8, 4.8);
+      });
+      /* 焊盘闪烁（罕见快闪，像自检灯） */
+      pads.forEach(function (pd) {
+        const tw = Math.sin(t * 3.1 + pd[2] * 40) > .96 ? .9 : .28;
+        ctx.fillStyle = col(circuitA * 2.4 * tw);
+        ctx.fillRect(pd[0] - 1.3, pd[1] - 1.3, 2.6, 2.6);
+      });
+      /* 数据雨（母板右缘细流，机器读自己） */
+      const rainA = circuitA * (1 - smooth(.3, .6, p));
+      rain.forEach(function (r) {
+        const yy = ((r.y + t * r.v) % 1) * H;
+        for (let s = 0; s < r.len; s++) {
+          const a = rainA * (1 - s / r.len) * 3;
+          ctx.fillStyle = col(a);
+          ctx.fillRect(r.x * W, yy - s * 9, 1.4, 6);
+        }
+      });
+    }
+
+    /* ===== 光信号（贯穿一→二幕） ===== */
+    if (p < 1.5) {
+      for (let si = 0; si < 3; si++) {
+        const pos = sparkPos(p, si * 5 + 1, t + si * .9);
+        if (!pos) continue;
+        const [sx, sy, sa] = pos;
+        const halo = .5 + .5 * Math.sin(t * 6 + si * 2.4);
+        ctx.fillStyle = colRaw((.5 + halo * .4) * sa);
+        ctx.beginPath(); ctx.arc(sx, sy, 2.2, 0, 6.2832); ctx.fill();
+        ctx.fillStyle = colRaw(.16 * sa);
+        ctx.beginPath(); ctx.arc(sx, sy, 7 + halo * 3, 0, 6.2832); ctx.fill();
+      }
+    }
+
+    /* ===== 第二幕：心电（生命线），一幕时只在底部薄薄一条，二幕抬头 ===== */
+    const beatA = 1 - smooth(1.55, 2, p) * .8;
+    const yBase = H * .70, cycles = 2.6, phase = (t * .21) % 1;
+    const drawBeat = (offsetY, alpha, amp, lw) => {
+      if (alpha <= .004) return;
+      ctx.beginPath();
+      for (let x = 0; x <= W; x += 3) {
+        const u = ((x / W) * cycles + phase) % 1;
+        const y = yBase + offsetY - ecgAt(u) * amp;
+        if (x === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = col(alpha);
+      ctx.lineWidth = lw;
+      ctx.stroke();
+    };
+    drawBeat(0, .5 * beatA, 62, 1.5);
+    /* 双线：与"人"的节律逐渐同步（第二线从错拍追平主线） */
+    const beat2 = smooth(.45, 1.15, p);
+    if (beat2 > .01) drawBeat(34 * (1 - beat2 * .8), .42 * beat2 * beatA, 54 * beat2 + 8, 1.2);
+
+    /* ===== 第三幕：与人 + 与爱（全息剪影） ===== */
+    const linkA = smooth(.5, 1.05, p) * (1 - smooth(1.6, 2, p) * .85);
+    if (linkA > .01 && maskReady) {
+      tctx.clearRect(0, 0, MW, MH);
+      tctx.drawImage(maskCv, 0, 0);
+      tctx.globalCompositeOperation = "source-in";
+      tctx.fillStyle = col(.30 * linkA);
+      tctx.fillRect(0, 0, MW, MH);
+      tctx.globalCompositeOperation = "source-atop";
+      const vfade = tctx.createLinearGradient(0, 0, 0, MH);
+      vfade.addColorStop(0, "rgba(0,0,0,0)");
+      vfade.addColorStop(.55, "rgba(0,0,0,0)");
+      vfade.addColorStop(1, "rgba(0,0,0,.45)");
+      tctx.fillStyle = vfade;
+      tctx.fillRect(0, 0, MW, MH);
+      tctx.globalCompositeOperation = "destination-out";
+      for (let sy = 0; sy < MH; sy += 6) {
+        tctx.fillStyle = col(.5);
+        tctx.fillRect(0, sy, MW, 1.6);
+      }
+      tctx.globalCompositeOperation = "source-atop";
+      const bandY = ((t * .07) % 1) * MH;
+      tctx.fillStyle = col(.95 * linkA);
+      tctx.fillRect(0, bandY, MW, 3);
+      const fade = tctx.createLinearGradient(0, MH * .8, 0, MH);
+      fade.addColorStop(0, "rgba(0,0,0,0)");
+      fade.addColorStop(1, "rgba(0,0,0,1)");
+      tctx.globalCompositeOperation = "destination-out";
+      tctx.fillStyle = fade;
+      tctx.fillRect(0, MH * .8, MW, MH * .2);
+      tctx.globalCompositeOperation = "source-over";
+
+      const fh = Math.min(H * .82, 640);
+      const fw = fh * (MW / MH);
+      const fx = W * .71, fy = H + 12 - fh;
+      ctx.drawImage(tintCv, fx, fy, fw, fh);
+
+      /* 胸口心核：粉色双环呼吸 + 内芯，与心电同频闪烁 */
+      const chestX = fx + fw * .5, chestY = fy + fh * .27;
+      const pulse = 1 + Math.sin(t * 2.1) * .1;
+      const beatGlow = .5 + .5 * Math.sin(t * 2.1 + 1.57);
+      ctx.strokeStyle = "rgba(255,158,196," + (.4 * linkA).toFixed(3) + ")";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(chestX, chestY, 6 * pulse, 0, 6.2832); ctx.stroke();
+      ctx.strokeStyle = "rgba(255,158,196," + (.22 * linkA * (1 + beatGlow)).toFixed(3) + ")";
+      ctx.beginPath(); ctx.arc(chestX, chestY, 11 * pulse, 0, 6.2832); ctx.stroke();
+      ctx.fillStyle = "rgba(255,158,196," + (.55 * linkA * (.6 + beatGlow * .4)).toFixed(3) + ")";
+      ctx.beginPath(); ctx.arc(chestX, chestY, 1.9, 0, 6.2832); ctx.fill();
+
+      /* 心链：剪影胸口 → 轨道前端，一串粉色光珠沿弧线往返（与爱的"传递"） */
+      const linkN = 4;
+      for (let li = 0; li < linkN; li++) {
+        const lu = ((t * .30 + li / linkN) % 1);
+        const bx = W * (.30 + lu * .38), by = H * .52 + Math.sin(lu * Math.PI) * -46 + Math.sin(t * 1.3 + li) * 5;
+        const la = .5 * linkA * Math.sin(lu * Math.PI);
+        ctx.fillStyle = "rgba(255,158,196," + la.toFixed(3) + ")";
+        ctx.beginPath(); ctx.arc(bx, by, 1.8 + li * .22, 0, 6.2832); ctx.fill();
+      }
+
+      /* 飘心（呼吸上浮，摆动） */
+      const heart = (x, y, sz, alpha) => {
+        if (alpha <= 0) return;
+        ctx.beginPath();
+        ctx.moveTo(x, y + sz * .65);
+        ctx.bezierCurveTo(x + sz, y - sz * .2, x + sz * .45, y - sz * .95, x, y - sz * .3);
+        ctx.bezierCurveTo(x - sz * .45, y - sz * .95, x - sz, y - sz * .2, x, y + sz * .65);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(255,158,196," + alpha.toFixed(3) + ")";
+        ctx.fill();
+      };
+      for (let hi = 0; hi < 4; hi++) {
+        const hx = fx + fw * (.22 + hi * .19) + Math.sin(t * .5 + hi * 2) * 18;
+        const span = fh * .5;
+        const hy = fy + fh * .72 - ((t * 12 + hi * span * .33) % span);
+        const hal = .55 * linkA * (1 - ((t * 12 + hi * span * .33) % span) / span);
+        heart(hx, hy, 5 + hi * 1.4, Math.max(0, hal));
+      }
+    }
+
+    /* ===== 第四幕：年轮（成长）——根须从心电接入，环从内向外生长 ===== */
+    const growA = smooth(1.05, 1.72, p);
+    if (growA > .01) {
+      const cx = W * .78, cy = H * .74;
+
+      /* 根须：3 条贝塞尔从左下（心电方向）蜿蜒接入年轮心，光点沿根须流入（链路收束） */
+      ctx.lineWidth = 1;
+      for (let ri = 0; ri < 3; ri++) {
+        const sx = cx - 330, sy = cy + 130 + ri * 60;
+        ctx.strokeStyle = colRaw(.30 * growA);
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.bezierCurveTo(sx + 90, sy - 40, cx - 190, cy + 50 + ri * 30, cx - 44, cy + (ri - 1) * 12);
+        ctx.stroke();
+        /* 根须上的流入光点 */
+        const ru = ((t * .25 + ri * .33) % 1);
+        const bx = (1 - ru) * (1 - ru) * sx + 2 * (1 - ru) * ru * (sx + 90) + ru * ru * (cx - 44);
+        const by = (1 - ru) * (1 - ru) * sy + 2 * (1 - ru) * ru * (cy + 50 + ri * 30) + ru * ru * (cy + (ri - 1) * 12);
+        ctx.fillStyle = colRaw(.75 * growA * Math.sin(ru * Math.PI));
+        ctx.beginPath(); ctx.arc(bx, by, 1.7, 0, 6.2832); ctx.fill();
+      }
+
+      /* 旋转扫描扇 */
+      const sw = t * .45;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 320, sw, sw + .5);
+      ctx.strokeStyle = colRaw(.10 * growA);
+      ctx.lineWidth = 26;
+      ctx.stroke();
+
+      /* 断线年轮：环出生时半径收缩进入（生长感：r 随 growA 从小到大） */
+      for (let k = 0; k < 9; k++) {
+        const born = smooth(k * .09, k * .09 + .38, growA); /* 第 k 环出生进度 */
+        if (born <= .01) continue;
+        const r = (30 + k * 36 + ((t * 4) % 36)) * (.4 + .6 * born);
+        const fade = Math.max(0, 1 - (r - 26) / 440) * born;
+        ctx.strokeStyle = colRaw(.8 * growA * fade);
+        ctx.lineWidth = k % 3 === 0 ? 3 : 1.4;
+        ctx.setLineDash(k % 3 === 0 ? [64, 20] : [26, 14]);
+        ctx.lineDashOffset = k * 9 - t * 6;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, 6.2832);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      /* 辐射刻度（随 growA 长出） */
+      ctx.lineWidth = 1;
+      for (let a = 0; a < 8; a++) {
+        const ang = a * Math.PI / 4 + t * .04;
+        const len = 306 * growA;
+        ctx.strokeStyle = colRaw(.3 * growA);
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * 30, cy + Math.sin(ang) * 30);
+        ctx.lineTo(cx + Math.cos(ang) * (30 + len), cy + Math.sin(ang) * (30 + len));
+        ctx.stroke();
+      }
+
+      /* 刻度上的数据包 */
+      for (let pa = 0; pa < 4; pa++) {
+        const pang = pa * Math.PI / 2 + t * .04;
+        const pf = (t * .22 + pa * .25) % 1;
+        const pr = 30 + pf * 306 * growA;
+        ctx.fillStyle = colRaw(.9 * growA);
+        ctx.fillRect(cx + Math.cos(pang) * pr - 1.6, cy + Math.sin(pang) * pr - 1.6, 3.2, 3.2);
+      }
+
+      /* 环上交点方块 */
+      ctx.fillStyle = colRaw(.6 * growA);
+      for (let k2 = 0; k2 < 9; k2 += 3) {
+        const rr = 30 + k2 * 36 + ((t * 4) % 36);
+        for (let b = 0; b < 4; b++) {
+          const ang2 = b * Math.PI / 2 + k2 * .22;
+          ctx.fillRect(cx + Math.cos(ang2) * rr - 1.5, cy + Math.sin(ang2) * rr - 1.5, 3, 3);
+        }
+      }
+
+      /* 核：瞄准十字 + 方框（同心跳同频缩放，把"爱"带进"成长"） */
+      const coreS = 1 + Math.sin(t * 2.1) * .12;
+      ctx.strokeStyle = colRaw(.75 * growA);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(cx - 10 * coreS, cy);
+      ctx.lineTo(cx + 10 * coreS, cy);
+      ctx.moveTo(cx, cy - 10 * coreS);
+      ctx.lineTo(cx, cy + 10 * coreS);
+      ctx.stroke();
+      ctx.strokeRect(cx - 4 * coreS, cy - 4 * coreS, 8 * coreS, 8 * coreS);
+    }
+
+    /* ===== 转场心电脉冲：切页到位瞬间，一条 ECG 短线沿运动方向扫过屏幕（心在页间跳动） ===== */
+    if (window.__pulse) {
+      const pu = (now - window.__pulse.t0) / 620; /* 0..1 生命周期 */
+      if (pu >= 1) window.__pulse = null;
+      else {
+        const dir = window.__pulse.dir || 1;
+        const u = dir > 0 ? pu : 1 - pu; /* 扫描位置 */
+        const px = u * (W + 260) - 130; /* 线段中心，带出屏 */
+        const py = H * .46;
+        const pa = Math.sin(pu * Math.PI); /* 淡入淡出 */
+        ctx.save();
+        ctx.beginPath();
+        for (let dx = -130; dx <= 130; dx += 4) {
+          const uu = (dx + 130) / 260;
+          const y = py - ecgAt(uu) * 52;
+          if (dx === -130) ctx.moveTo(px + dx, y);
+          else ctx.lineTo(px + dx, y);
+        }
+        ctx.strokeStyle = colRaw(.5 * pa);
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        /* 波峰光点（R 波位置） */
+        const rHx = px + 260 * .28 - 130;
+        ctx.fillStyle = colRaw(.85 * pa);
+        ctx.beginPath(); ctx.arc(rHx, py - ecgAt(.28) * 52, 2.6, 0, 6.2832); ctx.fill();
+        ctx.fillStyle = colRaw(.18 * pa);
+        ctx.beginPath(); ctx.arc(rHx, py - ecgAt(.28) * 52, 9, 0, 6.2832); ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    if (REDUCE) return; /* 静态一帧 */
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+
+/* ---------------- 交互动效（reduced-motion 下全部不启用） ---------------- */
+
+if (!REDUCE) {
+  /* 底图视差 */
+  (function () {
+    const bg = document.getElementById("bg");
+    if (!bg) return;
+    let raf = null, mx = 0, my = 0;
+    document.addEventListener("mousemove", (e) => {
+      mx = e.clientX;
+      my = e.clientY;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        const x = mx / innerWidth - .5, y = my / innerHeight - .5;
+        bg.style.transform = "translate(" + (-x * 8).toFixed(1) + "px," + (-y * 6).toFixed(1) + "px)";
+        raf = null;
+      });
+    });
+  })();
+
+  /* 卡片倾斜（只做位移）+ node 环加速——事件委托：动态卡片（statusGrid 每次重建）同样生效 */
+  let tiltPending = null;
+  document.addEventListener("pointermove", (e) => {
+    tiltPending = e;
+    if (tiltRaf) return;
+    tiltRaf = requestAnimationFrame(() => {
+      tiltRaf = 0;
+      const ev = tiltPending;
+      if (!ev) return;
+      const card = ev.target.closest && ev.target.closest(".card");
+      if (card) {
+        const r = card.getBoundingClientRect();
+        const px = (ev.clientX - r.left) / r.width, py = (ev.clientY - r.top) / r.height;
+        card.style.transform = "perspective(700px) rotateX(" + ((.5 - py) * 5).toFixed(2) + "deg) rotateY(" + ((px - .5) * 6).toFixed(2) + "deg)";
+        const ring = card.querySelector(".node .ring");
+        if (ring) ring.style.animationDuration = .9 + Math.abs(px - .5) * 2.4 + "s";
+      }
+    });
+  });
+  let tiltRaf = 0;
+  document.addEventListener("pointerover", (e) => {
+    const card = e.target.closest && e.target.closest(".card");
+    if (!card || card === document._tiltCard) return;
+    if (document._tiltCard) {
+      document._tiltCard.style.transform = "";
+      const pr = document._tiltCard.querySelector(".node .ring");
+      if (pr) pr.style.animationDuration = "";
+    }
+    document._tiltCard = card;
+  });
+  document.addEventListener("pointerleave", (e) => {
+    const card = document._tiltCard;
+    if (!card) return;
+    card.style.transform = "";
+    const ring = card.querySelector(".node .ring");
+    if (ring) ring.style.animationDuration = "";
+    document._tiltCard = null;
+  }, true);
+
+  /* 导航磁吸（最大 2px） */
+  $$("#tabbar .tab").forEach((b) => {
+    b.addEventListener("pointermove", (e) => {
+      const r = b.getBoundingClientRect();
+      const dx = Math.max(-2, Math.min(2, (e.clientX - (r.left + r.width / 2)) * .06));
+      const dy = Math.max(-2, Math.min(2, (e.clientY - (r.top + r.height / 2)) * .08));
+      b.style.transform = "translate(" + dx.toFixed(1) + "px," + dy.toFixed(1) + "px)";
+    });
+    b.addEventListener("pointerleave", () => { b.style.transform = ""; });
+  });
+}
+
+/* 标题逐字（含 reduced-motion 也拆分但无动画延迟） */
+(function titleSplit() {
+  const h = document.querySelector(".bn-title");
+  if (!h || h.dataset.split) return;
+  h.dataset.split = "1";
+  const text = h.textContent, frag = document.createDocumentFragment();
+  text.split("").forEach((ch, i) => {
+    const sp = document.createElement("span");
+    sp.className = "L";
+    sp.textContent = ch;
+    if (!REDUCE) {
+      sp.style.animationDelay = i * 45 + "ms";
+      sp.addEventListener("animationend", function () { this.style.animation = "none"; });
+    }
+    frag.appendChild(sp);
+  });
+  h.textContent = "";
+  h.appendChild(frag);
+})();
+
+/* ---------------- 页面清单与统一导航（双裁切控制器） ---------------- */
+
+const TAB_ORDER = ["status", "chat", "history", "tasks", "logs", "memories", "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals"];
+/* 顶栏 4 组页签 ↔ 13 屏的映射（组内子页由 subbar 切换） */
+const GROUP_PAGES = [
+  ["status"],
+  ["chat", "history", "tasks", "logs"],
+  ["memories", "persons", "persona"],
+  ["settings", "qq", "qqadmin", "plugins", "approvals"],
+];
+const PAGE_LABELS = { status: "运行状态", settings: "设置", persona: "人设", memories: "记忆库", persons: "人物", plugins: "插件", approvals: "审批", qq: "QQ 接入", qqadmin: "QQ 管理", chat: "测试对话", history: "会话", tasks: "任务", logs: "日志" };
+const STOPS = [[24, 209, 255], [255, 216, 0], [0, 152, 220], [0, 110, 255]];
+const MIDS = [[186, 226, 240], [238, 226, 202], [0, 131, 237]];
 
 let currentTab = "status";
 let logTimer = null;
+let activeIdx = 0;
+let lastNavIdx = 0;
 
-function switchTab(name) {
-  currentTab = name;
-  $$("#tabbar .tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  $$(".page").forEach((p) => p.classList.toggle("hidden", p.id !== "page-" + name));
-  if (name === "logs") refreshLogTimer();
-  else clearInterval(logTimer);
-  const loader = TAB_LOADERS[name];
-  if (loader) loader().catch((e) => toast("加载失败：" + e.message, true));
-  if (name === "chat") $("#chatText").focus();
+const viewport = $("#viewport"), nav = $("#tabbar"), haloBg = $("#halo"),
+  dots = $("#dots"), idxEl = $("#idx"), prevBtn = $("#prev"), nextBtn = $("#next");
+
+function smooth01(x) { return x * x * (3 - 2 * x); }
+function lerpRGB(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+function themeAt(p) {
+  const i = Math.max(0, Math.min(1, Math.floor(p)));
+  const t = smooth01(Math.max(0, Math.min(1, p - i)));
+  const a = STOPS[i], b = STOPS[i + 1] || a, mid = MIDS[i];
+  if (mid && t < .5) return lerpRGB(a, mid, t * 2);
+  if (mid) return lerpRGB(mid, b, (t - .5) * 2);
+  return lerpRGB(a, b, t);
 }
+function paint(idx) {
+  /* 叙事进度：13 屏 → p 0..3（四组四色：青→黄→蓝→深蓝，一幕一色） */
+  const p = (TAB_ORDER.length - 1) ? (idx / (TAB_ORDER.length - 1)) * 3 : 0;
+  window.__storyP = p;
+  const rgb = themeAt(p).map((v) => Math.round(v));
+  window.__themeRGB = rgb;
+  document.documentElement.style.setProperty("--theme", "rgb(" + rgb.join(",") + ")");
+  if (haloBg) haloBg.style.setProperty("--halo", "rgba(" + rgb.join(",") + ",.09)");
+}
+
+function revealSeen(panel) {
+  if (!panel) return;
+  panel.querySelectorAll(".rv").forEach((el, k) => {
+    if (el.classList.contains("seen")) return;
+    setTimeout(() => el.classList.add("seen"), 36 * Math.min(k, 12));
+  });
+}
+
+function groupOf(idx) {
+  for (let g = 0; g < GROUP_PAGES.length; g++) {
+    if (GROUP_PAGES[g].includes(TAB_ORDER[idx])) return g;
+  }
+  return 0;
+}
+
+/* 组内子页条：渲染当前组子页，点击直接 goTo */
+/* 竖列常用功能：动作按钮（data-act）→ 全局 ACT 动作表 */
+const QUICK_ACTIONS = [
+  { act: "refresh-status", label: "刷新状态" },
+  { act: "export", label: "导出备份" },
+  { act: "refresh-approvals", label: "刷新审批" },
+];
+function renderSubbar(idx) {
+  const bar = $("#subbar");
+  if (!bar) return;
+  const g = groupOf(idx);
+  const pages = GROUP_PAGES[g];
+  bar.classList.remove("hidden");
+  const grpLabel = document.querySelector("#tabbar .tab[data-group='" + g + "'] .zh")?.textContent || "";
+  bar.innerHTML =
+    "<button type='button' class='drawer-tab' aria-label='展开导航'><i></i></button>" +
+    (pages.length < 2 ? "" :
+    "<div class='subgrp'><div class='inner'>" +
+    "<span class='grp-label'>" + grpLabel + "</span>" +
+    pages.map((k) =>
+      "<button type='button' class='sub" + (k === TAB_ORDER[idx] ? " on" : "") + "' data-page='" + k + "'>" + (PAGE_LABELS[k] || k) + "</button>"
+    ).join("") +
+    "</div></div>") +
+    "<div class='subgrp'><div class='inner'>" +
+    "<span class='grp-label'>常用功能</span>" +
+    QUICK_ACTIONS.map((q) =>
+      "<button type='button' class='sub' data-act='" + q.act + "'>" + q.label + "</button>"
+    ).join("") +
+    "</div></div>";
+}
+const QUICK_ACTS = {
+  "refresh-status": () => loadStatus().catch((e) => toast(e.message, true)),
+  "export": () => $("#btnExport").click(),
+  "refresh-approvals": () => loadApprovals().catch((e) => toast(e.message, true)),
+};
+/* 抽屉 hover：指针进把手/抽屉滑出，离开弹回 */
+document.addEventListener("pointerover", (e) => {
+  if (REDUCE) return;
+  if (e.target.closest && e.target.closest("#subbar")) $("#subbar").classList.add("open");
+});
+document.addEventListener("pointerout", (e) => {
+  if (REDUCE) return;
+  if (e.target.closest && e.target.closest("#subbar") && !e.relatedTarget?.closest("#subbar")) $("#subbar").classList.remove("open");
+});
+$("#subbar").addEventListener("click", (e) => {
+  const tab = e.target.closest(".drawer-tab");
+  if (tab) return; /* 把手仅 hover 附件；开合由 hover 驱动 */
+  const actBtn = e.target.closest(".sub[data-act]");
+  if (actBtn) { QUICK_ACTS[actBtn.dataset.act]?.(); return; }
+  /* .sub[data-page] 的切页由 BHNav 统一接管 */
+});
 
 const TAB_LOADERS = {
   status: loadStatus,
@@ -98,15 +836,82 @@ const TAB_LOADERS = {
   approvals: loadApprovals,
   chat: async () => {},
   history: loadHistory,
+  tasks: loadTasks,
   qq: loadQQ,
   qqadmin: loadQqAdmin,
   logs: loadLogs,
 };
 
-$("#tabbar").addEventListener("click", (e) => {
-  const btn = e.target.closest(".tab");
-  if (btn) switchTab(btn.dataset.tab);
+/* 页面元素清单：DOM 顺序由控制器按 TAB_ORDER 重排，业务只声明 key 与分组 */
+const NAV_PAGES = TAB_ORDER.map((key, i) => ({
+  key,
+  element: document.getElementById("page-" + key),
+  group: groupOf(i),
+  label: PAGE_LABELS[key] || key,
+})).filter((page) => page.element);
+
+const bhNav = window.BHNav.create({
+  viewport,
+  stage: document.getElementById("pageStage"),
+  pages: NAV_PAGES,
+  elements: {
+    tabbar: nav,
+    subbar: $("#subbar"),
+    dots,
+    prev: prevBtn,
+    next: nextBtn,
+    idx: idxEl,
+  },
+  onActivate(key, index, source) {
+    currentTab = key;
+    activeIdx = index;
+    renderSubbar(index);
+    revealSeen(document.getElementById("page-" + key));
+    if (key === "logs") refreshLogTimer();
+    else clearInterval(logTimer);
+    const loader = TAB_LOADERS[key];
+    if (loader) loader().catch((e) => toast("加载失败：" + e.message, true));
+    const chatText = $("#chatText");
+    if (key === "chat" && chatText) chatText.focus({ preventScroll: true });
+    paint(index);
+    updateScene(index, key, source);
+  },
 });
+
+/* 目标落定时的过渡表现：内容从运动方向进场 + 背景幕词 + 心电脉冲 */
+function updateScene(index, key, source) {
+  const panel = document.getElementById("page-" + key);
+  if (panel && panel.firstElementChild && !REDUCE) {
+    const inner = panel.firstElementChild;
+    inner.classList.remove("arrive-l", "arrive-r");
+    void inner.offsetWidth; /* 重置动画 */
+    inner.classList.add(index >= lastNavIdx ? "arrive-r" : "arrive-l");
+  }
+  const gEl = document.getElementById("ghost");
+  if (gEl) {
+    const word = ["芯", "心", "伴", "长"][Math.max(0, Math.min(3, Math.round((index / (TAB_ORDER.length - 1)) * 3)))];
+    if (gEl.textContent !== word && !REDUCE) {
+      gEl.textContent = word;
+      gEl.classList.remove("swap");
+      void gEl.offsetWidth;
+      gEl.classList.add("swap");
+    }
+  }
+  if (!REDUCE) window.__pulse = { t0: performance.now(), dir: index >= lastNavIdx ? 1 : -1 };
+  lastNavIdx = index;
+}
+
+/* 兼容旧调用点（登录后重载当前屏） */
+function switchTab(name) {
+  const i = TAB_ORDER.indexOf(name);
+  if (i < 0) return;
+  if (i === activeIdx) {
+    const loader = TAB_LOADERS[name];
+    if (loader) loader().catch((e) => toast("加载失败：" + e.message, true));
+    return;
+  }
+  bhNav.goTo(i, "program");
+}
 
 /* ---------------- 状态页 ---------------- */
 
@@ -115,66 +920,83 @@ async function loadStatus() {
   const s = st.services || {};
   const cards = [
     {
-      title: "LLM",
-      items: [
-        ["模式", s.llm && s.llm.mock ? "演示模式（mock）" : "真实调用"],
-        ["模型", (s.llm && s.llm.model) || "-"],
-        ["接口", (s.llm && s.llm.base_url) || "-"],
-      ],
+      name: "大模型",
+      ok: !(s.llm && s.llm.mock),
+      stat: (s.llm && s.llm.model) || "-",
+      foot: (s.llm && s.llm.mock ? "演示模式（mock）" : "真实调用") + " · " + ((s.llm && s.llm.base_url) || "-"),
     },
     {
-      title: "NapCat（QQ）",
-      items: [
-        ["连接", s.napcat && s.napcat.connected ? "已连接" : "未连接"],
-        ["地址", (s.napcat && s.napcat.ws_url) || "-"],
-      ],
+      name: "QQ 接入",
+      ok: Boolean(s.napcat && s.napcat.connected),
+      stat: s.napcat && s.napcat.connected ? "在线" : "离线",
+      foot: "NapCat · " + ((s.napcat && s.napcat.ws_url) || "-"),
     },
     {
-      title: "向量记忆（Qdrant）",
-      items: [
-        ["可用", s.qdrant && s.qdrant.available ? "可用" : "不可用（降级为纯 SQLite）"],
-      ],
+      name: "向量记忆",
+      ok: Boolean(s.qdrant && s.qdrant.available),
+      stat: s.qdrant && s.qdrant.available ? "可用" : "降级",
+      foot: s.qdrant && s.qdrant.available ? "Qdrant 已连接" : "纯 SQLite 兜底",
     },
     {
-      title: "代码沙箱",
-      items: [
-        ["开关", s.sandbox && s.sandbox.enabled ? "已开启" : "已关闭"],
-        ["可用", s.sandbox && s.sandbox.available ? "可用" : "不可用"],
-      ],
-    },
-    {
-      title: "主动对话",
-      items: [
-        ["开关", s.initiator && s.initiator.enabled ? "已开启" : "已关闭"],
-      ],
+      name: "代码沙箱",
+      ok: Boolean(s.sandbox && s.sandbox.available),
+      stat: s.sandbox && s.sandbox.enabled ? (s.sandbox.available ? "就绪" : "不可用") : "关闭",
+      foot: "开关 " + (s.sandbox && s.sandbox.enabled ? "ON" : "OFF") + " · 隔离执行",
     },
   ];
   const grid = $("#statusGrid");
   grid.innerHTML = "";
-  for (const c of cards) {
+  cards.forEach((c, i) => {
     const card = document.createElement("div");
-    card.className = "card status-card";
-    let html = "<h3>" + esc(c.title) + "</h3><table class='kv'>";
-    for (const pair of c.items) {
-      html += "<tr><td>" + esc(pair[0]) + "</td><td>" + esc(pair[1]) + "</td></tr>";
-    }
-    html += "</table>";
-    card.innerHTML = html;
+    card.className = "card rv";
+    card.innerHTML =
+      "<div class='body'>" +
+      "<div class='code'>S.0" + (i + 1) + "</div>" +
+      "<div class='top'>" +
+      "<span class='node' aria-hidden='true'><svg viewBox='0 0 22 22'><circle class='ring' cx='11' cy='11' r='9'/><circle class='core' cx='11' cy='11' r='3.2'/></svg></span>" +
+      "<span class='state " + (c.ok ? "ok" : "bad") + "'>" + (c.ok ? "● 正常" : "○ 异常") + "</span>" +
+      "</div>" +
+      "<div class='name'>" + esc(c.name) + "</div>" +
+      "<div class='stat'>" + esc(c.stat) + "</div>" +
+      "<div class='foot'>" + esc(c.foot) + "</div>" +
+      "</div>";
     grid.appendChild(card);
-  }
+  });
   const d = st.data || {};
-  const warn = d.db_size_mb > 100 ? " <span class='badge badge-warn'>库体较大</span>" : "";
+  const okCount = cards.filter((c) => c.ok).length;
+  const allOk = okCount === cards.length;
+  $("#shState").textContent = allOk ? "全部正常" : okCount + "/" + cards.length + " 服务正常";
+  const dot = document.querySelector(".sh-state .dot");
+  if (dot) dot.classList.add(allOk ? "ok" : "bad");
+  $("#shLine").textContent = allOk ? "所有服务正常。" : cards.filter((c) => !c.ok).map((c) => c.name).join("、") + " 异常。";
+  $("#shSub").textContent = "最近同步 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  const kpis = [
+    [d.memories !== undefined ? d.memories : 0, "记忆条目"],
+    [d.archived_messages !== undefined ? d.archived_messages : 0, "已归档消息"],
+    [st.version || "-", "版本"],
+    [d.db_size_mb !== undefined ? d.db_size_mb : 0, "库体 MB"],
+  ];
+  $("#shKpis").innerHTML = kpis
+    .map(([v, label]) => "<div class='kpi'><b" + (typeof v === "number" ? " data-count='" + v + "'>0" : ">" + esc(v)) + "</b><span>" + label + "</span></div>")
+    .join("");
+  $("#statusUsage").innerHTML = [
+    [d.memories || 0, "记忆条目"],
+    [d.archived_messages || 0, "已归档消息"],
+    [d.db_size_mb !== undefined ? d.db_size_mb : 0, "库体 MB"],
+  ]
+    .map(([v, label]) => "<div class='u rv'><b data-count='" + v + "'>0</b><span>" + label + "</span></div>")
+    .join("");
   $("#statusExtra").innerHTML =
     "<h3>概览</h3><p>版本 <code>" + esc(st.version || "-") +
     "</code> ｜ 当前人设：" + esc(st.persona_name || "（未设置）") + "</p>" +
     (d.db_size_mb !== undefined
-      ? "<p>数据库 <code>" + esc(String(d.db_size_mb)) + " MB</code>" + warn +
-        " ｜ 记忆 <code>" + esc(String(d.memories || 0)) + "</code> 条" +
-        " ｜ 已归档消息 <code>" + esc(String(d.archived_messages || 0)) + "</code> 条"
+      ? "<p>数据库 <code>" + esc(String(d.db_size_mb)) + " MB</code> ｜ 记忆 <code>" + esc(String(d.memories || 0)) + "</code> 条 ｜ 已归档消息 <code>" + esc(String(d.archived_messages || 0)) + "</code> 条</p>"
       : "");
-  const badge = $("#connStatus");
-  badge.textContent = "已连接";
-  badge.classList.remove("error");
+  $("#resPersona").textContent = st.persona_name || "-";
+  $("#resMemories").textContent = d.memories !== undefined ? d.memories : "-";
+  countUp();
+  revealSeen($("#page-status"));
+  refreshNews();
 }
 $("#btnRefreshStatus").addEventListener("click", () => {
   loadStatus().catch((e) => toast(e.message, true));
@@ -208,6 +1030,7 @@ const SET_FIELD_IDS = {
   llm_think_model: "setLlmThinkModel",
   llm_embed_model: "setLlmEmbedModel",
   llm_mock: "setLlmMock",
+  llm_block_pro: "setLlmBlockPro",
   asr_enabled: "setAsrEnabled",
   asr_base_url: "setAsrBaseUrl",
   asr_api_key: "setAsrApiKey",
@@ -283,9 +1106,12 @@ let fetchedModels = [];
 function renderModelList() {
   const dl = $("#modelList");
   dl.innerHTML = "";
+  const blockPro = $("#setLlmBlockPro")?.checked !== false; // 默认禁 pro
+  const isPro = (m) => m && m.toLowerCase().split(/[-._/: ]/).includes("pro");
   const seen = new Set();
   const add = (m) => {
     if (!m || seen.has(m)) return;
+    if (blockPro && isPro(m)) return;
     seen.add(m);
     const op = document.createElement("option");
     op.value = m;
@@ -325,6 +1151,7 @@ async function refreshModelList(silent = false) {
 }
 
 $("#btnRefreshModels").addEventListener("click", () => refreshModelList());
+$("#setLlmBlockPro").addEventListener("change", renderModelList);
 
 function fillProviderSelect() {
   const sel = $("#setLlmProvider");
@@ -341,8 +1168,14 @@ function applyProvider(id) {
   const p = LLM_PROVIDERS.find((x) => x.id === id);
   if (!p) return;
   setVal("setLlmBaseUrl", p.base_url);
-  setVal("setLlmChatModel", p.models[0] || "");
-  setVal("setLlmThinkModel", p.models[1] || p.models[0] || "");
+  const blockPro = $("#setLlmBlockPro")?.checked !== false; // 默认禁 pro
+  const isPro = (m) => m && m.toLowerCase().split(/[-._/: ]/).includes("pro");
+  const pick = (skipFirst) => {
+    const ms = blockPro ? p.models.filter((m) => !isPro(m)) : p.models;
+    return (skipFirst ? ms.slice(1) : ms)[0] || "";
+  };
+  setVal("setLlmChatModel", pick(false));
+  setVal("setLlmThinkModel", pick(true));
   if (p.embed) setVal("setLlmEmbedModel", p.embed);
 }
 
@@ -847,22 +1680,25 @@ async function loadMemories() {
   const qs = new URLSearchParams({ person_id: personId, status, limit: String(limit) });
   if (kind) qs.set("kind", kind);
   const rows = await api("/api/memories?" + qs.toString());
-  const tbody = $("#memRows");
-  tbody.innerHTML = "";
+  const wrap = $("#memRows");
+  wrap.innerHTML = "";
   const kindNames = { core: "核心", episodic: "事件", semantic: "语义" };
   rows.forEach((m) => {
-    const tr = document.createElement("tr");
-    const statusMark = m.status && m.status !== "active" ? " <span class='muted'>（" + esc(m.status) + "）</span>" : "";
-    tr.innerHTML =
-      "<td class='mem-content'>" + esc(m.content) + statusMark + "</td>" +
-      "<td>" + esc(kindNames[m.kind] || m.kind) + "</td>" +
-      "<td>" + (m.subject ? esc(m.subject) : "—") + "</td>" +
-      "<td>" + esc(Number(m.importance || 0).toFixed(2)) + "</td>" +
-      "<td class='mem-src'>" + esc(srcText(m)) + "</td>" +
-      "<td>" + esc(fmtTime(m.created_at)) + "</td>" +
-      "<td>" + esc(m.person_id) + "</td>" +
-      "<td><button class='btn btn-danger btn-sm' type='button'>删除</button></td>";
-    tr.querySelector("button").addEventListener("click", async () => {
+    const card = document.createElement("div");
+    card.className = "mem rv";
+    const statusMark = m.status && m.status !== "active" ? "（" + esc(m.status) + "）" : "";
+    card.innerHTML =
+      "<div class='mb'>" +
+      "<div class='meta'><b>" + esc(kindNames[m.kind] || m.kind) + statusMark + "</b>" +
+      "<span class='imp'>重要度 " + esc(Number(m.importance || 0).toFixed(2)) + "</span>" +
+      "<span>来源 " + esc(srcText(m)) + "</span>" +
+      "<span>人物 " + esc(m.person_id) + "</span>" +
+      "<span>" + esc(fmtTime(m.created_at)) + "</span>" +
+      "</div>" +
+      "<div class='body'>" + esc(m.content) + "</div>" +
+      "<button class='del' type='button'>删除</button>" +
+      "</div>";
+    card.querySelector(".del").addEventListener("click", async () => {
       try {
         await api("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
         toast("已删除");
@@ -871,9 +1707,10 @@ async function loadMemories() {
         toast(e.message, true);
       }
     });
-    tbody.appendChild(tr);
+    wrap.appendChild(card);
   });
   $("#memEmpty").classList.toggle("hidden", rows.length > 0);
+  revealSeen($("#page-memories"));
 }
 
 $("#btnMemoryQuery").addEventListener("click", () => {
@@ -920,6 +1757,8 @@ async function loadPersons() {
       profileHtml +
       "<p class='muted'>" + esc(p.note || "无备注") + "</p>" +
       "<div class='chips'>" + binds + "</div>" +
+      "<details class='bind-detail'>" +
+      "<summary>+ 绑定平台账号</summary>" +
       "<div class='row bind-row'>" +
       "<select class='bind-platform'>" +
       "<option value='qq'>QQ</option>" +
@@ -929,7 +1768,8 @@ async function loadPersons() {
       "<input type='text' class='bind-eid' placeholder='外部 ID'>" +
       "<input type='text' class='bind-name' placeholder='显示名（可选）'>" +
       "<button class='btn btn-sm' type='button'>绑定</button>" +
-      "</div>";
+      "</div>" +
+      "</details>";
     card.querySelectorAll(".chip-del").forEach((a) => {
       a.addEventListener("click", async (e) => {
         e.preventDefault();
@@ -999,7 +1839,7 @@ async function loadPlugins() {
   const ul = $("#pluginList");
   ul.innerHTML = "";
   if (!plugins.length) {
-    ul.innerHTML = "<li class='muted'>暂无插件</li>";
+    ul.innerHTML = "<li class='empty-state'>暂无插件，把插件放进 data/plugins 目录后刷新</li>";
     return;
   }
   plugins.forEach((pl) => {
@@ -1118,7 +1958,7 @@ async function sendChat() {
     sending.textContent = "（调用失败：" + e.message + "）";
   } finally {
     input.disabled = false;
-    input.focus();
+    input.focus({ preventScroll: true });
   }
 }
 
@@ -1140,7 +1980,7 @@ async function loadHistory() {
   const box = $("#historyChannels");
   box.innerHTML = "";
   if (!r.length) {
-    box.innerHTML = '<p class="hint">暂无会话</p>';
+    box.innerHTML = '<p class="empty-state">暂无会话</p>';
     return;
   }
   for (const c of r) {
@@ -1219,7 +2059,7 @@ async function loadHistoryMessages(older) {
   if (!older) {
     box.innerHTML = "";
     if (!items.length) {
-      box.innerHTML = '<p class="hint">该通道暂无消息</p>';
+      box.innerHTML = '<p class="empty-state">该通道暂无消息</p>';
     }
   }
   const prevHeight = box.scrollHeight;
@@ -1260,6 +2100,237 @@ $("#btnHistoryMore").addEventListener("click", () => {
   loadHistoryMessages(true).catch((e) => toast(e.message, true));
 });
 
+/* ---------------- 任务板页 ---------------- */
+
+const TASK_STATUS_LABELS = {
+  todo: ["待认领", "badge-unknown"],
+  claimed: ["已认领", "badge-warn"],
+  in_progress: ["进行中", "badge-ok"],
+  blocked: ["阻塞", "badge-err"],
+  done: ["已完成", "badge-ok"],
+  cancelled: ["已取消", "badge-unknown"],
+};
+const TASK_PRIORITY_LABELS = { high: "高", normal: "中", low: "低" };
+let taskCache = new Map();
+let editingTask = null;
+
+function taskStatusOptions(current) {
+  return Object.keys(TASK_STATUS_LABELS).map((key) => {
+    const label = TASK_STATUS_LABELS[key][0];
+    return "<option value='" + key + "'" + (key === current ? " selected" : "") + ">" + label + "</option>";
+  }).join("");
+}
+
+function taskDue(ts) {
+  if (!ts) return "—";
+  return new Date(ts * 1000).toLocaleDateString("zh-CN");
+}
+
+function taskDateInput(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
+function safeTaskUrl(raw) {
+  try {
+    const url = new URL(raw, window.location.origin);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function openTaskEdit(taskId) {
+  const task = taskCache.get(taskId);
+  if (!task) return;
+  editingTask = task;
+  $("#taskEditHeading").textContent = "编辑 " + task.id;
+  const meta = [];
+  if (task.source) meta.push("来源：" + task.source);
+  if (task.created_at) meta.push("创建：" + new Date(task.created_at * 1000).toLocaleString("zh-CN"));
+  $("#taskEditMeta").textContent = meta.join(" ｜ ");
+  $("#taskEditTitle").value = task.title || "";
+  $("#taskEditDesc").value = task.description || "";
+  $("#taskEditStatus").innerHTML = taskStatusOptions(task.status);
+  $("#taskEditPriority").value = task.priority || "normal";
+  $("#taskEditAssignee").value = task.assignee_name || "";
+  $("#taskEditDue").value = taskDateInput(task.due_at);
+  $("#taskEditTags").value = (task.tags || []).join(", ");
+  $("#taskEditUrl").value = task.external_url || "";
+  $("#taskEditModal").classList.remove("hidden");
+  $("#taskEditTitle").focus();
+}
+
+function closeTaskEdit() {
+  $("#taskEditModal").classList.add("hidden");
+  editingTask = null;
+}
+
+async function saveTaskEdit() {
+  if (!editingTask) return;
+  const taskId = editingTask.id;
+  const title = $("#taskEditTitle").value.trim();
+  if (!title) { toast("标题不能为空", true); return; }
+  const assignee = $("#taskEditAssignee").value.trim();
+  const body = {
+    title,
+    description: $("#taskEditDesc").value.trim(),
+    priority: $("#taskEditPriority").value,
+    status: $("#taskEditStatus").value,
+    due: $("#taskEditDue").value,
+    tags: $("#taskEditTags").value.split(/[,，、]/).map((x) => x.trim()).filter(Boolean),
+    external_url: $("#taskEditUrl").value.trim(),
+  };
+  // 认领人未改动时不回传，避免把 person_id 重新按姓名解析。
+  if (assignee !== (editingTask.assignee_name || "")) body.assignee = assignee;
+  await api("/api/tasks/" + encodeURIComponent(taskId), { method: "PATCH", body });
+  toast("已保存 " + taskId);
+  closeTaskEdit();
+  await loadTasks();
+}
+
+async function loadTasks() {
+  const params = new URLSearchParams();
+  const status = $("#taskStatusFilter").value;
+  const q = $("#taskSearch").value.trim();
+  if (status) params.set("status", status);
+  if (q) params.set("q", q);
+  params.set("include_cancelled", "true");
+  const data = await api("/api/tasks?" + params.toString());
+  const tasks = data.tasks || [], stats = data.stats || { counts: {} };
+  taskCache = new Map(tasks.map((t) => [t.id, t]));
+  $("#taskStats").textContent =
+    "共 " + (stats.total || 0) + " ｜ 待认领 " + (stats.counts.todo || 0) +
+    " ｜ 进行中 " + (stats.counts.in_progress || 0) +
+    " ｜ 已完成 " + (stats.counts.done || 0) +
+    " ｜ 逾期 " + (stats.overdue || 0);
+  $("#taskRows").innerHTML = tasks.map((t) => {
+    const [label, cls] = TASK_STATUS_LABELS[t.status] || [t.status, "badge-unknown"];
+    const tags = (t.tags || []).length ? "<div class='hint'>" + t.tags.map(esc).join("、") + "</div>" : "";
+    const safeUrl = safeTaskUrl(t.external_url);
+    const link = safeUrl
+      ? "<div class='hint'><a href='" + esc(safeUrl) + "' target='_blank' rel='noopener'>链接</a></div>"
+      : "";
+    const desc = t.description
+      ? "<div class='hint'>" + esc(t.description.slice(0, 80)) + (t.description.length > 80 ? "…" : "") + "</div>"
+      : "";
+    return "<tr>" +
+      "<td><code>" + esc(t.id) + "</code></td>" +
+      "<td>" + esc(t.title) + desc + tags + link + "</td>" +
+      "<td><span class='badge " + cls + "'>" + esc(label) + "</span></td>" +
+      "<td>" + (TASK_PRIORITY_LABELS[t.priority] || esc(t.priority)) + "</td>" +
+      "<td>" + esc(t.assignee_name || "—") + "</td>" +
+      "<td>" + taskDue(t.due_at) + "</td>" +
+      "<td><div class='row' style='margin:0;gap:6px;'>" +
+        "<select data-task-status='" + esc(t.id) + "' style='width:auto;'>" + taskStatusOptions(t.status) + "</select>" +
+        "<button class='btn' type='button' data-task-edit='" + esc(t.id) + "'>编辑</button>" +
+        "<button class='btn' type='button' data-task-del='" + esc(t.id) + "'>删除</button>" +
+      "</div></td>" +
+      "</tr>";
+  }).join("");
+  $("#taskEmpty").classList.toggle("hidden", tasks.length > 0);
+}
+
+async function updateTaskStatus(taskId, status) {
+  await api("/api/tasks/" + encodeURIComponent(taskId), { method: "PATCH", body: { status } });
+  toast("已更新 " + taskId);
+  await loadTasks();
+}
+
+async function deleteTask(taskId) {
+  if (!confirm("确定删除任务 " + taskId + "？")) return;
+  await api("/api/tasks/" + encodeURIComponent(taskId), { method: "DELETE" });
+  toast("已删除 " + taskId);
+  await loadTasks();
+}
+
+async function createTask() {
+  const title = $("#taskNewTitle").value.trim();
+  if (!title) { toast("请填写任务标题", true); return; }
+  await api("/api/tasks", {
+    method: "POST",
+    body: {
+      title,
+      priority: $("#taskNewPriority").value,
+      due: $("#taskNewDue").value,
+      assignee: $("#taskNewAssignee").value.trim(),
+    },
+  });
+  $("#taskNewTitle").value = "";
+  $("#taskNewDue").value = "";
+  $("#taskNewAssignee").value = "";
+  toast("任务已创建");
+  await loadTasks();
+}
+
+async function importTaskFile(file) {
+  const text = await file.text();
+  const result = await api("/api/tasks/import", { method: "POST", body: { markdown: text } });
+  const summary = "新建 " + result.created.length + "，更新 " + result.updated.length;
+  if (result.errors && result.errors.length) {
+    toast(summary + "；" + result.errors.slice(0, 2).join("；"), true);
+  } else {
+    toast(summary);
+  }
+  await loadTasks();
+}
+
+async function downloadTaskFile(path, filename) {
+  const headers = token ? { Authorization: "Bearer " + token } : {};
+  const resp = await fetch(path, { headers });
+  if (!resp.ok) throw new Error("下载失败：" + resp.status);
+  const blob = await resp.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$("#taskRows").addEventListener("change", (e) => {
+  const sel = e.target.closest("select[data-task-status]");
+  if (!sel) return;
+  updateTaskStatus(sel.dataset.taskStatus, sel.value).catch(async (err) => {
+    toast(err.message, true);
+    await loadTasks().catch(() => {});
+  });
+});
+$("#taskRows").addEventListener("click", (e) => {
+  const editBtn = e.target.closest("button[data-task-edit]");
+  if (editBtn) { openTaskEdit(editBtn.dataset.taskEdit); return; }
+  const btn = e.target.closest("button[data-task-del]");
+  if (btn) deleteTask(btn.dataset.taskDel).catch((err) => toast(err.message, true));
+});
+$("#btnTaskEditCancel").addEventListener("click", closeTaskEdit);
+$("#btnTaskEditSave").addEventListener("click", () => saveTaskEdit().catch((err) => toast(err.message, true)));
+$("#taskEditModal").addEventListener("click", (e) => {
+  if (e.target.id === "taskEditModal") closeTaskEdit();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#taskEditModal").classList.contains("hidden")) closeTaskEdit();
+});
+$("#btnTaskRefresh").addEventListener("click", () => loadTasks().catch((e) => toast(e.message, true)));
+$("#btnTaskFilter").addEventListener("click", () => loadTasks().catch((e) => toast(e.message, true)));
+$("#taskSearch").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") loadTasks().catch((err) => toast(err.message, true));
+});
+$("#btnTaskCreate").addEventListener("click", () => createTask().catch((e) => toast(e.message, true)));
+$("#btnTaskImport").addEventListener("click", () => $("#taskImportFile").click());
+$("#taskImportFile").addEventListener("change", (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (file) importTaskFile(file).catch((err) => toast(err.message, true));
+  e.target.value = "";
+});
+$("#btnTaskBoard").addEventListener("click", () => {
+  downloadTaskFile("/api/tasks/board.md", "BOARD.md").catch((e) => toast(e.message, true));
+});
+$("#btnTaskTemplate").addEventListener("click", () => {
+  downloadTaskFile("/api/tasks/template.md", "TASKS_TEMPLATE.md").catch((e) => toast(e.message, true));
+});
+
 /* ---------------- 日志页 ---------------- */
 
 let logKind = "run"; // "run" 运行日志 | "chat" 聊天记录
@@ -1295,7 +2366,7 @@ $("#btnLogsRefresh").addEventListener("click", () => {
 
 function showLogin() {
   $("#loginModal").classList.remove("hidden");
-  setTimeout(() => $("#loginToken").focus(), 50);
+  setTimeout(() => $("#loginToken").focus({ preventScroll: true }), 50);
 }
 
 function hideLogin() {
@@ -1402,7 +2473,8 @@ async function loadQqRequests() {
     const r = await api("/api/qq/requests");
     const reqs = r.requests || [];
     if (!reqs.length) {
-      hint.textContent = "暂无申请记录。";
+      hint.textContent = "";
+      list.innerHTML = '<p class="empty-state">暂无申请记录</p>';
       return;
     }
     hint.textContent = `共 ${reqs.length} 条申请记录。`;
@@ -1490,16 +2562,43 @@ function renderQqChatList() {
   shown.slice(0, 200).forEach((chat) => {
     const item = document.createElement("div");
     item.className =
-      "channel-item" + (qqCurrent && qqCurrent.type === chat.type && qqCurrent.id === chat.id ? " active" : "");
+      "channel-item" + (qqCurrent && qqCurrent.type === chat.type && qqCurrent.id === chat.id ? " active" : "") +
+      (chat.denied ? " denied" : "");
     const name = document.createElement("div");
     name.className = "channel-name";
     name.textContent = (chat.type === "group" ? "👥 " : "👤 ") + chat.name;
     const sub = document.createElement("div");
     sub.className = "hint";
     sub.textContent = chat.id + (chat.member_count ? `　${chat.member_count}人` : "");
+    const allow = document.createElement("label");
+    allow.className = "chat-allow";
+    allow.title = "允许 bot 在该会话回复（默认禁止）";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = !chat.denied;
+    cb.addEventListener("change", async () => {
+      try {
+        const r = await api(`/api/qq/chats/${chat.type}/${chat.id}/permission`, {
+          method: "PUT",
+          body: { denied: !cb.checked },
+        });
+        chat.denied = r.denied;
+        item.classList.toggle("denied", r.denied);
+        toast(r.denied ? `已禁用：${chat.name}` : `已允许：${chat.name}`);
+      } catch (e) {
+        cb.checked = !cb.checked;
+        toast("设置失败：" + e.message, true);
+      }
+    });
+    allow.appendChild(cb);
+    allow.appendChild(document.createTextNode("允许"));
     item.appendChild(name);
     item.appendChild(sub);
-    item.onclick = () => selectQqChat(chat);
+    item.appendChild(allow);
+    item.onclick = (e) => {
+      if (e.target.closest(".chat-allow")) return;
+      selectQqChat(chat);
+    };
     list.appendChild(item);
   });
   if (shown.length > 200) {

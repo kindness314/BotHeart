@@ -366,6 +366,21 @@ _JS_SAMPLER_STOP = """
 }
 """
 
+_JS_CLIP_SNAPSHOT = """
+(() => Array.from(document.querySelectorAll('section.panel')).map((panel) => {
+  const parent = panel.parentElement;
+  const clip = parent && parent.classList.contains('page-clip') ? parent : panel;
+  const rect = clip.getBoundingClientRect();
+  return {
+    key: (panel.id || '').replace(/^page-/, ''),
+    width: +rect.width.toFixed(2),
+    panelWidth: +panel.getBoundingClientRect().width.toFixed(2),
+    ariaHidden: clip.getAttribute('aria-hidden'),
+    inert: clip.hasAttribute('inert'),
+  };
+}))()
+"""
+
 _JS_REDUCED = "matchMedia('(prefers-reduced-motion: reduce)').matches"
 
 _JS_A11Y_NAV = """
@@ -560,6 +575,29 @@ class PageSession:
         if not frames:
             raise FixtureError("rAF 采样为空：页面未渲染或 requestAnimationFrame 未运行")
         return frames
+
+    async def click_and_sample(self, key: str, duration_ms: int = 1600) -> tuple[list[dict], float]:
+        """点击导航控件的同时逐帧采样，返回 (帧序列, stage 宽度)。"""
+        await self.call(_JS_SAMPLER_START, list(PAGE_KEYS))
+        try:
+            result = await self.call(_JS_CLICK_NAV, key)
+            if not result or not result.get("ok"):
+                reason = (result or {}).get("reason", "unknown")
+                raise UiCheckError(f"click_nav({key!r}) 失败: {reason}")
+            await asyncio.sleep(duration_ms / 1000)
+        finally:
+            data = await self.call(_JS_SAMPLER_STOP)
+        frames = list((data or {}).get("frames") or [])
+        stage_w = (data or {}).get("stageW")
+        if not frames:
+            raise FixtureError("rAF 采样为空：页面未渲染或 requestAnimationFrame 未运行")
+        if not stage_w:
+            raise UiCheckError("无法测量 #pageStage 宽度（双裁切舞台缺失）")
+        await self.settle()
+        return frames, float(stage_w)
+
+    async def clip_snapshot(self) -> list[dict]:
+        return list(await self.evaluate(_JS_CLIP_SNAPSHOT) or [])
 
     async def set_reduced_motion(self, enabled: bool) -> bool:
         await self.cdp.send(
@@ -861,6 +899,7 @@ class BrowserFixture:
 _JS_STRUCTURE = """
 (() => ({
   panels: document.querySelectorAll('section.panel').length,
+  clips: document.querySelectorAll('.page-clip').length,
   stage: document.getElementById('pageStage') !== null,
   navType: typeof window.BHNav,
   storyType: typeof window.BHStory,
@@ -896,10 +935,51 @@ class CheckEnv:
     args: argparse.Namespace
 
 
+def measure_transition(frames: list[dict], old_key: str, new_key: str, stage_w: float) -> dict:
+    """从 rAF 帧序列量一次转场：时长、双裁切宽度守恒、内层宽度与中间页。"""
+    started: float | None = None
+    ended: float | None = None
+    max_sum_error = 0.0
+    inner: dict[str, list[float]] = {old_key: [], new_key: []}
+    intermediates: set[str] = set()
+    for frame in frames:
+        pages = frame.get("pages") or {}
+        old = pages.get(old_key) or {}
+        new = pages.get(new_key) or {}
+        old_w = float(old.get("clipW") or 0.0)
+        new_w = float(new.get("clipW") or 0.0)
+        if started is None and (new_w > 0.5 or old_w < stage_w - 0.5):
+            started = float(frame.get("t") or 0.0)
+        if started is None or ended is not None:
+            continue
+        if old_w > 0.5 or new_w > 0.5:
+            max_sum_error = max(max_sum_error, abs(old_w + new_w - stage_w))
+            for key in PAGE_KEYS:
+                if key in (old_key, new_key):
+                    continue
+                if float((pages.get(key) or {}).get("clipW") or 0.0) > 0.5:
+                    intermediates.add(key)
+            for key, entry, width in ((old_key, old, old_w), (new_key, new, new_w)):
+                if width > 0.5 and entry.get("panelW") is not None:
+                    inner[key].append(float(entry["panelW"]))
+        if new_w >= stage_w - 0.5 and old_w <= 0.5:
+            ended = float(frame.get("t") or 0.0)
+    spread = max((max(values) - min(values) for values in inner.values() if values), default=0.0)
+    return {
+        "duration": None if started is None or ended is None else ended - started,
+        "max_sum_error": max_sum_error,
+        "inner_spread": spread,
+        "intermediates": sorted(intermediates),
+    }
+
+
 async def suite_geometry(env: CheckEnv) -> None:
-    """基线：13 屏存在；#pageStage 与 BHNav 属新契约（Task 2）。"""
+    """几何：13 屏双裁切舞台；转场时长、宽度守恒与终态唯一。"""
     page = env.page
-    info = await page.evaluate(_JS_STRUCTURE)
+    info = await page.evaluate(_JS_STRUCTURE) or {}
+    nav_ok = info.get("navType") in ("object", "function")
+    stage_ok = bool(info.get("stage"))
+    clip_ok = int(info.get("clips", 0)) == 13
     env.reporter.add(
         "geometry",
         "13 个 section.panel 存在",
@@ -909,15 +989,112 @@ async def suite_geometry(env: CheckEnv) -> None:
     env.reporter.add(
         "geometry",
         "#pageStage 存在",
-        bool(info.get("stage")),
+        stage_ok,
         "缺少 #pageStage（双裁切舞台，Task 2 契约）",
     )
     env.reporter.add(
         "geometry",
         "window.BHNav 存在",
-        info.get("navType") in ("object", "function"),
+        nav_ok,
         f"window.BHNav 未实现（当前 typeof = {info.get('navType')!r}，Task 2 契约）",
     )
+    env.reporter.add(
+        "geometry",
+        "13 个 .page-clip 存在",
+        clip_ok,
+        f"实际 {info.get('clips')} 个（控制器未包装 section.panel）",
+    )
+
+    checks = (
+        "跨组转场时长 700ms",
+        "同组转场时长 240ms",
+        "双裁切宽度守恒（误差≤2px）",
+        "内层面板宽度稳定（变化≤1px）",
+        "任意跳转不播放中间页",
+        "终态只有目标页可见",
+    )
+    if not (nav_ok and stage_ok and clip_ok):
+        for name in checks:
+            env.reporter.add("geometry", name, False, "依赖 #pageStage + 13 个 .page-clip + window.BHNav")
+        return
+
+    try:
+        if await page.active_page() != "status":
+            await page.go_to("status")
+
+        cross_frames, stage_w = await page.click_and_sample("chat", 1700)
+        cross = measure_transition(cross_frames, "status", "chat", stage_w)
+        same_frames, same_stage_w = await page.click_and_sample("history", 1200)
+        same = measure_transition(same_frames, "chat", "history", same_stage_w)
+
+        if env.args.reduce_motion:
+            for name in ("跨组转场时长 700ms", "同组转场时长 240ms"):
+                env.reporter.skip("geometry", name, "--reduce-motion 下直接交换，不测量时长")
+        else:
+            cross_ms = cross["duration"]
+            env.reporter.add(
+                "geometry",
+                "跨组转场时长 700ms",
+                cross_ms is not None and 600 <= cross_ms <= 800,
+                f"实测 {cross_ms} ms（期望 700±100）",
+            )
+            same_ms = same["duration"]
+            env.reporter.add(
+                "geometry",
+                "同组转场时长 240ms",
+                same_ms is not None and 160 <= same_ms <= 320,
+                f"实测 {same_ms} ms（期望 240±80）",
+            )
+
+        worst_sum = max(cross["max_sum_error"], same["max_sum_error"])
+        env.reporter.add(
+            "geometry",
+            "双裁切宽度守恒（误差≤2px）",
+            worst_sum <= 2.0,
+            f"旧页+新页 与舞台宽度最大偏差 {worst_sum:.2f}px",
+        )
+        worst_inner = max(cross["inner_spread"], same["inner_spread"])
+        env.reporter.add(
+            "geometry",
+            "内层面板宽度稳定（变化≤1px）",
+            worst_inner <= 1.0,
+            f"内层宽度极差 {worst_inner:.2f}px",
+        )
+
+        jump_frames, jump_stage_w = await page.click_and_sample("approvals", 1700)
+        jump = measure_transition(jump_frames, "history", "approvals", jump_stage_w)
+        env.reporter.add(
+            "geometry",
+            "任意跳转不播放中间页",
+            not jump["intermediates"],
+            f"过渡期间出现中间页 {jump['intermediates']}",
+        )
+
+        await page.settle()
+        snapshot = await page.clip_snapshot()
+        visible = [item["key"] for item in snapshot if float(item.get("width") or 0.0) > 1.0]
+        target = next((item for item in snapshot if item.get("key") == "approvals"), None)
+        hidden_ok = all(
+            item.get("ariaHidden") == "true" and bool(item.get("inert"))
+            for item in snapshot
+            if item.get("key") != "approvals"
+        )
+        target_width = float(target.get("width") or 0.0) if target else 0.0
+        terminal_ok = (
+            visible == ["approvals"]
+            and abs(target_width - jump_stage_w) <= 2.0
+            and hidden_ok
+        )
+        env.reporter.add(
+            "geometry",
+            "终态只有目标页可见",
+            terminal_ok,
+            f"可见页 {visible}，目标宽 {target_width}px / 舞台 {jump_stage_w}px，"
+            f"非目标 aria-hidden+inert={hidden_ok}",
+        )
+    except UiCheckError as exc:
+        for name in checks:
+            env.reporter.add("geometry", name, False, str(exc))
 
 
 async def suite_navigation(env: CheckEnv) -> None:
