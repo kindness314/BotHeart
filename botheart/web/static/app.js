@@ -78,6 +78,11 @@ function splitList(s) {
 
 const REDUCE = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+/* 运行时可变的动态偏好：用户在系统里切换后无需刷新 */
+function reduceMotion() {
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
 /* 开场计数（demo：800ms 计数 + 完成后 countUp + reveal） */
 (function boot() {
   const bar = $("#bootbar"), num = $("#bootnum"), boot = $("#boot");
@@ -789,7 +794,7 @@ function renderSubbar(idx) {
   bar.classList.remove("hidden");
   const grpLabel = document.querySelector("#tabbar .tab[data-group='" + g + "'] .zh")?.textContent || "";
   bar.innerHTML =
-    "<button type='button' class='drawer-tab' aria-label='展开导航'><i></i></button>" +
+    "<button type='button' class='drawer-tab' aria-label='展开导航' aria-controls='subbar' aria-expanded='false'><span class='rack'><i></i></span></button>" +
     (pages.length < 2 ? "" :
     "<div class='subgrp'><div class='inner'>" +
     "<span class='grp-label'>" + grpLabel + "</span>" +
@@ -803,27 +808,74 @@ function renderSubbar(idx) {
       "<button type='button' class='sub' data-act='" + q.act + "'>" + q.label + "</button>"
     ).join("") +
     "</div></div>";
+  syncDrawer();
 }
 const QUICK_ACTS = {
   "refresh-status": () => loadStatus().catch((e) => toast(e.message, true)),
   "export": () => $("#btnExport").click(),
   "refresh-approvals": () => loadApprovals().catch((e) => toast(e.message, true)),
 };
-/* 抽屉 hover：指针进把手/抽屉滑出，离开弹回 */
+
+/* 抽屉：hover 展开/离开弹回；点击或 Enter/Space 钉住开合；Escape 收起并归还焦点 */
+let drawerPinned = false;
+let drawerHover = false;
+function drawerParts() {
+  const bar = $("#subbar");
+  const tab = bar ? bar.querySelector(".drawer-tab") : null;
+  return { bar, tab };
+}
+function syncDrawer() {
+  const { bar, tab } = drawerParts();
+  if (!bar) return;
+  const open = drawerPinned || drawerHover;
+  bar.classList.toggle("open", open);
+  if (!tab) return;
+  tab.setAttribute("aria-expanded", open ? "true" : "false");
+  tab.setAttribute("aria-label", open ? "收起导航" : "展开导航");
+}
+function closeDrawer(returnFocus) {
+  drawerPinned = false;
+  drawerHover = false;
+  syncDrawer();
+  const { tab } = drawerParts();
+  if (returnFocus && tab) tab.focus({ preventScroll: true });
+}
 document.addEventListener("pointerover", (e) => {
-  if (REDUCE) return;
-  if (e.target.closest && e.target.closest("#subbar")) $("#subbar").classList.add("open");
+  if (reduceMotion()) return;
+  if (!e.target.closest || !e.target.closest("#subbar")) return;
+  drawerHover = true;
+  syncDrawer();
 });
 document.addEventListener("pointerout", (e) => {
-  if (REDUCE) return;
-  if (e.target.closest && e.target.closest("#subbar") && !e.relatedTarget?.closest("#subbar")) $("#subbar").classList.remove("open");
+  if (reduceMotion()) return;
+  if (!e.target.closest || !e.target.closest("#subbar")) return;
+  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#subbar")) return;
+  drawerHover = false;
+  syncDrawer();
 });
 $("#subbar").addEventListener("click", (e) => {
   const tab = e.target.closest(".drawer-tab");
-  if (tab) return; /* 把手仅 hover 附件；开合由 hover 驱动 */
+  if (tab) {
+    const { bar } = drawerParts();
+    drawerPinned = !(drawerPinned || (bar && bar.classList.contains("open")));
+    drawerHover = false;
+    syncDrawer();
+    tab.focus({ preventScroll: true });
+    return;
+  }
   const actBtn = e.target.closest(".sub[data-act]");
   if (actBtn) { QUICK_ACTS[actBtn.dataset.act]?.(); return; }
-  /* .sub[data-page] 的切页由 BHNav 统一接管 */
+  const pageBtn = e.target.closest(".sub[data-page]");
+  if (pageBtn) closeDrawer(false); /* 切页由 BHNav 统一接管 */
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const { bar } = drawerParts();
+  if (!bar || !bar.classList.contains("open")) return;
+  const modal = document.querySelector(".modal-backdrop:not(.hidden)");
+  if (modal) return; /* 弹窗优先消费 Escape */
+  e.preventDefault();
+  closeDrawer(true);
 });
 
 const TAB_LOADERS = {
@@ -871,33 +923,33 @@ const bhNav = window.BHNav.create({
     else clearInterval(logTimer);
     const loader = TAB_LOADERS[key];
     if (loader) loader().catch((e) => toast("加载失败：" + e.message, true));
-    const chatText = $("#chatText");
-    if (key === "chat" && chatText) chatText.focus({ preventScroll: true });
     paint(index);
-    updateScene(index, key, source);
+    updateScene(index, key);
   },
 });
 
-/* 目标落定时的过渡表现：内容从运动方向进场 + 背景幕词 + 心电脉冲 */
-function updateScene(index, key, source) {
-  const panel = document.getElementById("page-" + key);
-  if (panel && panel.firstElementChild && !REDUCE) {
-    const inner = panel.firstElementChild;
-    inner.classList.remove("arrive-l", "arrive-r");
-    void inner.offsetWidth; /* 重置动画 */
-    inner.classList.add(index >= lastNavIdx ? "arrive-r" : "arrive-l");
-  }
+/* 页面落定（转场结束 / 减少动态直接交换）后，聊天屏把焦点送到输入框 */
+document.addEventListener("bh:pageshown", (event) => {
+  const key = event.detail && event.detail.key;
+  if (key !== "chat") return;
+  const panel = document.getElementById("page-chat");
+  const chatText = $("#chatText");
+  if (chatText && panel && panel.scrollTop <= 1) chatText.focus({ preventScroll: true });
+});
+
+/* 目标落定时的过渡表现：背景幕词 + 心电脉冲（内容区不再有独立的进场动画） */
+function updateScene(index, key) {
   const gEl = document.getElementById("ghost");
   if (gEl) {
     const word = ["芯", "心", "伴", "长"][Math.max(0, Math.min(3, Math.round((index / (TAB_ORDER.length - 1)) * 3)))];
-    if (gEl.textContent !== word && !REDUCE) {
+    if (gEl.textContent !== word && !reduceMotion()) {
       gEl.textContent = word;
       gEl.classList.remove("swap");
       void gEl.offsetWidth;
       gEl.classList.add("swap");
     }
   }
-  if (!REDUCE) window.__pulse = { t0: performance.now(), dir: index >= lastNavIdx ? 1 : -1 };
+  if (!reduceMotion()) window.__pulse = { t0: performance.now(), dir: index >= lastNavIdx ? 1 : -1 };
   lastNavIdx = index;
 }
 

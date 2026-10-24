@@ -358,24 +358,13 @@ main.viewport {
 .panel::-webkit-scrollbar { width: 6px; }
 .panel::-webkit-scrollbar-thumb { background: var(--scroll-thumb, #333); }
 .panel-in { max-width: 1180px; margin: 0 auto; will-change: transform; }
+/* 横向拖拽由导航控制器接管；纵向滚动仍交给浏览器 */
+.panel { touch-action: pan-y; }
 
-/* 页间衔接：两段式——先从运动方向滑入（340ms），落定前轻呼吸一下（200ms），衔接不生硬 */
-.panel.focus { z-index: 1; }
-/* 拖轨手势期间抑制文本选择（防拖横切页时选中沿途文字） */
+/* 页间衔接：双裁切宽度转场（导航控制器）负责，内容区不再单独播放进场动画 */
+/* 拖拽手势期间抑制文本选择（防拖横切页时选中沿途文字） */
 body.dragging-track { user-select: none; -webkit-user-select: none; }
 body.dragging-track ::selection { background: transparent; }
-@keyframes arriveFromRight {
-  0% { opacity: 0; transform: translateX(52px) scale(.992); filter: blur(3px); }
-  62% { opacity: 1; transform: translateX(-2px) scale(1.001); filter: blur(0); }
-  100% { opacity: 1; transform: none; }
-}
-@keyframes arriveFromLeft {
-  0% { opacity: 0; transform: translateX(-52px) scale(.992); filter: blur(3px); }
-  62% { opacity: 1; transform: translateX(2px) scale(1.001); filter: blur(0); }
-  100% { opacity: 1; transform: none; }
-}
-.panel-in.arrive-r { animation: arriveFromRight 540ms var(--ease) both; }
-.panel-in.arrive-l { animation: arriveFromLeft 540ms var(--ease) both; }
 
 /* 背景 ghost 大字换幕：墨渗（描边渐显 + 轻微上浮），与幕色同呼吸 */
 .bg-layers .ghost { transition: none; }
@@ -400,10 +389,27 @@ body.dragging-track ::selection { background: transparent; }
   transition: transform 420ms cubic-bezier(.34, 1.4, .34, 1); /* 弹性抽屉 */
 }
 .subbar.open { transform: translateX(0); }
+/* 抽屉把手：视觉齿条仍是 14px，但按钮本体 44x96 保证指针/触摸命中区 */
 .subbar .drawer-tab {
   position: absolute;
-  right: -14px;
-  top: 0;
+  right: -30px;
+  top: -4px;
+  width: 44px;
+  height: 96px;
+  z-index: 2; /* 命中区必须盖在子页块之上 */
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-dim);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.subbar .drawer-tab .rack {
+  position: absolute;
+  left: 0;
+  top: 4px;
   width: 14px;
   height: 88px;
   display: flex;
@@ -413,20 +419,23 @@ body.dragging-track ::selection { background: transparent; }
   border: 1px solid var(--w-30);
   border-right: none;
   clip-path: polygon(0 0, 100% 0, 100% 100%, 6px 100%, 0 calc(100% - 6px));
-  color: var(--fg-dim);
-  cursor: pointer;
-  padding: 0;
 }
 /* 齿条刻线：三条短横，工业齿孔感 */
-.subbar .drawer-tab i {
+.subbar .drawer-tab .rack i {
   display: block;
   width: 6px;
   height: 22px;
   background: repeating-linear-gradient(180deg, var(--w-38) 0 2px, transparent 2px 7px);
   transition: background var(--t-fast) var(--ease);
 }
-.subbar .drawer-tab:hover { border-color: var(--theme); }
-.subbar .drawer-tab:hover i { background: repeating-linear-gradient(180deg, var(--theme) 0 2px, transparent 2px 7px); }
+.subbar .drawer-tab:hover .rack,
+.subbar .drawer-tab:focus-visible .rack { border-color: var(--theme); }
+.subbar .drawer-tab:hover .rack i,
+.subbar .drawer-tab:focus-visible .rack i,
+.subbar .drawer-tab[aria-expanded="true"] .rack i {
+  background: repeating-linear-gradient(180deg, var(--theme) 0 2px, transparent 2px 7px);
+}
+.subbar .drawer-tab:focus-visible { outline: 2px solid var(--theme); outline-offset: -2px; }
 .subbar .subgrp {
   display: flex;
   flex-direction: column;

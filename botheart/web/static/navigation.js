@@ -16,8 +16,13 @@
   };
   var DURATION_CROSS_GROUP = 700;
   var DURATION_SAME_GROUP = 240;
+  var DURATION_SNAP_BACK = 180;
   var WHEEL_LOCK_HORIZONTAL = 600;
   var WHEEL_LOCK_VERTICAL = 760;
+  var DRAG_SAMPLES = 6;
+  var DRAG_SLOP = 6;
+  var DRAG_DISTANCE_RATIO = 0.18;
+  var DRAG_VELOCITY = 0.45;
   var REDUCE_QUERY = "(prefers-reduced-motion: reduce)";
 
   function clamp(value, min, max) {
@@ -69,6 +74,7 @@
     var index = 0;
     var pending = null;
     var anim = null;
+    var drag = null;
     var stageWidth = 0;
     var wheelLockUntil = 0;
 
@@ -86,6 +92,13 @@
       clip.dataset.clip = page.key;
       stage.appendChild(clip);
       page.clip = clip;
+      /* 页面容器是可聚焦的目标（键盘落在页面时必须能在视口内被读出） */
+      if (!panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1");
+      panel.setAttribute("role", "region");
+      panel.setAttribute("aria-label", labelOf(page, page.index));
+      Array.prototype.forEach.call(panel.querySelectorAll("h1, h2"), function (heading) {
+        if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+      });
     });
 
     function measure() {
@@ -110,7 +123,12 @@
         page.clip.removeAttribute("aria-hidden");
         page.clip.removeAttribute("inert");
       }
-      page.clip.classList.toggle("is-hidden", Boolean(hidden));
+    }
+
+    /* 转场期间内容区不可输入；导航控件在舞台外，保持可用 */
+    function setStageLocked(locked) {
+      if (locked) stage.setAttribute("inert", "");
+      else stage.removeAttribute("inert");
     }
 
     function layoutSingle(activePage) {
@@ -150,7 +168,10 @@
       moveFill();
       if (dots) {
         Array.prototype.forEach.call(dots.children, function (dot, i) {
-          dot.classList.toggle("on", i === page.index);
+          var on = i === page.index;
+          dot.classList.toggle("on", on);
+          if (on) dot.setAttribute("aria-current", "true");
+          else dot.removeAttribute("aria-current");
         });
       }
       if (idxEl) {
@@ -178,18 +199,88 @@
       onActivate(page.key, page.index, source || "program");
     }
 
+    /* ---------------- 焦点：回顶主标题 / 视口内首个可见标题或控件 / 页面容器 ---------------- */
+
+    function inWindow(el) {
+      var rect = el.getBoundingClientRect();
+      return (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.top >= -1 &&
+        rect.left >= -1 &&
+        rect.bottom <= window.innerHeight + 1 &&
+        rect.right <= window.innerWidth + 1
+      );
+    }
+
+    function focusCandidate(panel) {
+      var headings = panel.querySelectorAll("h1, h2");
+      if (panel.scrollTop <= 1) {
+        if (headings.length) return headings[0];
+        return panel;
+      }
+      var headingsVisible = Array.prototype.filter.call(headings, inWindow);
+      if (headingsVisible.length) return headingsVisible[0];
+      var controls = panel.querySelectorAll(
+        "h3, button, input, select, textarea, a[href], [tabindex='0']"
+      );
+      for (var i = 0; i < controls.length; i++) {
+        if (inWindow(controls[i])) return controls[i];
+      }
+      return panel;
+    }
+
+    /* 切页落定后把焦点送进新页：不聚焦视口外元素，不改变已恢复的 scrollTop */
+    function focusPage(page) {
+      if (!page) return;
+      var panel = page.element;
+      var active = document.activeElement;
+      if (active && panel.contains(active)) return;
+      var target = focusCandidate(panel);
+      try {
+        target.focus({ preventScroll: true });
+      } catch (err) {
+        target = panel;
+      }
+      if (document.activeElement !== target) {
+        try {
+          panel.focus({ preventScroll: true });
+        } catch (err) {
+          panel.focus();
+        }
+      }
+    }
+
+    function announce(page) {
+      try {
+        document.dispatchEvent(
+          new CustomEvent("bh:pageshown", { detail: { key: page.key, index: page.index } })
+        );
+      } catch (err) {
+        /* CustomEvent 不可用时静默（老浏览器） */
+      }
+    }
+
     /* ---------------- 转场 ---------------- */
 
-    function finishTransition() {
+    function finishTransition(silent) {
       var done = anim;
       anim = null;
       var target = done ? done.to : pages[index];
       layoutSingle(target);
       target.element.scrollLeft = 0;
+      setStageLocked(false);
       if (pending) {
         var queued = pending;
         pending = null;
-        if (queued.index !== index) startTransition(queued.index, queued.source);
+        if (queued.index !== index) {
+          startTransition(queued.index, queued.source);
+          return done;
+        }
+      }
+      if (!silent) {
+        focusPage(target);
+        announce(target);
       }
       return done;
     }
@@ -209,7 +300,7 @@
       finishTransition();
     }
 
-    function startTransition(targetIndex, source) {
+    function startTransition(targetIndex, source, startProgress) {
       var from = pages[index];
       var to = pages[targetIndex];
       if (!from || !to || from.index === to.index) {
@@ -220,6 +311,7 @@
       var duration = prefersReducedMotion()
         ? 0
         : sameGroup ? DURATION_SAME_GROUP : DURATION_CROSS_GROUP;
+      var entered = clamp(Number(startProgress) || 0, 0, 1);
 
       activate(to, source);
       measure();
@@ -240,15 +332,18 @@
         pending = null;
         layoutSingle(to);
         to.element.scrollLeft = 0;
+        focusPage(to);
+        announce(to);
         return;
       }
 
-      setClipWidth(from, stageWidth);
-      setClipWidth(to, 0);
+      setStageLocked(true);
+      setClipWidth(from, stageWidth * (1 - entered));
+      setClipWidth(to, stageWidth * entered);
       anim = {
         from: from,
         to: to,
-        start: performance.now(),
+        start: performance.now() - duration * entered,
         duration: duration,
         source: source || "program",
         raf: 0
@@ -256,10 +351,40 @@
       anim.raf = window.requestAnimationFrame(step);
     }
 
+    /* 手势未过阈值时回弹到当前页（不切页） */
+    function snapBack(from, to, progress) {
+      var entered = clamp(Number(progress) || 0, 0, 1);
+      if (prefersReducedMotion() || entered <= 0) {
+        layoutSingle(from);
+        setStageLocked(false);
+        return;
+      }
+      var start = performance.now();
+      function stepBack(now) {
+        var k = clamp((now - start) / DURATION_SNAP_BACK, 0, 1);
+        var u = entered * (1 - EASE_IN_OUT_QUAD(k));
+        var width = stageWidth || measure();
+        setClipWidth(from, width * (1 - u));
+        setClipWidth(to, width * u);
+        if (k < 1) {
+          window.requestAnimationFrame(stepBack);
+          return;
+        }
+        layoutSingle(from);
+        setStageLocked(false);
+      }
+      setStageLocked(true);
+      window.requestAnimationFrame(stepBack);
+    }
+
+    /* 进行中的意图目标：转场里以最后排队的意图为基准继续累计 */
+    function intentIndex() {
+      return pending ? pending.index : index;
+    }
+
     function goTo(targetIndex, source) {
       var target = clamp(Math.round(Number(targetIndex) || 0), 0, pages.length - 1);
       if (anim) {
-        /* 转场中只记最后一个目标，落定后再开始下一段 */
         pending = { index: target, source: source || "program" };
         return index;
       }
@@ -272,11 +397,11 @@
     }
 
     function next(source) {
-      return goTo(index + 1, source || "program");
+      return goTo(intentIndex() + 1, source || "program");
     }
 
     function prev(source) {
-      return goTo(index - 1, source || "program");
+      return goTo(intentIndex() - 1, source || "program");
     }
 
     function current() {
@@ -288,7 +413,7 @@
     }
 
     function refresh() {
-      if (anim) finishTransition();
+      if (anim) finishTransition(true);
       measure();
       pages.forEach(function (page) {
         setPanelWidth(page, stageWidth);
@@ -357,7 +482,9 @@
         event.preventDefault();
         if (Date.now() < wheelLockUntil) return;
         wheelLockUntil = Date.now() + WHEEL_LOCK_HORIZONTAL;
-        if (event.deltaX > 0) next("wheel"); else prev("wheel");
+        var horizontal = intentIndex();
+        if (event.deltaX > 0) goTo(horizontal + 1, "wheel");
+        else goTo(horizontal - 1, "wheel");
         return;
       }
       if (!panel) return;
@@ -371,17 +498,172 @@
       }
     }
 
+    /* ---------------- 拖拽：最近 6 点速度采样，一次手势最多一页 ---------------- */
+
+    function dragTargetIndex(sign) {
+      var from = pages[index];
+      if (!from) return -1;
+      var candidate = from.index + sign;
+      return candidate >= 0 && candidate < pages.length ? candidate : -1;
+    }
+
+    function interactiveTarget(node) {
+      if (!node || !node.closest) return false;
+      return Boolean(
+        node.closest(
+          "button, a, input, textarea, select, label, [contenteditable], [role='button'], #subbar"
+        )
+      );
+    }
+
+    function dragLayoutStart(state) {
+      var from = pages[index];
+      var sign = state.dx < 0 ? 1 : -1;
+      var targetIndex = dragTargetIndex(sign);
+      if (targetIndex < 0) return false;
+      var to = pages[targetIndex];
+      measure();
+      pages.forEach(function (page) {
+        if (page.index !== from.index && page.index !== to.index) {
+          setClipWidth(page, 0);
+          setHidden(page, true);
+        } else {
+          setPanelWidth(page, stageWidth);
+          page.element.scrollLeft = 0;
+        }
+      });
+      setHidden(from, false);
+      setHidden(to, false);
+      state.from = from;
+      state.to = to;
+      state.sign = sign;
+      if (viewport) viewport.scrollLeft = 0;
+      stage.scrollLeft = 0;
+      return true;
+    }
+
+    function dragLayoutApply(state) {
+      var width = stageWidth || measure();
+      var open = clamp(Math.abs(state.dx), 0, width);
+      setClipWidth(state.from, width - open);
+      setClipWidth(state.to, open);
+    }
+
+    function sampledVelocity(samples) {
+      if (samples.length < 2) return 0;
+      var first = samples[0];
+      var last = samples[samples.length - 1];
+      var span = last.t - first.t;
+      if (span <= 0) return 0;
+      return (last.x - first.x) / span;
+    }
+
+    function onPointerDown(event) {
+      if (anim || drag || event.button !== 0 || event.isPrimary === false) return;
+      if (!viewport || !viewport.contains(event.target)) return;
+      if (interactiveTarget(event.target)) return;
+      drag = {
+        id: event.pointerId,
+        x0: event.clientX,
+        y0: event.clientY,
+        dx: 0,
+        active: false,
+        from: null,
+        to: null,
+        sign: 0,
+        samples: [{ t: performance.now(), x: event.clientX }]
+      };
+    }
+
+    function onPointerMove(event) {
+      if (!drag || event.pointerId !== drag.id) return;
+      var dx = event.clientX - drag.x0;
+      var dy = event.clientY - drag.y0;
+      if (!drag.active) {
+        if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > DRAG_SLOP) {
+          drag = null;
+          return;
+        }
+        if (Math.abs(dx) < DRAG_SLOP) return;
+        drag.dx = dx;
+        if (!dragLayoutStart(drag)) {
+          drag = null;
+          return;
+        }
+        drag.active = true;
+        document.body.classList.add("dragging-track");
+      }
+      event.preventDefault();
+      drag.dx = dx;
+      drag.samples.push({ t: performance.now(), x: event.clientX });
+      while (drag.samples.length > DRAG_SAMPLES) drag.samples.shift();
+      dragLayoutApply(drag);
+    }
+
+    function onPointerUp(event) {
+      if (!drag || event.pointerId !== drag.id) return;
+      var state = drag;
+      drag = null;
+      document.body.classList.remove("dragging-track");
+      if (!state.active) return;
+      var width = stageWidth || measure();
+      var distance = Math.abs(state.dx);
+      var velocity = sampledVelocity(state.samples);
+      var committed =
+        distance >= Math.min(140, width * DRAG_DISTANCE_RATIO) ||
+        Math.abs(velocity) > DRAG_VELOCITY;
+      var progress = width > 0 ? clamp(distance / width, 0, 1) : 0;
+      if (committed) {
+        startTransition(state.to.index, "drag", progress);
+      } else {
+        snapBack(state.from, state.to, progress);
+      }
+    }
+
+    function onPointerCancel(event) {
+      if (!drag || event.pointerId !== drag.id) return;
+      var state = drag;
+      drag = null;
+      document.body.classList.remove("dragging-track");
+      if (!state.active) return;
+      var width = stageWidth || measure();
+      snapBack(state.from, state.to, width > 0 ? clamp(Math.abs(state.dx) / width, 0, 1) : 0);
+    }
+
+    function onSelectStart(event) {
+      if (drag) event.preventDefault();
+    }
+
+    function onDotsKeydown(event) {
+      var dot = event.target.closest && event.target.closest("[data-page]");
+      if (!dot || !dots || !dots.contains(dot)) return;
+      if (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar") return;
+      event.preventDefault();
+      var targetIndex = pages.findIndex(function (page) { return page.key === dot.dataset.page; });
+      if (targetIndex >= 0) goTo(targetIndex, "dots");
+    }
+
     function onResize() {
       refresh();
     }
 
     if (tabbar) tabbar.addEventListener("click", onTabClick);
     if (subbar) subbar.addEventListener("click", onSubbarClick);
-    if (dots) dots.addEventListener("click", onDotsClick);
+    if (dots) {
+      dots.addEventListener("click", onDotsClick);
+      dots.addEventListener("keydown", onDotsKeydown);
+    }
     if (prevBtn) prevBtn.addEventListener("click", onPrevClick);
     if (nextBtn) nextBtn.addEventListener("click", onNextClick);
     document.addEventListener("keydown", onKeydown);
-    if (viewport) viewport.addEventListener("wheel", onWheel, { passive: false });
+    if (viewport) {
+      viewport.addEventListener("wheel", onWheel, { passive: false });
+      viewport.addEventListener("pointerdown", onPointerDown);
+      window.addEventListener("pointermove", onPointerMove, { passive: false });
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
+    }
+    document.addEventListener("selectstart", onSelectStart);
     window.addEventListener("resize", onResize);
 
     /* ---------------- 初始化 ---------------- */
