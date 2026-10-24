@@ -63,6 +63,24 @@ function esc(s) {
     .replace(/'/g, "&#39;");
 }
 
+/* 四屏（运行状态 / 测试对话 / 会话 / 记忆库）统一状态语言：
+   加载、空、失败、成功都写在屏内。失败只陈述“哪次读取没拿到 + 可重试”，
+   不推断数据是否安全，也不靠颜色表达状态。 */
+function reasonOf(e) {
+  const raw = String((e && e.message) || "").trim();
+  if (!raw) return "未知原因";
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) return "网络不可用";
+  return raw;
+}
+
+function readFailed(reason) {
+  return "读取失败：" + reason + "。可稍后重试。";
+}
+
+function readErrorHtml(reason) {
+  return "<p class='empty-state error-state' role='status'>" + esc(readFailed(reason)) + "</p>";
+}
+
 function setVal(id, v) {
   const el = $("#" + id);
   if (!el) return;
@@ -370,7 +388,7 @@ function renderSubbar(idx) {
   syncDrawer();
 }
 const QUICK_ACTS = {
-  "refresh-status": () => loadStatus().catch((e) => toast(e.message, true)),
+  "refresh-status": () => loadStatus(),
   "export": () => $("#btnExport").click(),
   "refresh-approvals": () => loadApprovals().catch((e) => toast(e.message, true)),
 };
@@ -485,15 +503,15 @@ const bhNav = window.BHNav.create({
   },
 });
 
-/* 首屏叙事事实：状态屏已由首次 onActivate 加载；这里单独补齐真实会话数与人物数。
-   两个请求各自失败各自记录，绝不互相阻塞，也绝不把未知当成 0 以外的猜测。 */
+/* 首屏叙事事实：状态屏已由首次 onActivate 加载；这里补齐真实会话数与人物数。
+   两个请求各自失败各自收敛（会话读失败已在屏内交代），绝不把未知当成 0 以外的猜测。 */
 async function primeStoryFacts() {
-  const results = await Promise.allSettled([loadHistory(), loadPersons()]);
-  results.forEach((result, i) => {
-    if (result.status === "rejected") {
-      console.warn("[BHStory] 首屏" + (i === 0 ? "会话" : "人物") + "事实加载失败", result.reason);
-    }
-  });
+  await loadHistory(); // 读失败也已屏内交代，这里只需要“等它落定”
+  try {
+    await loadPersons();
+  } catch (e) {
+    console.warn("[BHStory] 首屏人物事实加载失败", e);
+  }
   syncStory();
 }
 primeStoryFacts();
@@ -522,8 +540,48 @@ function switchTab(name) {
 /* ---------------- 状态页 ---------------- */
 
 async function loadStatus() {
-  const st = await api("/api/status");
+  let st;
+  try {
+    st = await api("/api/status");
+  } catch (e) {
+    /* 状态读不到时只陈述失败：不改 storyFacts，不猜测机器是否就绪 */
+    const reason = reasonOf(e);
+    const stateEl = $("#shState");
+    if (stateEl) stateEl.textContent = "读取失败";
+    const dot = document.querySelector(".sh-state .dot");
+    if (dot) {
+      dot.classList.remove("ok");
+      dot.classList.add("bad");
+    }
+    const lineEl = $("#shLine");
+    if (lineEl) lineEl.textContent = readFailed(reason);
+    const subEl = $("#shSub");
+    if (subEl) subEl.textContent = "";
+    /* 上一次的数字不属于这次读取：清空而不是继续展示成“当前状态” */
+    for (const id of ["#shKpis", "#statusUsage"]) {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    }
+    const grid = $("#statusGrid");
+    if (grid) grid.innerHTML = readErrorHtml(reason);
+    const extra = $("#statusExtra");
+    if (extra) extra.innerHTML = '<h3>概览</h3><p class="hint">本次读取失败，概览暂不可用。</p>';
+    /* 连状态接口都拿不到 → 页头徽标同步说明；HTTP 4xx/5xx 说明服务还在，只在屏内说 */
+    if (reason === "网络不可用") {
+      const badge = $("#connStatus");
+      if (badge) {
+        badge.textContent = "连接失败：" + reason;
+        badge.classList.add("error");
+      }
+    }
+    return;
+  }
   const s = st.services || {};
+  const badge = $("#connStatus");
+  if (badge) {
+    badge.textContent = "已连接";
+    badge.classList.remove("error");
+  }
   const cards = [
     {
       name: "大模型",
@@ -579,7 +637,10 @@ async function loadStatus() {
   const allOk = okCount === cards.length;
   $("#shState").textContent = allOk ? "全部正常" : okCount + "/" + cards.length + " 服务正常";
   const dot = document.querySelector(".sh-state .dot");
-  if (dot) dot.classList.add(allOk ? "ok" : "bad");
+  if (dot) {
+    dot.classList.remove("ok", "bad");
+    dot.classList.add(allOk ? "ok" : "bad");
+  }
   $("#shLine").textContent = allOk ? "所有服务正常。" : cards.filter((c) => !c.ok).map((c) => c.name).join("、") + " 异常。";
   $("#shSub").textContent = "最近同步 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
   const kpis = [
@@ -611,7 +672,7 @@ async function loadStatus() {
   refreshNews();
 }
 $("#btnRefreshStatus").addEventListener("click", () => {
-  loadStatus().catch((e) => toast(e.message, true));
+  loadStatus();
 });
 
 /* 导出数据备份：带鉴权下载 JSON */
@@ -1291,7 +1352,17 @@ async function loadMemories() {
   const limit = Number($("#memLimit").value) || 50;
   const qs = new URLSearchParams({ person_id: personId, status, limit: String(limit) });
   if (kind) qs.set("kind", kind);
-  const rows = await api("/api/memories?" + qs.toString());
+  let rows;
+  try {
+    rows = await api("/api/memories?" + qs.toString());
+  } catch (e) {
+    /* 读不到就说明读不到，不把空态当成“没有记忆” */
+    const wrap = $("#memRows");
+    if (wrap) wrap.innerHTML = readErrorHtml(reasonOf(e));
+    $("#memEmpty").classList.add("hidden");
+    revealSeen($("#page-memories"));
+    return;
+  }
   const wrap = $("#memRows");
   wrap.innerHTML = "";
   const kindNames = { core: "核心", episodic: "事件", semantic: "语义" };
@@ -1314,8 +1385,8 @@ async function loadMemories() {
       try {
         await api("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
         toast("已删除");
-        loadMemories().catch(() => {});
-        loadStatus().catch(() => {});
+        loadMemories();
+        loadStatus();
       } catch (e) {
         toast(e.message, true);
       }
@@ -1327,10 +1398,10 @@ async function loadMemories() {
 }
 
 $("#btnMemoryQuery").addEventListener("click", () => {
-  loadMemories().catch((e) => toast(e.message, true));
+  loadMemories();
 });
 $("#btnMemoryRefresh").addEventListener("click", () => {
-  loadMemories().catch((e) => toast(e.message, true));
+  loadMemories();
 });
 
 /* ---------------- 人物页 ---------------- */
@@ -1561,7 +1632,7 @@ function appendChat(role, text) {
 async function sendChat() {
   const input = $("#chatText");
   const text = input.value.trim();
-  if (!text) return;
+  if (!text || input.disabled) return;
   appendChat("user", text);
   input.value = "";
   input.disabled = true;
@@ -1570,9 +1641,12 @@ async function sendChat() {
     const r = await api("/api/chat/test", { method: "POST", body: { text } });
     sending.textContent = r.reply || "（空回复）";
     /* 叙事实体只认服务端事实：重新读取会话列表，而不是从本地气泡猜测 */
-    await loadHistory().catch(() => {});
+    await loadHistory();
   } catch (e) {
-    sending.textContent = "（调用失败：" + e.message + "）";
+    /* 失败不抹掉这次输入：文本放回输入框，原因与下一步写在 bot 气泡里 */
+    sending.textContent = "回复未完成：" + reasonOf(e) + "。输入内容仍可继续修改。";
+    sending.classList.add("fail");
+    if (!input.value.trim()) input.value = text;
   } finally {
     input.disabled = false;
     input.focus({ preventScroll: true });
@@ -1593,13 +1667,21 @@ let historyChannel = "";
 let historyOldestTs = 0;
 
 async function loadHistory() {
-  const r = await api("/api/channels");
+  let r;
+  try {
+    r = await api("/api/channels");
+  } catch (e) {
+    /* 会话列表读不到时保留已知计数，只在屏内说明失败 */
+    const box = $("#historyChannels");
+    if (box) box.innerHTML = readErrorHtml(reasonOf(e));
+    return;
+  }
   storyFacts.sessionCount = r.length;
   syncStory();
   const box = $("#historyChannels");
   box.innerHTML = "";
   if (!r.length) {
-    box.innerHTML = '<p class="empty-state">暂无会话</p>';
+    box.innerHTML = '<p class="empty-state">还没有会话。第一段对话会从这里开始。</p>';
     return;
   }
   for (const c of r) {
@@ -1701,22 +1783,26 @@ async function loadHistoryMessages(older) {
 async function selectHistoryChannel(key) {
   historyChannel = key;
   historyOldestTs = 0;
-  $("#historyMessages").innerHTML = '<p class="hint">加载中…</p>';
+  $("#historyMessages").innerHTML = '<p class="hint">正在读取消息…</p>';
   $("#btnHistoryMore").classList.add("hidden");
   try {
     await loadHistoryMessages(false);
   } catch (e) {
-    $("#historyMessages").innerHTML = `<p class="hint">加载失败：${esc(e.message)}</p>`;
+    $("#historyMessages").innerHTML = readErrorHtml(reasonOf(e));
   }
-  loadHistory().catch(() => {}); // 刷新通道高亮
+  loadHistory(); // 刷新通道高亮
 }
 
 $("#btnHistoryRefresh").addEventListener("click", () => {
-  loadHistory().catch((e) => toast(e.message, true));
-  if (historyChannel) loadHistoryMessages(false).catch(() => {});
+  loadHistory();
+  if (historyChannel) {
+    loadHistoryMessages(false).catch((e) => {
+      $("#historyMessages").innerHTML = readErrorHtml(reasonOf(e));
+    });
+  }
 });
 $("#btnHistoryMore").addEventListener("click", () => {
-  loadHistoryMessages(true).catch((e) => toast(e.message, true));
+  loadHistoryMessages(true).catch((e) => toast(readFailed(reasonOf(e)), true));
 });
 
 /* ---------------- 任务板页 ---------------- */
@@ -2011,15 +2097,8 @@ $("#btnLogin").addEventListener("click", showLogin);
 
 /* ---------------- 启动 ---------------- */
 
-(function init() {
-  loadStatus().catch((e) => {
-    if (!e.unauthorized) {
-      const badge = $("#connStatus");
-      badge.textContent = "连接失败：" + e.message;
-      badge.classList.add("error");
-    }
-  });
-})();
+/* 首屏状态读取自己处理失败（屏内文案 + 页头连接徽标），不再向调用方抛错 */
+loadStatus();
 
 /* ---------------- QQ 管理（以机器人身份直接管理 QQ） ---------------- */
 

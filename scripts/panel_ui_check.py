@@ -28,6 +28,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -56,6 +57,14 @@ TOKEN_KEY = "botheart_admin_token"
 DEFAULT_VIEWPORT = "1280x840"
 DEFAULT_SUITE = "geometry"
 ALL_SUITES = ("geometry", "navigation", "accessibility", "narrative")
+
+# Task 5 四屏样本（运行状态 / 测试对话 / 会话 / 记忆库）的文案基线。
+FOUR_SCREENS = ("status", "chat", "history", "memories")
+COPY_NEWS_INITIAL = "正在读取本机状态…"
+COPY_HISTORY_EMPTY = "还没有会话。第一段对话会从这里开始。"
+COPY_MEMORY_EMPTY = "还没有记忆。随着真实对话积累，这里会留下共同的轨迹。"
+COPY_READ_FAILED = re.compile(r"^读取失败：\S.*。可稍后重试。$")
+COPY_REPLY_FAILED = re.compile(r"^回复未完成：\S.*。输入内容仍可继续修改。$")
 
 # 与 index.html / app.js 的页面清单一致：13 屏，key 即 section#page-<key>
 PAGE_KEYS = (
@@ -562,6 +571,189 @@ _JS_CHAT_REPLY = """
 })()
 """
 
+_JS_CHAT_STATE = """
+(() => {
+  const input = document.getElementById('chatText');
+  const bubbles = Array.from(document.querySelectorAll('#chatMessages .bubble'));
+  const bot = bubbles.filter((el) => el.classList.contains('bot'));
+  return {
+    inputValue: input ? input.value : null,
+    inputDisabled: input ? input.disabled : null,
+    placeholder: input ? input.placeholder : null,
+    bubbles: bubbles.length,
+    userTexts: bubbles.filter((el) => el.classList.contains('user')).map((el) => (el.textContent || '').trim()),
+    lastBot: bot.length ? (bot[bot.length - 1].textContent || '').trim() : '',
+  };
+})()
+"""
+
+# 四屏读取失败注入：只让指定 URL 片段 reject，模拟网络级读取失败。
+_JS_FAIL_READS = """
+(patterns) => {
+  if (!window.__bhOriginalFetch) window.__bhOriginalFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (patterns.some((p) => url.indexOf(p) >= 0)) {
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    return window.__bhOriginalFetch.call(window, input, init);
+  };
+  return true;
+}
+"""
+
+# 服务端返回的初始文档文案（首屏静态基线，不受脚本异步替换竞态影响）。
+_JS_INITIAL_DOC_COPY = """
+async () => {
+  const res = await fetch('/', { cache: 'no-store' });
+  const html = await res.text();
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const text = (sel) => {
+    const el = doc.querySelector(sel);
+    return el ? (el.textContent || '').trim() : null;
+  };
+  const historyChannels = doc.querySelector('#historyChannels');
+  const memRows = doc.querySelector('#memRows');
+  return {
+    news: text('#errtext'),
+    memEmpty: text('#memEmpty'),
+    historyInitial: historyChannels ? (historyChannels.textContent || '').trim() : null,
+    memoryInitial: memRows ? (memRows.textContent || '').trim() : null,
+  };
+}
+"""
+
+# 当前可见屏的文案与容器状态。
+_JS_SCREEN_TEXT = """
+(() => {
+  const visible = Array.from(document.querySelectorAll('section.panel')).filter((panel) => {
+    const parent = panel.parentElement;
+    const clip = parent && parent.classList.contains('page-clip') ? parent : panel;
+    return clip.getBoundingClientRect().width > 1;
+  });
+  const panel = visible[0];
+  if (!panel) return null;
+  const key = (panel.id || '').replace(/^page-/, '');
+  const nodes = {
+    shState: '#shState',
+    shLine: '#shLine',
+    historyChannels: '#historyChannels',
+    historyMessages: '#historyMessages',
+    memRows: '#memRows',
+    memEmpty: '#memEmpty',
+  };
+  const out = { key: key, texts: {} };
+  for (const name in nodes) {
+    const el = panel.querySelector(nodes[name]);
+    if (!el) continue;
+    const rect = el.getBoundingClientRect();
+    out.texts[name] = {
+      text: (el.textContent || '').trim().replace(/\\s+/g, ' '),
+      visible: rect.width > 0 && rect.height > 1,
+    };
+  }
+  return out;
+})()
+"""
+
+# 四屏构图探针：横向溢出、主操作位置、关闭动画后的可读性。
+_JS_SCREEN_LAYOUT = """
+(() => {
+  const PRIMARY = {
+    status: '#btnRefreshStatus',
+    chat: '#btnChatSend',
+    history: '#btnHistoryRefresh',
+    memories: '#btnMemoryQuery',
+  };
+  const visible = Array.from(document.querySelectorAll('section.panel')).filter((panel) => {
+    const parent = panel.parentElement;
+    const clip = parent && parent.classList.contains('page-clip') ? parent : panel;
+    return clip.getBoundingClientRect().width > 1;
+  });
+  const panel = visible[0];
+  if (!panel) return null;
+  const key = (panel.id || '').replace(/^page-/, '');
+  const rect = panel.getBoundingClientRect();
+  const inner = panel.querySelector('.panel-in');
+  const contentRight = rect.left + panel.clientWidth;
+  /* 直接子元素不会因为自身 overflow 被裁，需要单独找越界者 */
+  const clippedBy = (el) => {
+    let p = el.parentElement;
+    while (p && p !== panel) {
+      const st = getComputedStyle(p);
+      if (/(auto|scroll|hidden|clip)/.test(st.overflowX)) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  let worst = null;
+  for (const el of panel.querySelectorAll('*')) {
+    const b = el.getBoundingClientRect();
+    if (b.width < 1 || b.height < 1) continue;
+    if (clippedBy(el)) continue;
+    const over = b.right - contentRight;
+    if (over > 1 && (!worst || over > worst.over)) {
+      worst = {
+        over: +over.toFixed(1),
+        tag: el.tagName.toLowerCase(),
+        cls: el.className && typeof el.className === 'string' ? el.className : '',
+        text: (el.textContent || '').trim().slice(0, 40),
+      };
+    }
+  }
+  const btn = panel.querySelector(PRIMARY[key] || '');
+  const br = btn ? btn.getBoundingClientRect() : null;
+  const readable = [];
+  const addReadable = (name, sel) => {
+    const el = panel.querySelector(sel);
+    if (!el) return;
+    const st = getComputedStyle(el);
+    const b = el.getBoundingClientRect();
+    readable.push({
+      name: name,
+      opacity: +Number(st.opacity).toFixed(3),
+      visible: b.width > 0 && b.height > 1 && st.visibility !== 'hidden' && st.display !== 'none',
+      text: (el.textContent || el.getAttribute('placeholder') || '').trim().slice(0, 60),
+    });
+  };
+  addReadable('state', '#shState');
+  addReadable('stateLine', '#shLine');
+  addReadable('historyChannels', '#historyChannels');
+  addReadable('chatInput', '#chatText');
+  addReadable('memEmpty', '#memEmpty');
+  addReadable('memRows', '#memRows');
+  return {
+    key: key,
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    panel: {
+      clientW: panel.clientWidth,
+      scrollW: panel.scrollWidth,
+      clientH: panel.clientHeight,
+      scrollH: panel.scrollHeight,
+      scrollTop: panel.scrollTop,
+      top: +rect.top.toFixed(1),
+      bottom: +rect.bottom.toFixed(1),
+    },
+    doc: { clientW: document.documentElement.clientWidth, scrollW: document.documentElement.scrollWidth },
+    inner: inner ? { w: +inner.getBoundingClientRect().width.toFixed(1) } : null,
+    overflow: worst,
+    primary: btn
+      ? {
+          sel: PRIMARY[key],
+          text: (btn.textContent || '').trim(),
+          w: +br.width.toFixed(1),
+          h: +br.height.toFixed(1),
+          top: +br.top.toFixed(1),
+          bottom: +br.bottom.toFixed(1),
+          left: +br.left.toFixed(1),
+          right: +br.right.toFixed(1),
+          disabled: !!btn.disabled,
+        }
+      : null,
+    readable: readable,
+  };
+})()
+"""
 
 _JS_A11Y_NAV = """
 (() => {
@@ -2328,6 +2520,328 @@ def first_frame_ring_verdict(samples: list[dict[str, Any]]) -> tuple[bool, str]:
     )
 
 
+async def sample_screen_contract(env: CheckEnv) -> None:
+    """四屏样本契约：初始/空/错误文案、失败后输入保留、关闭动画后的下一步、构图。
+
+    必须在空库阶段调用（真实记忆插入前），否则空态无从验证。
+    """
+    page = env.page
+    reporter = env.reporter
+    vw, vh = (int(v) for v in str(env.args.viewport).lower().split("x"))
+    viewport_label = f"{vw}x{vh}"
+
+    # ---- 1) 服务端初始文档文案：首屏未渲染完成前也读得出在做什么 ----
+    try:
+        doc_copy = await page.call(_JS_INITIAL_DOC_COPY, timeout=20.0) or {}
+        reporter.add(
+            "narrative",
+            "首屏新闻条初始文案",
+            doc_copy.get("news") == COPY_NEWS_INITIAL,
+            f"#errtext 初始={doc_copy.get('news')!r}（期望 {COPY_NEWS_INITIAL!r}）",
+        )
+        reporter.add(
+            "narrative",
+            "空记忆文案（初始文档）",
+            doc_copy.get("memEmpty") == COPY_MEMORY_EMPTY,
+            f"#memEmpty 初始={doc_copy.get('memEmpty')!r}（期望 {COPY_MEMORY_EMPTY!r}）",
+        )
+        initial_hint = doc_copy.get("historyInitial") or ""
+        reporter.add(
+            "narrative",
+            "会话屏初始读取提示",
+            initial_hint.startswith("正在读取"),
+            f"#historyChannels 初始={initial_hint!r}（期望以 '正在读取' 开头）",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        for name in ("首屏新闻条初始文案", "空记忆文案（初始文档）", "会话屏初始读取提示"):
+            reporter.add("narrative", name, False, str(exc))
+
+    # ---- 2) 空态：真实空库下由 loader 渲染 ----
+    try:
+        await page.go_to("history")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#historyChannels');"
+            f" return !!el && el.textContent.trim() === {json.dumps(COPY_HISTORY_EMPTY)}; }})()",
+            timeout=15.0,
+        )
+        screen = await page.evaluate(_JS_SCREEN_TEXT) or {}
+        entry = (screen.get("texts") or {}).get("historyChannels") or {}
+        reporter.add(
+            "narrative",
+            "空会话文案（真实空库）",
+            entry.get("text") == COPY_HISTORY_EMPTY and entry.get("visible") is True,
+            f"#historyChannels={entry.get('text')!r} visible={entry.get('visible')}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "空会话文案（真实空库）", False, str(exc))
+
+    try:
+        await page.go_to("memories")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#memEmpty');"
+            f" if (!el) return false; const r = el.getBoundingClientRect();"
+            f" return r.height > 1 && el.textContent.trim() === {json.dumps(COPY_MEMORY_EMPTY)}; }})()",
+            timeout=15.0,
+        )
+        screen = await page.evaluate(_JS_SCREEN_TEXT) or {}
+        entry = (screen.get("texts") or {}).get("memEmpty") or {}
+        reporter.add(
+            "narrative",
+            "空记忆文案（真实空库）",
+            entry.get("text") == COPY_MEMORY_EMPTY and entry.get("visible") is True,
+            f"#memEmpty={entry.get('text')!r} visible={entry.get('visible')}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "空记忆文案（真实空库）", False, str(exc))
+
+    # ---- 3) 读取失败：文案只陈述失败与可重试，不猜测数据安全 ----
+    await page.go_to("status")
+    try:
+        await page.call(_JS_FAIL_READS, ["/api/status"])
+        await page.evaluate(_JS_REFRESH_STATUS)
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#shLine');"
+            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            timeout=15.0,
+        )
+        line = str(await page.evaluate("(document.querySelector('#shLine')||{}).textContent||''")).strip()
+        state_text = str(await page.evaluate("(document.querySelector('#shState')||{}).textContent||''")).strip()
+        reporter.add(
+            "narrative",
+            "读取失败文案（运行状态）",
+            bool(COPY_READ_FAILED.match(line)) and "读取失败" in state_text,
+            f"#shState={state_text!r} #shLine={line!r}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "读取失败文案（运行状态）", False, str(exc))
+    finally:
+        await page.evaluate(_JS_RESTORE_FETCH)
+    try:
+        await page.evaluate(_JS_REFRESH_STATUS)
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#shLine');"
+            " return !!el && el.textContent.trim().indexOf('读取失败') !== 0; })()",
+            timeout=15.0,
+        )
+        # 页头连接徽标也必须跟着恢复，不能把一次失败永久挂在页头
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#connStatus');"
+            " return !!el && el.textContent.trim().indexOf('连接失败') !== 0; })()",
+            timeout=15.0,
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "读取失败后状态页可恢复", False, str(exc))
+
+    await page.go_to("history")
+    try:
+        await page.call(_JS_FAIL_READS, ["/api/channels"])
+        await page.evaluate("(() => { const b = document.querySelector('#btnHistoryRefresh'); if (b) b.click(); })()")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#historyChannels');"
+            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            timeout=15.0,
+        )
+        text = str(
+            await page.evaluate("(document.querySelector('#historyChannels')||{}).textContent||''")
+        ).strip()
+        reporter.add(
+            "narrative",
+            "读取失败文案（会话）",
+            bool(COPY_READ_FAILED.match(text)),
+            f"#historyChannels={text!r}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "读取失败文案（会话）", False, str(exc))
+    finally:
+        await page.evaluate(_JS_RESTORE_FETCH)
+    try:
+        await page.evaluate("(() => { const b = document.querySelector('#btnHistoryRefresh'); if (b) b.click(); })()")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#historyChannels');"
+            f" return !!el && el.textContent.trim() === {json.dumps(COPY_HISTORY_EMPTY)}; }})()",
+            timeout=15.0,
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "读取失败后会话屏可恢复", False, str(exc))
+
+    await page.go_to("memories")
+    try:
+        await page.call(_JS_FAIL_READS, ["/api/memories"])
+        await page.evaluate("(() => { const b = document.querySelector('#btnMemoryQuery'); if (b) b.click(); })()")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#memRows');"
+            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            timeout=15.0,
+        )
+        text = str(await page.evaluate("(document.querySelector('#memRows')||{}).textContent||''")).strip()
+        empty_hidden = bool(
+            await page.evaluate(
+                "(() => { const el = document.querySelector('#memEmpty');"
+                " return !el || el.getBoundingClientRect().height < 2; })()"
+            )
+        )
+        reporter.add(
+            "narrative",
+            "读取失败文案（记忆库）",
+            bool(COPY_READ_FAILED.match(text)) and empty_hidden,
+            f"#memRows={text!r} 空态已隐藏={empty_hidden}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "读取失败文案（记忆库）", False, str(exc))
+    finally:
+        await page.evaluate(_JS_RESTORE_FETCH)
+    try:
+        await page.evaluate("(() => { const b = document.querySelector('#btnMemoryQuery'); if (b) b.click(); })()")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#memEmpty');"
+            f" if (!el) return false; const r = el.getBoundingClientRect();"
+            f" return r.height > 1 && el.textContent.trim() === {json.dumps(COPY_MEMORY_EMPTY)}; }})()",
+            timeout=15.0,
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "读取失败后记忆库可恢复", False, str(exc))
+
+    # ---- 4) 对话失败：保留输入与历史气泡，下一步写在气泡里 ----
+    await page.go_to("chat")
+    before = await page.evaluate(_JS_CHAT_STATE) or {}
+    fail_text = "四屏验证：失败也要留住输入"
+    try:
+        await page.call(_JS_FAIL_READS, ["/api/chat/test"])
+        sent = await page.call(_JS_SEND_CHAT, fail_text) or {}
+        if not sent.get("ok"):
+            raise UiCheckError(f"发送控件不可用: {sent.get('reason')}")
+        await page.wait_for(
+            "(() => { const b = document.querySelectorAll('#chatMessages .bubble.bot');"
+            " return !!b.length && /^回复未完成/.test((b[b.length-1].textContent||'').trim()); })()",
+            timeout=20.0,
+        )
+        after = await page.evaluate(_JS_CHAT_STATE) or {}
+        last_bot = str(after.get("lastBot") or "").strip()
+        reporter.add(
+            "narrative",
+            "对话失败文案与输入保留",
+            bool(COPY_REPLY_FAILED.match(last_bot))
+            and after.get("inputValue") == fail_text
+            and after.get("inputDisabled") is False
+            and fail_text in (after.get("userTexts") or [])
+            and int(after.get("bubbles") or 0) == int(before.get("bubbles") or 0) + 2,
+            f"气泡={last_bot!r} 输入={after.get('inputValue')!r}"
+            f" disabled={after.get('inputDisabled')} 气泡数 {before.get('bubbles')}→{after.get('bubbles')}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", "对话失败文案与输入保留", False, str(exc))
+    finally:
+        await page.evaluate(_JS_RESTORE_FETCH)
+    await page.evaluate("(() => { const el = document.querySelector('#chatText'); if (el) { el.value = ''; } })()")
+
+    # ---- 5) 关闭动画后仍能读出下一步 ----
+    motion_before = bool(await page.evaluate(_JS_REDUCED))
+    try:
+        await page.set_reduced_motion(True)
+        for key in FOUR_SCREENS:
+            await page.go_to(key)
+            layout = await page.evaluate(_JS_SCREEN_LAYOUT) or {}
+            primary = layout.get("primary") or {}
+            readable = layout.get("readable") or []
+            shown = [item for item in readable if item.get("visible") and item.get("text")]
+            dim = [item for item in shown if float(item.get("opacity") or 0) < 0.99]
+            reporter.add(
+                "narrative",
+                f"关闭动画后仍能读出下一步（{key}）",
+                bool(primary.get("text"))
+                and float(primary.get("w") or 0) > 0
+                and float(primary.get("h") or 0) > 0
+                and not primary.get("disabled")
+                and bool(shown)
+                and not dim,
+                f"主操作={primary.get('text')!r} 尺寸={primary.get('w')}x{primary.get('h')}"
+                f" 可读文案={[i.get('name') for i in shown]} 透明={[(i.get('name'), i.get('opacity')) for i in dim]}",
+            )
+            log(
+                f"关闭动画 {key}：主操作 {primary.get('text')!r} 可读文案 {[i.get('name') for i in shown]}"
+                f" 透明={[(i.get('name'), i.get('opacity')) for i in dim]}"
+            )
+    except (FixtureError, UiCheckError) as exc:
+        for key in FOUR_SCREENS:
+            reporter.add("narrative", f"关闭动画后仍能读出下一步（{key}）", False, str(exc))
+    finally:
+        await page.set_reduced_motion(motion_before)
+
+    # ---- 6) 构图：当前视口无横向溢出，主操作留在首屏 ----
+    try:
+        await page.evaluate("(() => { window.scrollTo(0, 0); })()")
+    except UiCheckError:
+        pass
+    for key in FOUR_SCREENS:
+        try:
+            await page.go_to(key)
+            layout = await page.evaluate(_JS_SCREEN_LAYOUT) or {}
+            panel = layout.get("panel") or {}
+            doc = layout.get("doc") or {}
+            primary = layout.get("primary") or {}
+            overflow = layout.get("overflow")
+            no_overflow = (
+                int(panel.get("scrollW") or 0) <= int(panel.get("clientW") or 0) + 1
+                and overflow is None
+                and int(doc.get("scrollW") or 0) <= int(doc.get("clientW") or 0) + 1
+            )
+            in_view = (
+                float(primary.get("w") or 0) > 0
+                and float(primary.get("top") or -1) >= float(panel.get("top") or 0) - 1
+                and float(primary.get("bottom") or 1e9) <= float(panel.get("bottom") or 0) + 1
+            )
+            reporter.add(
+                "narrative",
+                f"四屏构图无溢出且主操作在首屏（{key}，{viewport_label}）",
+                no_overflow and in_view,
+                f"panel {panel.get('clientW')}x{panel.get('clientH')} scrollW={panel.get('scrollW')}"
+                f" doc={doc.get('clientW')}/{doc.get('scrollW')} 越界={overflow}"
+                f" 主操作 {primary.get('text')!r} top/bottom={primary.get('top')}/{primary.get('bottom')}"
+                f" 屏={panel.get('top')}~{panel.get('bottom')}",
+            )
+            log(
+                f"四屏构图 {key}：panel {panel.get('clientW')}x{panel.get('clientH')}"
+                f" scrollW={panel.get('scrollW')} 主操作 {primary.get('text')!r}"
+                f" {primary.get('top')}~{primary.get('bottom')} / 屏 {panel.get('top')}~{panel.get('bottom')}"
+                f" 越界={overflow}"
+            )
+        except (FixtureError, UiCheckError) as exc:
+            reporter.add("narrative", f"四屏构图无溢出且主操作在首屏（{key}，{viewport_label}）", False, str(exc))
+    await page.go_to("status")
+    await page.evaluate("(() => { const p = document.querySelector('.panel'); if (p) p.scrollTop = 0; })()")
+
+
+async def sample_history_read_failure(env: CheckEnv) -> None:
+    """会话已有通道时，消息读取失败也走屏内统一语言。"""
+    page = env.page
+    try:
+        await page.go_to("history")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#historyChannels .channel-item'); return !!el; })()",
+            timeout=15.0,
+        )
+        await page.call(_JS_FAIL_READS, ["/api/messages"])
+        await page.evaluate("(() => { const el = document.querySelector('#historyChannels .channel-item'); if (el) el.click(); })()")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#historyMessages');"
+            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            timeout=15.0,
+        )
+        text = str(
+            await page.evaluate("(document.querySelector('#historyMessages')||{}).textContent||''")
+        ).strip()
+        env.reporter.add(
+            "narrative",
+            "读取失败文案（会话消息）",
+            bool(COPY_READ_FAILED.match(text)),
+            f"#historyMessages={text!r}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "读取失败文案（会话消息）", False, str(exc))
+    finally:
+        await page.evaluate(_JS_RESTORE_FETCH)
+
+
 async def suite_narrative(env: CheckEnv) -> None:
     """叙事契约：画布由真实 API/数据库状态驱动，页面索引不再驱动叙事。"""
     page = env.page
@@ -2360,6 +2874,18 @@ async def suite_narrative(env: CheckEnv) -> None:
             "动态偏好开启时画布持续绘制",
             "运行时切换减少动态立即停止画布",
             "运行时恢复动态后画布重新绘制",
+            "首屏新闻条初始文案",
+            "空记忆文案（初始文档）",
+            "会话屏初始读取提示",
+            "空会话文案（真实空库）",
+            "空记忆文案（真实空库）",
+            "读取失败文案（运行状态）",
+            "读取失败文案（会话）",
+            "读取失败文案（记忆库）",
+            "读取失败文案（会话消息）",
+            "对话失败文案与输入保留",
+            *[f"关闭动画后仍能读出下一步（{key}）" for key in FOUR_SCREENS],
+            *[f"四屏构图无溢出且主操作在首屏（{key}，{env.args.viewport}）" for key in FOUR_SCREENS],
         ):
             env.reporter.skip("narrative", name, "依赖 window.BHStory")
         return
@@ -2419,6 +2945,9 @@ async def suite_narrative(env: CheckEnv) -> None:
         legacy.get("ghost") == "心",
         f"ghost={legacy.get('ghost')!r}（期望固定文案 '心'）",
     )
+
+    # ---- 四屏样本（Task 5）：空态/错误态/输入保留/关闭动画可读性/构图 ----
+    await sample_screen_contract(env)
 
     # ---- 真实记忆增长：sqlite 写入两条 → 页面刷新状态 → 计数跟随且播放生成 ----
     motion_before_growth = bool(await page.evaluate(_JS_REDUCED))
@@ -2552,6 +3081,9 @@ async def suite_narrative(env: CheckEnv) -> None:
         )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "sendChat 后真实 channels 增长", False, str(exc))
+
+    # ---- 会话屏：消息读取失败走同一屏内文案 ----
+    await sample_history_read_failure(env)
 
     # ---- 首屏事实：库内已有会话时，重新加载页面即刻对齐 /api/channels ----
     try:

@@ -56,7 +56,7 @@
 
   <div class="news">
     <span class="label">状态</span>
-    <span class="text" id="errtext">读取中</span>
+    <span class="text" id="errtext">正在读取本机状态…</span>
   </div>
 
   <main class="viewport" id="viewport">
@@ -399,8 +399,8 @@
         <button id="btnMemoryQuery" class="btn btn-primary" type="button">查询</button>
       </div>
       <div class="card">
-        <div id="memRows"></div>
-        <p id="memEmpty" class="mem-empty hidden">暂无记忆，试试调整筛选条件，或与 bot 多聊几句积累记忆</p>
+        <div id="memRows"><p class="hint">正在读取记忆…</p></div>
+        <p id="memEmpty" class="mem-empty hidden">还没有记忆。随着真实对话积累，这里会留下共同的轨迹。</p>
       </div>
     </div></section>
 
@@ -648,7 +648,7 @@
       <div class="chat-layout">
         <div class="card chat-side">
           <h3>通道</h3>
-          <div id="historyChannels" class="channel-list"></div>
+          <div id="historyChannels" class="channel-list"><p class="hint">正在读取会话…</p></div>
         </div>
         <div class="card chat-box chat-main">
           <div id="historyMessages" class="chat-messages">

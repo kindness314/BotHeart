@@ -66,9 +66,23 @@
 
   var figureMask = null, figureTint = null;
 
+  /* 人物在世界里的位置与比例：站在右侧地面上，不再铺满整块画布。
+     背景资源与绘制共用同一 box，避免两处常量漂移。 */
+  function figureBox() {
+    var fh = Math.round(H * 0.76);
+    var fw = Math.round(W * 0.46);
+    return {
+      w: fw,
+      h: fh,
+      x: Math.round(W - fw * 1.15),
+      y: Math.round(H * 0.94) - fh,
+    };
+  }
+
   function buildFigureAssets() {
     if (!figureReady || W < 2 || H < 2) return;
-    var fw = Math.round(W * 0.7), fh = H;
+    var box = figureBox();
+    var fw = box.w, fh = box.h;
     var base = document.createElement("canvas");
     base.width = fw; base.height = fh;
     var bctx = base.getContext("2d");
@@ -196,14 +210,14 @@
   function buildRain() {
     var rnd = mkRand(91);
     rain.length = 0;
-    var n = Math.max(30, Math.round(W / 18));
+    var n = Math.max(20, Math.round(W / 26));
     for (var i = 0; i < n; i++) {
       rain.push({
         x: rnd() * W,
         y: rnd() * H,
-        len: 6 + rnd() * 22,
-        sp: 6 + rnd() * 26,
-        a: 0.03 + rnd() * 0.1,
+        len: 6 + rnd() * 18,
+        sp: 5 + rnd() * 18,
+        a: 0.02 + rnd() * 0.06,
       });
     }
   }
@@ -310,19 +324,20 @@
     ctx.stroke();
     ctx.setLineDash([]);
 
+    /* 静态节点：不再逐帧脉冲，负空间保持安静 */
     pads.forEach(function (p) {
-      var pulse = ready ? 0.5 + 0.5 * Math.sin(t * p.sp + p.ph) : 0.4;
-      ctx.strokeStyle = rgba(color, 0.05 + pulse * 0.12);
+      var level = ready ? 0.5 : 0.36;
+      ctx.strokeStyle = rgba(color, 0.05 + level * 0.1);
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.r, 0, 6.2832);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r * 0.18 + pulse * 1.2, 0, 6.2832);
-      ctx.fillStyle = rgba(color, 0.1 + pulse * 0.25);
+      ctx.arc(p.x, p.y, p.r * 0.18 + level * 1.2, 0, 6.2832);
+      ctx.fillStyle = rgba(color, 0.1 + level * 0.22);
       ctx.fill();
     });
 
-    var rainA = base * 0.75;
+    var rainA = base * 0.45;
     ctx.strokeStyle = rgba(color, rainA);
     rain.forEach(function (r) {
       ctx.globalAlpha = r.a;
@@ -383,15 +398,17 @@
     var a = view.figure;
     if (a <= 0.004 || !figureMask) return;
     tintFigure(view.warm);
-    var fw = Math.round(W * 0.7), fh = H;
+    var box = figureBox();
+    var fw = box.w, fh = box.h;
     var t = (now - T0) / 1000;
-    var fxo = (W - fw) / 2 + Math.sin(t * 0.5) * 4;
-    var fyo = Math.sin(t * 0.7) * 3;
+    var fxo = box.x + Math.sin(t * 0.32) * 2.5;
+    var fyo = box.y + Math.sin(t * 0.42) * 1.5;
     ctx.save();
-    ctx.globalAlpha = a * 0.9;
+    /* 人物是世界的背景层：给文案与表格让路，不做全屏插画 */
+    ctx.globalAlpha = a * 0.55;
     ctx.drawImage(figureTint || figureMask, fxo, fyo, fw, fh);
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = a * 0.12;
+    ctx.globalAlpha = a * 0.07;
     ctx.strokeStyle = rgba(MACHINE, 0.5);
     ctx.lineWidth = 1;
     var scanY = ((t * 0.06) % 1) * fh;
@@ -404,17 +421,41 @@
 
     /* 胸口的心跳点：产品隐喻，不展示任何“真爱值” */
     var hx = fxo + fw * 0.5, hy = fyo + fh * 0.34;
-    var beat = 0.5 + 0.5 * Math.sin(t * 4.2);
+    var beat = 0.5 + 0.5 * Math.sin(t * 1.5);
     ctx.globalAlpha = a;
-    ctx.fillStyle = rgba([255, 122, 158], 0.5 + beat * 0.4);
+    ctx.fillStyle = rgba([255, 122, 158], 0.35 + beat * 0.25);
     ctx.beginPath();
-    ctx.arc(hx, hy, 2.4 + beat * 1.2, 0, 6.2832);
+    ctx.arc(hx, hy, 2 + beat * 0.9, 0, 6.2832);
     ctx.fill();
-    ctx.strokeStyle = rgba([255, 122, 158], 0.16 + beat * 0.14);
+    ctx.strokeStyle = rgba([255, 122, 158], 0.1 + beat * 0.1);
     ctx.beginPath();
-    ctx.arc(hx, hy, 9 + beat * 5, 0, 6.2832);
+    ctx.arc(hx, hy, 8 + beat * 4, 0, 6.2832);
     ctx.stroke();
     ctx.globalAlpha = 1;
+  }
+
+  /* 世界构图：地平线 + 地面环境光。光只在真实事实（记忆 / 会话）出现后亮起，
+     亮度与色温都来自 state，不用计时器制造“情绪”。 */
+  function drawWorld(color) {
+    var horizon = Math.round(H * 0.94);
+    ctx.setLineDash([2, 10]);
+    ctx.strokeStyle = rgba(color, 0.08 + view.warm * 0.05);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(W * 0.08, horizon);
+    ctx.lineTo(W * 0.92, horizon);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (view.warm <= 0.01) return;
+    var box = figureBox();
+    var cx = box.x + box.w * 0.5;
+    var radius = Math.max(box.w, 220) * 1.25;
+    var g = ctx.createRadialGradient(cx, horizon, 0, cx, horizon, radius);
+    g.addColorStop(0, rgba(mix(MACHINE, WARM, 0.7), 0.1 * view.warm));
+    g.addColorStop(1, rgba(color, 0));
+    ctx.fillStyle = g;
+    ctx.fillRect(cx - radius, horizon - radius, radius * 2, radius);
   }
 
   function drawRings(now, color, snap) {
@@ -507,6 +548,7 @@
     yBase = H * 0.5;
 
     ctx.clearRect(0, 0, W, H);
+    drawWorld(colorNow);
     drawCircuit(now, colorNow, state.machineReady);
     drawBeat(0, 0.72 + view.warm * 0.1, 80, 1);
     if (view.secondBeat > 0.01) {

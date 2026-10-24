@@ -1429,3 +1429,42 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
   * { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
   html.js .rv { opacity: 1; transform: none; }
 }
+
+/* ---------- 四屏样本：留白、层次与世界构图（Task 5） ---------- */
+
+/* 内容比工具页窄一档：表单/表格不被拉满整屏，两侧留出背景世界 */
+:is(#page-status, #page-chat, #page-history, #page-memories) .panel-in { max-width: 1040px; }
+
+/* 标题与内容之间留一档距离，层次自上而下：状态 → 操作 → 数据 */
+:is(#page-status, #page-chat, #page-history, #page-memories) .page-head + * { margin-top: var(--s2); }
+
+/* 状态页：状态文字是主角，闪烁与脉冲让位 */
+#page-status .sh-state .dot { animation: none; }
+#page-status .spark { animation: none; opacity: .3; }
+
+/* 屏内失败：文字先说明发生了什么，红色只是副证 */
+.empty-state.error-state {
+  border-color: rgba(255, 91, 91, .35);
+  background: rgba(255, 91, 91, .05);
+  color: var(--fg-dim);
+}
+.empty-state.error-state::before { content: "!"; color: var(--danger); }
+#statusGrid .empty-state { grid-column: 1 / -1; margin: 0; }
+
+/* 对话失败：气泡正文已写明原因与下一步，边框只做提示 */
+#chatMessages .bubble.bot.fail { box-shadow: inset 0 0 0 1px rgba(255, 91, 91, .38); }
+
+/* 短视口（如 960×640）：压缩运行状态横幅，主操作留在首屏 */
+@media (max-height: 760px) {
+  .banner { margin: var(--s4) 0 var(--s3); }
+  .banner .plate { padding: var(--s5) var(--s6) var(--s4); }
+  .bn-eyebrow { font-size: 10.5px; }
+  .bn-title { font-size: clamp(24px, 3vw, 30px); margin-top: var(--s1); }
+  .bn-rule { width: 120px; margin: var(--s2) 0 var(--s3); }
+  .sh-state { font-size: 22px; }
+  .sh-line { margin-top: var(--s1); font-size: 13px; }
+  .sh-sub { margin-top: 0; font-size: 11.5px; }
+  .sh-kpis { margin-top: var(--s3); padding-top: var(--s3); gap: var(--s5); }
+  .kpi b { font-size: 22px; }
+  .kpi span { font-size: 11.5px; }
+}
