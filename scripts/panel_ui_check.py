@@ -469,6 +469,42 @@ _JS_RING_PROBE_INSTALL = """
 
 _JS_RING_RADII = "(() => window.__ringRadii || [])()"
 
+_JS_DELAY_STATUS = """
+(() => {
+  if (window.__bhDelayStatusFetch) return true;
+  window.__bhDelayStatusFetch = true;
+  const original = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (url.indexOf('/api/status') >= 0) {
+      return new Promise((resolve, reject) => {
+        setTimeout(() => { original.call(window, input, init).then(resolve, reject); }, 700);
+      });
+    }
+    return original.call(window, input, init);
+  };
+  return true;
+})()
+"""
+
+_JS_DELAY_FACTS = """
+(() => {
+  if (window.__bhDelayFactsFetch) return true;
+  window.__bhDelayFactsFetch = true;
+  const original = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (url.indexOf('/api/channels') >= 0 || url.indexOf('/api/persons') >= 0) {
+      return new Promise((resolve, reject) => {
+        setTimeout(() => { original.call(window, input, init).then(resolve, reject); }, 700);
+      });
+    }
+    return original.call(window, input, init);
+  };
+  return true;
+})()
+"""
+
 _JS_STATUS_WITHOUT_MEMORIES = """
 (() => {
   if (!window.__bhOriginalFetch) window.__bhOriginalFetch = window.fetch;
@@ -594,6 +630,16 @@ class PageSession:
         )
         await self.cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": source})
         log(f"视口 CSS {css_width}x{css_height}（缩放 {zoom}%，DPR {zoom / 100:g}）")
+
+    async def add_init_script(self, source: str) -> str:
+        """在每个新文档加载前注入脚本（用于控制首屏请求顺序/画布探针）。"""
+        result = await self.cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": source})
+        return str(result.get("identifier") or "")
+
+    async def remove_init_script(self, identifier: str) -> None:
+        if not identifier:
+            return
+        await self.cdp.send("Page.removeScriptToEvaluateOnNewDocument", {"identifier": identifier})
 
     async def open(self, url: str) -> None:
         navigation = await self.cdp.send("Page.navigate", {"url": url})
@@ -2266,6 +2312,22 @@ def ring_growth_verdict(samples: list[dict[str, Any]]) -> tuple[bool, str]:
     )
 
 
+def first_frame_ring_verdict(samples: list[dict[str, Any]]) -> tuple[bool, str]:
+    """暖库首屏：历史记忆必须以完成态出现，绝不能从 0 重新生长。"""
+    if not samples:
+        return False, "未观测到年轮圆弧（首屏未绘制历史记忆）"
+    start = min(float(item["t"]) for item in samples)
+    early = [float(item["r"]) for item in samples if float(item["t"]) - start <= 250.0]
+    if not early:
+        return False, f"首帧采样为空（总 {len(samples)}）"
+    max_early = max(early)
+    ok = 63.0 <= max_early <= 69.0
+    return ok, (
+        f"首帧(前 250ms)最大半径 {max_early:.1f}px"
+        f"（暖库历史记忆应直接为完成态 ≈66，若 <50 说明又被当成新增生长）"
+    )
+
+
 async def suite_narrative(env: CheckEnv) -> None:
     """叙事契约：画布由真实 API/数据库状态驱动，页面索引不再驱动叙事。"""
     page = env.page
@@ -2292,6 +2354,9 @@ async def suite_narrative(env: CheckEnv) -> None:
             "切页不清零且主色稳定",
             "sendChat 后真实 channels 增长",
             "首屏从库恢复真实会话数",
+            "首屏历史年轮完成态（事实先返回）",
+            "首屏历史年轮完成态（状态先返回）",
+            "两种首屏顺序结果一致",
             "动态偏好开启时画布持续绘制",
             "运行时切换减少动态立即停止画布",
             "运行时恢复动态后画布重新绘制",
@@ -2515,6 +2580,60 @@ async def suite_narrative(env: CheckEnv) -> None:
         )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "首屏从库恢复真实会话数", False, str(exc))
+
+    # ---- 暖库首屏顺序：facts 先到 / status 先到，历史年轮都必须直接是完成态 ----
+    order_snapshots: dict[str, dict[str, Any]] = {}
+    for label, delay_source in (
+        ("事实先返回", _JS_DELAY_STATUS),
+        ("状态先返回", _JS_DELAY_FACTS),
+    ):
+        probe_id = ""
+        delay_id = ""
+        try:
+            probe_id = await page.add_init_script(_JS_RING_PROBE_INSTALL)
+            delay_id = await page.add_init_script(delay_source)
+            await page.open(page.base_url)
+            channels = await api_facts(env, "/api/channels")
+            expected = len(channels) if isinstance(channels, list) else -1
+            await page.wait_for(
+                "(() => { const s = window.BHStory.getState(); return s.machineReady === true"
+                f" && s.memoryCount === 2 && s.humanPresent === true"
+                f" && s.sessionCount === {expected}; }})()",
+                timeout=25.0,
+            )
+            state = await page.story_state()
+            await asyncio.sleep(1.15)
+            samples = [
+                item
+                for item in (await page.evaluate(_JS_RING_RADII) or [])
+                if isinstance(item, dict) and float(item.get("r") or 0) > 8
+            ]
+            ok, detail = first_frame_ring_verdict(samples)
+            log(f"首屏顺序（{label}）：{detail}")
+            order_snapshots[label] = dict(state)
+            env.reporter.add(
+                "narrative",
+                f"首屏历史年轮完成态（{label}）",
+                ok and state.get("memoryCount") == 2 and state.get("sessionCount") == expected,
+                f"state={state}；{detail}",
+            )
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", f"首屏历史年轮完成态（{label}）", False, str(exc))
+        finally:
+            await page.remove_init_script(delay_id)
+            await page.remove_init_script(probe_id)
+
+    facts_first = order_snapshots.get("事实先返回") or {}
+    status_first = order_snapshots.get("状态先返回") or {}
+    fields = ("machineReady", "humanPresent", "memoryCount", "sessionCount")
+    env.reporter.add(
+        "narrative",
+        "两种首屏顺序结果一致",
+        bool(facts_first)
+        and bool(status_first)
+        and all(facts_first.get(name) == status_first.get(name) for name in fields),
+        f"事实先={facts_first} 状态先={status_first}",
+    )
 
     # ---- 运行时 reduced-motion：停止/启动画布循环，而不是只读一次常量 ----
     initial_reduced = bool(await page.evaluate(_JS_REDUCED))

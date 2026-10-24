@@ -253,7 +253,10 @@
       if (isFinite(memories) && memories >= 0) {
         var memoryChanged = memories !== state.memoryCount;
         state.memoryCount = memories;
-        applyRings(now);
+        /* 只有状态页已就绪（或确实恢复了记忆）才建立年轮基线：
+           首屏 history/persons 可能先到，此时 0 是“未知”而不是“空库”，
+           不能先把基线钉成 0，否则暖库的历史记忆会被当成新增而反复生长。 */
+        if (state.machineReady || memories > 0) applyRings(now);
         if (memoryChanged) changed = true;
       }
     }
