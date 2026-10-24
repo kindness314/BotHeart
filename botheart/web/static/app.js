@@ -506,7 +506,12 @@ const bhNav = window.BHNav.create({
 /* 首屏叙事事实：状态屏已由首次 onActivate 加载；这里补齐真实会话数与人物数。
    两个请求各自失败各自收敛（会话读失败已在屏内交代），绝不把未知当成 0 以外的猜测。 */
 async function primeStoryFacts() {
-  await loadHistory(); // 读失败也已屏内交代，这里只需要“等它落定”
+  /* 两个事实各自收敛：会话列表读/渲染失败不得让人物事实与 syncStory 一起丢 */
+  try {
+    await loadHistory();
+  } catch (e) {
+    console.warn("[BHStory] 首屏会话事实加载失败", e);
+  }
   try {
     await loadPersons();
   } catch (e) {
@@ -555,6 +560,9 @@ async function loadStatus() {
     }
     const lineEl = $("#shLine");
     if (lineEl) lineEl.textContent = readFailed(reason);
+    /* 新闻条不能永远停在“正在读取本机状态…”，它和横幅说同一句话 */
+    const newsEl = $("#errtext");
+    if (newsEl) newsEl.textContent = readFailed(reason);
     const subEl = $("#shSub");
     if (subEl) subEl.textContent = "";
     /* 上一次的数字不属于这次读取：清空而不是继续展示成“当前状态” */
@@ -1637,11 +1645,11 @@ async function sendChat() {
   input.value = "";
   input.disabled = true;
   const sending = appendChat("bot", "…");
+  let replied = false;
   try {
     const r = await api("/api/chat/test", { method: "POST", body: { text } });
     sending.textContent = r.reply || "（空回复）";
-    /* 叙事实体只认服务端事实：重新读取会话列表，而不是从本地气泡猜测 */
-    await loadHistory();
+    replied = true;
   } catch (e) {
     /* 失败不抹掉这次输入：文本放回输入框，原因与下一步写在 bot 气泡里 */
     sending.textContent = "回复未完成：" + reasonOf(e) + "。输入内容仍可继续修改。";
@@ -1650,6 +1658,14 @@ async function sendChat() {
   } finally {
     input.disabled = false;
     input.focus({ preventScroll: true });
+  }
+  /* 会话列表刷新是次要副作用：失败只留日志，绝不覆盖已成功的回复、也不恢复输入 */
+  if (replied) {
+    try {
+      await loadHistory();
+    } catch (e) {
+      console.warn("[BHHistory] 会话列表刷新失败", e);
+    }
   }
 }
 
@@ -1674,6 +1690,11 @@ async function loadHistory() {
     /* 会话列表读不到时保留已知计数，只在屏内说明失败 */
     const box = $("#historyChannels");
     if (box) box.innerHTML = readErrorHtml(reasonOf(e));
+    return;
+  }
+  if (!Array.isArray(r)) {
+    /* 接口给了非列表：不猜成空会话，屏内说明这次读到的内容不可用 */
+    $("#historyChannels").innerHTML = readErrorHtml("会话列表格式异常");
     return;
   }
   storyFacts.sessionCount = r.length;

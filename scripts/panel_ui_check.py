@@ -602,6 +602,26 @@ _JS_FAIL_READS = """
 }
 """
 
+# 首屏注入：会话列表要么返回 JSON null，要么直接抛网络错误。
+_JS_INIT_CHANNELS_BROKEN = """
+(() => {
+  const mode = %s;
+  const orig = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (url.indexOf('/api/channels') === 0) {
+      if (mode === 'null') {
+        return Promise.resolve(
+          new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } })
+        );
+      }
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    return orig.call(this, input, init);
+  };
+})();
+"""
+
 # 服务端返回的初始文档文案（首屏静态基线，不受脚本异步替换竞态影响）。
 _JS_INITIAL_DOC_COPY = """
 async () => {
@@ -2604,13 +2624,22 @@ async def sample_screen_contract(env: CheckEnv) -> None:
             " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
             timeout=15.0,
         )
+        # 新闻条与横幅同源：不能停在引导语“正在读取本机状态…”
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#errtext');"
+            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            timeout=15.0,
+        )
         line = str(await page.evaluate("(document.querySelector('#shLine')||{}).textContent||''")).strip()
         state_text = str(await page.evaluate("(document.querySelector('#shState')||{}).textContent||''")).strip()
+        news_text = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
         reporter.add(
             "narrative",
             "读取失败文案（运行状态）",
-            bool(COPY_READ_FAILED.match(line)) and "读取失败" in state_text,
-            f"#shState={state_text!r} #shLine={line!r}",
+            bool(COPY_READ_FAILED.match(line))
+            and news_text == line
+            and "读取失败" in state_text,
+            f"#shState={state_text!r} #shLine={line!r} #errtext={news_text!r}（期望与横幅一致）",
         )
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "读取失败文案（运行状态）", False, str(exc))
@@ -2842,6 +2871,91 @@ async def sample_history_read_failure(env: CheckEnv) -> None:
         await page.evaluate(_JS_RESTORE_FETCH)
 
 
+async def sample_channel_failure_isolation(env: CheckEnv, person_name: str) -> None:
+    """会话列表异常（null / 抛错）不得吞掉人物事实，也不得把成功回复写成失败。
+
+    必须在人物已创建之后调用：首屏的会话与人物是两条独立事实。
+    """
+    page = env.page
+    for mode in ("null", "throw"):
+        ident = await page.add_init_script(_JS_INIT_CHANNELS_BROKEN % json.dumps(mode))
+        name = f"会话列表异常不阻断人物事实（{mode}）"
+        try:
+            await page.open(page.base_url)
+            await page.wait_for(
+                "(() => { const s = window.BHStory.getState() || {};"
+                " return s.machineReady === true && s.humanPresent === true; })()",
+                timeout=20.0,
+            )
+            await page.go_to("persons")
+            await page.wait_for(
+                f"(() => {{ const el = document.querySelector('#personList');"
+                f" return !!el && el.textContent.indexOf({json.dumps(person_name)}) >= 0; }})()",
+                timeout=20.0,
+            )
+            listed = str(
+                await page.evaluate("(document.querySelector('#personList')||{}).textContent||''")
+            ).strip()
+            state = await page.story_state()
+            env.reporter.add(
+                "narrative",
+                name,
+                person_name in listed and state.get("humanPresent") is True,
+                f"#personList 含人物={person_name in listed} state={state}",
+            )
+            log(f"会话异常 {mode}：人物列表命中={'是' if person_name in listed else '否'} state={state}")
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", name, False, str(exc))
+        finally:
+            await page.remove_init_script(ident)
+
+    # ---- 会话列表返回 null 时，刷新会话不得把成功回复改写成失败 ----
+    # 用 null（而不是 reject）：旧实现会在 r.length 处抛错，落进 sendChat 的 catch。
+    name = "会话列表返回 null 不覆盖成功回复"
+    ident = await page.add_init_script(_JS_INIT_CHANNELS_BROKEN % json.dumps("null"))
+    try:
+        await page.open(page.base_url)
+        await page.go_to("chat")
+        state0 = await page.evaluate(_JS_CHAT_STATE) or {}
+        sent = await page.call(_JS_SEND_CHAT, "会话列表异常时对话照常完成") or {}
+        if not sent.get("ok"):
+            raise UiCheckError(f"发送控件不可用: {sent.get('reason')}")
+        await page.wait_for(
+            "(() => { const b = document.querySelectorAll('#chatMessages .bubble.bot');"
+            " if (!b.length) return false; const t = (b[b.length - 1].textContent || '').trim();"
+            " return t.length > 0 && t !== '…'; })()",
+            timeout=25.0,
+        )
+        await page.wait_for("(() => { const i = document.getElementById('chatText'); return !!i && !i.disabled; })()", timeout=15.0)
+        state = await page.evaluate(_JS_CHAT_STATE) or {}
+        last_bot = str(state.get("lastBot") or "")
+        fail_class = await page.evaluate(
+            "(() => { const b = document.querySelectorAll('#chatMessages .bubble.bot');"
+            " return !!b.length && b[b.length - 1].classList.contains('fail'); })()"
+        )
+        ok = (
+            state.get("bubbles") == (state0.get("bubbles") or 0) + 2
+            and "回复未完成" not in last_bot
+            and last_bot != ""
+            and fail_class is False
+            and str(state.get("inputValue") or "") == ""
+        )
+        env.reporter.add(
+            "narrative",
+            name,
+            ok,
+            f"气泡 {state0.get('bubbles')}→{state.get('bubbles')} 末尾bot={last_bot[:40]!r}"
+            f" fail类={fail_class} 输入={state.get('inputValue')!r}",
+        )
+        log(f"会话返回 null 时 sendChat：末尾bot={last_bot[:40]!r} fail类={fail_class} 输入={state.get('inputValue')!r}")
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", name, False, str(exc))
+    finally:
+        await page.remove_init_script(ident)
+        await page.evaluate(_JS_RESTORE_FETCH)
+        await page.evaluate("(() => { const i = document.getElementById('chatText'); if (i) i.value = ''; })()")
+
+
 async def suite_narrative(env: CheckEnv) -> None:
     """叙事契约：画布由真实 API/数据库状态驱动，页面索引不再驱动叙事。"""
     page = env.page
@@ -2884,6 +2998,9 @@ async def suite_narrative(env: CheckEnv) -> None:
             "读取失败文案（记忆库）",
             "读取失败文案（会话消息）",
             "对话失败文案与输入保留",
+            "会话列表异常不阻断人物事实（null）",
+            "会话列表异常不阻断人物事实（throw）",
+            "会话列表返回 null 不覆盖成功回复",
             *[f"关闭动画后仍能读出下一步（{key}）" for key in FOUR_SCREENS],
             *[f"四屏构图无溢出且主操作在首屏（{key}，{env.args.viewport}）" for key in FOUR_SCREENS],
         ):
@@ -3209,6 +3326,9 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "运行时动态偏好切换", False, str(exc))
     finally:
         await page.set_reduced_motion(initial_reduced)
+
+    # ---- 会话列表异常：人物事实与对话回复都不受牵连（放最后，避免影响前面的计数断言）----
+    await sample_channel_failure_isolation(env, "叙事验证人物")
 
 
 
