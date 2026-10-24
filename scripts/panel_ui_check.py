@@ -182,17 +182,27 @@ def find_browser() -> Path:
     raise FixtureError("未找到 Chrome/Edge；可用 BOTHEART_UI_BROWSER 指定可执行文件路径")
 
 
-def http_json(url: str, token: str | None = None, timeout: float = 5.0) -> tuple[int, Any]:
-    request = urllib.request.Request(url)
+def http_json(
+    url: str,
+    token: str | None = None,
+    timeout: float = 5.0,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+) -> tuple[int, Any]:
+    data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method)
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - 仅本机回环
-            body = response.read().decode("utf-8", "replace")
+            raw = response.read().decode("utf-8", "replace")
             try:
-                return response.status, json.loads(body)
+                return response.status, json.loads(raw)
             except json.JSONDecodeError:
-                return response.status, body
+                return response.status, raw
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError) as exc:
@@ -431,6 +441,58 @@ _JS_CANVAS_SIGNATURE = """
   let hash = 0;
   for (let i = 0; i < data.length; i += 61) hash = (hash + data[i] + data[i + 1] * 3 + data[i + 2] * 7) | 0;
   return hash;
+})()
+"""
+
+_JS_RING_PROBE_INSTALL = """
+(() => {
+  window.__ringRadii = [];
+  const proto = CanvasRenderingContext2D.prototype;
+  if (proto.__botheartRingProbe) return true;
+  const original = proto.arc;
+  proto.arc = function (x, y, r) {
+    const canvas = this.canvas;
+    if (canvas && canvas.id === 'story') {
+      const w = canvas.clientWidth || 0;
+      const h = canvas.clientHeight || 0;
+      /* 只记录以年轮中心为圆心的圆弧：核心点（r≈4-7）会被 Python 侧按半径过滤掉 */
+      if (Math.abs(x - w * 0.5) <= 1.5 && Math.abs(y - h * 0.57) <= 1.5) {
+        window.__ringRadii.push({ r: r, t: performance.now() });
+      }
+    }
+    return original.apply(this, arguments);
+  };
+  proto.__botheartRingProbe = true;
+  return true;
+})()
+"""
+
+_JS_RING_RADII = "(() => window.__ringRadii || [])()"
+
+_JS_STATUS_WITHOUT_MEMORIES = """
+(() => {
+  if (!window.__bhOriginalFetch) window.__bhOriginalFetch = window.fetch;
+  window.fetch = async function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const response = await window.__bhOriginalFetch.call(this, input, init);
+    if (url.indexOf('/api/status') >= 0) {
+      const payload = await response.clone().json();
+      if (payload && payload.data) delete payload.data.memories;
+      return new Response(JSON.stringify(payload), { status: response.status, headers: response.headers });
+    }
+    return response;
+  };
+  return true;
+})()
+"""
+
+_JS_RESTORE_FETCH = """
+(() => {
+  if (window.__bhOriginalFetch) {
+    window.fetch = window.__bhOriginalFetch;
+    window.__bhOriginalFetch = null;
+  }
+  return true;
 })()
 """
 
@@ -2164,13 +2226,44 @@ async def suite_accessibility(env: CheckEnv) -> None:
         await page.set_reduced_motion(False)
 
 
-async def api_facts(env: CheckEnv, path: str) -> Any:
-    """直接读取夹具服务的真实 API 事实，用于和页面叙事状态对照。"""
+async def api_facts(
+    env: CheckEnv,
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+) -> Any:
+    """直接读写夹具服务的真实 API 事实，用于和页面叙事状态对照。"""
     url = f"{env.page.base_url}{path}"
-    status, payload = await asyncio.to_thread(http_json, url, ADMIN_TOKEN, 5.0)
+    status, payload = await asyncio.to_thread(
+        http_json, url, ADMIN_TOKEN, 5.0, method=method, body=body
+    )
     if status != 200:
         raise FixtureError(f"{path} 读取失败（HTTP {status}）: {payload}")
     return payload
+
+
+def ring_growth_verdict(samples: list[dict[str, Any]]) -> tuple[bool, str]:
+    """用年轮圆弧半径随时间的变化，判定“生成动画”是否真的播放。
+
+    空库从 0 跳到 2 条记忆时，两环应在 900ms 内由小长大：
+    前 250ms 的最大半径必须明显小于终值，950ms 后必须到达终值（第 2 环 30+36=66px）。
+    若实现只是首帧硬弹出，早期采样就会直接等于终值。
+    """
+    if not samples:
+        return False, "未观测到以年轮中心为圆心的圆弧（生成动画路径未执行）"
+    start = min(float(item["t"]) for item in samples)
+    early = [float(item["r"]) for item in samples if float(item["t"]) - start <= 250.0]
+    late = [float(item["r"]) for item in samples if float(item["t"]) - start >= 950.0]
+    if not early or not late:
+        return False, f"采样不足：early={len(early)} late={len(late)} total={len(samples)}"
+    max_early = max(early)
+    max_late = max(late)
+    ok = max_early < 50.0 and 63.0 <= max_late <= 69.0
+    return ok, (
+        f"最大半径 早期(≤250ms) {max_early:.1f}px / 晚期(≥950ms) {max_late:.1f}px"
+        f"（期望早期<50，晚期≈66；样本 {len(samples)}）"
+    )
 
 
 async def suite_narrative(env: CheckEnv) -> None:
@@ -2193,8 +2286,12 @@ async def suite_narrative(env: CheckEnv) -> None:
             "页面索引叙事符号已移除",
             "ghost 固定产品隐喻",
             "插入真实记忆后 memoryCount=2",
+            "0→N 记忆增长播放 900ms 年轮生成",
+            "统计缺失时保留已知记忆数",
+            "首屏从库恢复人物与记忆事实",
             "切页不清零且主色稳定",
             "sendChat 后真实 channels 增长",
+            "首屏从库恢复真实会话数",
             "动态偏好开启时画布持续绘制",
             "运行时切换减少动态立即停止画布",
             "运行时恢复动态后画布重新绘制",
@@ -2258,10 +2355,16 @@ async def suite_narrative(env: CheckEnv) -> None:
         f"ghost={legacy.get('ghost')!r}（期望固定文案 '心'）",
     )
 
-    # ---- 真实记忆增长：sqlite 写入两条 → 页面刷新状态 → 叙事计数跟随 ----
+    # ---- 真实记忆增长：sqlite 写入两条 → 页面刷新状态 → 计数跟随且播放生成 ----
+    motion_before_growth = bool(await page.evaluate(_JS_REDUCED))
+    count_reported = ring_reported = False
     try:
+        await page.set_reduced_motion(False)
         for content in ("叙事验证记忆一", "叙事验证记忆二"):
             await page.insert_memory(content, person_id="global")
+        installed = await page.evaluate(_JS_RING_PROBE_INSTALL)
+        if not installed:
+            raise UiCheckError("年轮圆弧探针安装失败")
         clicked = await page.evaluate(_JS_REFRESH_STATUS)
         if not clicked:
             raise UiCheckError("状态页缺少 #btnRefreshStatus，无法触发真实刷新")
@@ -2273,8 +2376,73 @@ async def suite_narrative(env: CheckEnv) -> None:
             state.get("memoryCount") == 2,
             f"state={state}",
         )
+        count_reported = True
+
+        await asyncio.sleep(1.15)
+        samples = [
+            item
+            for item in (await page.evaluate(_JS_RING_RADII) or [])
+            if isinstance(item, dict) and float(item.get("r") or 0) > 8
+        ]
+        rings_ok, rings_detail = ring_growth_verdict(samples)
+        log(f"年轮生成采样：{rings_detail}")
+        env.reporter.add(
+            "narrative",
+            "0→N 记忆增长播放 900ms 年轮生成",
+            rings_ok,
+            rings_detail,
+        )
+        ring_reported = True
     except (FixtureError, UiCheckError) as exc:
-        env.reporter.add("narrative", "插入真实记忆后 memoryCount=2", False, str(exc))
+        if not count_reported:
+            env.reporter.add("narrative", "插入真实记忆后 memoryCount=2", False, str(exc))
+        if not ring_reported:
+            env.reporter.add("narrative", "0→N 记忆增长播放 900ms 年轮生成", False, str(exc))
+    finally:
+        await page.set_reduced_motion(motion_before_growth)
+
+    # ---- 统计缺失：/api/status 不返回 memories 时不得把已知记忆数清 0 ----
+    try:
+        await page.evaluate(_JS_STATUS_WITHOUT_MEMORIES)
+        clicked = await page.evaluate(_JS_REFRESH_STATUS)
+        if not clicked:
+            raise UiCheckError("状态页缺少 #btnRefreshStatus")
+        await asyncio.sleep(1.0)
+        state = await page.story_state()
+        env.reporter.add(
+            "narrative",
+            "统计缺失时保留已知记忆数",
+            state.get("memoryCount") == 2,
+            f"去掉 data.memories 后 state={state}（期望仍为 2）",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "统计缺失时保留已知记忆数", False, str(exc))
+    finally:
+        await page.evaluate(_JS_RESTORE_FETCH)
+
+    # ---- 首屏事实：库内已有人物时，重新加载页面后人物/记忆立刻来自真实 API ----
+    try:
+        created = await api_facts(env, "/api/persons", method="POST", body={"name": "叙事验证人物"})
+        if not created or not created.get("id"):
+            raise UiCheckError(f"创建人物失败: {created}")
+        await page.open(page.base_url)
+        await page.wait_for(
+            "(() => { const s = window.BHStory.getState();"
+            " return s.machineReady === true && s.humanPresent === true"
+            " && s.sessionCount === 0 && s.memoryCount === 2; })()",
+            timeout=20.0,
+        )
+        state = await page.story_state()
+        env.reporter.add(
+            "narrative",
+            "首屏从库恢复人物与记忆事实",
+            state.get("humanPresent") is True
+            and state.get("sessionCount") == 0
+            and state.get("memoryCount") == 2,
+            f"state={state}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "首屏从库恢复人物与记忆事实", False, str(exc))
 
     # ---- 切页不清零：遍历多屏后事实与主色不变 ----
     theme_before = legacy.get("theme")
@@ -2319,6 +2487,34 @@ async def suite_narrative(env: CheckEnv) -> None:
         )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "sendChat 后真实 channels 增长", False, str(exc))
+
+    # ---- 首屏事实：库内已有会话时，重新加载页面即刻对齐 /api/channels ----
+    try:
+        channels = await api_facts(env, "/api/channels")
+        expected = len(channels) if isinstance(channels, list) else -1
+        if expected <= 0:
+            raise UiCheckError(f"/api/channels 未返回真实会话: {channels!r}")
+        await page.open(page.base_url)
+        await page.wait_for(
+            "(() => { const s = window.BHStory.getState();"
+            " return s.machineReady === true && s.humanPresent === true && s.memoryCount === 2; })()",
+            timeout=20.0,
+        )
+        await page.wait_for(
+            f"(() => window.BHStory.getState().sessionCount === {expected})()",
+            timeout=20.0,
+        )
+        state = await page.story_state()
+        env.reporter.add(
+            "narrative",
+            "首屏从库恢复真实会话数",
+            state.get("sessionCount") == expected
+            and state.get("humanPresent") is True
+            and state.get("memoryCount") == 2,
+            f"state={state} /api/channels={expected}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "首屏从库恢复真实会话数", False, str(exc))
 
     # ---- 运行时 reduced-motion：停止/启动画布循环，而不是只读一次常量 ----
     initial_reduced = bool(await page.evaluate(_JS_REDUCED))

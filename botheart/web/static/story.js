@@ -59,6 +59,9 @@
     buildFigureAssets();
     if (!running) draw(performance.now(), 0);
   };
+  figures.onerror = function () {
+    console.warn("[BHStory] 人物剪影加载失败：/static/human-figure.svg，叙事画布将保持无人物层");
+  };
   figures.src = "/static/human-figure.svg";
 
   var figureMask = null, figureTint = null;
@@ -247,10 +250,11 @@
     }
     if (patch.memoryCount !== undefined) {
       var memories = Math.floor(Number(patch.memoryCount));
-      if (isFinite(memories) && memories >= 0 && memories !== state.memoryCount) {
+      if (isFinite(memories) && memories >= 0) {
+        var memoryChanged = memories !== state.memoryCount;
         state.memoryCount = memories;
         applyRings(now);
-        changed = true;
+        if (memoryChanged) changed = true;
       }
     }
     if (patch.sessionCount !== undefined) {

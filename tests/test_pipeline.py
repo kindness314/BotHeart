@@ -112,6 +112,18 @@ async def test_handle_text_returns_reply(db, tmp_path, llm_mock, vector_offline)
     assert rows[0]["c"] >= 1
 
 
+async def test_handle_text_records_console_channel_once(db, tmp_path, llm_mock, vector_offline):
+    """测试台对话登记真实通道：首次创建 console:private:console，重复调用不新增行。"""
+    orch, _ = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await orch.handle_text("第一句")
+    rows = await db.query("SELECT key FROM channels")
+    assert [row["key"] for row in rows] == ["console:private:console"]
+
+    await orch.handle_text("第二句")
+    rows = await db.query("SELECT COUNT(*) AS c FROM channels")
+    assert rows[0]["c"] == 1
+
+
 async def test_start_is_idempotent(db, tmp_path, llm_mock, vector_offline, monkeypatch):
     """start() 重复调用不重复订阅：一条消息只触发一次回复（防重复发送）。"""
     from botheart.config import settings

@@ -485,6 +485,19 @@ const bhNav = window.BHNav.create({
   },
 });
 
+/* 首屏叙事事实：状态屏已由首次 onActivate 加载；这里单独补齐真实会话数与人物数。
+   两个请求各自失败各自记录，绝不互相阻塞，也绝不把未知当成 0 以外的猜测。 */
+async function primeStoryFacts() {
+  const results = await Promise.allSettled([loadHistory(), loadPersons()]);
+  results.forEach((result, i) => {
+    if (result.status === "rejected") {
+      console.warn("[BHStory] 首屏" + (i === 0 ? "会话" : "人物") + "事实加载失败", result.reason);
+    }
+  });
+  syncStory();
+}
+primeStoryFacts();
+
 /* 页面落定（转场结束 / 减少动态直接交换）后，聊天屏把焦点送到输入框 */
 document.addEventListener("bh:pageshown", (event) => {
   const key = event.detail && event.detail.key;
@@ -557,7 +570,10 @@ async function loadStatus() {
   });
   const d = st.data || {};
   storyFacts.machineReady = true;
-  storyFacts.memoryCount = Number(d.memories) || 0;
+  const memories = Number(d.memories);
+  if (d.memories !== undefined && d.memories !== null && Number.isFinite(memories)) {
+    storyFacts.memoryCount = Math.max(0, Math.floor(memories));
+  }
   syncStory();
   const okCount = cards.filter((c) => c.ok).length;
   const allOk = okCount === cards.length;
