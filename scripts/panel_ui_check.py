@@ -655,6 +655,37 @@ class PageSession:
             {"type": "mouseReleased", "x": x1, "y": y1, "button": "left", "buttons": 0, "clickCount": 1},
         )
 
+    async def drag_path(self, points: list[tuple[float, float]], step_ms: float = 12.0) -> None:
+        """按给定折线拖拽（用于「先向外再反向甩回」这类手势）。"""
+        x0, y0 = points[0]
+        await self.cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x0, "y": y0, "button": "left", "buttons": 1, "clickCount": 1},
+        )
+        for x, y in points[1:]:
+            await self.cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1},
+            )
+            await asyncio.sleep(step_ms / 1000.0)
+        xe, ye = points[-1]
+        await self.cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": xe, "y": ye, "button": "left", "buttons": 0, "clickCount": 1},
+        )
+
+    async def double_click_at(self, x: float, y: float) -> None:
+        """真实双击（clickCount 1 → 2），用于验证正文选词。"""
+        for count in (1, 2):
+            await self.cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": count},
+            )
+            await self.cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": count},
+            )
+
     async def press_key(self, key: str, code: str, vk: int, text: str = "") -> None:
         base = {
             "key": key,
@@ -1072,14 +1103,15 @@ _JS_FOCUS_STATE = """
   const stage = document.getElementById('pageStage');
   const inStage = Boolean(el && el !== document.body && stage && stage.contains(el));
   const rect = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-  const visible = Boolean(rect && rect.width > 0 && rect.height > 0 &&
-    rect.top >= 0 && rect.left >= 0 &&
-    rect.bottom <= window.innerHeight + 0.5 && rect.right <= window.innerWidth + 0.5);
+  const panel = el && el.closest ? el.closest('section.panel') : null;
+  const box = panel
+    ? panel.getBoundingClientRect()
+    : { top: 0, left: 0, right: window.innerWidth, bottom: window.innerHeight };
+  const visible = Boolean(rect && box && rect.width > 0 && rect.height > 0 &&
+    rect.top >= box.top - 0.5 && rect.left >= box.left - 0.5 &&
+    rect.bottom <= box.bottom + 0.5 && rect.right <= box.right + 0.5);
   let panelKey = null;
-  if (el && el.closest) {
-    const panel = el.closest('section.panel');
-    if (panel) panelKey = (panel.id || '').replace(/^page-/, '');
-  }
+  if (panel) panelKey = (panel.id || '').replace(/^page-/, '');
   return {
     tag: el ? el.tagName.toLowerCase() : null,
     text: text,
@@ -1087,7 +1119,9 @@ _JS_FOCUS_STATE = """
     inStage: inStage,
     visible: visible,
     panelKey: panelKey,
+    panel: box ? { top: Math.round(box.top), bottom: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right) } : null,
     rect: rect ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) } : null,
+    scrollTop: panel ? Math.round(panel.scrollTop) : null,
   };
 })()
 """
@@ -1358,26 +1392,138 @@ async (times) => {
 }
 """
 
-_JS_STAGE_INERT_PROBE = """
-async () => {
-  const stage = document.getElementById('pageStage');
-  const tabbar = document.getElementById('tabbar');
-  const dots = document.getElementById('dots');
-  const probe = () => ({
-    inert: stage.hasAttribute('inert'),
-    ariaHidden: stage.getAttribute('aria-hidden'),
-    navOutside: !stage.contains(tabbar) && !stage.contains(dots),
-    tabbarInert: tabbar.hasAttribute('inert'),
-    dotsInert: dots.hasAttribute('inert'),
-  });
-  document.querySelector('#tabbar .tab[data-group="1"]').click();
-  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  const during = probe();
-  document.querySelector('#dots [data-page="approvals"]').click();
-  return during;
+_JS_TEXT_POINT = """
+(key) => {
+  const panel = document.getElementById('page-' + key);
+  if (!panel) return null;
+  const box = panel.getBoundingClientRect();
+  const nodes = Array.from(panel.querySelectorAll('p, li, .hint, .svc-desc'));
+  for (const el of nodes) {
+    const text = (el.textContent || '').trim();
+    if (text.length < 6) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 80 || rect.height < 12) continue;
+    if (rect.top < box.top + 8 || rect.bottom > box.bottom - 8) continue;
+    if (rect.left < box.left + 8 || rect.right > box.right - 8) continue;
+    const x = Math.round(rect.left + Math.min(rect.width / 2, 80));
+    const y = Math.round(rect.top + rect.height / 2);
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !el.contains(hit)) continue;
+    if (hit.closest && hit.closest('button, a, input, textarea, select, [contenteditable], [role="button"]')) continue;
+    return { x: x, y: y, text: text.slice(0, 16) };
+  }
+  return null;
 }
 """
 
+_JS_LOCK_BEGIN = """
+async () => {
+  const tab = document.querySelector('#tabbar .tab[data-group="1"]');
+  if (!tab) return { ok: false, reason: 'no-group-tab' };
+  tab.click();
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  return { ok: true };
+}
+"""
+
+_JS_INPUT_POINT = """
+(key) => {
+  const panel = document.getElementById('page-' + key);
+  if (!panel) return null;
+  const pick = () => {
+    const box = panel.getBoundingClientRect();
+    const inputs = Array.from(panel.querySelectorAll('input[type="text"], input[type="password"], textarea'));
+    for (const el of inputs) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 80 || r.height < 14) continue;
+      if (r.top < box.top + 4 || r.bottom > box.bottom - 4) continue;
+      if (r.left < box.left + 4 || r.right > box.right - 4) continue;
+      const x = Math.round(r.left + r.width / 2);
+      const y = Math.round(r.top + r.height / 2);
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || (hit !== el && !el.contains(hit))) continue;
+      return { x: x, y: y, id: el.id || null };
+    }
+    return null;
+  };
+  const found = pick();
+  if (found) return found;
+  const first = panel.querySelector('input[type="text"], input[type="password"], textarea');
+  if (!first) return null;
+  first.scrollIntoView({ block: 'center' });
+  return pick();
+}
+"""
+
+_JS_LOCK_ARM = """
+(id) => {
+  const stage = document.getElementById('pageStage');
+  const lock = { pointer: [], clicks: [], keys: [] };
+  window.__bhLock = lock;
+  const record = (kind) => (event) => {
+    const inside = Boolean(event.target && event.target.closest && event.target.closest('#pageStage'));
+    lock[kind].push(inside);
+  };
+  document.addEventListener('pointerdown', record('pointer'), true);
+  document.addEventListener('click', record('clicks'), true);
+  document.addEventListener('keydown', record('keys'), true);
+  const target = id ? document.getElementById(id) : stage.querySelector('input, textarea');
+  lock.targetId = target && target.id ? target.id : null;
+  lock.valueBefore = target && 'value' in target ? target.value : null;
+  if (target) target.focus({ preventScroll: true });
+  lock.focusWorked = target ? document.activeElement === target : null;
+  lock.focusTag = target ? target.tagName.toLowerCase() : null;
+  return {
+    hasInput: Boolean(target),
+    targetId: lock.targetId,
+    focusWorked: lock.focusWorked,
+    valueBefore: lock.valueBefore,
+    activeTag: document.activeElement ? document.activeElement.tagName.toLowerCase() : null,
+  };
+}
+"""
+
+_JS_LOCK_RESULT = """
+() => {
+  const stage = document.getElementById('pageStage');
+  const lock = window.__bhLock || {};
+  const target = lock.targetId ? document.getElementById(lock.targetId) : null;
+  return {
+    pointer: lock.pointer || [],
+    clicks: lock.clicks || [],
+    keys: lock.keys || [],
+    targetId: lock.targetId || null,
+    focusWorked: lock.focusWorked,
+    focusTag: lock.focusTag,
+    activeTag: document.activeElement ? document.activeElement.tagName.toLowerCase() : null,
+    activeInStage: Boolean(document.activeElement && stage.contains(document.activeElement)),
+    valuesChanged: Boolean(target && 'value' in target && lock.valueBefore !== null
+      && target.value !== lock.valueBefore),
+    valueBefore: lock.valueBefore,
+    valueNow: target && 'value' in target ? target.value : null,
+    inert: stage.hasAttribute('inert'),
+  };
+}
+"""
+
+_JS_NAV_OUTSIDE = """
+(() => {
+  const stage = document.getElementById('pageStage');
+  const tabbar = document.getElementById('tabbar');
+  const dots = document.getElementById('dots');
+  return !stage.contains(tabbar) && !stage.contains(dots)
+    && !tabbar.hasAttribute('inert') && !dots.hasAttribute('inert');
+})()
+"""
+
+_JS_CLICK_DOT = """
+async (key) => {
+  const dot = document.querySelector('#dots [data-page="' + key + '"]');
+  if (!dot) return { ok: false, reason: 'no-dot' };
+  dot.click();
+  return { ok: true };
+}
+"""
 
 def _pick_drag_page() -> tuple[str, str] | None:
     for index in range(len(PAGE_KEYS) - 1):
@@ -1404,10 +1550,13 @@ async def suite_navigation(env: CheckEnv) -> None:
             "长页中段滚轮不切页",
             "到达底部后滚轮切下一页",
             "返回时保留 scrollTop",
+            "返回长页后焦点在面板视口内",
             "连续导航最终目标正确",
             "转场中内容区锁定且导航可合并意图",
+            "正文可选中且不误切页",
             "拖拽最多切一页且不选文字",
             "拖拽未过阈值回弹",
+            "反向甩回不切页",
         ):
             reporter.skip("navigation", name, "依赖 window.BHNav")
         return
@@ -1506,6 +1655,38 @@ async def suite_navigation(env: CheckEnv) -> None:
     except UiCheckError as exc:
         reporter.add("navigation", "返回时保留 scrollTop", False, str(exc))
 
+    # ---- 恢复 scrollTop 的同时，焦点必须真的落在面板视口内（不被 page-clip 裁掉） ----
+    try:
+        await page.go_to("status")
+        long_key = await page.longest_page(300)
+        if long_key is None:
+            reporter.skip("navigation", "返回长页后焦点在面板视口内", "没有可滚动长页")
+        else:
+            index = PAGE_KEYS.index(long_key)
+            await page.go_to(long_key)
+            await page.set_scroll(long_key, "middle")
+            before = await page.active_scroll()
+            saved = int(before.get("scrollTop") or 0)
+            road_back = PAGE_KEYS[(index + 4) % len(PAGE_KEYS)]
+            await page.go_to(road_back)
+            await page.go_to(long_key)
+            await page.settle()
+            state = await page.focus_state()
+            restored = int(state.get("scrollTop") or 0)
+            reporter.add(
+                "navigation",
+                "返回长页后焦点在面板视口内",
+                bool(state.get("inStage"))
+                and bool(state.get("visible"))
+                and state.get("panelKey") == long_key
+                and abs(restored - saved) <= 2,
+                f"{long_key} scrollTop={saved} → {restored}（±2px），焦点={state.get('tag')} "
+                f"在面板视口内={state.get('visible')} 所属页={state.get('panelKey')} "
+                f"rect={state.get('rect')} 面板={state.get('panel')}",
+            )
+    except UiCheckError as exc:
+        reporter.add("navigation", "返回长页后焦点在面板视口内", False, str(exc))
+
     # ---- 连续导航：快速三次 next 必须累计到 +3 ----
     try:
         await page.go_to("status")
@@ -1526,28 +1707,99 @@ async def suite_navigation(env: CheckEnv) -> None:
     except UiCheckError as exc:
         reporter.add("navigation", "连续导航最终目标正确", False, str(exc))
 
-    # ---- 转场中内容区 inert，导航控件仍可用且意图合并 ----
+    # ---- 转场中内容区真正不可交互（真实点击/键入/程序化聚焦都打不进去），导航仍可合并意图 ----
     try:
-        await page.go_to("status")
+        await page.go_to("settings")
         await page.settle()
         reduced = bool(await page.evaluate(_JS_REDUCED))
-        probe = await page.call(_JS_STAGE_INERT_PROBE) or {}
-        await page.settle()
-        await asyncio.sleep(0.9)
-        landed = await page.active_page()
-        nav_ok = bool(probe.get("navOutside")) and not probe.get("tabbarInert") and not probe.get("dotsInert")
-        # 减少动态下页面直接交换，没有转场窗口可锁；此时内容区应立即可用
-        locked = (not probe.get("inert")) if reduced else bool(probe.get("inert"))
-        reporter.add(
-            "navigation",
-            "转场中内容区锁定且导航可合并意图",
-            locked and nav_ok and landed == "approvals",
-            f"减少动态={reduced} 转场中 #pageStage.inert={probe.get('inert')} "
-            f"导航在舞台外={probe.get('navOutside')} tabbar.inert={probe.get('tabbarInert')} "
-            f"dots.inert={probe.get('dotsInert')}，中途点 dots 后停在 {landed!r}（期望 approvals）",
-        )
+        point = await page.call(_JS_INPUT_POINT, "settings")
+        if not point:
+            raise UiCheckError("settings 页找不到可见输入框，无法验证内容区真实交互")
+        px, py = float(point["x"]), float(point["y"])
+        if reduced:
+            # 减少动态没有转场窗口：内容区必须立刻可用（聚焦/点击真的生效）
+            armed = await page.call(_JS_LOCK_ARM, point.get("id")) or {}
+            await page.click_at(px, py)
+            result = await page.call(_JS_LOCK_RESULT) or {}
+            clicks_in = list(result.get("clicks") or [])
+            pointer_in = list(result.get("pointer") or [])
+            nav_outside = bool(await page.evaluate(_JS_NAV_OUTSIDE))
+            merge = await page.call(_JS_CLICK_DOT, "approvals") or {}
+            await page.settle()
+            await asyncio.sleep(0.9)
+            landed = await page.active_page()
+            reporter.add(
+                "navigation",
+                "转场中内容区锁定且导航可合并意图",
+                bool(result.get("focusWorked")) and bool(any(clicks_in)) and bool(result.get("activeInStage"))
+                and nav_outside and landed == "approvals",
+                f"减少动态=True 无转场窗口，内容区应可用：点击进舞台={clicks_in} 指针进舞台={pointer_in} "
+                f"程序化聚焦生效={result.get('focusWorked')}（目标 {armed.get('targetId')}）"
+                f"当前焦点在舞台内={result.get('activeInStage')} inert={result.get('inert')}，"
+                f"点 dots 后停在 {landed!r}（期望 approvals）",
+            )
+        else:
+            begin = await page.call(_JS_LOCK_BEGIN) or {}
+            if not begin.get("ok"):
+                raise UiCheckError(f"无法启动跨组转场: {begin.get('reason')}")
+            await page.call(_JS_LOCK_ARM, point.get("id"))
+            await page.click_at(px, py)
+            await page.press_key("z", "KeyZ", 90, "z")
+            result = await page.call(_JS_LOCK_RESULT) or {}
+            nav_outside = bool(await page.evaluate(_JS_NAV_OUTSIDE))
+            merge = await page.call(_JS_CLICK_DOT, "approvals") or {}
+            if not merge.get("ok"):
+                raise UiCheckError(f"无法点击 dots 合并意图: {merge.get('reason')}")
+            await page.settle()
+            await asyncio.sleep(0.9)
+            landed = await page.active_page()
+            clicks_in = list(result.get("clicks") or [])
+            keys_in = list(result.get("keys") or [])
+            reporter.add(
+                "navigation",
+                "转场中内容区锁定且导航可合并意图",
+                bool(result.get("inert"))
+                and not any(clicks_in)
+                and not any(keys_in)
+                and not bool(result.get("focusWorked"))
+                and not bool(result.get("valuesChanged"))
+                and not bool(result.get("activeInStage"))
+                and nav_outside
+                and landed == "approvals",
+                f"减少动态=False inert={result.get('inert')} 点击点={point.get('id') or point} "
+                f"点击进舞台={clicks_in} 指针进舞台={result.get('pointer')} 键盘进舞台={keys_in} "
+                f"程序化聚焦生效={result.get('focusWorked')}（目标 {result.get('focusTag')}）"
+                f"当前焦点在舞台内={result.get('activeInStage')}（{result.get('activeTag')}）"
+                f"输入值变化={result.get('valuesChanged')} 导航在舞台外且可用={nav_outside}，"
+                f"点 dots 后停在 {landed!r}（期望 approvals）",
+            )
     except UiCheckError as exc:
         reporter.add("navigation", "转场中内容区锁定且导航可合并意图", False, str(exc))
+
+    # ---- 普通正文可选中：拖拽监听不得全局禁选 ----
+    try:
+        await page.go_to("settings")
+        await page.settle()
+        text_page = "history" if "history" in PAGE_KEYS else PAGE_KEYS[0]
+        await page.go_to(text_page)
+        await page.settle()
+        target = await page.call(_JS_TEXT_POINT, text_page)
+        if not target:
+            reporter.skip("navigation", "正文可选中且不误切页", "该页没有可双击选词的正文块")
+        else:
+            await page.double_click_at(float(target["x"]), float(target["y"]))
+            await asyncio.sleep(0.25)
+            selection = await page.evaluate(_JS_SELECTION)
+            landed = await page.active_page()
+            reporter.add(
+                "navigation",
+                "正文可选中且不误切页",
+                bool((selection or "").strip()) and landed == text_page,
+                f"双击「{target.get('text')}」后选中={selection!r}（期望非空），"
+                f"落在 {landed!r}（期望 {text_page!r}）",
+            )
+    except UiCheckError as exc:
+        reporter.add("navigation", "正文可选中且不误切页", False, str(exc))
 
     # ---- 拖拽：一次手势最多一页，且不选中文字 ----
     pair = _pick_drag_page()
@@ -1555,6 +1807,7 @@ async def suite_navigation(env: CheckEnv) -> None:
         if pair is None:
             reporter.skip("navigation", "拖拽最多切一页且不选文字", "缺少可拖拽的同组页对")
             reporter.skip("navigation", "拖拽未过阈值回弹", "缺少可拖拽的同组页对")
+            reporter.skip("navigation", "反向甩回不切页", "缺少可拖拽的同组页对")
         else:
             start_key, next_key = pair
             await page.go_to(start_key)
@@ -1599,9 +1852,38 @@ async def suite_navigation(env: CheckEnv) -> None:
                 bounced == start_key and abs(int(scroll_after.get("scrollTop") or 0)) <= 2,
                 f"小幅拖拽后停在 {bounced!r}（期望 {start_key!r}），scrollTop={scroll_after.get('scrollTop')}",
             )
+
+            # 反向甩回：向外拖（激活但未过阈值）后反向快速甩回，速度方向是撤销，必须回弹
+            await page.go_to(start_key)
+            await page.settle()
+            x0, y0 = float(point["x"]), float(point["y"])
+            await page.drag_path(
+                [
+                    (x0, y0),
+                    (x0 - 18, y0),
+                    (x0 - 36, y0),
+                    (x0 - 54, y0),
+                    (x0 - 70, y0),
+                    (x0 - 45, y0),
+                    (x0 - 12, y0),
+                    (x0 + 16, y0),
+                    (x0 + 32, y0),
+                ],
+                step_ms=10.0,
+            )
+            await asyncio.sleep(0.6)
+            await page.settle()
+            reversed_to = await page.active_page()
+            reporter.add(
+                "navigation",
+                "反向甩回不切页",
+                reversed_to == start_key,
+                f"向外拖 70px 后反向甩回 +32px，停在 {reversed_to!r}（期望回弹 {start_key!r}）",
+            )
     except UiCheckError as exc:
         reporter.add("navigation", "拖拽最多切一页且不选文字", False, str(exc))
         reporter.add("navigation", "拖拽未过阈值回弹", False, str(exc))
+        reporter.add("navigation", "反向甩回不切页", False, str(exc))
 
 
 async def suite_accessibility(env: CheckEnv) -> None:
@@ -1781,7 +2063,8 @@ async def suite_accessibility(env: CheckEnv) -> None:
             landed == "persons" and bool(state.get("inStage")) and bool(state.get("visible"))
             and state.get("panelKey") == "persons",
             f"落点 {landed!r}（期望 persons），焦点={state.get('tag')} 在舞台内={state.get('inStage')} "
-            f"可见={state.get('visible')} 所属页={state.get('panelKey')} rect={state.get('rect')}",
+            f"在面板视口内={state.get('visible')} 所属页={state.get('panelKey')} "
+            f"rect={state.get('rect')} 面板={state.get('panel')}",
         )
     except UiCheckError as exc:
         env.reporter.add("accessibility", "键盘切页后焦点在新页视口内", False, str(exc))

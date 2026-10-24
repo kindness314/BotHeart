@@ -201,15 +201,17 @@
 
     /* ---------------- 焦点：回顶主标题 / 视口内首个可见标题或控件 / 页面容器 ---------------- */
 
-    function inWindow(el) {
+    function inScrollport(el, panel) {
+      if (!panel) return false;
       var rect = el.getBoundingClientRect();
+      var box = panel.getBoundingClientRect();
       return (
         rect.width > 0 &&
         rect.height > 0 &&
-        rect.top >= -1 &&
-        rect.left >= -1 &&
-        rect.bottom <= window.innerHeight + 1 &&
-        rect.right <= window.innerWidth + 1
+        rect.top >= box.top - 1 &&
+        rect.left >= box.left - 1 &&
+        rect.bottom <= box.bottom + 1 &&
+        rect.right <= box.right + 1
       );
     }
 
@@ -219,13 +221,15 @@
         if (headings.length) return headings[0];
         return panel;
       }
-      var headingsVisible = Array.prototype.filter.call(headings, inWindow);
+      var headingsVisible = Array.prototype.filter.call(headings, function (el) {
+        return inScrollport(el, panel);
+      });
       if (headingsVisible.length) return headingsVisible[0];
       var controls = panel.querySelectorAll(
         "h3, button, input, select, textarea, a[href], [tabindex='0']"
       );
       for (var i = 0; i < controls.length; i++) {
-        if (inWindow(controls[i])) return controls[i];
+        if (inScrollport(controls[i], panel)) return controls[i];
       }
       return panel;
     }
@@ -544,9 +548,14 @@
 
     function dragLayoutApply(state) {
       var width = stageWidth || measure();
-      var open = clamp(Math.abs(state.dx), 0, width);
+      /* 只有继续向外的位移才掀开下一页；反向拖回会收回 */
+      var open = clamp(-state.dx * state.sign, 0, width);
       setClipWidth(state.from, width - open);
       setClipWidth(state.to, open);
+    }
+
+    function outwardDistance(state) {
+      return Math.max(0, -state.dx * state.sign);
     }
 
     function sampledVelocity(samples) {
@@ -592,6 +601,9 @@
         }
         drag.active = true;
         document.body.classList.add("dragging-track");
+        /* 横滑起手前可能已拖出一段选区，激活手势时清掉，避免留下半截高亮 */
+        var selection = window.getSelection && window.getSelection();
+        if (selection && selection.rangeCount) selection.removeAllRanges();
       }
       event.preventDefault();
       drag.dx = dx;
@@ -607,11 +619,13 @@
       document.body.classList.remove("dragging-track");
       if (!state.active) return;
       var width = stageWidth || measure();
-      var distance = Math.abs(state.dx);
+      var distance = outwardDistance(state);
       var velocity = sampledVelocity(state.samples);
+      /* 速度只认继续向外的那一下；反向甩回是撤销意图 */
+      var outward = velocity * state.sign < 0;
       var committed =
         distance >= Math.min(140, width * DRAG_DISTANCE_RATIO) ||
-        Math.abs(velocity) > DRAG_VELOCITY;
+        (outward && Math.abs(velocity) > DRAG_VELOCITY);
       var progress = width > 0 ? clamp(distance / width, 0, 1) : 0;
       if (committed) {
         startTransition(state.to.index, "drag", progress);
@@ -627,11 +641,12 @@
       document.body.classList.remove("dragging-track");
       if (!state.active) return;
       var width = stageWidth || measure();
-      snapBack(state.from, state.to, width > 0 ? clamp(Math.abs(state.dx) / width, 0, 1) : 0);
+      snapBack(state.from, state.to, width > 0 ? clamp(outwardDistance(state) / width, 0, 1) : 0);
     }
 
     function onSelectStart(event) {
-      if (drag) event.preventDefault();
+      /* 只有真正横滑手势激活时才禁选；普通正文拖选、双击选词照常 */
+      if (drag && drag.active) event.preventDefault();
     }
 
     function onDotsKeydown(event) {
