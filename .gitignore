@@ -41,3 +41,6 @@ deploy-resume.md
 # UI mockup 的技能工作区（成品 html 在外层）
 docs/ui-mockup/_akds/
 docs/ui-mockup/_ref/
+
+# UI 行为验证器夹具（临时数据库 / 日志 / 截图，不入库）
+.tmp/ui-check/
