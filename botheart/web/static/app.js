@@ -155,12 +155,17 @@ function countUp() {
   });
 }
 
-/* 字符扰动 */
-const GLYPHS = "ABCDEF0123456789#$%&/<>+-=~";
+/* 字符扰动：新闻条暂停后，在途的 rAF 写入必须失效，不能再把失败文案盖掉 */
+let newsTimer = null;
+let newsEpoch = 0; // 每次暂停递增：在途的轮播与扰动随即作废
+
+const GLYPHS = "ABCDEF0123456789#$&/<>+-=~";
 function scramble(el, text, dur) {
   dur = dur || 550;
+  const epoch = newsEpoch;
   const t0 = performance.now();
   (function tick(t) {
+    if (epoch !== newsEpoch) return; // 期间发生过失败：这一次扰动作废
     const p = Math.min(1, (t - t0) / dur);
     const reveal = Math.floor(p * text.length);
     let out = "";
@@ -173,25 +178,42 @@ function scramble(el, text, dur) {
   })(performance.now());
 }
 
-/* 报错条：/api/logs 过滤错误行取最近 3-5 条轮播；loadStatus 后 refreshNews(st) 触发 */
-let newsTimer = null;
+/* 状态读取失败：停掉轮播并据实写文案，之后所有迟到的写入都不生效 */
+function pauseNews(text) {
+  newsEpoch += 1;
+  clearInterval(newsTimer);
+  newsTimer = null;
+  const el = $("#errtext");
+  if (el) el.textContent = text;
+}
+
+/* 报错条：/api/logs 过滤错误行取最近 3-5 条轮播；状态读取成功时交还给轮播 */
 function refreshNews() {
   const el = $("#errtext");
   if (!el) return;
+  const epoch = newsEpoch; // 状态已恢复：从当前纪元重新开始，旧轮播早已失效
   api("/api/logs?lines=200")
     .then((r) => {
+      if (epoch !== newsEpoch) return; // 这期间发生过失败：本次结果作废
       const bad = (r.lines || "")
         .split("\n")
         .filter((l) => /失败|错误|ERROR|WARN/i.test(l))
         .slice(-5);
       const items = bad.length ? bad : ["所有服务正常"];
       let i = 0;
-      const next = () => scramble(el, items[i % items.length].trim(), 500);
+      /* i 必须前进：否则 6s 轮播只是把同一条反复重写 */
+      const next = () => {
+        scramble(el, items[i % items.length].trim(), 500);
+        i += 1;
+      };
       next();
       clearInterval(newsTimer);
       if (items.length > 1) newsTimer = setInterval(next, 6000);
     })
-    .catch(() => scramble(el, "日志读取失败", 500));
+    .catch(() => {
+      if (epoch !== newsEpoch) return;
+      scramble(el, "日志读取失败", 500);
+    });
 }
 
 /* 时钟（rAF：跳秒 tick + 进度条 + 日期） */
@@ -560,9 +582,8 @@ async function loadStatus() {
     }
     const lineEl = $("#shLine");
     if (lineEl) lineEl.textContent = readFailed(reason);
-    /* 新闻条不能永远停在“正在读取本机状态…”，它和横幅说同一句话 */
-    const newsEl = $("#errtext");
-    if (newsEl) newsEl.textContent = readFailed(reason);
+    /* 新闻条不能停在“正在读取本机状态…”，也不能被轮播/在途扰动写回 */
+    pauseNews(readFailed(reason));
     const subEl = $("#shSub");
     if (subEl) subEl.textContent = "";
     /* 上一次的数字不属于这次读取：清空而不是继续展示成“当前状态” */

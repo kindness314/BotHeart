@@ -602,6 +602,26 @@ _JS_FAIL_READS = """
 }
 """
 
+# 新闻条轮播：/api/logs 返回多条错误行，让 6s 轮播真正跑起来。
+_JS_NEWS_MULTI_LOGS = """
+() => {
+  if (!window.__bhOriginalFetch) window.__bhOriginalFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (url.indexOf('/api/logs') >= 0) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ lines: 'ERROR 磁盘写入失败\\nWARN 模型响应慢\\nERROR 插件加载失败' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    }
+    return window.__bhOriginalFetch.call(window, input, init);
+  };
+  return true;
+}
+"""
+
 # 首屏注入：会话列表要么返回 JSON null，要么直接抛网络错误。
 _JS_INIT_CHANNELS_BROKEN = """
 (() => {
@@ -2661,6 +2681,49 @@ async def sample_screen_contract(env: CheckEnv) -> None:
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "读取失败后状态页可恢复", False, str(exc))
 
+    # ---- 3b) 已有轮播时判失败：6s 之后失败文案仍与横幅一致（不被轮播/扰动写回）----
+    name = "轮播中被判失败后文案保持"
+    try:
+        await page.call(_JS_NEWS_MULTI_LOGS)
+        await page.evaluate(_JS_REFRESH_STATUS)
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#errtext');"
+            " return !!el && el.textContent.trim().indexOf('ERROR') === 0; })()",
+            timeout=15.0,
+        )
+        await asyncio.sleep(0.9)  # 第一条扰动落定
+        first = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
+        await asyncio.sleep(6.3)  # 跨过一次 6s 轮播
+        rotated = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
+        await page.call(_JS_FAIL_READS, ["/api/status"])
+        await page.evaluate(_JS_REFRESH_STATUS)
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#errtext');"
+            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            timeout=15.0,
+        )
+        failed_at = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
+        await asyncio.sleep(6.8)  # 若轮播没停，这里会被下一次 6s 写入覆盖
+        later = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
+        line = str(await page.evaluate("(document.querySelector('#shLine')||{}).textContent||''")).strip()
+        ok = (
+            rotated != first
+            and failed_at.startswith("读取失败")
+            and later == failed_at
+            and line == failed_at
+        )
+        reporter.add(
+            "narrative",
+            name,
+            ok,
+            f"轮播 {first[:12]!r}→{rotated[:12]!r}；失败时={failed_at!r} 6.8s 后={later!r} #shLine={line!r}",
+        )
+        log(f"轮播失败保持：{first[:14]!r} → {rotated[:14]!r}；失败文案={failed_at!r}；6.8s 后={later!r}")
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", name, False, str(exc))
+    finally:
+        await page.evaluate(_JS_RESTORE_FETCH)
+
     await page.go_to("history")
     try:
         await page.call(_JS_FAIL_READS, ["/api/channels"])
@@ -2994,6 +3057,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "空会话文案（真实空库）",
             "空记忆文案（真实空库）",
             "读取失败文案（运行状态）",
+            "轮播中被判失败后文案保持",
             "读取失败文案（会话）",
             "读取失败文案（记忆库）",
             "读取失败文案（会话消息）",
