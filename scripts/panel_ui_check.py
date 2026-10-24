@@ -1035,15 +1035,15 @@ async def suite_geometry(env: CheckEnv) -> None:
             env.reporter.add(
                 "geometry",
                 "跨组转场时长 700ms",
-                cross_ms is not None and 600 <= cross_ms <= 800,
-                f"实测 {cross_ms} ms（期望 700±100）",
+                cross_ms is not None and 630 <= cross_ms <= 770,
+                f"实测 {cross_ms} ms（期望 700±70）",
             )
             same_ms = same["duration"]
             env.reporter.add(
                 "geometry",
                 "同组转场时长 240ms",
-                same_ms is not None and 160 <= same_ms <= 320,
-                f"实测 {same_ms} ms（期望 240±80）",
+                same_ms is not None and 216 <= same_ms <= 264,
+                f"实测 {same_ms} ms（期望 240±24）",
             )
 
         worst_sum = max(cross["max_sum_error"], same["max_sum_error"])
