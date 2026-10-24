@@ -39,7 +39,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from websockets.asyncio.client import connect as ws_connect
+try:  # websockets >= 13 的 asyncio 客户端
+    from websockets.asyncio.client import connect as ws_connect
+except ImportError:  # websockets 12.x 没有 websockets.asyncio，退回 legacy 客户端
+    from websockets import connect as ws_connect
 
 # ---------------------------------------------------------------- 常量与路径
 
