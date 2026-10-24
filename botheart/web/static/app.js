@@ -197,439 +197,7 @@ function refreshNews() {
   })();
 })();
 
-/* ---------------- 背景叙事画布：光信号贯穿四幕（母板→与人→与爱→年轮） ---------------- */
-
-(function story() {
-  const cv = document.getElementById("story");
-  if (!cv) return;
-  const ctx = cv.getContext("2d");
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  let W = 0, H = 0;
-  function resize() {
-    W = cv.clientWidth;
-    H = cv.clientHeight;
-    cv.width = W * dpr;
-    cv.height = H * dpr;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
-  resize();
-  addEventListener("resize", resize);
-
-  /* ---------- ECG 波形（同 demo） ---------- */
-  const ECG = [[0, 0], [.10, 0], [.14, .07], [.18, 0], [.24, 0], [.26, -.05], [.28, .62], [.31, -.38], [.34, .10], [.38, 0], [.5, 0], [.56, .14], [.63, 0], [1, 0]];
-  function ecgAt(u) {
-    for (let i = 0; i < ECG.length - 1; i++) {
-      const a = ECG[i], b = ECG[i + 1];
-      if (u >= a[0] && u <= b[0]) {
-        const t = (u - a[0]) / ((b[0] - a[0]) || 1);
-        return a[1] + (b[1] - a[1]) * t;
-      }
-    }
-    return 0;
-  }
-
-  /* ---------- 人物剪影（Twemoji 站立人物 CC-BY 4.0，mask 染色 + 扫描线） ---------- */
-  const maskCv = document.createElement("canvas");
-  const MW = 300, MH = Math.round(300 * 1106.8 / 426);
-  maskCv.width = MW; maskCv.height = MH;
-  const tintCv = document.createElement("canvas");
-  tintCv.width = MW; tintCv.height = MH;
-  const tctx = tintCv.getContext("2d");
-  let maskReady = false;
-  (function () {
-    const img = new Image();
-    img.onload = function () {
-      const mctx = maskCv.getContext("2d");
-      mctx.clearRect(0, 0, MW, MH);
-      mctx.drawImage(img, 0, 0, MW, MH);
-      mctx.globalCompositeOperation = "source-in";
-      mctx.fillStyle = "#fff";
-      mctx.fillRect(0, 0, MW, MH);
-      maskReady = true;
-    };
-    img.src = "/static/human-figure.svg";
-  })();
-
-  function mkRand(s) {
-    return function () {
-      s = (s * 1103515245 + 12345) % 2147483648;
-      return s / 2147483648;
-    };
-  }
-
-  /* ---------- 第一幕：芯片母板（曼哈顿走线 + 焊盘 + 光信号脉冲，比随机折线更"电路"） ---------- */
-  /* 走线从左右两侧缘向画面中部汇聚，终点吸附到网格交叉点——机器的"神经束"指向中心 */
-  const traces = [];
-  (function () {
-    const rnd = mkRand(7);
-    const GW = 26; /* 网格间距 */
-    for (let i = 0; i < 16; i++) {
-      const fromLeft = i % 2 === 0;
-      let x = fromLeft ? -20 : W + 20;
-      let y = Math.round((rnd() * H) / GW) * GW;
-      const cx0 = W * (.40 + rnd() * .3), cy0 = H * (.30 + rnd() * .42);
-      const segs = [];
-      let horiz = fromLeft;
-      for (let j = 0; j < 6 && (fromLeft ? x < cx0 : x > cx0); j++) {
-        const step = GW * (2 + Math.floor(rnd() * 6));
-        let nx, ny;
-        if (horiz) {
-          nx = fromLeft ? Math.min(cx0, x + step) : Math.max(cx0, x - step);
-          ny = y;
-        } else {
-          nx = x;
-          ny = Math.max(8, Math.min(H - 8, y + (rnd() > .5 ? step : -step)));
-        }
-        segs.push([x, y, nx, ny]);
-        x = nx; y = ny;
-        horiz = !horiz;
-      }
-      /* 末段接到锚点 */
-      segs.push([x, y, cx0, cy0]);
-      traces.push({ segs, anchor: [cx0, cy0], speed: .12 + rnd() * .22, off: rnd() });
-    }
-  })();
-
-  /* 焊盘：网格交点上的小方块（母板质感），带闪烁 hash */
-  const pads = [];
-  (function () {
-    const rnd = mkRand(23);
-    const GW = 26;
-    for (let gx = 1; gx < 34; gx++) for (let gy = 1; gy < 20; gy++) {
-      if (rnd() < .12) pads.push([gx * GW, gy * GW, rnd()]);
-    }
-  })();
-
-  /* 数据雨：p<.6 在母板边缘下落的数据流（机器在自检） */
-  const rain = [];
-  (function () {
-    const rnd = mkRand(91);
-    for (let i = 0; i < 12; i++) rain.push({ x: rnd(), y: rnd(), v: .06 + rnd() * .14, len: 3 + Math.floor(rnd() * 4) });
-  })();
-
-  function smooth(a, b, x) {
-    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
-    return t * t * (3 - 2 * t);
-  }
-
-  /* ---------- 贯穿四幕的光信号 ---------- */
-  /* 一颗光点：p∈[0,1] 沿某条 trace 走向锚点；p∈[1,1.4] 从锚点飞向剪影胸口；p>1.4 融入心跳 */
-  function sparkPos(p, ti, t) {
-    const tr = traces[ti % traces.length];
-    const a = tr.anchor;
-    if (p < 1) {
-      const kk = ((t * tr.speed + tr.off) % 1 + 1) % 1;
-      const segs = tr.segs;
-      const f = kk * segs.length;
-      const si = Math.min(segs.length - 1, Math.floor(f));
-      const g = f - si, sg = segs[si];
-      return [sg[0] + (sg[2] - sg[0]) * g, sg[1] + (sg[3] - sg[1]) * g, 1];
-    }
-    if (p < 1.5) {
-      /* 飞向胸口（人物右 71% 处），抛物线弧 */
-      const u = (p - 1) / .5;
-      const fh = Math.min(H * .82, 640), fw = fh * (MW / MH);
-      const chest = [W * .71 + fw * .5 * 0, H - 20 - fh * .73];
-      const x = a[0] + (chest[0] - a[0]) * u;
-      const y = a[1] + (chest[1] - a[1]) * u - Math.sin(u * Math.PI) * 60;
-      return [x, y, 1 - u * .3];
-    }
-    return null;
-  }
-
-  const T0 = performance.now();
-  function frame(now) {
-    const t = Math.max(0, (now - T0) / 1000);
-    const p = window.__storyP || 0;
-    ctx.clearRect(0, 0, W, H);
-    const m = window.__themeRGB || [24, 209, 255];
-    const warm = smooth(.7, 1.5, p);
-    const col = (a) => {
-      const r = m[0] + (255 - m[0]) * warm * .5, g = m[1] + (148 - m[1]) * warm * .5, b = m[2] + (51 - m[2]) * warm * .5;
-      return "rgba(" + (r | 0) + "," + (g | 0) + "," + (b | 0) + "," + a.toFixed(3) + ")";
-    };
-    const colRaw = (a) => "rgba(" + m[0] + "," + m[1] + "," + m[2] + "," + a.toFixed(3) + ")";
-
-    /* ===== 第一幕：母板 ===== */
-    const circuitA = .16 * (1 - smooth(.1, .95, p));
-    if (circuitA > .002) {
-      ctx.lineWidth = 1.1;
-      traces.forEach(function (tr, ti) {
-        ctx.strokeStyle = col(circuitA);
-        ctx.beginPath();
-        tr.segs.forEach(function (s, i) {
-          if (i) ctx.lineTo(s[0], s[1]);
-          else ctx.moveTo(s[0], s[1]);
-          ctx.lineTo(s[2], s[3]);
-        });
-        ctx.stroke();
-        /* 走线终点的焊盘 */
-        const e = tr.segs[tr.segs.length - 1];
-        ctx.fillStyle = col(circuitA * 2.2);
-        ctx.fillRect(e[2] - 1.8, e[3] - 1.8, 3.6, 3.6);
-        /* 锚点随呼吸微光 */
-        const glow = .5 + .5 * Math.sin(t * 2 + ti * 1.7);
-        ctx.fillStyle = col(circuitA * (1.2 + glow * 2));
-        ctx.fillRect(tr.anchor[0] - 2.4, tr.anchor[1] - 2.4, 4.8, 4.8);
-      });
-      /* 焊盘闪烁（罕见快闪，像自检灯） */
-      pads.forEach(function (pd) {
-        const tw = Math.sin(t * 3.1 + pd[2] * 40) > .96 ? .9 : .28;
-        ctx.fillStyle = col(circuitA * 2.4 * tw);
-        ctx.fillRect(pd[0] - 1.3, pd[1] - 1.3, 2.6, 2.6);
-      });
-      /* 数据雨（母板右缘细流，机器读自己） */
-      const rainA = circuitA * (1 - smooth(.3, .6, p));
-      rain.forEach(function (r) {
-        const yy = ((r.y + t * r.v) % 1) * H;
-        for (let s = 0; s < r.len; s++) {
-          const a = rainA * (1 - s / r.len) * 3;
-          ctx.fillStyle = col(a);
-          ctx.fillRect(r.x * W, yy - s * 9, 1.4, 6);
-        }
-      });
-    }
-
-    /* ===== 光信号（贯穿一→二幕） ===== */
-    if (p < 1.5) {
-      for (let si = 0; si < 3; si++) {
-        const pos = sparkPos(p, si * 5 + 1, t + si * .9);
-        if (!pos) continue;
-        const [sx, sy, sa] = pos;
-        const halo = .5 + .5 * Math.sin(t * 6 + si * 2.4);
-        ctx.fillStyle = colRaw((.5 + halo * .4) * sa);
-        ctx.beginPath(); ctx.arc(sx, sy, 2.2, 0, 6.2832); ctx.fill();
-        ctx.fillStyle = colRaw(.16 * sa);
-        ctx.beginPath(); ctx.arc(sx, sy, 7 + halo * 3, 0, 6.2832); ctx.fill();
-      }
-    }
-
-    /* ===== 第二幕：心电（生命线），一幕时只在底部薄薄一条，二幕抬头 ===== */
-    const beatA = 1 - smooth(1.55, 2, p) * .8;
-    const yBase = H * .70, cycles = 2.6, phase = (t * .21) % 1;
-    const drawBeat = (offsetY, alpha, amp, lw) => {
-      if (alpha <= .004) return;
-      ctx.beginPath();
-      for (let x = 0; x <= W; x += 3) {
-        const u = ((x / W) * cycles + phase) % 1;
-        const y = yBase + offsetY - ecgAt(u) * amp;
-        if (x === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.strokeStyle = col(alpha);
-      ctx.lineWidth = lw;
-      ctx.stroke();
-    };
-    drawBeat(0, .5 * beatA, 62, 1.5);
-    /* 双线：与"人"的节律逐渐同步（第二线从错拍追平主线） */
-    const beat2 = smooth(.45, 1.15, p);
-    if (beat2 > .01) drawBeat(34 * (1 - beat2 * .8), .42 * beat2 * beatA, 54 * beat2 + 8, 1.2);
-
-    /* ===== 第三幕：与人 + 与爱（全息剪影） ===== */
-    const linkA = smooth(.5, 1.05, p) * (1 - smooth(1.6, 2, p) * .85);
-    if (linkA > .01 && maskReady) {
-      tctx.clearRect(0, 0, MW, MH);
-      tctx.drawImage(maskCv, 0, 0);
-      tctx.globalCompositeOperation = "source-in";
-      tctx.fillStyle = col(.30 * linkA);
-      tctx.fillRect(0, 0, MW, MH);
-      tctx.globalCompositeOperation = "source-atop";
-      const vfade = tctx.createLinearGradient(0, 0, 0, MH);
-      vfade.addColorStop(0, "rgba(0,0,0,0)");
-      vfade.addColorStop(.55, "rgba(0,0,0,0)");
-      vfade.addColorStop(1, "rgba(0,0,0,.45)");
-      tctx.fillStyle = vfade;
-      tctx.fillRect(0, 0, MW, MH);
-      tctx.globalCompositeOperation = "destination-out";
-      for (let sy = 0; sy < MH; sy += 6) {
-        tctx.fillStyle = col(.5);
-        tctx.fillRect(0, sy, MW, 1.6);
-      }
-      tctx.globalCompositeOperation = "source-atop";
-      const bandY = ((t * .07) % 1) * MH;
-      tctx.fillStyle = col(.95 * linkA);
-      tctx.fillRect(0, bandY, MW, 3);
-      const fade = tctx.createLinearGradient(0, MH * .8, 0, MH);
-      fade.addColorStop(0, "rgba(0,0,0,0)");
-      fade.addColorStop(1, "rgba(0,0,0,1)");
-      tctx.globalCompositeOperation = "destination-out";
-      tctx.fillStyle = fade;
-      tctx.fillRect(0, MH * .8, MW, MH * .2);
-      tctx.globalCompositeOperation = "source-over";
-
-      const fh = Math.min(H * .82, 640);
-      const fw = fh * (MW / MH);
-      const fx = W * .71, fy = H + 12 - fh;
-      ctx.drawImage(tintCv, fx, fy, fw, fh);
-
-      /* 胸口心核：粉色双环呼吸 + 内芯，与心电同频闪烁 */
-      const chestX = fx + fw * .5, chestY = fy + fh * .27;
-      const pulse = 1 + Math.sin(t * 2.1) * .1;
-      const beatGlow = .5 + .5 * Math.sin(t * 2.1 + 1.57);
-      ctx.strokeStyle = "rgba(255,158,196," + (.4 * linkA).toFixed(3) + ")";
-      ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.arc(chestX, chestY, 6 * pulse, 0, 6.2832); ctx.stroke();
-      ctx.strokeStyle = "rgba(255,158,196," + (.22 * linkA * (1 + beatGlow)).toFixed(3) + ")";
-      ctx.beginPath(); ctx.arc(chestX, chestY, 11 * pulse, 0, 6.2832); ctx.stroke();
-      ctx.fillStyle = "rgba(255,158,196," + (.55 * linkA * (.6 + beatGlow * .4)).toFixed(3) + ")";
-      ctx.beginPath(); ctx.arc(chestX, chestY, 1.9, 0, 6.2832); ctx.fill();
-
-      /* 心链：剪影胸口 → 轨道前端，一串粉色光珠沿弧线往返（与爱的"传递"） */
-      const linkN = 4;
-      for (let li = 0; li < linkN; li++) {
-        const lu = ((t * .30 + li / linkN) % 1);
-        const bx = W * (.30 + lu * .38), by = H * .52 + Math.sin(lu * Math.PI) * -46 + Math.sin(t * 1.3 + li) * 5;
-        const la = .5 * linkA * Math.sin(lu * Math.PI);
-        ctx.fillStyle = "rgba(255,158,196," + la.toFixed(3) + ")";
-        ctx.beginPath(); ctx.arc(bx, by, 1.8 + li * .22, 0, 6.2832); ctx.fill();
-      }
-
-      /* 飘心（呼吸上浮，摆动） */
-      const heart = (x, y, sz, alpha) => {
-        if (alpha <= 0) return;
-        ctx.beginPath();
-        ctx.moveTo(x, y + sz * .65);
-        ctx.bezierCurveTo(x + sz, y - sz * .2, x + sz * .45, y - sz * .95, x, y - sz * .3);
-        ctx.bezierCurveTo(x - sz * .45, y - sz * .95, x - sz, y - sz * .2, x, y + sz * .65);
-        ctx.closePath();
-        ctx.fillStyle = "rgba(255,158,196," + alpha.toFixed(3) + ")";
-        ctx.fill();
-      };
-      for (let hi = 0; hi < 4; hi++) {
-        const hx = fx + fw * (.22 + hi * .19) + Math.sin(t * .5 + hi * 2) * 18;
-        const span = fh * .5;
-        const hy = fy + fh * .72 - ((t * 12 + hi * span * .33) % span);
-        const hal = .55 * linkA * (1 - ((t * 12 + hi * span * .33) % span) / span);
-        heart(hx, hy, 5 + hi * 1.4, Math.max(0, hal));
-      }
-    }
-
-    /* ===== 第四幕：年轮（成长）——根须从心电接入，环从内向外生长 ===== */
-    const growA = smooth(1.05, 1.72, p);
-    if (growA > .01) {
-      const cx = W * .78, cy = H * .74;
-
-      /* 根须：3 条贝塞尔从左下（心电方向）蜿蜒接入年轮心，光点沿根须流入（链路收束） */
-      ctx.lineWidth = 1;
-      for (let ri = 0; ri < 3; ri++) {
-        const sx = cx - 330, sy = cy + 130 + ri * 60;
-        ctx.strokeStyle = colRaw(.30 * growA);
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.bezierCurveTo(sx + 90, sy - 40, cx - 190, cy + 50 + ri * 30, cx - 44, cy + (ri - 1) * 12);
-        ctx.stroke();
-        /* 根须上的流入光点 */
-        const ru = ((t * .25 + ri * .33) % 1);
-        const bx = (1 - ru) * (1 - ru) * sx + 2 * (1 - ru) * ru * (sx + 90) + ru * ru * (cx - 44);
-        const by = (1 - ru) * (1 - ru) * sy + 2 * (1 - ru) * ru * (cy + 50 + ri * 30) + ru * ru * (cy + (ri - 1) * 12);
-        ctx.fillStyle = colRaw(.75 * growA * Math.sin(ru * Math.PI));
-        ctx.beginPath(); ctx.arc(bx, by, 1.7, 0, 6.2832); ctx.fill();
-      }
-
-      /* 旋转扫描扇 */
-      const sw = t * .45;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 320, sw, sw + .5);
-      ctx.strokeStyle = colRaw(.10 * growA);
-      ctx.lineWidth = 26;
-      ctx.stroke();
-
-      /* 断线年轮：环出生时半径收缩进入（生长感：r 随 growA 从小到大） */
-      for (let k = 0; k < 9; k++) {
-        const born = smooth(k * .09, k * .09 + .38, growA); /* 第 k 环出生进度 */
-        if (born <= .01) continue;
-        const r = (30 + k * 36 + ((t * 4) % 36)) * (.4 + .6 * born);
-        const fade = Math.max(0, 1 - (r - 26) / 440) * born;
-        ctx.strokeStyle = colRaw(.8 * growA * fade);
-        ctx.lineWidth = k % 3 === 0 ? 3 : 1.4;
-        ctx.setLineDash(k % 3 === 0 ? [64, 20] : [26, 14]);
-        ctx.lineDashOffset = k * 9 - t * 6;
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, 6.2832);
-        ctx.stroke();
-      }
-      ctx.setLineDash([]);
-
-      /* 辐射刻度（随 growA 长出） */
-      ctx.lineWidth = 1;
-      for (let a = 0; a < 8; a++) {
-        const ang = a * Math.PI / 4 + t * .04;
-        const len = 306 * growA;
-        ctx.strokeStyle = colRaw(.3 * growA);
-        ctx.beginPath();
-        ctx.moveTo(cx + Math.cos(ang) * 30, cy + Math.sin(ang) * 30);
-        ctx.lineTo(cx + Math.cos(ang) * (30 + len), cy + Math.sin(ang) * (30 + len));
-        ctx.stroke();
-      }
-
-      /* 刻度上的数据包 */
-      for (let pa = 0; pa < 4; pa++) {
-        const pang = pa * Math.PI / 2 + t * .04;
-        const pf = (t * .22 + pa * .25) % 1;
-        const pr = 30 + pf * 306 * growA;
-        ctx.fillStyle = colRaw(.9 * growA);
-        ctx.fillRect(cx + Math.cos(pang) * pr - 1.6, cy + Math.sin(pang) * pr - 1.6, 3.2, 3.2);
-      }
-
-      /* 环上交点方块 */
-      ctx.fillStyle = colRaw(.6 * growA);
-      for (let k2 = 0; k2 < 9; k2 += 3) {
-        const rr = 30 + k2 * 36 + ((t * 4) % 36);
-        for (let b = 0; b < 4; b++) {
-          const ang2 = b * Math.PI / 2 + k2 * .22;
-          ctx.fillRect(cx + Math.cos(ang2) * rr - 1.5, cy + Math.sin(ang2) * rr - 1.5, 3, 3);
-        }
-      }
-
-      /* 核：瞄准十字 + 方框（同心跳同频缩放，把"爱"带进"成长"） */
-      const coreS = 1 + Math.sin(t * 2.1) * .12;
-      ctx.strokeStyle = colRaw(.75 * growA);
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(cx - 10 * coreS, cy);
-      ctx.lineTo(cx + 10 * coreS, cy);
-      ctx.moveTo(cx, cy - 10 * coreS);
-      ctx.lineTo(cx, cy + 10 * coreS);
-      ctx.stroke();
-      ctx.strokeRect(cx - 4 * coreS, cy - 4 * coreS, 8 * coreS, 8 * coreS);
-    }
-
-    /* ===== 转场心电脉冲：切页到位瞬间，一条 ECG 短线沿运动方向扫过屏幕（心在页间跳动） ===== */
-    if (window.__pulse) {
-      const pu = (now - window.__pulse.t0) / 620; /* 0..1 生命周期 */
-      if (pu >= 1) window.__pulse = null;
-      else {
-        const dir = window.__pulse.dir || 1;
-        const u = dir > 0 ? pu : 1 - pu; /* 扫描位置 */
-        const px = u * (W + 260) - 130; /* 线段中心，带出屏 */
-        const py = H * .46;
-        const pa = Math.sin(pu * Math.PI); /* 淡入淡出 */
-        ctx.save();
-        ctx.beginPath();
-        for (let dx = -130; dx <= 130; dx += 4) {
-          const uu = (dx + 130) / 260;
-          const y = py - ecgAt(uu) * 52;
-          if (dx === -130) ctx.moveTo(px + dx, y);
-          else ctx.lineTo(px + dx, y);
-        }
-        ctx.strokeStyle = colRaw(.5 * pa);
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-        /* 波峰光点（R 波位置） */
-        const rHx = px + 260 * .28 - 130;
-        ctx.fillStyle = colRaw(.85 * pa);
-        ctx.beginPath(); ctx.arc(rHx, py - ecgAt(.28) * 52, 2.6, 0, 6.2832); ctx.fill();
-        ctx.fillStyle = colRaw(.18 * pa);
-        ctx.beginPath(); ctx.arc(rHx, py - ecgAt(.28) * 52, 9, 0, 6.2832); ctx.fill();
-        ctx.restore();
-      }
-    }
-
-    if (REDUCE) return; /* 静态一帧 */
-    requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
-})();
+/* 背景叙事画布见 story.js：只由 /api/status 与真实会话/记忆事实驱动 */
 
 /* ---------------- 交互动效（reduced-motion 下全部不启用） ---------------- */
 
@@ -733,36 +301,27 @@ const GROUP_PAGES = [
   ["settings", "qq", "qqadmin", "plugins", "approvals"],
 ];
 const PAGE_LABELS = { status: "运行状态", settings: "设置", persona: "人设", memories: "记忆库", persons: "人物", plugins: "插件", approvals: "审批", qq: "QQ 接入", qqadmin: "QQ 管理", chat: "测试对话", history: "会话", tasks: "任务", logs: "日志" };
-const STOPS = [[24, 209, 255], [255, 216, 0], [0, 152, 220], [0, 110, 255]];
-const MIDS = [[186, 226, 240], [238, 226, 202], [0, 131, 237]];
+/* ---------------- 叙事事实：只由真实 API / 数据库结果写入 ---------------- */
+
+const storyFacts = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, personCount: 0 };
+
+function syncStory() {
+  storyFacts.humanPresent = storyFacts.sessionCount > 0 || storyFacts.personCount > 0;
+  if (!window.BHStory) return;
+  window.BHStory.update({
+    machineReady: storyFacts.machineReady,
+    humanPresent: storyFacts.humanPresent,
+    memoryCount: storyFacts.memoryCount,
+    sessionCount: storyFacts.sessionCount,
+  });
+}
 
 let currentTab = "status";
 let logTimer = null;
 let activeIdx = 0;
-let lastNavIdx = 0;
 
-const viewport = $("#viewport"), nav = $("#tabbar"), haloBg = $("#halo"),
+const viewport = $("#viewport"), nav = $("#tabbar"),
   dots = $("#dots"), idxEl = $("#idx"), prevBtn = $("#prev"), nextBtn = $("#next");
-
-function smooth01(x) { return x * x * (3 - 2 * x); }
-function lerpRGB(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
-function themeAt(p) {
-  const i = Math.max(0, Math.min(1, Math.floor(p)));
-  const t = smooth01(Math.max(0, Math.min(1, p - i)));
-  const a = STOPS[i], b = STOPS[i + 1] || a, mid = MIDS[i];
-  if (mid && t < .5) return lerpRGB(a, mid, t * 2);
-  if (mid) return lerpRGB(mid, b, (t - .5) * 2);
-  return lerpRGB(a, b, t);
-}
-function paint(idx) {
-  /* 叙事进度：13 屏 → p 0..3（四组四色：青→黄→蓝→深蓝，一幕一色） */
-  const p = (TAB_ORDER.length - 1) ? (idx / (TAB_ORDER.length - 1)) * 3 : 0;
-  window.__storyP = p;
-  const rgb = themeAt(p).map((v) => Math.round(v));
-  window.__themeRGB = rgb;
-  document.documentElement.style.setProperty("--theme", "rgb(" + rgb.join(",") + ")");
-  if (haloBg) haloBg.style.setProperty("--halo", "rgba(" + rgb.join(",") + ",.09)");
-}
 
 function revealSeen(panel) {
   if (!panel) return;
@@ -923,8 +482,6 @@ const bhNav = window.BHNav.create({
     else clearInterval(logTimer);
     const loader = TAB_LOADERS[key];
     if (loader) loader().catch((e) => toast("加载失败：" + e.message, true));
-    paint(index);
-    updateScene(index, key);
   },
 });
 
@@ -937,23 +494,7 @@ document.addEventListener("bh:pageshown", (event) => {
   if (chatText && panel && panel.scrollTop <= 1) chatText.focus({ preventScroll: true });
 });
 
-/* 目标落定时的过渡表现：背景幕词 + 心电脉冲（内容区不再有独立的进场动画） */
-function updateScene(index, key) {
-  const gEl = document.getElementById("ghost");
-  if (gEl) {
-    const word = ["芯", "心", "伴", "长"][Math.max(0, Math.min(3, Math.round((index / (TAB_ORDER.length - 1)) * 3)))];
-    if (gEl.textContent !== word && !reduceMotion()) {
-      gEl.textContent = word;
-      gEl.classList.remove("swap");
-      void gEl.offsetWidth;
-      gEl.classList.add("swap");
-    }
-  }
-  if (!reduceMotion()) window.__pulse = { t0: performance.now(), dir: index >= lastNavIdx ? 1 : -1 };
-  lastNavIdx = index;
-}
-
-/* 兼容旧调用点（登录后重载当前屏） */
+/* 目标落定后只重载真实数据；背景叙事由 story.js 按真实状态绘制 */
 function switchTab(name) {
   const i = TAB_ORDER.indexOf(name);
   if (i < 0) return;
@@ -1015,6 +556,9 @@ async function loadStatus() {
     grid.appendChild(card);
   });
   const d = st.data || {};
+  storyFacts.machineReady = true;
+  storyFacts.memoryCount = Number(d.memories) || 0;
+  syncStory();
   const okCount = cards.filter((c) => c.ok).length;
   const allOk = okCount === cards.length;
   $("#shState").textContent = allOk ? "全部正常" : okCount + "/" + cards.length + " 服务正常";
@@ -1755,6 +1299,7 @@ async function loadMemories() {
         await api("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
         toast("已删除");
         loadMemories().catch(() => {});
+        loadStatus().catch(() => {});
       } catch (e) {
         toast(e.message, true);
       }
@@ -1776,6 +1321,8 @@ $("#btnMemoryRefresh").addEventListener("click", () => {
 
 async function loadPersons() {
   const persons = await api("/api/persons");
+  storyFacts.personCount = persons.length;
+  syncStory();
   const box = $("#personList");
   box.innerHTML = "";
   if (!persons.length) {
@@ -2006,6 +1553,8 @@ async function sendChat() {
   try {
     const r = await api("/api/chat/test", { method: "POST", body: { text } });
     sending.textContent = r.reply || "（空回复）";
+    /* 叙事实体只认服务端事实：重新读取会话列表，而不是从本地气泡猜测 */
+    await loadHistory().catch(() => {});
   } catch (e) {
     sending.textContent = "（调用失败：" + e.message + "）";
   } finally {
@@ -2029,6 +1578,8 @@ let historyOldestTs = 0;
 
 async function loadHistory() {
   const r = await api("/api/channels");
+  storyFacts.sessionCount = r.length;
+  syncStory();
   const box = $("#historyChannels");
   box.innerHTML = "";
   if (!r.length) {

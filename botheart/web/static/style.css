@@ -366,15 +366,6 @@ main.viewport {
 body.dragging-track { user-select: none; -webkit-user-select: none; }
 body.dragging-track ::selection { background: transparent; }
 
-/* 背景 ghost 大字换幕：墨渗（描边渐显 + 轻微上浮），与幕色同呼吸 */
-.bg-layers .ghost { transition: none; }
-.bg-layers .ghost.swap { animation: ghostSwap 1200ms var(--ease) both; }
-@keyframes ghostSwap {
-  0% { opacity: 0; transform: translateY(14px); -webkit-text-stroke-color: var(--w-05); }
-  30% { opacity: 1; }
-  100% { opacity: 1; transform: none; -webkit-text-stroke-color: var(--w-09); }
-}
-
 /* 组内子页导航：左侧竖抽屉——平时滑出屏幕只露把手，hover 或点把手滑入 */
 .subbar {
   position: absolute;

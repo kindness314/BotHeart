@@ -152,6 +152,8 @@ class AgentOrchestrator:
             raw_text=text,
         )
         person = await self.identity.resolve(Platform.CONSOLE, "console_user", "我")
+        # 与真实入站一致：测试台会话也登记通道，否则 /api/channels 看不到这次对话
+        await self._record_channel(msg.channel)
         await self.emotion.observe(text, is_user=True)
         result = await self._generate_reply(msg, person)
         await self._save_history(msg, "user")

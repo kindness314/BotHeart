@@ -9,10 +9,12 @@
     .venv/Scripts/python.exe scripts/panel_ui_check.py --suite geometry
     .venv/Scripts/python.exe scripts/panel_ui_check.py --suite all --viewport 960x640 --reduce-motion
     .venv/Scripts/python.exe scripts/panel_ui_check.py --suite narrative --zoom 125
+    .venv/Scripts/python.exe scripts/panel_ui_check.py --suite geometry --fresh-data
 
 约定：
 
-* 数据固定写入 ``.tmp/ui-check/data``（可重复运行、作为证据保留，不删除）。
+* 数据固定写入 ``.tmp/ui-check/data``。``narrative`` 套件与 ``--fresh-data``
+  会在启动前只清空该测试数据目录，保证空库基线；其余套件复用已有数据作为证据保留。
 * 每次运行在 ``.tmp/ui-check/runs/<时间戳>/`` 下留服务日志、浏览器日志和失败截图。
 * 退出码：0 全部 PASS / 1 存在 FAIL / 2 夹具本身出错（服务或浏览器起不来、
   CDP 连不上、页面脚本异常导致无法取证）。夹具错误绝不伪装成契约 FAIL。
@@ -124,6 +126,25 @@ class Reporter:
 
 def log(message: str) -> None:
     print(f"      {message}", flush=True)
+
+
+def reset_test_data() -> None:
+    """清空受控测试数据目录，保证空库基线。
+
+    只允许删除 ``.tmp/ui-check/data`` 本身（测试库 + 其 WAL/SHM），
+    其它路径一律拒绝——该夹具不得触碰真实数据目录或证据运行目录。
+    """
+    expected = TMP_ROOT.resolve() / "data"
+    target = DATA_DIR.resolve()
+    if target != expected or target.parent != TMP_ROOT.resolve():
+        raise FixtureError(f"--fresh-data 目标越界，拒绝清理: {target}（期望 {expected}）")
+    if target.exists():
+        try:
+            shutil.rmtree(target)
+        except OSError as exc:
+            raise FixtureError(f"清理测试数据目录失败 {target}: {exc}") from exc
+    target.mkdir(parents=True, exist_ok=True)
+    log(f"fresh-data：已清空测试数据目录 {target}")
 
 
 def find_free_port() -> int:
@@ -382,6 +403,67 @@ _JS_CLIP_SNAPSHOT = """
 """
 
 _JS_REDUCED = "matchMedia('(prefers-reduced-motion: reduce)').matches"
+
+_JS_STORY_STATE = """
+(() => {
+  const story = window.BHStory;
+  if (!story || typeof story.getState !== 'function') return null;
+  try { return story.getState(); } catch (err) { return null; }
+})()
+"""
+
+_JS_STORY_LEGACY = """
+(() => ({
+  storyP: typeof window.__storyP,
+  pulse: typeof window.__pulse,
+  themeRGB: typeof window.__themeRGB,
+  ghost: (() => { const el = document.getElementById('ghost'); return el ? el.textContent.trim() : null; })(),
+  theme: getComputedStyle(document.documentElement).getPropertyValue('--theme').trim(),
+}))()
+"""
+
+_JS_CANVAS_SIGNATURE = """
+(() => {
+  const cv = document.getElementById('story');
+  if (!cv) return null;
+  const ctx = cv.getContext('2d');
+  const data = ctx.getImageData(0, 0, cv.width, cv.height).data;
+  let hash = 0;
+  for (let i = 0; i < data.length; i += 61) hash = (hash + data[i] + data[i + 1] * 3 + data[i + 2] * 7) | 0;
+  return hash;
+})()
+"""
+
+_JS_REFRESH_STATUS = """
+(() => {
+  const btn = document.getElementById('btnRefreshStatus');
+  if (!btn) return false;
+  btn.click();
+  return true;
+})()
+"""
+
+_JS_SEND_CHAT = """
+(text) => {
+  const input = document.getElementById('chatText');
+  const btn = document.getElementById('btnChatSend');
+  if (!input || !btn) return { ok: false, reason: '缺少聊天输入控件' };
+  input.value = text;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  btn.click();
+  return { ok: true };
+}
+"""
+
+_JS_CHAT_REPLY = """
+(() => {
+  const bubbles = document.querySelectorAll('#chatMessages .bubble.bot');
+  if (!bubbles.length) return '';
+  const text = (bubbles[bubbles.length - 1].textContent || '').trim();
+  return text && text !== '…' ? text : '';
+})()
+"""
+
 
 _JS_A11Y_NAV = """
 (() => {
@@ -823,6 +905,15 @@ class PageSession:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(base64.b64decode(data))
         return path
+
+    async def story_state(self) -> dict:
+        """读取 window.BHStory.getState() 的只读快照（不存在时返回空字典）。"""
+        return dict(await self.evaluate(_JS_STORY_STATE) or {})
+
+    async def canvas_signature(self) -> int | None:
+        """采样 #story 画布像素摘要，用于判定画布是否仍在逐帧更新。"""
+        value = await self.evaluate(_JS_CANVAS_SIGNATURE)
+        return None if value is None else int(value)
 
 
 # ---------------------------------------------------------------- 进程夹具
@@ -2073,8 +2164,17 @@ async def suite_accessibility(env: CheckEnv) -> None:
         await page.set_reduced_motion(False)
 
 
+async def api_facts(env: CheckEnv, path: str) -> Any:
+    """直接读取夹具服务的真实 API 事实，用于和页面叙事状态对照。"""
+    url = f"{env.page.base_url}{path}"
+    status, payload = await asyncio.to_thread(http_json, url, ADMIN_TOKEN, 5.0)
+    if status != 200:
+        raise FixtureError(f"{path} 读取失败（HTTP {status}）: {payload}")
+    return payload
+
+
 async def suite_narrative(env: CheckEnv) -> None:
-    """叙事契约：画布存在；BHStory 由 Task 4 提供。"""
+    """叙事契约：画布由真实 API/数据库状态驱动，页面索引不再驱动叙事。"""
     page = env.page
     info = await page.evaluate(_JS_STRUCTURE)
     env.reporter.add("narrative", "#story 叙事画布存在", bool(info.get("canvas")), "缺少 #story canvas")
@@ -2086,12 +2186,183 @@ async def suite_narrative(env: CheckEnv) -> None:
         f"window.BHStory 未实现（当前 typeof = {info.get('storyType')!r}，Task 4 契约）",
     )
     if not has_story:
-        env.reporter.skip("narrative", "BHStory.getState 字段完整", "依赖 window.BHStory")
+        for name in (
+            "BHStory.getState 字段完整",
+            "fresh-data 空库基线（真实 API）",
+            "空库叙事状态为零且机器就绪",
+            "页面索引叙事符号已移除",
+            "ghost 固定产品隐喻",
+            "插入真实记忆后 memoryCount=2",
+            "切页不清零且主色稳定",
+            "sendChat 后真实 channels 增长",
+            "动态偏好开启时画布持续绘制",
+            "运行时切换减少动态立即停止画布",
+            "运行时恢复动态后画布重新绘制",
+        ):
+            env.reporter.skip("narrative", name, "依赖 window.BHStory")
         return
-    state = await page.evaluate("(() => window.BHStory.getState())()")
+
+    state = await page.story_state()
     required = {"machineReady", "humanPresent", "memoryCount", "sessionCount"}
     missing = sorted(required - set(state or {}))
     env.reporter.add("narrative", "BHStory.getState 字段完整", not missing, f"缺少字段 {missing}")
+    if missing:
+        return
+
+    # ---- 空库基线：必须在 fresh-data 下运行，且页面与 API 事实一致 ----
+    try:
+        status = dict(await api_facts(env, "/api/status") or {})
+        channels = await api_facts(env, "/api/channels")
+        api_memories = int((status.get("data") or {}).get("memories", -1))
+        channel_count = len(channels) if isinstance(channels, list) else -1
+        env.reporter.add(
+            "narrative",
+            "fresh-data 空库基线（真实 API）",
+            api_memories == 0 and channel_count == 0,
+            f"/api/status 记忆 {api_memories} 条；/api/channels 会话 {channel_count} 个（narrative 应清空测试库）",
+        )
+    except FixtureError as exc:
+        env.reporter.add("narrative", "fresh-data 空库基线（真实 API）", False, str(exc))
+
+    try:
+        await page.wait_for(
+            "(() => { const s = window.BHStory.getState(); return s.machineReady === true; })()",
+            timeout=15.0,
+        )
+        state = await page.story_state()
+        env.reporter.add(
+            "narrative",
+            "空库叙事状态为零且机器就绪",
+            state.get("machineReady") is True
+            and state.get("memoryCount") == 0
+            and state.get("sessionCount") == 0
+            and state.get("humanPresent") is False,
+            f"state={state}",
+        )
+    except FixtureError as exc:
+        env.reporter.add("narrative", "空库叙事状态为零且机器就绪", False, str(exc))
+
+    legacy = await page.evaluate(_JS_STORY_LEGACY) or {}
+    env.reporter.add(
+        "narrative",
+        "页面索引叙事符号已移除",
+        legacy.get("storyP") == "undefined"
+        and legacy.get("pulse") == "undefined"
+        and legacy.get("themeRGB") == "undefined",
+        f"__storyP={legacy.get('storyP')} __pulse={legacy.get('pulse')} __themeRGB={legacy.get('themeRGB')}",
+    )
+    env.reporter.add(
+        "narrative",
+        "ghost 固定产品隐喻",
+        legacy.get("ghost") == "心",
+        f"ghost={legacy.get('ghost')!r}（期望固定文案 '心'）",
+    )
+
+    # ---- 真实记忆增长：sqlite 写入两条 → 页面刷新状态 → 叙事计数跟随 ----
+    try:
+        for content in ("叙事验证记忆一", "叙事验证记忆二"):
+            await page.insert_memory(content, person_id="global")
+        clicked = await page.evaluate(_JS_REFRESH_STATUS)
+        if not clicked:
+            raise UiCheckError("状态页缺少 #btnRefreshStatus，无法触发真实刷新")
+        await page.wait_for("(() => window.BHStory.getState().memoryCount === 2)()", timeout=10.0)
+        state = await page.story_state()
+        env.reporter.add(
+            "narrative",
+            "插入真实记忆后 memoryCount=2",
+            state.get("memoryCount") == 2,
+            f"state={state}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "插入真实记忆后 memoryCount=2", False, str(exc))
+
+    # ---- 切页不清零：遍历多屏后事实与主色不变 ----
+    theme_before = legacy.get("theme")
+    try:
+        for key in ("chat", "history", "memories", "persons", "plugins", "status"):
+            await page.go_to(key)
+            await page.settle()
+        state = await page.story_state()
+        after = await page.evaluate(_JS_STORY_LEGACY) or {}
+        env.reporter.add(
+            "narrative",
+            "切页不清零且主色稳定",
+            state.get("memoryCount") == 2
+            and state.get("sessionCount") == 0
+            and bool(after.get("theme"))
+            and after.get("theme") == theme_before
+            and after.get("ghost") == "心",
+            f"state={state} theme {theme_before!r} → {after.get('theme')!r} ghost={after.get('ghost')!r}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "切页不清零且主色稳定", False, str(exc))
+
+    # ---- 真实会话：走面板 sendChat → 后端落库 → 重新读取 /api/channels ----
+    try:
+        await page.go_to("chat")
+        sent = await page.call(_JS_SEND_CHAT, "叙事验证：这是一次真实测试对话")
+        if not (sent or {}).get("ok"):
+            raise UiCheckError(f"发送控件不可用: {(sent or {}).get('reason')}")
+        reply = str(await page.wait_for(_JS_CHAT_REPLY, timeout=25.0))
+        await page.wait_for("(() => window.BHStory.getState().sessionCount > 0)()", timeout=25.0)
+        channels = await api_facts(env, "/api/channels")
+        channel_count = len(channels) if isinstance(channels, list) else -1
+        state = await page.story_state()
+        env.reporter.add(
+            "narrative",
+            "sendChat 后真实 channels 增长",
+            state.get("sessionCount", 0) > 0
+            and state.get("sessionCount") == channel_count
+            and state.get("humanPresent") is True
+            and state.get("memoryCount") == 2,
+            f"state={state} /api/channels={channel_count} 回复={reply[:40]!r}",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "sendChat 后真实 channels 增长", False, str(exc))
+
+    # ---- 运行时 reduced-motion：停止/启动画布循环，而不是只读一次常量 ----
+    initial_reduced = bool(await page.evaluate(_JS_REDUCED))
+    try:
+        await page.set_reduced_motion(False)
+        await asyncio.sleep(0.2)
+        moving_a = await page.canvas_signature()
+        await asyncio.sleep(0.35)
+        moving_b = await page.canvas_signature()
+        env.reporter.add(
+            "narrative",
+            "动态偏好开启时画布持续绘制",
+            moving_a is not None and moving_a != moving_b,
+            f"签名 {moving_a} → {moving_b}（期望不同）",
+        )
+
+        await page.set_reduced_motion(True)
+        await asyncio.sleep(0.2)
+        frozen_a = await page.canvas_signature()
+        await asyncio.sleep(0.5)
+        frozen_b = await page.canvas_signature()
+        env.reporter.add(
+            "narrative",
+            "运行时切换减少动态立即停止画布",
+            frozen_a is not None and frozen_a == frozen_b,
+            f"签名 {frozen_a} → {frozen_b}（期望相同）",
+        )
+
+        await page.set_reduced_motion(False)
+        await asyncio.sleep(0.2)
+        resumed_a = await page.canvas_signature()
+        await asyncio.sleep(0.35)
+        resumed_b = await page.canvas_signature()
+        env.reporter.add(
+            "narrative",
+            "运行时恢复动态后画布重新绘制",
+            resumed_a is not None and resumed_a != resumed_b,
+            f"签名 {resumed_a} → {resumed_b}（期望不同）",
+        )
+    except FixtureError as exc:
+        env.reporter.add("narrative", "运行时动态偏好切换", False, str(exc))
+    finally:
+        await page.set_reduced_motion(initial_reduced)
+
 
 
 SUITES: dict[str, Callable[[CheckEnv], Awaitable[None]]] = {
@@ -2109,12 +2380,16 @@ async def run(args: argparse.Namespace) -> int:
     viewport = parse_viewport(args.viewport)
     run_dir = TMP_ROOT / "runs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     suites = list(ALL_SUITES) if args.suite == "all" else [args.suite]
+    fresh = bool(args.fresh_data or "narrative" in suites)
+    if fresh:
+        reset_test_data()
+    else:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
     print(
         f"BotHeart 面板验证 | 套件={','.join(suites)} 视口={viewport[0]}x{viewport[1]} "
-        f"缩放={args.zoom}% 减少动态={args.reduce_motion}",
+        f"缩放={args.zoom}% 减少动态={args.reduce_motion} fresh-data={fresh}",
         flush=True,
     )
     print(f"数据目录: {DATA_DIR}\n运行目录: {run_dir}", flush=True)
@@ -2181,6 +2456,11 @@ def main(argv: list[str] | None = None) -> int:
         help=f"断言套件（默认 {DEFAULT_SUITE}）",
     )
     parser.add_argument("--reduce-motion", action="store_true", help="以 prefers-reduced-motion: reduce 运行")
+    parser.add_argument(
+        "--fresh-data",
+        action="store_true",
+        help="启动前只清空 .tmp/ui-check/data 测试库（narrative 套件自动启用，保证空库基线）",
+    )
     parser.add_argument(
         "--viewport",
         default=DEFAULT_VIEWPORT,
