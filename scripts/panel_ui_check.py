@@ -810,6 +810,8 @@ _JS_CHAT_BOX_HEIGHT = """
     boxH: +box.getBoundingClientRect().height.toFixed(1),
     boxStyleH: getComputedStyle(box).height,
     boxExpect: +(vh - 280).toFixed(1),
+    panelClientH: panel.clientHeight,
+    panelScrollH: panel.scrollHeight,
     msgH: msgs ? +msgs.getBoundingClientRect().height.toFixed(1) : null,
     msgInline: msgs ? msgs.getAttribute('style') : null,
   };
@@ -2312,6 +2314,8 @@ async def suite_navigation(env: CheckEnv) -> None:
             "13 屏均可通过导航到达",
             "长页中段滚轮不切页",
             "到达底部后滚轮切下一页",
+            "空对话页一次滚轮切下一页",
+            "空会话页一次滚轮切下一页",
             "返回时保留 scrollTop",
             "返回长页后焦点在面板视口内",
             "连续导航最终目标正确",
@@ -2391,6 +2395,50 @@ async def suite_navigation(env: CheckEnv) -> None:
     except UiCheckError as exc:
         for name in ("长页中段滚轮不切页", "到达底部后滚轮切下一页"):
             reporter.add("navigation", name, False, str(exc))
+
+    # ---- 空对话/会话：内容已完整可见时，不应被隐形高度多消费一次滚轮 ----
+    for key, expected in (("chat", "history"), ("history", "tasks")):
+        check_name = f"空{'对话' if key == 'chat' else '会话'}页一次滚轮切下一页"
+        try:
+            await page.go_to(key)
+            await asyncio.sleep(0.9)  # 越过上一项滚轮锁
+            probe = await page.evaluate(
+                """((key) => {
+                  const p = document.getElementById('page-' + key);
+                  const empty = p.querySelector('.screen-empty');
+                  const r = empty && empty.getBoundingClientRect();
+                  const st = empty && getComputedStyle(empty);
+                  return {
+                    empty: Boolean(empty && r.width > 1 && r.height > 1 && st.display !== 'none'),
+                    scrollHeight: p.scrollHeight,
+                    clientHeight: p.clientHeight,
+                    scrollTop: p.scrollTop,
+                  };
+                })("""
+                + repr(key)
+                + ")"
+            )
+            reporter.add(
+                "navigation",
+                f"空页无无效纵向滚动（{key}）",
+                bool(probe.get("empty"))
+                and int(probe.get("scrollHeight") or 0) <= int(probe.get("clientHeight") or 0) + 1,
+                f"empty={probe.get('empty')} scrollHeight/clientHeight="
+                f"{probe.get('scrollHeight')}/{probe.get('clientHeight')} scrollTop={probe.get('scrollTop')}",
+            )
+            stage = await page.stage_rect()
+            await page.wheel(stage["x"] + stage["w"] / 2, stage["y"] + stage["h"] / 2, 160)
+            await asyncio.sleep(0.9)
+            landed = await page.active_page()
+            reporter.add(
+                "navigation",
+                check_name,
+                landed == expected,
+                f"一次向下滚轮后停在 {landed!r}（期望 {expected!r}）",
+            )
+        except UiCheckError as exc:
+            reporter.add("navigation", f"空页无无效纵向滚动（{key}）", False, str(exc))
+            reporter.add("navigation", check_name, False, str(exc))
 
     # ---- 返回保留 scrollTop ----
     try:
@@ -2704,8 +2752,47 @@ async def suite_accessibility(env: CheckEnv) -> None:
         env.reporter.add("accessibility", "减少动态下转场无动画", False, str(exc))
 
     # ---- 抽屉：命中区、开合路径与 Escape ----
+
+    # ---- 子栏目可发现性：宽屏直接看到名称，窄屏才默认折叠 ----
+    try:
+        await page.open(page.base_url)  # 默认态来自新文档，不能继承前序导航测试的开合状态。
+        await page.go_to("chat")
+        await page.settle()
+        visible_pages = await page.evaluate(
+            """(() => {
+              const bar = document.getElementById('subbar');
+              const buttons = Array.from(bar.querySelectorAll('[data-page]'));
+              return {
+                open: bar.classList.contains('open'),
+                labels: buttons.map((b) => (b.textContent || '').trim()),
+                allVisible: buttons.length > 0 && buttons.every((b) => {
+                  const r = b.getBoundingClientRect();
+                  const st = getComputedStyle(b);
+                  return r.left >= 0 && r.right <= innerWidth && r.width > 1 && r.height > 1
+                    && st.visibility !== 'hidden' && Number(st.opacity || 1) > 0.05;
+                }),
+              };
+            })()"""
+        ) or {}
+        wide = int(str(env.args.viewport).lower().split("x")[0]) >= 1100
+        labels_ok = visible_pages.get("labels") == ["测试对话", "会话", "任务", "日志"]
+        env.reporter.add(
+            "accessibility",
+            "宽屏子栏目默认可见，窄屏默认折叠",
+            labels_ok and (
+                bool(visible_pages.get("open")) and bool(visible_pages.get("allVisible"))
+                if wide else not visible_pages.get("open")
+            ),
+            f"viewport={env.args.viewport} open={visible_pages.get('open')} "
+            f"allVisible={visible_pages.get('allVisible')} labels={visible_pages.get('labels')}",
+        )
+    except UiCheckError as exc:
+        env.reporter.add("accessibility", "宽屏子栏目默认可见，窄屏默认折叠", False, str(exc))
     try:
         await page.go_to("status")
+        # 宽屏默认展开后，先收起来再独立验证开合路径；不把初始状态当测试假设。
+        await page.press_key("Escape", "Escape", 27)
+        await asyncio.sleep(0.25)
         await page.settle()
         drawer = await page.evaluate(_JS_DRAWER_STATE) or {}
         if not drawer.get("ok"):
@@ -3347,19 +3434,20 @@ async def sample_screen_contract(env: CheckEnv) -> None:
         )
         log(f"QQ 对话区：.chat-box {box_h}/{box_expect}（{qq_box.get('boxStyleH')}） 内联={qq_box.get('msgInline')!r}")
 
-        # 同一视口下样本两屏仍然收口：高度 = clamp(320, 60vh, 600)
-        clamp_expect = min(600.0, max(320.0, float(qq_box.get("vh") or 0) * 0.6))
+        # 阅读区必须有上界，且外层面板不能残留“内容已看完还要再滚”的高度。
         for key in ("chat", "history"):
             await page.go_to(key)
             sample = await page.evaluate(_JS_CHAT_BOX_HEIGHT.replace("#page-qqadmin", f"#page-{key}")) or {}
             sample_h = float(sample.get("boxH") or 0)
+            no_outer_scroll = int(sample.get("panelScrollH") or 0) <= int(sample.get("panelClientH") or 0) + 1
             reporter.add(
                 "narrative",
                 f"样本页对话区收上界（{key}，{viewport_label}）",
-                abs(sample_h - clamp_expect) <= 1.0,
-                f".chat-box {sample_h}（期望 clamp(320px, 60vh, 600px)={round(clamp_expect, 1)}）",
+                sample_h > 0 and sample_h <= 600.0 and no_outer_scroll,
+                f".chat-box {sample_h}px（上界 600px）；panel scroll/client="
+                f"{sample.get('panelScrollH')}/{sample.get('panelClientH')}",
             )
-            log(f"样本对话区 {key}：.chat-box {sample_h}/{round(clamp_expect, 1)}")
+            log(f"样本对话区 {key}：.chat-box {sample_h}px，panel={sample.get('panelScrollH')}/{sample.get('panelClientH')}")
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", f"QQ 管理页对话区高度不受样本页收口影响（{viewport_label}）", False, str(exc))
         for key in ("chat", "history"):
@@ -3944,6 +4032,24 @@ def static_site_contract(reporter: Reporter) -> None:
         and len(set(sections)) == len(sections),
         f"实际 {len(sections)} 个：{sections}；PAGE_KEYS 缺失 {sorted(set(PAGE_KEYS) - set(sections))}"
         f" 多余 {sorted(set(sections) - set(PAGE_KEYS))}",
+    )
+
+    # 标题编号是用户看到的实际页序，不能保留重排前的旧编号。
+    numbered = dict(re.findall(
+        r'<section class="panel" id="page-([\w-]+)">.*?<span class="no"[^>]*>(\d+)</span>',
+        html,
+        re.S,
+    ))
+    wrong_numbers = [
+        (key, numbered.get(key), f"{index + 1:02d}")
+        for index, key in enumerate(PAGE_KEYS)
+        if numbered.get(key) != f"{index + 1:02d}"
+    ]
+    reporter.add(
+        "site",
+        "13 屏标题编号与实际 TAB_ORDER 页序一致",
+        not wrong_numbers,
+        f"错误项（页面/实际/期望）={wrong_numbers}",
     )
 
     # 3) TAB_ORDER / TAB_LOADERS 必须完整覆盖 13 屏（不能有“迁移中漏挂 loader”的屏）

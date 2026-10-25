@@ -415,8 +415,8 @@ const QUICK_ACTS = {
   "refresh-approvals": () => loadApprovals().catch((e) => toast(e.message, true)),
 };
 
-/* 抽屉：hover 展开/离开弹回；点击或 Enter/Space 钉住开合；Escape 收起并归还焦点 */
-let drawerPinned = false;
+/* 抽屉：宽屏默认展开，直接看见组内子页；窄屏默认收起。hover/点击/键盘仍可开合，Escape 归还焦点 */
+let drawerPinned = window.innerWidth >= 1100;
 let drawerHover = false;
 function drawerParts() {
   const bar = $("#subbar");

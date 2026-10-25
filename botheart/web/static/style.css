@@ -1480,9 +1480,17 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
 /* 标题与内容之间留一档距离，层次自上而下：状态 → 操作 → 数据 */
 :is(#page-status, #page-chat, #page-history, #page-memories) .page-head + * { margin-top: var(--s2); }
 
-/* 只有「测试对话」「会话记录」给阅读区上界：1125px 高的屏幕上不再拉成一块无意义巨空。
-   .chat-box 是共享选择器（QQ 管理页也用它），这里按屏收口，其余 9 屏维持 calc(100vh - 280px)。 */
-:is(#page-chat, #page-history) .chat-box { height: clamp(320px, 60vh, 600px); }
+/* 对话/会话阅读区使用面板实际可用高度：不再用 100vh 另算一套，避免内容已看完仍多出底部滚动。
+   内部消息区继续独立滚动；QQ 管理页的共享 .chat-box 不受影响。 */
+:is(#page-chat, #page-history) .panel-in { height: 100%; display: flex; flex-direction: column; }
+:is(#page-chat, #page-history) .page-head { flex: none; }
+:is(#page-chat, #page-history) :is(.chat-box, .chat-layout) {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  max-height: 600px;
+  margin-bottom: 0;
+}
 
 /* 状态页：状态文字是主角，闪烁与脉冲让位 */
 #page-status .sh-state .dot { animation: none; }
