@@ -29,6 +29,7 @@
   var ME_X = 176;
   var GIRL_H = 0.48;
   var ME_H = 0.5;
+  var CHEST = 0.62;
 
   function rgba(c, a) {
     return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
@@ -102,7 +103,7 @@
   }
 
   /* 中景（0.58 速）：地平线、数据路径与地面、真实活跃日期刻度、段间校准点。 */
-  function drawMid(ctx, W, H, horizon, world, state, warm, now) {
+  function drawMid(ctx, W, H, horizon, world, state, companion, warm, now) {
     var shift = -(world.x || 0) * W * 0.58;
     var span = SLOT_COUNT * W;
     var line = mix(MACHINE, WARM, warm * 0.6);
@@ -154,10 +155,13 @@
 
     var days = Math.max(0, Math.min(6, Number(state.activeDays) || 0));
     for (var slot = 0; slot < SLOT_COUNT; slot++) {
-      var base = slot * W + W * 0.3;
+      /* 中景是 0.58 速的连续平面：站点与刻度也要按 0.58 排布，
+         否则摄影机走到第 3 段时该段刻度会被推到 W 之外，第 3 段就等于没有刻度。 */
+      var base = slot * W * 0.58 + W * 0.3;
       ctx.fillStyle = rgba(line, slot === 0 ? 0.2 : 0.12);
       ctx.fillRect(base, horizon + 9, 1, 14);
-      if (slot >= 2) {
+      /* 刻度是陪伴事实的产物：活跃日期不足 2 天时第 3/4 段只有站点，没有日期刻度。 */
+      if (slot >= 2 && companion) {
         for (var d = 0; d < days; d++) {
           ctx.fillStyle = rgba(mix(MACHINE, WARM, 0.2 + 0.12 * d), 0.24);
           ctx.fillRect(base - W * 0.12 + d * 18, horizon + 9, 2, 10 + d);
@@ -416,7 +420,7 @@
 
     if (o.core > 0.004) {
       var k = clamp01(o.core);
-      var glow = ctx.createRadialGradient(0, -0.62 * f, 0, 0, -0.62 * f, 0.1 * f);
+      var glow = ctx.createRadialGradient(0, -CHEST * f, 0, 0, -CHEST * f, 0.1 * f);
       glow.addColorStop(0, "rgba(" + CORE + "," + 0.6 * k + ")");
       glow.addColorStop(0.55, "rgba(" + CORE + "," + 0.22 * k + ")");
       glow.addColorStop(1, "rgba(" + CORE + ",0)");
@@ -424,12 +428,12 @@
       ctx.fillRect(-0.12 * f, -0.74 * f, 0.24 * f, 0.24 * f);
       ctx.fillStyle = "rgba(" + CORE + "," + 0.92 * k + ")";
       ctx.beginPath();
-      ctx.arc(0, -0.62 * f, 0.014 * f, 0, Math.PI * 2);
+      ctx.arc(0, -CHEST * f, 0.014 * f, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = "rgba(" + CORE + "," + 0.5 * k + ")";
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.arc(0, -0.62 * f, 0.032 * f + 0.006 * f * Math.sin(o.now * 0.002), 0, Math.PI * 2);
+      ctx.arc(0, -CHEST * f, 0.032 * f + 0.006 * f * Math.sin(o.now * 0.002), 0, Math.PI * 2);
       ctx.stroke();
     }
     ctx.restore();
@@ -515,8 +519,8 @@
     var H = rt.H;
     var ax = rt.W - ME_X + H * 0.05;
     var bx = rt.W - GIRL_X - H * 0.04;
-    var ay = H * GROUND_Y - H * ME_H * 0.62;
-    var by = H * GROUND_Y - H * GIRL_H * 0.62;
+    var ay = H * GROUND_Y - H * ME_H * CHEST;
+    var by = H * GROUND_Y - H * GIRL_H * CHEST;
     var mid = (ay + by) / 2 - H * 0.03;
     ctx.beginPath();
     ctx.moveTo(ax, ay);
@@ -543,7 +547,7 @@
     var ground = H * GROUND_Y;
     drawServer(ctx, rt, W * 0.26, 0.62);
     var targetX = W - GIRL_X;
-    var targetY = ground - H * GIRL_H * 0.62;
+    var targetY = ground - H * GIRL_H * CHEST;
     for (var i = 0; i < 4; i++) {
       ctx.beginPath();
       ctx.moveTo(W * 0.34, ground - H * (0.32 - i * 0.04));
@@ -646,7 +650,7 @@
 
     drawSky(ctx, W, H, horizon, runtime.warm);
     drawFar(ctx, W, H, horizon, runtime.frontier, runtime.warm);
-    drawMid(ctx, W, H, horizon, runtime.frontier, state, runtime.warm, runtime.now);
+    drawMid(ctx, W, H, horizon, runtime.frontier, state, runtime.companion, runtime.warm, runtime.now);
     for (var slot = 0; slot < SLOT_COUNT; slot++) drawStage(ctx, runtime, slot);
   }
 
@@ -655,5 +659,19 @@
     return { x: Number(world.x) || 0 };
   }
 
-  window.BHStoryArt = Object.freeze({ drawWorld: drawWorld });
+  /* 只读绘制指标：探针从这里取锚点与断点，测试与绘制只有一个数字来源。 */
+  var METRICS = Object.freeze({
+    groundY: GROUND_Y,
+    girlX: GIRL_X,
+    meX: ME_X,
+    girlH: GIRL_H,
+    meH: ME_H,
+    chest: CHEST,
+    ringCx: RING_CX,
+    ringCy: RING_CY,
+    slots: SLOT_COUNT,
+    narrow: NARROW,
+  });
+
+  window.BHStoryArt = Object.freeze({ drawWorld: drawWorld, METRICS: METRICS });
 })();

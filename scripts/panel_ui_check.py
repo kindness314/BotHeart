@@ -124,6 +124,23 @@ def story_ground_y(default: float = 0.72) -> float:
     return default
 
 
+async def story_gate(page: "PageSession") -> dict[str, float]:
+    """宽/窄判定与断点的唯一入口：断点取自 BHStoryArt.METRICS，宽度取自视口。"""
+    return await page.evaluate(
+        "(() => { const m = window.BHStoryArt && window.BHStoryArt.METRICS;"
+        " const cv = document.getElementById('story');"
+        " return { narrow: m ? m.narrow : 0, view: window.innerWidth || 0,"
+        " canvas: cv ? cv.clientWidth : 0 }; })()"
+    ) or {}
+
+
+async def story_is_wide(page: "PageSession") -> bool:
+    """宽屏 = 视口宽度达到断点（与 story.js 的 frame.viewW 同源，画布比视口宽 48px 不算数）。"""
+    gate = await story_gate(page)
+    narrow = float(gate.get("narrow") or 0)
+    return bool(narrow) and float(gate.get("view") or 0) >= narrow
+
+
 COPY_NEWS_INITIAL = "正在读取本机状态…"
 COPY_HISTORY_EMPTY = "还没有会话。第一段对话会从这里开始。"
 COPY_MEMORY_EMPTY = "还没有记忆。随着真实对话积累，这里会留下共同的轨迹。"
@@ -832,9 +849,12 @@ _JS_WORLD_HORIZON = """
 
 # 段内事实探针：按视觉带/胸中核心/年轮节点/服务器区域取真实画布像素，
 # 证明“画出来的东西”随段位与真实事实变化，而不是只读状态字段。
+# 所有锚点与断点都来自 BHStoryArt.METRICS，测试不再自带一套可漂移的数字。
 _JS_REGION_MEASURE = """(() => {
   const cv = document.querySelector('#story');
   if (!cv || !cv.getContext) return null;
+  const m = window.BHStoryArt && window.BHStoryArt.METRICS;
+  if (!m) return { error: 'BHStoryArt.METRICS 缺失' };
   const g = cv.getContext('2d');
   const dpr = cv.width / Math.max(1, cv.clientWidth);
   const W = cv.clientWidth, H = cv.clientHeight;
@@ -856,24 +876,50 @@ _JS_REGION_MEASURE = """(() => {
     }
     return { dim: dim, solid: solid, warm: warm, opaque: opaque, pixels: w * h };
   };
-  const feet = H * 0.72;
-  const F = H * 0.48, FM = H * 0.50;
-  const coreY = feet - F * 0.62;
+  /* 细线（日期刻度 alpha≈0.24）到不了任何阈值；按行隔行、列隔三取样返回原始像素做逐点比较。 */
+  const strip = (x0, y0, x1, y1) => {
+    const px = Math.max(0, Math.round(x0 * dpr));
+    const py = Math.max(0, Math.round(y0 * dpr));
+    const w = Math.min(cv.width - px, Math.max(1, Math.round((x1 - x0) * dpr)));
+    const h = Math.min(cv.height - py, Math.max(1, Math.round((y1 - y0) * dpr)));
+    let data;
+    try { data = g.getImageData(px, py, w, h).data; } catch (e) { return null; }
+    const out = [];
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 3) {
+        const i = (y * w + x) * 4;
+        out.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+      }
+    }
+    return out;
+  };
+  const feet = H * m.groundY;
+  const F = H * m.girlH, FM = H * m.meH;
+  const girlCx = W - m.girlX, meCx = W - m.meX;
+  const coreY = feet - F * m.chest;
   return {
     W: W,
     H: H,
     band: box(W - 240, H * 0.12, W - 2, feet - 2),
-    girl: box(W - 118, feet - F * 1.02, W - 38, feet + 4),
-    me: box(W - 230, feet - FM * 1.02, W - 140, feet + 4),
-    core: box(W - 100, coreY - 20, W - 56, coreY + 20),
-    ring: box(W * 0.52 - 170, H * 0.57 - 180, W * 0.52 + 170, H * 0.57 - 6),
+    girl: box(girlCx - 40, feet - F * 1.02, girlCx + 40, feet + 4),
+    me: box(meCx - 54, feet - FM * 1.02, meCx + 36, feet + 4),
+    core: box(girlCx - 22, coreY - 20, girlCx + 22, coreY + 20),
+    ring: box(W * m.ringCx - 170, H * m.ringCy - 180, W * m.ringCx + 170, H * m.ringCy - 6),
     server: box(W * 0.17, feet - H * 0.32, W * 0.35, feet + 2),
+    ticks: strip(0, feet + 9, W, feet + 24),
   };
 })()"""
 
 _JS_UPDATE_REGIONS = (
     """async (patch, scene, settle) => {
   window.BHStory.update(Object.assign({}, patch, { scene: scene }));
+  /* 换景要走 850ms 世界轴：采样前等摄影机停稳，不在转场中途取像素。 */
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    const cam = (window.BHStory.getState() || {}).camera || {};
+    if (!cam.active) break;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
   await new Promise((resolve) => setTimeout(resolve, settle));
   return """
     + _JS_REGION_MEASURE
@@ -3929,6 +3975,8 @@ async def suite_narrative(env: CheckEnv) -> None:
     info = await page.evaluate(_JS_STRUCTURE)
     env.reporter.add("narrative", "#story 叙事画布存在", bool(info.get("canvas")), "缺少 #story canvas")
     has_story = info.get("storyType") in ("object", "function")
+    # 断点只有 METRICS.narrow 一个来源；套件内所有宽窄判定都用它。
+    gate_narrow = float((await story_gate(page)).get("narrow") or 0)
     env.reporter.add(
         "narrative",
         "window.BHStory 存在",
@@ -3945,6 +3993,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             "窄屏不为人物压缩正文",
             "四段世界长卷构图可区分",
             "段内真实事实可见性",
+            "绘制指标由 BHStoryArt.METRICS 单一来源提供",
+            "宽窄按视口而非画布判定（1052–1100 边界）",
             "窄屏不绘制人物局部",
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
@@ -4201,11 +4251,11 @@ async def suite_narrative(env: CheckEnv) -> None:
             f"13 屏 getState().page 与页键不一致={page_errors}"
             f" 全部=[{[(key, row.get('page')) for key, row in band_rows]}]",
         )
-        if inner_w < 1100:
+        if not gate_narrow or inner_w < gate_narrow:
             env.reporter.skip(
                 "narrative",
                 "13 屏宽屏视觉带",
-                f"当前 innerWidth={inner_w} < 1100，视觉带按契约为宽屏专属",
+                f"当前 innerWidth={inner_w} < 断点 {gate_narrow:.0f}，视觉带按契约为宽屏专属",
             )
         else:
             band_errors = [
@@ -4223,11 +4273,11 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"innerWidth={inner_w} 库内人物事实={human} 越界={band_errors}"
                 f" 右缘/宽度={[(key, row.get('right'), row.get('width'), row.get('marginRight')) for key, row in band_rows]}",
             )
-        if inner_w >= 1100:
+        if not gate_narrow or inner_w >= gate_narrow:
             env.reporter.skip(
                 "narrative",
                 "窄屏不为人物压缩正文",
-                f"当前 innerWidth={inner_w} ≥ 1100，窄屏规则不适用",
+                f"当前 innerWidth={inner_w} ≥ 断点 {gate_narrow:.0f}，窄屏规则不适用",
             )
         else:
             narrow_errors = []
@@ -4511,16 +4561,37 @@ async def suite_narrative(env: CheckEnv) -> None:
             return (row.get(name) or {}) if row else {}
 
 
-        # 宽屏（画布 ≥1100）才有完整人物构图；窄屏的契约是“不画人物局部”，由下一项单独验证。
-        wide_canvas = float(
-            await page.evaluate("(() => document.getElementById('story').clientWidth)()") or 0
+        # 宽屏判定只有 story_is_wide 一个入口（断点来自 BHStoryArt.METRICS）；
+        # 窄屏的契约是“不画人物局部”，由后面的窄屏断言单独验证。
+        metrics_probe = await page.evaluate(
+            "(() => { const m = window.BHStoryArt && window.BHStoryArt.METRICS;"
+            " return m ? { frozen: Object.isFrozen(m), keys: Object.keys(m),"
+            " values: Object.values(m) } : null; })()"
         )
-        if wide_canvas < 1100:
+        metrics_required = (
+            "groundY", "girlX", "meX", "girlH", "meH", "chest", "ringCx", "ringCy", "slots", "narrow",
+        )
+        metrics_keys = (metrics_probe or {}).get("keys") or []
+        env.reporter.add(
+            "narrative",
+            "绘制指标由 BHStoryArt.METRICS 单一来源提供",
+            bool(metrics_probe)
+            and bool(metrics_probe.get("frozen"))
+            and all(key in metrics_keys for key in metrics_required)
+            and all(float(value) > 0 for value in (metrics_probe.get("values") or [])),
+            f"METRICS={metrics_probe}（探针锚点与断点只从这里取，不接受第二套数字）",
+        )
+        if not await story_is_wide(page):
             for name in ("四段世界长卷构图可区分", "段内真实事实可见性"):
                 env.reporter.skip(
-                    "narrative", name, f"画布宽 {wide_canvas:.0f} < 1100，人物与年轮按契约为宽屏专属"
+                    "narrative",
+                    name,
+                    f"视口 {inner_w}px 未达断点 {gate_narrow:.0f}px，"
+                    "人物与年轮按契约为宽屏专属",
                 )
         else:
+            # 人物/年轮/刻度的像素断言都在静止帧上取；本块自己设减少动态，不依赖前序断言的遗留状态。
+            await page.set_reduced_motion(True)
             # 四段世界长卷：同一充实事实下，四段是同一世界的四处站位，稳定后两两可区分。
             scene_rows: list[dict[str, Any]] = []
             for scene in ("status", "session", "memory", "config"):
@@ -4588,6 +4659,29 @@ async def suite_narrative(env: CheckEnv) -> None:
             core_off = await region(heart_off, "config", "core")
             core_memory = await region(rich_facts, "memory", "core")
             core_on = await region(rich_facts, "config", "core")
+            # 陪伴刻度：03 段的日期刻度同样只在陪伴事实（activeDays≥2）后出现。
+            tick_base = await segment(facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=0), "memory", 320)
+            tick_one = await segment(facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=1), "memory", 320)
+            tick_three = await segment(facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=3), "memory", 320)
+
+            def strip_diff(left: Any, right: Any) -> float:
+                """两条刻度带逐点比较：返回有差异的采样点比例（-1 表示取样失败）。"""
+                a, b = left or [], right or []
+                if not a or not b or len(a) != len(b):
+                    return -1.0
+                changed = 0
+                for i in range(0, len(a), 4):
+                    if max(abs(a[i] - b[i]), abs(a[i + 1] - b[i + 1]),
+                           abs(a[i + 2] - b[i + 2]), abs(a[i + 3] - b[i + 3])) > 6:
+                        changed += 1
+                return changed / max(1, len(a) // 4)
+
+            tick_one_diff = strip_diff(tick_base.get("ticks"), tick_one.get("ticks"))
+            tick_three_diff = strip_diff(tick_base.get("ticks"), tick_three.get("ticks"))
+            log(
+                f"03 刻度带与 0 天基线差异：1 天={tick_one_diff:.4f}（须 0）"
+                f" 3 天={tick_three_diff:.4f}（须 >0）"
+            )
             visibility_parts = {
                 "01 机器永无少女": (stat_01.get("opaque") or 0) <= 20,
                 "02/03/04 有人物事实才有少女": (
@@ -4606,6 +4700,9 @@ async def suite_narrative(env: CheckEnv) -> None:
                     and (core_memory.get("warm") or 0) <= 5
                     and (core_on.get("warm") or 0) >= 40
                 ),
+                "03 日期刻度只在陪伴事实后出现": (
+                    tick_one_diff == 0 and tick_three_diff >= 0.002
+                ),
             }
             env.reporter.add(
                 "narrative",
@@ -4615,7 +4712,8 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；01 视觉带={stat_01.get('opaque')}"
                 f"；年轮 dim 0/1/4 条={ring0.get('dim')}/{ring1.get('dim')}/{ring4.get('dim')}"
                 f"；我像素 无陪伴={me_off} 有陪伴={me_on}（opaque≥180）"
-                f"；核心暖像素 无心意={core_off.get('warm')} 03段={core_memory.get('warm')} 04段={core_on.get('warm')}",
+                f"；核心暖像素 无心意={core_off.get('warm')} 03段={core_memory.get('warm')} 04段={core_on.get('warm')}"
+                f"；03 刻度带差异 1天={tick_one_diff:.4f} 3天={tick_three_diff:.4f}（1 天须为 0，3 天须 >0）",
             )
 
         # 窄屏：人物事实变化不生成任何人物局部，服务器与数据仍在画布上。
@@ -4637,7 +4735,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             server_full = ((narrow_full.get("server") or {}).get("solid") or 0)
             # 半透明世界层叠加最多到 alpha≈120；alpha≥180 的实心像素只可能来自人物或机身。
             narrow_ok = (
-                int(narrow_full.get("W") or 0) < 1100
+                int(narrow_full.get("W") or 0) < (gate_narrow or 1100)
                 and int(narrow_full.get("H") or 0) >= 400
                 and band_full <= 20
                 and band_empty <= 20
@@ -4667,6 +4765,47 @@ async def suite_narrative(env: CheckEnv) -> None:
             except (FixtureError, UiCheckError) as exc:
                 narrow_detail = f"{narrow_detail}；还原视口失败：{exc}".strip("；")
         env.reporter.add("narrative", "窄屏不绘制人物局部", narrow_ok, narrow_detail)
+
+        # 断点边界：1052–1100 之间画布已过断点（比视口宽 48px），视口还没到。
+        # 门禁 story_is_wide 与绘制实现（story.js 用 window.innerWidth）必须同时判窄。
+        boundary_ok = False
+        boundary_detail = ""
+        try:
+            await page.set_viewport(1060, 640)
+            await page.wait_for(
+                "(() => window.innerWidth >= 1050 && window.innerWidth <= 1070)()",
+                timeout=8.0,
+            )
+            edge_gate = await story_gate(page)
+            edge_row = await segment(rich_facts, "config", 320)
+            edge_view = float(edge_gate.get("view") or 0)
+            edge_canvas = float(edge_gate.get("canvas") or 0)
+            edge_narrow = float(edge_gate.get("narrow") or 0)
+            edge_gate_wide = await story_is_wide(page)
+            edge_band = ((edge_row.get("band") or {}).get("opaque") or 0)
+            edge_girl = ((edge_row.get("girl") or {}).get("opaque") or 0)
+            edge_me = ((edge_row.get("me") or {}).get("opaque") or 0)
+            boundary_ok = (
+                edge_narrow > 0
+                and edge_view < edge_narrow <= edge_canvas
+                and not edge_gate_wide
+                and max(edge_band, edge_girl, edge_me) <= 20
+            )
+            boundary_detail = (
+                f"1060 视口 视口宽={edge_view:.0f} 画布宽={edge_canvas:.0f}（{edge_canvas - edge_view:+.0f}px）"
+                f" 断点={edge_narrow:.0f}；门禁判宽屏={edge_gate_wide}（须 False）"
+                f"；视觉带/少女框/我框 实心像素={edge_band}/{edge_girl}/{edge_me}（须为 0 级）"
+            )
+        except (FixtureError, UiCheckError) as exc:
+            boundary_detail = f"断点边界采样失败：{exc}"
+        finally:
+            try:
+                await page.restore_viewport()
+            except (FixtureError, UiCheckError) as exc:
+                boundary_detail = f"{boundary_detail}；还原视口失败：{exc}".strip("；")
+        env.reporter.add(
+            "narrative", "宽窄按视口而非画布判定（1052–1100 边界）", boundary_ok, boundary_detail
+        )
 
 
         # 连续世界轴：跨组不是背景淡入淡出，而是摄影机沿四段长轴横移。
@@ -4738,6 +4877,8 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "旧私设预留框已移除", False, str(exc))
         env.reporter.add("narrative", "四段世界长卷构图可区分", False, str(exc))
         env.reporter.add("narrative", "段内真实事实可见性", False, str(exc))
+        env.reporter.add("narrative", "绘制指标由 BHStoryArt.METRICS 单一来源提供", False, str(exc))
+        env.reporter.add("narrative", "宽窄按视口而非画布判定（1052–1100 边界）", False, str(exc))
         env.reporter.add("narrative", "窄屏不绘制人物局部", False, str(exc))
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
