@@ -78,6 +78,7 @@ LEGACY_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("__storyP", r"\b__storyP\b"),
     ("STOPS", r"\bSTOPS\b"),
     ("MIDS", r"\bMIDS\b"),
+    ("human-figure.svg", r"human-figure\.svg"),
 )
 
 # 13 屏的 loader 落点：任一锚点显示真实内容（文字/子节点/输入值，且不是占位符）即视为已加载。
@@ -536,23 +537,6 @@ _JS_RING_PROBE_INSTALL = """
 
 _JS_RING_RADII = "(() => window.__ringRadii || [])()"
 
-_JS_FIGURE_FRAME_PROBE = """
-(() => {
-  window.__figureFrames = [];
-  const proto = CanvasRenderingContext2D.prototype;
-  if (proto.__botheartFigureProbe) return true;
-  const original = proto.drawImage;
-  proto.drawImage = function (image) {
-    const args = Array.from(arguments).slice(1);
-    if (image && image.src && image.src.indexOf('human-figure') >= 0 && args.length === 4) {
-      window.__figureFrames.push({ dx: args[0], dy: args[1], dw: args[2], dh: args[3], canvasW: this.canvas.width, canvasH: this.canvas.height });
-    }
-    return original.apply(this, arguments);
-  };
-  proto.__botheartFigureProbe = true;
-  return true;
-})()
-"""
 
 _JS_DELAY_STATUS = """
 (() => {
@@ -3662,7 +3646,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "BHStory.getState 字段完整",
             "六层状态均有直白层级与事实说明",
             "六层画布构图可区分",
-            "人物完整轮廓不被裁切",
+            "私设预留位完整可见且不加载现成人物",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
             "页面索引叙事符号已移除",
@@ -4061,6 +4045,13 @@ async def suite_narrative(env: CheckEnv) -> None:
                     reason: (document.getElementById('storyReason') || {}).textContent || '',
                     path: Array.from(document.querySelectorAll('#storyPath [data-stage]')).map((el) => (el.textContent || '').trim()),
                     activePath: Number((document.querySelector('#storyPath .on') || {}).dataset?.stage || 0),
+                    slot: (() => {
+                      const el = document.getElementById('characterSlot');
+                      if (!el) return null;
+                      const r = el.getBoundingClientRect();
+                      const st = getComputedStyle(el);
+                      return { visible: r.width > 100 && r.height > 300 && r.left >= 0 && r.right <= innerWidth && st.display !== 'none' && st.visibility !== 'hidden', empty: !el.querySelector('img,svg,video,canvas'), left: r.left, right: r.right, height: r.height };
+                    })(),
                     samples,
                   };
                 }""",
@@ -4082,6 +4073,22 @@ async def suite_narrative(env: CheckEnv) -> None:
             descriptions_ok,
             f"层级/说明={[(r.get('level'), r.get('stage'), r.get('reason')) for r in stage_rows]}",
         )
+        slot_ok = len(stage_rows) == 6
+        if slot_ok:
+            first = stage_rows[0].get("slot")
+            slot_ok = not first or not first.get("visible")
+        if slot_ok:
+            for row in stage_rows[1:]:
+                slot = row.get("slot") or {}
+                if not slot.get("visible") or not slot.get("empty"):
+                    slot_ok = False
+                    break
+        env.reporter.add(
+            "narrative",
+            "私设预留位完整可见且不加载现成人物",
+            slot_ok,
+            f"各层预留位={[(r.get('level'), r.get('slot')) for r in stage_rows]}",
+        )
         differences: list[float] = []
         for previous, current in zip(stage_rows, stage_rows[1:]):
             a, b = previous.get("samples") or [], current.get("samples") or []
@@ -4093,36 +4100,14 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add(
             "narrative",
             "六层画布构图可区分",
-            len(differences) == 5 and all(value >= 0.02 for value in differences),
-            f"相邻层采样像素差异率={differences}（每层需 ≥2%）",
+            len(differences) == 5 and all(value >= 0.08 for value in differences),
+            f"相邻层采样像素差异率={differences}（每层需 ≥8%）",
         )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
         env.reporter.add("narrative", "六层画布构图可区分", False, str(exc))
+        env.reporter.add("narrative", "私设预留位完整可见且不加载现成人物", False, str(exc))
 
-    # ---- 人物必须完整装入画布：不能把 cover 裁切后的腿部当成“人物已经出现” ----
-    figure_probe = ""
-    try:
-        figure_probe = await page.add_init_script(_JS_FIGURE_FRAME_PROBE)
-        await page.open(page.base_url)
-        await page.wait_for("(() => (window.__figureFrames || []).length > 0)()", timeout=10.0)
-        frames = await page.evaluate("(() => window.__figureFrames || [])()") or []
-        framing_ok = bool(frames) and all(
-            float(frame.get("dy") or 0) >= -1
-            and float(frame.get("dh") or 0) <= float(frame.get("canvasH") or 0) + 1
-            and float(frame.get("dw") or 0) <= float(frame.get("canvasW") or 0) + 1
-            for frame in frames
-        )
-        env.reporter.add(
-            "narrative",
-            "人物完整轮廓不被裁切",
-            framing_ok,
-            f"人物绘制帧={frames}（dx/dy 必须在画布内，dw/dh 不得超过画布）",
-        )
-    except (FixtureError, UiCheckError) as exc:
-        env.reporter.add("narrative", "人物完整轮廓不被裁切", False, str(exc))
-    finally:
-        await page.remove_init_script(figure_probe)
 
 
 # ---------------------------------------------------------------- 全站契约（Task 6）

@@ -47,6 +47,7 @@
     if (note) note.dataset.level = String(level);
     if (stage) stage.textContent = "0" + level + " " + STAGE_NAMES[level];
     document.body.dataset.storyHuman = level >= 2 ? "true" : "false";
+    document.body.dataset.storyLevel = String(level);
     var path = document.getElementById("storyPath");
     if (path) {
       Array.prototype.forEach.call(path.querySelectorAll("[data-stage]"), function (el) {
@@ -97,92 +98,6 @@
 
   var mq = window.matchMedia ? window.matchMedia(REDUCE_QUERY) : null;
   function reduced() { return Boolean(mq && mq.matches); }
-
-  /* ---------------------------------------------------------------- 场景资产 */
-
-  var figures = new Image();
-  var figureReady = false;
-  figures.onload = function () {
-    figureReady = true;
-    buildFigureAssets();
-    if (!running) draw(performance.now(), 0);
-  };
-  figures.onerror = function () {
-    console.warn("[BHStory] 人物剪影加载失败：/static/human-figure.svg，叙事画布将保持无人物层");
-  };
-  figures.src = "/static/human-figure.svg";
-
-  var figureMask = null, figureTint = null;
-
-  /* 人物使用完整轮廓，站在右侧预留的世界空间；不再 cover 裁掉头和躯干。 */
-  function figureBox() {
-    var fh = Math.round(H * 0.62);
-    var fw = Math.round(Math.min(W * 0.2, fh * 0.5));
-    return {
-      w: fw,
-      h: fh,
-      x: Math.round(W - fw - 20),
-      y: Math.round(H * GROUND_Y) - fh,
-    };
-  }
-
-  function buildFigureAssets() {
-    if (!figureReady || W < 2 || H < 2) return;
-    var box = figureBox();
-    var fw = box.w, fh = box.h;
-    var base = document.createElement("canvas");
-    base.width = fw; base.height = fh;
-    var bctx = base.getContext("2d");
-    var s = Math.min(fw / figures.naturalWidth, fh / figures.naturalHeight) * 0.96;
-    var dw = figures.naturalWidth * s, dh = figures.naturalHeight * s;
-    bctx.globalAlpha = 1;
-    bctx.drawImage(figures, (fw - dw) / 2, fh - dh, dw, dh);
-    var src = bctx.getImageData(0, 0, fw, fh);
-    var mask = document.createElement("canvas");
-    mask.width = fw; mask.height = fh;
-    var mctx = mask.getContext("2d");
-    var md = mctx.createImageData(fw, fh);
-    figureMask = mask;
-    var tint = document.createElement("canvas");
-    tint.width = fw; tint.height = fh;
-    figureTint = tint;
-    var tctx = tint.getContext("2d");
-
-    function paintTint(color) {
-      var td = tctx.createImageData(fw, fh);
-      for (var i = 0; i < md.data.length; i += 4) {
-        td.data[i] = color[0];
-        td.data[i + 1] = color[1];
-        td.data[i + 2] = color[2];
-        td.data[i + 3] = md.data[i + 3];
-      }
-      tctx.putImageData(td, 0, 0);
-    }
-
-    for (var i = 0; i < md.data.length; i += 4) {
-      var r = src.data[i], g = src.data[i + 1], b = src.data[i + 2], a = src.data[i + 3];
-      var lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      var alpha = a * (lum / 255) * 0.9;
-      md.data[i] = 255;
-      md.data[i + 1] = 255;
-      md.data[i + 2] = 255;
-      md.data[i + 3] = alpha;
-    }
-    mctx.putImageData(md, 0, 0);
-
-    /* 着色人物：只保留剪影，颜色由实时状态决定 */
-    paintTint(MACHINE);
-    tint._paint = paintTint;
-    tint._warm = 0;
-  }
-
-  function tintFigure(warm) {
-    if (!figureTint) return;
-    var level = Math.round(warm * 20) / 20;
-    if (figureTint._warm === level) return;
-    figureTint._warm = level;
-    figureTint._paint(mix(MACHINE, WARM, level * 0.75));
-  }
 
   /* ECG 波形：双峰 + 基线漂移，返回相对基线的高度 */
   function ecgAt(u) {
@@ -279,8 +194,6 @@
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     buildTraces();
     buildPads();
-    buildRain();
-    buildFigureAssets();
     if (!running) draw(performance.now(), 0);
   }
 
@@ -454,69 +367,78 @@
   var now_ = 0;
   var yBase = 0;
 
-  function drawFigure(now) {
-    var a = view.figure;
-    if (a <= 0.004 || !figureMask) return;
-    tintFigure(view.warm);
-    var box = figureBox();
-    var fw = box.w, fh = box.h;
-    var t = (now - T0) / 1000;
-    var fxo = box.x + Math.sin(t * 0.32) * 2.5;
-    var fyo = box.y + Math.sin(t * 0.42) * 1.5;
-    ctx.save();
-    /* 人物是世界的背景层：给文案与表格让路，不做全屏插画 */
-    ctx.globalAlpha = a * (state.scene === "session" ? 0.92 : 0.82);
-    ctx.drawImage(figureTint || figureMask, fxo, fyo, fw, fh);
-    ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = a * 0.07;
-    ctx.strokeStyle = rgba(MACHINE, 0.5);
-    ctx.lineWidth = 1;
-    var scanY = ((t * 0.06) % 1) * fh;
-    ctx.beginPath();
-    ctx.moveTo(fxo, fyo + scanY);
-    ctx.lineTo(fxo + fw, fyo + scanY);
-    ctx.stroke();
-    ctx.restore();
-    ctx.globalCompositeOperation = "source-over";
-
-    /* 胸口的心跳点：产品隐喻，不展示任何“真爱值” */
-    var hx = fxo + fw * 0.5, hy = fyo + fh * 0.34;
-    var beat = 0.5 + 0.5 * Math.sin(t * 1.5);
-    ctx.globalAlpha = a;
-    ctx.fillStyle = rgba([255, 122, 158], 0.35 + beat * 0.25);
-    ctx.beginPath();
-    ctx.arc(hx, hy, 2 + beat * 0.9, 0, 6.2832);
-    ctx.fill();
-    ctx.strokeStyle = rgba([255, 122, 158], 0.1 + beat * 0.1);
-    ctx.beginPath();
-    ctx.arc(hx, hy, 8 + beat * 4, 0, 6.2832);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-  }
-
-  /* 阶段不仅换色：天空亮度、色温与观察重点一起变化，但不遮正文。 */
+  /* 六套场景轮廓：不只换透明度，色块、方向与空间结构随真实层级改变。 */
   function drawAtmosphere() {
-    if (view.figure <= 0.004) return;
-    var color = MACHINE;
-    var alpha = 0.045 * view.figure;
-    if (view.companion > 0.004) {
-      color = [70, 160, 140];
-      alpha = 0.09 * view.companion;
-    }
-    if (view.love > 0.004) {
-      color = [220, 125, 65];
-      alpha = 0.14 * view.love;
-    }
-    if (view.heart > 0.004) {
-      color = [225, 185, 110];
-      alpha = 0.17 * view.heart;
-    }
-    var sky = ctx.createLinearGradient(0, 0, 0, H * GROUND_Y);
-    sky.addColorStop(0, rgba(color, alpha * 0.55));
-    sky.addColorStop(0.65, rgba(color, alpha));
-    sky.addColorStop(1, rgba(color, 0));
+    var level = levelOf();
+    if (level < 2) return;
+    var palette = [null, null, [42, 145, 184], [82, 116, 190], [48, 158, 125], [220, 126, 55], [225, 184, 96]];
+    var strengths = [0, 0, view.figure, view.rings, view.companion, view.love, view.heart];
+    var alphas = [0, 0, 0.13, 0.16, 0.19, 0.22, 0.2];
+    var color = palette[level];
+    var alpha = alphas[level] * strengths[level];
+    var sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, rgba(color, alpha * 0.75));
+    sky.addColorStop(0.55, rgba(color, alpha));
+    sky.addColorStop(1, rgba(color, alpha * 0.08));
     ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, W, H * GROUND_Y);
+    ctx.fillRect(0, 0, W, H);
+
+    if (level === 2) {
+      /* 人：右侧打开一个明确的空间入口，对应私设预留位。 */
+      var dx = W - 210, dy = H * 0.13, dw = 170, dh = H * 0.57;
+      ctx.fillStyle = rgba(color, 0.09 * view.figure);
+      ctx.fillRect(dx, dy, dw, dh);
+      ctx.strokeStyle = rgba(color, 0.48 * view.figure);
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(dx, dy, dw, dh);
+      ctx.beginPath(); ctx.moveTo(dx, dy + dh); ctx.lineTo(dx + dw, dy); ctx.stroke();
+    } else if (level === 3) {
+      /* 成长：斜向轨迹穿过画面，每条记忆都有可见节点。 */
+      ctx.strokeStyle = rgba(color, 0.5 * view.rings);
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(W * 0.04, H * 0.82); ctx.lineTo(W * 0.62, H * 0.18); ctx.stroke();
+      var count = Math.min(7, state.memoryCount);
+      for (var m = 0; m < count; m++) {
+        var u = (m + 1) / (count + 1);
+        var mx = W * (0.04 + 0.58 * u), my = H * (0.82 - 0.64 * u);
+        ctx.fillStyle = rgba([145, 181, 238], 0.72 * view.rings);
+        ctx.beginPath(); ctx.arc(mx, my, 5 + m * 0.7, 0, 6.2832); ctx.fill();
+      }
+    } else if (level === 4) {
+      /* 陪伴：横向日层和不同日期刻度，空间从斜向生长变成稳定延续。 */
+      for (var b = 0; b < 3; b++) {
+        var by = H * (0.24 + b * 0.2);
+        ctx.fillStyle = rgba(color, (0.045 + b * 0.025) * view.companion);
+        ctx.fillRect(0, by, W, H * 0.09);
+        ctx.strokeStyle = rgba(color, 0.24 * view.companion);
+        ctx.beginPath(); ctx.moveTo(0, by); ctx.lineTo(W, by); ctx.stroke();
+      }
+    } else if (level === 5) {
+      /* 爱：冷暖两个区域在画面中央相遇，双向回应成为主构图。 */
+      var left = ctx.createRadialGradient(W * 0.18, H * 0.42, 0, W * 0.18, H * 0.42, W * 0.62);
+      left.addColorStop(0, rgba([60, 158, 190], 0.22 * view.love));
+      left.addColorStop(1, rgba([60, 158, 190], 0));
+      ctx.fillStyle = left; ctx.fillRect(0, 0, W, H);
+      var right = ctx.createRadialGradient(W * 0.82, H * 0.42, 0, W * 0.82, H * 0.42, W * 0.62);
+      right.addColorStop(0, rgba([242, 137, 66], 0.28 * view.love));
+      right.addColorStop(1, rgba([242, 137, 66], 0));
+      ctx.fillStyle = right; ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = rgba([247, 186, 116], 0.45 * view.love);
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(W * 0.5, H * 0.12); ctx.lineTo(W * 0.5, H * 0.82); ctx.stroke();
+    } else if (level === 6) {
+      /* 心：大面积稳定核心和收敛框架，画面从双向相遇变成共存。 */
+      var cx = state.scene === "memory" ? W * 0.36 : W * 0.2, cy = H * 0.57;
+      var core = ctx.createRadialGradient(cx, cy, 0, cx, cy, W * 0.52);
+      core.addColorStop(0, rgba([255, 215, 135], 0.3 * view.heart));
+      core.addColorStop(0.45, rgba([225, 184, 96], 0.12 * view.heart));
+      core.addColorStop(1, rgba([225, 184, 96], 0));
+      ctx.fillStyle = core; ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = rgba([244, 211, 143], 0.34 * view.heart);
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(W * 0.06, H * 0.12, W * 0.88, H * 0.66);
+      ctx.beginPath(); ctx.moveTo(W * 0.06, H * 0.12); ctx.lineTo(cx, cy); ctx.lineTo(W * 0.94, H * 0.12); ctx.stroke();
+    }
   }
 
   /* 世界构图：地平线 + 地面环境光。线始终看得见（冷色基线），
@@ -563,10 +485,9 @@
     ctx.fillStyle = band;
     ctx.fillRect(0, horizon, W, H - horizon);
 
-    /* 人物脚下的环境光：位置来自 figureBox，强度来自真实事实 */
-    var box = figureBox();
-    var cx = box.x + box.w * 0.5;
-    var radius = Math.max(box.w, 260) * 1.1;
+    /* 私设预留位脚下的环境光；不加载任何现成人物资产。 */
+    var cx = W - 110;
+    var radius = 280;
     var g = ctx.createRadialGradient(cx, horizon, 0, cx, horizon, radius);
     g.addColorStop(0, rgba(mix(MACHINE, WARM, 0.7), 0.18 * view.warm));
     g.addColorStop(1, rgba(color, 0));
@@ -662,9 +583,9 @@
   function drawCore() {
     if (view.heart <= 0.004) return;
     var cx = state.scene === "memory" ? W * 0.36 : W * 0.2, cy = H * 0.57;
-    var box = figureBox();
+    var slotX = W - 110, slotY = H * 0.42;
     ctx.strokeStyle = rgba([242, 205, 139], 0.28 * view.heart);
-    ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(cx, cy); ctx.lineTo(box.x + box.w * 0.5, box.y + box.h * 0.45); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(cx, cy); ctx.lineTo(slotX, slotY); ctx.stroke();
     for (var k = 0; k < 3; k++) {
       ctx.strokeStyle = rgba([242, 205, 139], (0.42 - k * 0.09) * view.heart);
       ctx.beginPath(); ctx.arc(cx, cy, 15 + k * 14, 0, 6.2832); ctx.stroke();
@@ -720,7 +641,6 @@
       );
     }
     drawReciprocity(now);
-    drawFigure(now, colorNow);
     drawRings(now, colorNow, snap);
     drawCore();
   }

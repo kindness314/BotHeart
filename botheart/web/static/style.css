@@ -172,6 +172,24 @@ body {
   .story-note { max-width: none; padding: 0 8px; }
   .story-reason { display: none; }
 }
+.character-slot {
+  position: absolute;
+  top: 24px;
+  right: 20px;
+  bottom: 24px;
+  z-index: 4;
+  display: none;
+  width: 180px;
+  border: 1px dashed var(--w-30);
+  color: var(--fg-dim);
+  pointer-events: none;
+}
+body[data-story-human="true"] .character-slot { display: block; }
+.character-slot .slot-guide { position: absolute; top: 0; bottom: 0; left: 50%; border-left: 1px solid var(--w-07); }
+.character-slot .slot-label { position: absolute; right: 0; bottom: 8px; left: 0; text-align: center; font: 500 9px var(--mono); letter-spacing: .12em; }
+body[data-story-level="4"] .character-slot { border-color: rgba(119, 200, 180, .45); }
+body[data-story-level="5"] .character-slot, body[data-story-level="6"] .character-slot { border-color: rgba(240, 174, 114, .5); }
+@media (max-width: 1100px) { .character-slot { display: none !important; } }
 
 /* ---------- 开机层 ---------- */
 #boot { position: fixed; inset: 0; z-index: 300; background: var(--bg-deep); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--s4); transition: opacity var(--t-fast) var(--ease); }
