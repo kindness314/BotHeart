@@ -3855,6 +3855,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             "六层画布构图可区分",
             "私设预留位完整可见且不加载现成人物",
             "同一层级四个大栏目构图可区分",
+            "背景世界轴跨组持续位移",
+            "背景多层视差速度不同",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
             "页面索引叙事符号已移除",
@@ -4318,7 +4320,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             row = await page.call(
                 """async (scene) => {
                   window.BHStory.update({ scene });
-                  await new Promise((resolve) => setTimeout(resolve, 60));
+                  await new Promise((resolve) => setTimeout(resolve, 1000));
                   const canvas = document.getElementById('story');
                   const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
                   const samples = [];
@@ -4342,11 +4344,78 @@ async def suite_narrative(env: CheckEnv) -> None:
             and all(value >= 0.08 for value in scene_differences),
             f"四组六对画面差异率={scene_differences}（每对需 ≥8%）",
         )
+
+        # 连续世界轴：跨组不是背景淡入淡出，而是摄影机沿四段长轴横移。
+        await page.set_reduced_motion(False)
+        world = await page.call(
+            """async () => {
+              const canvas = document.getElementById('story');
+              const ctx = canvas.getContext('2d');
+              const sample = () => {
+                const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                const values = [];
+                for (let i = 0; i < data.length; i += 997 * 4) values.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+                return values;
+              };
+              window.BHStory.update({ scene: 'status' });
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+              const start = window.BHStory.getState().camera;
+              const startPixels = sample();
+              window.BHStory.update({ scene: 'config' });
+              const rows = [];
+              for (const delay of [120, 425, 730]) {
+                await new Promise((resolve) => setTimeout(resolve, delay));
+                rows.push({ state: window.BHStory.getState().camera, pixels: sample() });
+              }
+              await new Promise((resolve) => setTimeout(resolve, 300));
+              const end = window.BHStory.getState().camera;
+              const endPixels = sample();
+              return { start, rows, end, startPixels, endPixels };
+            }"""
+        ) or {}
+        await page.set_reduced_motion(True)
+        xs = [float((world.get("start") or {}).get("x") or 0)]
+        xs.extend(float((row.get("state") or {}).get("x") or 0) for row in world.get("rows") or [])
+        xs.append(float((world.get("end") or {}).get("x") or 0))
+        env.reporter.add(
+            "narrative",
+            "背景世界轴跨组持续位移",
+            abs(xs[0]) <= 0.02
+            and abs(xs[-1] - 3) <= 0.02
+            and all(left <= right for left, right in zip(xs, xs[1:]))
+            and any(0.05 < value < 2.95 for value in xs[1:-1]),
+            f"摄影机 x={xs}（status=0、config=3，必须单调经过中间位置）",
+        )
+        layers = (world.get("end") or {}).get("layers") or {}
+        far = abs(float(layers.get("far") or 0))
+        mid = abs(float(layers.get("mid") or 0))
+        near = abs(float(layers.get("near") or 0))
+        pixel_rows = [world.get("startPixels") or []] + [row.get("pixels") or [] for row in world.get("rows") or []] + [world.get("endPixels") or []]
+        pixel_diffs = []
+        for left, right in zip(pixel_rows, pixel_rows[1:]):
+            if left and len(left) == len(right):
+                pixel_diffs.append(sum(1 for a, b in zip(left, right) if abs(int(a) - int(b)) > 10) / len(left))
+            else:
+                pixel_diffs.append(0.0)
+        start_end_diff = (
+            sum(1 for a, b in zip(pixel_rows[0], pixel_rows[-1]) if abs(int(a) - int(b)) > 10) / len(pixel_rows[0])
+            if pixel_rows and pixel_rows[0] and len(pixel_rows[0]) == len(pixel_rows[-1])
+            else 0.0
+        )
+        env.reporter.add(
+            "narrative",
+            "背景多层视差速度不同",
+            near > mid > far > 0 and near >= mid * 1.3 and mid >= far * 1.3
+            and pixel_diffs[0] >= 0.03 and pixel_diffs[1] >= 0.03 and start_end_diff >= 0.03,
+            f"层位移 far/mid/near={far:.1f}/{mid:.1f}/{near:.1f}；运动期差异率={pixel_diffs[:2]}，起终点差异={start_end_diff}",
+        )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
         env.reporter.add("narrative", "六层画布构图可区分", False, str(exc))
         env.reporter.add("narrative", "私设预留位完整可见且不加载现成人物", False, str(exc))
         env.reporter.add("narrative", "同一层级四个大栏目构图可区分", False, str(exc))
+        env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
+        env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
 
 
 

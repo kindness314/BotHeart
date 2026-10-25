@@ -21,10 +21,13 @@
 
   var STAGE_NAMES = ["连接中", "机器", "人", "成长", "陪伴", "爱", "心"];
   var SCENES = ["status", "session", "memory", "config"];
+  var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
+  var WORLD_MOVE_MS = 850;
   var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status" };
   var view = { figure: 0, secondBeat: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
   var sceneWeights = { status: 1, session: 0, memory: 0, config: 0 };
   var shot = { active: false, progress: 1, direction: 1 };
+  var world = { from: 0, to: 0, x: 0, start: 0, duration: WORLD_MOVE_MS, active: false, progress: 1 };
   var rings = { shown: 0, births: [], initialized: false };
 
   function levelOf() {
@@ -79,6 +82,26 @@
       correctionCount: state.correctionCount,
       scene: state.scene,
       level: levelOf(),
+      camera: cameraSnapshot(),
+    };
+  }
+
+  function worldLayers() {
+    return {
+      far: -world.x * W * 0.25,
+      mid: -world.x * W * 0.58,
+      near: -world.x * W,
+    };
+  }
+
+  function cameraSnapshot() {
+    return {
+      x: +world.x.toFixed(4),
+      from: world.from,
+      to: world.to,
+      progress: +world.progress.toFixed(4),
+      active: world.active,
+      layers: worldLayers(),
     };
   }
 
@@ -253,10 +276,23 @@
     });
     if (typeof patch.scene === "string" && SCENES.indexOf(patch.scene) >= 0 && patch.scene !== state.scene) {
       state.scene = patch.scene;
+      world.from = world.x;
+      world.to = SCENE_SLOT[patch.scene];
+      world.start = now;
+      world.duration = WORLD_MOVE_MS;
+      world.progress = 0;
+      world.active = !reduced();
+      if (!world.active) {
+        world.x = world.to;
+        world.progress = 1;
+      }
       changed = true;
     }
     updateNote();
-    if (changed && !running) draw(now, 0);
+    if (changed && !running) {
+      if (world.active) start();
+      else draw(now, 0);
+    }
     return getState();
   }
 
@@ -581,38 +617,74 @@
     }
   }
 
-  /* 大栏目是观察构图，不推进世界层级：同一层级也必须一眼看出状态/会话/记忆/配置不同。 */
-  function drawSceneFrame() {
-    var w = sceneWeights.status;
-    if (w > 0.004) {
-      /* 状态：遥测网格与纵向总线。 */
-      ctx.strokeStyle = rgba([54, 170, 207], 0.22 * w);
+  /* 远景：整条世界轴上的低对比长线条，滚动速度 0.35。 */
+  function drawWorldFar() {
+    ctx.save();
+    ctx.translate(-world.x * W * 0.25, 0);
+    var total = W * (SCENES.length + 1);
+    ctx.strokeStyle = rgba([86, 112, 138], 0.16);
+    for (var x = 0; x <= total; x += 180) {
+      ctx.beginPath(); ctx.moveTo(x, H * 0.08); ctx.lineTo(x + W * 0.08, H * 0.86); ctx.stroke();
+    }
+    for (var i = 0; i < 7; i++) {
+      var y = H * (0.14 + i * 0.11);
+      ctx.strokeStyle = rgba([86, 112, 138], 0.08 + (i % 3) * 0.02);
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(total, y + H * 0.04); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /* 中景：四段世界轴的连续轨迹和站点，滚动速度 0.62。 */
+  function drawWorldMid() {
+    ctx.save();
+    ctx.translate(-world.x * W * 0.58, 0);
+    var total = W * (SCENES.length + 1);
+    ctx.strokeStyle = rgba([94, 151, 168], 0.24);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, H * 0.68);
+    for (var s = 0; s <= SCENES.length; s++) {
+      var sx = s * W;
+      ctx.quadraticCurveTo(sx + W * 0.5, H * (s % 2 ? 0.4 : 0.78), sx + W, H * 0.62);
+    }
+    ctx.stroke();
+    for (var station = 0; station <= SCENES.length; station++) {
+      var px = station * W + W * 0.5;
+      var py = H * (station % 2 ? 0.52 : 0.66);
+      ctx.strokeStyle = rgba([94, 151, 168], 0.38);
+      ctx.beginPath(); ctx.arc(px, py, 9, 0, 6.2832); ctx.stroke();
+      ctx.fillStyle = rgba([94, 151, 168], 0.2);
+      ctx.fillRect(px - 18, py + 12, 36, 2);
+    }
+    ctx.lineWidth = 1;
+    ctx.restore();
+  }
+
+  /* 近景：四个栏目各占世界轴一格，滚动速度 1.0；相邻构图在跨组时真实滑入滑出。 */
+  function drawSceneSlot(slot, w) {
+    if (slot === 0) {
+      ctx.strokeStyle = rgba([54, 170, 207], 0.24 * w);
       for (var x = 0; x <= W; x += 96) {
         ctx.beginPath(); ctx.moveTo(x, H * 0.12); ctx.lineTo(x, H * 0.84); ctx.stroke();
       }
       for (var y = H * 0.12; y <= H * 0.84; y += 96) {
         ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
       }
-      ctx.fillStyle = rgba([54, 170, 207], 0.06 * w);
+      ctx.fillStyle = rgba([54, 170, 207], 0.065 * w);
       ctx.fillRect(W * 0.72, H * 0.12, W * 0.08, H * 0.72);
-    }
-    w = sceneWeights.session;
-    if (w > 0.004) {
-      /* 会话：左右两个空间与一条连续回应路径。 */
-      ctx.strokeStyle = rgba([75, 190, 178], 0.42 * w);
+    } else if (slot === 1) {
+      ctx.strokeStyle = rgba([75, 190, 178], 0.44 * w);
       ctx.lineWidth = 2;
       ctx.strokeRect(W * 0.07, H * 0.18, W * 0.25, H * 0.55);
       ctx.strokeRect(W * 0.68, H * 0.18, W * 0.25, H * 0.55);
       ctx.beginPath(); ctx.moveTo(W * 0.32, H * 0.45); ctx.bezierCurveTo(W * 0.44, H * 0.24, W * 0.56, H * 0.66, W * 0.68, H * 0.45); ctx.stroke();
-      ctx.fillStyle = rgba([75, 190, 178], 0.07 * w);
+      ctx.fillStyle = rgba([75, 190, 178], 0.075 * w);
       ctx.fillRect(W * 0.07, H * 0.18, W * 0.25, H * 0.55);
       ctx.fillRect(W * 0.68, H * 0.18, W * 0.25, H * 0.55);
-    }
-    w = sceneWeights.memory;
-    if (w > 0.004) {
-      /* 记忆：左侧扩大的年轮与向右延伸的沉积轨迹。 */
+      ctx.lineWidth = 1;
+    } else if (slot === 2) {
       var cx = W * 0.32, cy = H * 0.55;
-      ctx.strokeStyle = rgba([137, 139, 220], 0.34 * w);
+      ctx.strokeStyle = rgba([137, 139, 220], 0.36 * w);
       for (var r = 70; r <= 350; r += 70) {
         ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.2832); ctx.stroke();
       }
@@ -620,22 +692,27 @@
         var yy = H * (0.2 + k * 0.13);
         ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(W * 0.92, yy); ctx.stroke();
       }
-      ctx.fillStyle = rgba([137, 139, 220], 0.06 * w);
+      ctx.fillStyle = rgba([137, 139, 220], 0.065 * w);
       ctx.fillRect(0, H * 0.12, W * 0.58, H * 0.72);
-    }
-    w = sceneWeights.config;
-    if (w > 0.004) {
-      /* 配置：规则、稳定、低色彩的参数框架。 */
-      ctx.strokeStyle = rgba([137, 154, 166], 0.34 * w);
+    } else {
+      ctx.strokeStyle = rgba([137, 154, 166], 0.36 * w);
       for (var i = 0; i < 4; i++) {
-        for (var j = 0; j < 3; j++) {
-          ctx.strokeRect(W * (0.05 + i * 0.24), H * (0.15 + j * 0.24), W * 0.2, H * 0.18);
-        }
+        for (var j = 0; j < 3; j++) ctx.strokeRect(W * (0.05 + i * 0.24), H * (0.15 + j * 0.24), W * 0.2, H * 0.18);
       }
-      ctx.fillStyle = rgba([137, 154, 166], 0.055 * w);
+      ctx.fillStyle = rgba([137, 154, 166], 0.06 * w);
       ctx.fillRect(W * 0.05, H * 0.15, W * 0.92, H * 0.66);
     }
-    ctx.lineWidth = 1;
+  }
+
+  function drawSceneFrame() {
+    for (var slot = 0; slot < SCENES.length; slot++) {
+      var w = sceneWeights[SCENES[slot]];
+      if (w <= 0.004) continue;
+      ctx.save();
+      ctx.translate((slot - world.x) * W, 0);
+      drawSceneSlot(slot, w);
+      ctx.restore();
+    }
   }
 
   /* 心：各层共存后的稳定结构，核心不跳动，避免把完成态做成情绪分数。 */
@@ -652,6 +729,27 @@
     ctx.fillStyle = rgba([255, 224, 165], 0.72 * view.heart);
     ctx.beginPath(); ctx.arc(cx, cy, 7, 0, 6.2832); ctx.fill();
   }
+
+  function advanceWorld(now, snap) {
+    if (!world.active) {
+      world.x = world.to;
+      world.progress = 1;
+    } else {
+      var p = clamp01((now - world.start) / world.duration);
+      var eased = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+      world.progress = p;
+      world.x = world.from + (world.to - world.from) * eased;
+      if (p >= 1 || snap) {
+        world.x = world.to;
+        world.progress = 1;
+        world.active = false;
+      }
+    }
+    SCENES.forEach(function (name, slot) {
+      sceneWeights[name] = Math.max(0, 1 - Math.abs(world.x - slot));
+    });
+  }
+
 
   function draw(now, dt) {
     if (!ctx) return;
@@ -681,11 +779,7 @@
       view.love += (targetLove - view.love) * clear(dt, 1.5);
       view.heart += (targetHeart - view.heart) * clear(dt, 1.3);
     }
-    SCENES.forEach(function (name) {
-      var target = name === state.scene ? 1 : 0;
-      if (snap) sceneWeights[name] = target;
-      else sceneWeights[name] += (target - sceneWeights[name]) * clear(dt, 2.3);
-    });
+    advanceWorld(now, snap);
 
     colorNow = mix(MACHINE, WARM, Math.min(0.75, view.warm * 0.35 + view.love * 0.3));
     now_ = now;
@@ -700,6 +794,8 @@
       ctx.rotate(0.007 * (1 - shot.progress) * shot.direction);
       ctx.translate(-W / 2, -H * 0.52);
     }
+    drawWorldFar();
+    drawWorldMid();
     drawAtmosphere();
     drawSceneFrame();
     drawWorld(colorNow);
