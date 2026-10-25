@@ -24,6 +24,7 @@
   var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status" };
   var view = { figure: 0, secondBeat: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
   var sceneWeights = { status: 1, session: 0, memory: 0, config: 0 };
+  var shot = { active: false, progress: 1, direction: 1 };
   var rings = { shown: 0, births: [], initialized: false };
 
   function levelOf() {
@@ -683,7 +684,7 @@
     SCENES.forEach(function (name) {
       var target = name === state.scene ? 1 : 0;
       if (snap) sceneWeights[name] = target;
-      else sceneWeights[name] += (target - sceneWeights[name]) * clear(dt, 4.0);
+      else sceneWeights[name] += (target - sceneWeights[name]) * clear(dt, 2.3);
     });
 
     colorNow = mix(MACHINE, WARM, Math.min(0.75, view.warm * 0.35 + view.love * 0.3));
@@ -691,6 +692,14 @@
     yBase = H * 0.5;
 
     ctx.clearRect(0, 0, W, H);
+    ctx.save();
+    if (shot.active) {
+      var zoom = 1.085 - 0.085 * shot.progress;
+      var pan = shot.direction * (1 - shot.progress) * 44;
+      ctx.translate(W / 2 + pan, H * 0.52);
+      ctx.rotate(0.007 * (1 - shot.progress) * shot.direction);
+      ctx.translate(-W / 2, -H * 0.52);
+    }
     drawAtmosphere();
     drawSceneFrame();
     drawWorld(colorNow);
@@ -707,6 +716,7 @@
     drawReciprocity(now);
     drawRings(now, colorNow, snap);
     drawCore();
+    ctx.restore();
   }
 
   /* ---------------------------------------------------------------- 主循环 */
@@ -718,6 +728,13 @@
     draw(now, dt);
     raf = requestAnimationFrame(tick);
   }
+  document.addEventListener("bh:shot", function (event) {
+    var detail = event.detail || {};
+    shot.active = Boolean(detail.active);
+    shot.progress = clamp01(Number(detail.progress) || 0);
+    shot.direction = Number(detail.direction) || 1;
+    if (!running) draw(performance.now(), 0);
+  });
 
   function start() {
     if (running || reduced()) return;

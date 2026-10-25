@@ -433,21 +433,43 @@ _JS_SAMPLER_START = """
     const clip = parent && parent.classList.contains('page-clip') ? parent : panel;
     const clipRect = clip.getBoundingClientRect();
     const panelRect = panel.getBoundingClientRect();
+    const inner = panel.querySelector('.panel-in');
+    const innerStyle = inner ? getComputedStyle(inner) : null;
+    let innerX = 0;
+    if (innerStyle && innerStyle.transform && innerStyle.transform !== 'none') {
+      const match = /matrix\\(([^)]+)\\)/.exec(innerStyle.transform);
+      if (match) {
+        const values = match[1].split(',').map((v) => Number(v.trim()));
+        if (values.length >= 6 && Number.isFinite(values[4])) innerX = values[4];
+      }
+    }
     return {
       clipW: +clipRect.width.toFixed(2),
       panelW: +panelRect.width.toFixed(2),
       clipLeft: +clipRect.left.toFixed(2),
       visible: clipRect.width > 0.5,
+      innerX: +innerX.toFixed(2),
+      innerOpacity: innerStyle ? +innerStyle.opacity : null,
       scrollLeft: +(clip.scrollLeft || 0),
       ariaHidden: clip.getAttribute('aria-hidden'),
       inert: clip.hasAttribute('inert'),
     };
   };
   const loop = (t) => {
-    const frame = { t: +t.toFixed(2), pages: {} };
-    for (const key of keys) frame.pages[key] = measure(key);
-    samples.push(frame);
-    if (window.__uiCheck.sampling) requestAnimationFrame(loop);
+    try {
+      const frame = { t: +t.toFixed(2), pages: {} };
+      for (const key of keys) frame.pages[key] = measure(key);
+      const veil = document.getElementById('shotVeil');
+      frame.shot = {
+        active: Boolean(veil && veil.classList.contains('active')),
+        u: veil ? Math.min(1, Math.max(0, Number(veil.style.getPropertyValue('--shot-u')) || 0)) : 0,
+      };
+      samples.push(frame);
+      if (window.__uiCheck.sampling) requestAnimationFrame(loop);
+    } catch (err) {
+      window.__uiCheck.sampling = false;
+      window.__uiCheck.error = String((err && err.message) || err);
+    }
   };
   window.__uiCheck.samples = samples;
   window.__uiCheck.sampling = true;
@@ -462,7 +484,7 @@ _JS_SAMPLER_STOP = """
   window.__uiCheck = window.__uiCheck || {};
   window.__uiCheck.sampling = false;
   const samples = window.__uiCheck.samples || [];
-  return { frames: samples, stageW: window.__uiCheck.stageW || null };
+  return { frames: samples, stageW: window.__uiCheck.stageW || null, error: window.__uiCheck.error || null };
 }
 """
 
@@ -1177,7 +1199,7 @@ class PageSession:
         frames = list((data or {}).get("frames") or [])
         stage_w = (data or {}).get("stageW")
         if not frames:
-            raise FixtureError("rAF 采样为空：页面未渲染或 requestAnimationFrame 未运行")
+            raise FixtureError(f"rAF 采样为空：页面未渲染、requestAnimationFrame 未运行或采样异常：{(data or {}).get('error')}")
         if not stage_w:
             raise UiCheckError("无法测量 #pageStage 宽度（双裁切舞台缺失）")
         await self.settle()
@@ -1964,6 +1986,10 @@ def measure_transition(frames: list[dict], old_key: str, new_key: str, stage_w: 
     """从 rAF 帧序列量一次转场：时长、双裁切宽度守恒、内层宽度与中间页。"""
     started: float | None = None
     ended: float | None = None
+    shot_frames = 0
+    max_shot_u = 0.0
+    parallax_frames = 0
+    clean_end = True
     max_sum_error = 0.0
     inner: dict[str, list[float]] = {old_key: [], new_key: []}
     intermediates: set[str] = set()
@@ -1977,6 +2003,19 @@ def measure_transition(frames: list[dict], old_key: str, new_key: str, stage_w: 
             started = float(frame.get("t") or 0.0)
         if started is None or ended is not None:
             continue
+        shot = frame.get("shot") if isinstance(frame.get("shot"), dict) else {"active": bool(frame.get("shot")), "u": 0}
+        if shot.get("active"):
+            shot_frames += 1
+            max_shot_u = max(max_shot_u, float(shot.get("u") or 0))
+            old_x = float((pages.get(old_key) or {}).get("innerX") or 0)
+            new_x = float((pages.get(new_key) or {}).get("innerX") or 0)
+            if abs(old_x) >= 2 or abs(new_x) >= 2:
+                parallax_frames += 1
+        else:
+            clean_end = clean_end and not (
+                abs(float((pages.get(old_key) or {}).get("innerX") or 0)) > 0.5
+                or abs(float((pages.get(new_key) or {}).get("innerX") or 0)) > 0.5
+            )
         if old_w > 0.5 or new_w > 0.5:
             max_sum_error = max(max_sum_error, abs(old_w + new_w - stage_w))
             for key in PAGE_KEYS:
@@ -1995,6 +2034,10 @@ def measure_transition(frames: list[dict], old_key: str, new_key: str, stage_w: 
         "max_sum_error": max_sum_error,
         "inner_spread": spread,
         "intermediates": sorted(intermediates),
+        "shot_frames": shot_frames,
+        "max_shot_u": max_shot_u,
+        "parallax_frames": parallax_frames,
+        "clean_end": clean_end,
     }
 
 
@@ -2031,8 +2074,9 @@ async def suite_geometry(env: CheckEnv) -> None:
     )
 
     checks = (
-        "跨组转场时长 700ms",
-        "同组转场时长 240ms",
+        "跨组转场时长 850ms",
+        "跨组电影镜头层",
+        "同组不播放电影镜头层",
         "双裁切宽度守恒（误差≤2px）",
         "内层面板宽度稳定（变化≤1px）",
         "任意跳转不播放中间页",
@@ -2053,15 +2097,21 @@ async def suite_geometry(env: CheckEnv) -> None:
         same = measure_transition(same_frames, "chat", "history", same_stage_w)
 
         if env.args.reduce_motion:
-            for name in ("跨组转场时长 700ms", "同组转场时长 240ms"):
-                env.reporter.skip("geometry", name, "--reduce-motion 下直接交换，不测量时长")
+            for name in ("跨组转场时长 850ms", "同组转场时长 240ms", "跨组电影镜头层", "同组不播放电影镜头层"):
+                env.reporter.skip("geometry", name, "--reduce-motion 下直接交换，不测量时长和镜头层")
+            env.reporter.add(
+                "geometry",
+                "减少动态不播放电影镜头层",
+                cross["shot_frames"] == 0 and same["shot_frames"] == 0 and cross["parallax_frames"] == 0,
+                f"跨组镜头帧={cross['shot_frames']} 前景错位帧={cross['parallax_frames']}；同组镜头帧={same['shot_frames']}",
+            )
         else:
             cross_ms = cross["duration"]
             env.reporter.add(
                 "geometry",
-                "跨组转场时长 700ms",
-                cross_ms is not None and 630 <= cross_ms <= 770,
-                f"实测 {cross_ms} ms（期望 700±70）",
+                "跨组转场时长 850ms",
+                cross_ms is not None and 765 <= cross_ms <= 935,
+                f"实测 {cross_ms} ms（期望 850±85）",
             )
             same_ms = same["duration"]
             env.reporter.add(
@@ -2069,6 +2119,22 @@ async def suite_geometry(env: CheckEnv) -> None:
                 "同组转场时长 240ms",
                 same_ms is not None and 216 <= same_ms <= 264,
                 f"实测 {same_ms} ms（期望 240±24）",
+            )
+            env.reporter.add(
+                "geometry",
+                "跨组电影镜头层",
+                cross["shot_frames"] >= 8
+                and cross["max_shot_u"] >= 0.95
+                and cross["parallax_frames"] >= 5
+                and cross["clean_end"],
+                f"镜头帧={cross['shot_frames']} 峰值进度={cross['max_shot_u']:.2f} "
+                f"前景错位帧={cross['parallax_frames']} 结束清理={cross['clean_end']}",
+            )
+            env.reporter.add(
+                "geometry",
+                "同组不播放电影镜头层",
+                same["shot_frames"] == 0 and same["parallax_frames"] == 0 and same["clean_end"],
+                f"同组镜头帧={same['shot_frames']} 前景错位帧={same['parallax_frames']} 结束清理={same['clean_end']}",
             )
 
         worst_sum = max(cross["max_sum_error"], same["max_sum_error"])

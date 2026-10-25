@@ -14,7 +14,7 @@
   var EASE_IN_OUT_QUAD = function (u) {
     return u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
   };
-  var DURATION_CROSS_GROUP = 700;
+  var DURATION_CROSS_GROUP = 850;
   var DURATION_SAME_GROUP = 240;
   var DURATION_SNAP_BACK = 180;
   var WHEEL_LOCK_HORIZONTAL = 600;
@@ -56,8 +56,9 @@
           key: page.key || String(index),
           element: page.element,
           group: page.group == null ? 0 : page.group,
+          inner: page.element.querySelector(".panel-in"),
           label: page.label || page.key || String(index + 1),
-          index: index
+          index: index,
         };
       });
 
@@ -70,6 +71,7 @@
     var prevBtn = elements.prev || document.getElementById("prev");
     var nextBtn = elements.next || document.getElementById("next");
     var idxEl = elements.idx || document.getElementById("idx");
+    var shotVeil = document.getElementById("shotVeil");
 
     var index = 0;
     var pending = null;
@@ -113,6 +115,41 @@
 
     function setPanelWidth(page, width) {
       page.element.style.width = width + "px";
+    }
+
+    /* 跨组是电影镜头交接：前景两层轻错位，遮幅/光缝由 CSS 呈现，背景相机由 story.js 监听事件驱动。 */
+    function setShotLayer(page, x, opacity) {
+      if (!page || !page.inner) return;
+      page.inner.style.setProperty("--shot-x", x.toFixed(2) + "px");
+      page.inner.style.setProperty("--shot-o", opacity.toFixed(3));
+    }
+
+    function emitShot(active, progress, direction) {
+      if (shotVeil) {
+        shotVeil.classList.toggle("active", active);
+        shotVeil.style.setProperty("--shot-u", progress.toFixed(4));
+        shotVeil.style.setProperty("--shot-p", Math.sin(Math.PI * progress).toFixed(4));
+        shotVeil.style.setProperty("--shot-dir", String(direction || 1));
+      }
+      try {
+        document.dispatchEvent(
+          new CustomEvent("bh:shot", { detail: { active: active, progress: progress, direction: direction || 1 } })
+        );
+      } catch (err) { /* CustomEvent 不可用时只保留前景镜头 */ }
+    }
+
+    function updateShot(from, to, progress) {
+      var direction = to.index > from.index ? 1 : -1;
+      var distance = 96 * direction;
+      setShotLayer(from, -distance * progress, 1 - 0.82 * progress);
+      setShotLayer(to, distance * (1 - progress), 0.12 + 0.88 * progress);
+      emitShot(progress > 0 && progress < 1, progress, direction);
+    }
+
+    function clearShot(from, to) {
+      setShotLayer(from, 0, 1);
+      setShotLayer(to, 0, 1);
+      emitShot(false, 1, to && from && to.index > from.index ? 1 : -1);
     }
 
     function setHidden(page, hidden) {
@@ -271,6 +308,7 @@
       var done = anim;
       anim = null;
       var target = done ? done.to : pages[index];
+      if (done && done.crossGroup) clearShot(done.from, done.to);
       layoutSingle(target);
       target.element.scrollLeft = 0;
       setStageLocked(false);
@@ -297,6 +335,7 @@
       var width = stageWidth || measure();
       setClipWidth(anim.from, width * (1 - eased));
       setClipWidth(anim.to, width * eased);
+      if (anim.crossGroup) updateShot(anim.from, anim.to, eased);
       if (u < 1) {
         anim.raf = window.requestAnimationFrame(step);
         return;
@@ -340,18 +379,21 @@
         to.element.scrollLeft = 0;
         focusPage(to);
         announce(to);
+        if (!sameGroup) clearShot(from, to);
         return;
       }
 
       setStageLocked(true);
       setClipWidth(from, stageWidth * (1 - entered));
       setClipWidth(to, stageWidth * entered);
+      if (!sameGroup) updateShot(from, to, entered);
       anim = {
         from: from,
         to: to,
         start: performance.now() - duration * entered,
         duration: duration,
         source: source || "program",
+        crossGroup: !sameGroup,
         raf: 0
       };
       anim.raf = window.requestAnimationFrame(step);
