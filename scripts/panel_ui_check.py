@@ -2981,32 +2981,33 @@ async def suite_accessibility(env: CheckEnv) -> None:
         x = float(rect["left"]) + float(rect["w"]) / 2
         y = float(rect["top"]) + float(rect["h"]) / 2
 
+        await page.cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 600, "y": 300})
+        await asyncio.sleep(0.1)
         await page.cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
         await asyncio.sleep(0.25)
         hovered = await page.evaluate(_JS_DRAWER_STATE) or {}
-        await page.evaluate("closeDrawer(false)")
-        await page.click_at(x, y)
-        await asyncio.sleep(0.25)
-        clicked_closed = await page.evaluate(_JS_DRAWER_STATE) or {}
         env.reporter.add(
             "accessibility",
-            "侧栏悬停不打开且闭合点击不打开",
-            not hovered.get("open") and not clicked_closed.get("open"),
-            f"hover open={hovered.get('open')}，闭合点击 open={clicked_closed.get('open')}",
+            "侧栏悬停自动打开",
+            bool(hovered.get("open")),
+            f"鼠标移入后 open={hovered.get('open')}（应打开）",
         )
 
-        await page.evaluate("closeDrawer(false)")
-        await page.drag(x, y, x + 90, y, steps=8)
-        await asyncio.sleep(0.3)
-        swiped = await page.evaluate(_JS_DRAWER_STATE) or {}
-        await page.click_at(x + 90, y)
+        await page.cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        await asyncio.sleep(0.25)
+        hover_opened = await page.evaluate(_JS_DRAWER_STATE) or {}
+        open_rect = await page.evaluate(
+            "(() => { const r = document.querySelector('.drawer-tab').getBoundingClientRect();"
+            " return { left: r.left, top: r.top, w: r.width, h: r.height }; })()"
+        ) or {}
+        await page.click_at(float(open_rect["left"]) + float(open_rect["w"]) / 2, float(open_rect["top"]) + float(open_rect["h"]) / 2)
         await asyncio.sleep(0.25)
         clicked_open = await page.evaluate(_JS_DRAWER_STATE) or {}
         env.reporter.add(
             "accessibility",
-            "侧栏右滑打开且点击关闭",
-            bool(swiped.get("open")) and not clicked_open.get("open"),
-            f"右滑 open={swiped.get('open')}，打开后点击 open={clicked_open.get('open')}",
+            "侧栏悬停打开后点击关闭",
+            bool(hover_opened.get("open")) and not clicked_open.get("open"),
+            f"hover open={hover_opened.get('open')}，点击后 open={clicked_open.get('open')}",
         )
 
         await page.evaluate("(() => { const t = document.querySelector('.drawer-tab'); t.focus(); return true; })()")
@@ -3025,7 +3026,7 @@ async def suite_accessibility(env: CheckEnv) -> None:
         )
     except UiCheckError as exc:
         for name in ("抽屉齿条命中区（指针≥24px / 触摸≥44px）", "抽屉 Enter/Space 可开合",
-                     "侧栏悬停不打开且闭合点击不打开", "侧栏右滑打开且点击关闭", "抽屉 Escape 关闭并归还焦点"):
+                     "侧栏悬停自动打开", "侧栏悬停打开后点击关闭", "抽屉 Escape 关闭并归还焦点"):
             env.reporter.add("accessibility", name, False, str(exc))
 
     # ---- dots：Enter / Space 切页 ----

@@ -427,11 +427,10 @@ const QUICK_ACTS = {
   "refresh-approvals": () => loadApprovals().catch((e) => toast(e.message, true)),
 };
 
-/* 抽屉：宽屏默认展开。点击只关闭；右滑打开；Enter/Space 为键盘等价路径，Escape 关闭。 */
+/* 抽屉：宽屏默认展开。鼠标移入自动打开；关闭只由点击/Escape 触发，不按右滑或移出切换。 */
 let drawerPinned = window.innerWidth >= 1100;
 let drawerOpenState = null;
-let drawerSwipe = null;
-let suppressDrawerClick = false;
+let drawerHoverSuppressed = false;
 function drawerParts() {
   const bar = $("#subbar");
   const tab = bar ? bar.querySelector(".drawer-tab") : null;
@@ -447,55 +446,35 @@ function syncDrawer() {
   }
   if (!tab) return;
   tab.setAttribute("aria-expanded", open ? "true" : "false");
-  tab.setAttribute("aria-label", open ? "收起导航" : "向右滑动展开导航");
+  tab.setAttribute("aria-label", open ? "收起导航" : "鼠标移入展开导航");
 }
 function closeDrawer(returnFocus) {
+  drawerHoverSuppressed = true;
   drawerPinned = false;
   syncDrawer();
   const { tab } = drawerParts();
   if (returnFocus && tab) tab.focus({ preventScroll: true });
 }
 
-$("#subbar").addEventListener("pointerdown", (e) => {
-  const tab = e.target.closest(".drawer-tab");
-  if (!tab || e.button !== 0) return;
-  drawerSwipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
-  suppressDrawerClick = false;
-  try { tab.setPointerCapture(e.pointerId); } catch (_) { /* 老 WebView 不支持时仍监听本元素 */ }
-  e.stopPropagation();
-});
-$("#subbar").addEventListener("pointermove", (e) => {
-  if (!drawerSwipe || e.pointerId !== drawerSwipe.id) return;
-  const dx = e.clientX - drawerSwipe.x;
-  const dy = e.clientY - drawerSwipe.y;
-  if (dx >= 32 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-    drawerPinned = true;
-    suppressDrawerClick = true;
-    drawerSwipe = null;
-    syncDrawer();
-    e.preventDefault();
-    e.stopPropagation();
+document.addEventListener("pointerover", (e) => {
+  const inside = Boolean(e.target.closest && e.target.closest("#subbar"));
+  if (!inside) {
+    drawerHoverSuppressed = false; // 指针已进入其他区域，下一次移入侧栏可重新展开
+    return;
   }
+  if (drawerHoverSuppressed) return;
+  drawerPinned = true;
+  syncDrawer();
 });
-function endDrawerSwipe(e) {
-  if (drawerSwipe && e.pointerId === drawerSwipe.id) drawerSwipe = null;
-  e.stopPropagation();
-}
-$("#subbar").addEventListener("pointerup", endDrawerSwipe);
-$("#subbar").addEventListener("pointercancel", endDrawerSwipe);
 
 $("#subbar").addEventListener("click", (e) => {
   const tab = e.target.closest(".drawer-tab");
   if (tab) {
-    if (suppressDrawerClick) {
-      suppressDrawerClick = false;
-      e.preventDefault();
-      return;
-    }
     const { bar } = drawerParts();
     if (bar && bar.classList.contains("open")) {
-      drawerPinned = false; // 指针点击只关闭
+      closeDrawer(false); // 点击关闭后，鼠标离开前不因悬停立即重开
     } else if (e.detail === 0) {
+      drawerHoverSuppressed = false;
       drawerPinned = true; // 键盘触发 click（Enter/Space）仍可打开
     }
     syncDrawer();
