@@ -521,10 +521,9 @@ _JS_RING_PROBE_INSTALL = """
   proto.arc = function (x, y, r) {
     const canvas = this.canvas;
     if (canvas && canvas.id === 'story') {
-      const w = canvas.clientWidth || 0;
       const h = canvas.clientHeight || 0;
-      /* 只记录以年轮中心为圆心的圆弧：核心点（r≈4-7）会被 Python 侧按半径过滤掉 */
-      if (Math.abs(x - w * 0.5) <= 1.5 && Math.abs(y - h * 0.57) <= 1.5) {
+      /* 年轮可以随观察场景移动；契约是半径生成/完成，不是永远固定在 W/2。 */
+      if (Math.abs(y - h * 0.57) <= 1.5 && r >= 20 && r <= 400) {
         window.__ringRadii.push({ r: r, t: performance.now() });
       }
     }
@@ -3643,6 +3642,8 @@ async def suite_narrative(env: CheckEnv) -> None:
     if not has_story:
         for name in (
             "BHStory.getState 字段完整",
+            "六层状态均有直白层级与事实说明",
+            "六层画布构图可区分",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
             "页面索引叙事符号已移除",
@@ -4011,6 +4012,71 @@ async def suite_narrative(env: CheckEnv) -> None:
     # ---- 会话列表异常：人物事实与对话回复都不受牵连（放最后，避免影响前面的计数断言）----
     await sample_channel_failure_isolation(env, "叙事验证人物")
 
+    # ---- 六层世界：同一组真实事实必须同时改变构图和直白说明 ----
+    stage_rows: list[dict[str, Any]] = []
+    try:
+        await page.set_reduced_motion(True)
+        stage_patches = [
+            {"machineReady": True, "humanPresent": False, "memoryCount": 0, "sessionCount": 0, "activeDays": 0, "preferenceCount": 0, "correctionCount": 0},
+            {"humanPresent": True, "sessionCount": 1, "activeDays": 1},
+            {"memoryCount": 3},
+            {"activeDays": 3},
+            {"preferenceCount": 2},
+            {"correctionCount": 1},
+        ]
+        for patch in stage_patches:
+            row = await page.call(
+                """async (patch) => {
+                  window.BHStory.update(patch);
+                  await new Promise((resolve) => setTimeout(resolve, 60));
+                  const state = window.BHStory.getState();
+                  const canvas = document.getElementById('story');
+                  const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+                  const samples = [];
+                  for (let i = 0; i < data.length; i += 997 * 4) {
+                    samples.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+                  }
+                  return {
+                    level: state.level,
+                    stage: (document.getElementById('storyStage') || {}).textContent || '',
+                    reason: (document.getElementById('storyReason') || {}).textContent || '',
+                    samples,
+                  };
+                }""",
+                patch,
+            ) or {}
+            stage_rows.append(row)
+        expected_reasons = ("系统", "会话", "记忆", "日期", "偏好", "共同")
+        descriptions_ok = len(stage_rows) == 6 and all(
+            row.get("level") == index + 1
+            and str(row.get("stage") or "").startswith(f"0{index + 1} ")
+            and expected_reasons[index] in str(row.get("reason") or "")
+            for index, row in enumerate(stage_rows)
+        )
+        env.reporter.add(
+            "narrative",
+            "六层状态均有直白层级与事实说明",
+            descriptions_ok,
+            f"层级/说明={[(r.get('level'), r.get('stage'), r.get('reason')) for r in stage_rows]}",
+        )
+        differences: list[float] = []
+        for previous, current in zip(stage_rows, stage_rows[1:]):
+            a, b = previous.get("samples") or [], current.get("samples") or []
+            if not a or len(a) != len(b):
+                differences.append(0.0)
+                continue
+            changed = sum(1 for x, y in zip(a, b) if abs(int(x) - int(y)) > 10)
+            differences.append(changed / len(a))
+        env.reporter.add(
+            "narrative",
+            "六层画布构图可区分",
+            len(differences) == 5 and all(value >= 0.02 for value in differences),
+            f"相邻层采样像素差异率={differences}（每层需 ≥2%）",
+        )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
+        env.reporter.add("narrative", "六层画布构图可区分", False, str(exc))
+
 
 # ---------------------------------------------------------------- 全站契约（Task 6）
 
@@ -4143,6 +4209,16 @@ def static_site_contract(reporter: Reporter) -> None:
         "脚本按 navigation → story → app 顺序 defer 加载",
         order_ok and defer_ok,
         f"实际顺序 {names}，defer={defer_ok}",
+    )
+
+    note_pos = html.find('id="storyNote"')
+    viewport_pos = html.find('<main class="viewport"')
+    note_in_news = re.search(r'<div class="news">(?:(?!</div>).)*<div class="story-note" id="storyNote"', html, re.S)
+    reporter.add(
+        "site",
+        "世界层级说明位于状态条且不覆盖正文",
+        bool(note_in_news) and viewport_pos > note_pos >= 0,
+        f"note_in_news={bool(note_in_news)} storyNote={note_pos} viewport={viewport_pos}",
     )
 
 

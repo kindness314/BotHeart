@@ -722,6 +722,34 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 log.exception("status_fn 调用失败")
         return status
 
+    @api.get("/story")
+    async def get_story_facts() -> dict[str, int]:
+        """世界画面的真实事实；只聚合可观察记录，不计算亲密度或感情分数。"""
+        row = await deps.db.query_one(
+            "SELECT "
+            "(SELECT COUNT(*) FROM memories WHERE status='active') AS memoryCount, "
+            "(SELECT COUNT(*) FROM channels) AS sessionCount, "
+            "(SELECT COUNT(*) FROM persons) AS personCount, "
+            "(SELECT COUNT(DISTINCT date(ts, 'unixepoch', 'localtime')) FROM messages "
+            " WHERE archived=0 AND role='user') AS activeDays, "
+            "(SELECT COUNT(*) FROM memories WHERE status='active' AND supersedes_id<>'') AS correctionCount"
+        ) or {}
+        preference_count = 0
+        profiles = await deps.db.query("SELECT profile_json FROM person_profiles")
+        for profile_row in profiles:
+            profile = loads_json(profile_row.get("profile_json"), default={}) or {}
+            preferences = profile.get("preferences", []) if isinstance(profile, dict) else []
+            if isinstance(preferences, list):
+                preference_count += len(preferences)
+        return {
+            "memoryCount": int(row.get("memoryCount") or 0),
+            "sessionCount": int(row.get("sessionCount") or 0),
+            "personCount": int(row.get("personCount") or 0),
+            "activeDays": int(row.get("activeDays") or 0),
+            "preferenceCount": preference_count,
+            "correctionCount": int(row.get("correctionCount") or 0),
+        }
+
     # ------------------------------------------------------------ 人设
 
     @api.get("/persona", response_model=PersonaCard)

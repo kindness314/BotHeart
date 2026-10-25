@@ -1,14 +1,12 @@
 /* BotHeart 叙事画布 —— 只由真实运行状态驱动。
  *
- * 契约（Task 4）：
- *   window.BHStory.update({ machineReady?, humanPresent?, memoryCount?, sessionCount? })
- *   window.BHStory.getState() → 同字段只读快照
+ *   window.BHStory.update({ machineReady?, humanPresent?, memoryCount?, sessionCount?,
+ *     activeDays?, preferenceCount?, correctionCount?, scene? })
+ *   window.BHStory.getState() → 真实事实 + level + scene 只读快照
  *
- * 画布不读取页面索引：切页不清零，也没有页面进度 / 心电脉冲全局变量与主题插值。
- * 电路常驻；人物只在有人出现后显示；年轮环数量 = min(9, memoryCount)，
- * 且只在真实计数增加时播放生成；第二条心电律只在真实会话出现后加入。
- * 暖色只随真实记忆/会话出现，系统主色始终稳定。
- * 减少动态：跟随系统偏好变化随时停止/启动循环，而不是启动时读一次常量。
+ * 四个功能组只改变观察重点，不推进阶段。六层只由真实事实累积：
+ * 机器 → 人 → 成长 → 陪伴（不同日期互动）→ 爱（偏好/修正）→ 心（各层共存）。
+ * 每层构图与直白说明同时变化；减少动态跟随系统偏好随时停止/启动。
  */
 (function () {
   "use strict";
@@ -21,9 +19,42 @@
   var GROUND_Y = 0.72;
   var REDUCE_QUERY = "(prefers-reduced-motion: reduce)";
 
-  var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0 };
-  var view = { figure: 0, secondBeat: 0, warm: 0, rings: 0 };
+  var STAGE_NAMES = ["连接中", "机器", "人", "成长", "陪伴", "爱", "心"];
+  var SCENES = ["status", "session", "memory", "config"];
+  var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status" };
+  var view = { figure: 0, secondBeat: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
   var rings = { shown: 0, births: [], initialized: false };
+
+  function levelOf() {
+    if (!state.machineReady) return 0;
+    var human = state.humanPresent || state.sessionCount > 0;
+    var companion = human && state.activeDays >= 2;
+    var love = state.preferenceCount + state.correctionCount > 0;
+    var heart = companion && love && state.memoryCount > 0 && state.preferenceCount > 0 && state.correctionCount > 0;
+    if (heart) return 6;
+    if (companion && love) return 5;
+    if (companion) return 4;
+    if (state.memoryCount > 0) return 3;
+    if (human) return 2;
+    return 1;
+  }
+
+  function updateNote() {
+    var level = levelOf();
+    var note = document.getElementById("storyNote");
+    var stage = document.getElementById("storyStage");
+    var reason = document.getElementById("storyReason");
+    if (note) note.dataset.level = String(level);
+    if (stage) stage.textContent = "0" + level + " " + STAGE_NAMES[level];
+    if (!reason) return;
+    if (level === 0) reason.textContent = "正在读取真实运行与互动记录";
+    else if (level === 1) reason.textContent = "系统在线 · 等待第一次真实对话";
+    else if (level === 2) reason.textContent = state.sessionCount + " 条真实会话 · 人物与回应进入画面";
+    else if (level === 3) reason.textContent = state.memoryCount + " 条记忆 · 年轮与轨迹开始累积";
+    else if (level === 4) reason.textContent = "在 " + state.activeDays + " 个不同日期有真实互动";
+    else if (level === 5) reason.textContent = "记住 " + state.preferenceCount + " 项偏好、" + state.correctionCount + " 次修正 · 双向回应增强";
+    else reason.textContent = "机器、人、记忆与长期互动共同存在";
+  }
 
   function getState() {
     return {
@@ -31,6 +62,11 @@
       humanPresent: state.humanPresent,
       memoryCount: state.memoryCount,
       sessionCount: state.sessionCount,
+      activeDays: state.activeDays,
+      preferenceCount: state.preferenceCount,
+      correctionCount: state.correctionCount,
+      scene: state.scene,
+      level: levelOf(),
     };
   }
 
@@ -283,6 +319,19 @@
         changed = true;
       }
     }
+    ["activeDays", "preferenceCount", "correctionCount"].forEach(function (field) {
+      if (patch[field] === undefined) return;
+      var value = Math.floor(Number(patch[field]));
+      if (isFinite(value) && value >= 0 && value !== state[field]) {
+        state[field] = value;
+        changed = true;
+      }
+    });
+    if (typeof patch.scene === "string" && SCENES.indexOf(patch.scene) >= 0 && patch.scene !== state.scene) {
+      state.scene = patch.scene;
+      changed = true;
+    }
+    updateNote();
     if (changed && !running) draw(now, 0);
     return getState();
   }
@@ -407,7 +456,7 @@
     var fyo = box.y + Math.sin(t * 0.42) * 1.5;
     ctx.save();
     /* 人物是世界的背景层：给文案与表格让路，不做全屏插画 */
-    ctx.globalAlpha = a * 0.55;
+    ctx.globalAlpha = a * (state.scene === "session" ? 0.82 : 0.68);
     ctx.drawImage(figureTint || figureMask, fxo, fyo, fw, fh);
     ctx.globalCompositeOperation = "lighter";
     ctx.globalAlpha = a * 0.07;
@@ -436,6 +485,31 @@
     ctx.globalAlpha = 1;
   }
 
+  /* 阶段不仅换色：天空亮度、色温与观察重点一起变化，但不遮正文。 */
+  function drawAtmosphere() {
+    if (view.figure <= 0.004) return;
+    var color = MACHINE;
+    var alpha = 0.045 * view.figure;
+    if (view.companion > 0.004) {
+      color = [70, 160, 140];
+      alpha = 0.09 * view.companion;
+    }
+    if (view.love > 0.004) {
+      color = [220, 125, 65];
+      alpha = 0.14 * view.love;
+    }
+    if (view.heart > 0.004) {
+      color = [225, 185, 110];
+      alpha = 0.17 * view.heart;
+    }
+    var sky = ctx.createLinearGradient(0, 0, 0, H * GROUND_Y);
+    sky.addColorStop(0, rgba(color, alpha * 0.55));
+    sky.addColorStop(0.65, rgba(color, alpha));
+    sky.addColorStop(1, rgba(color, 0));
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H * GROUND_Y);
+  }
+
   /* 世界构图：地平线 + 地面环境光。线始终看得见（冷色基线），
      只有真实记忆 / 会话出现后地面才暖起来——亮度与色温都来自 state，不用计时器制造“情绪”。 */
   function drawWorld(color) {
@@ -458,6 +532,19 @@
     ctx.stroke();
     ctx.setLineDash([]);
 
+
+    /* 陪伴是事实刻度：每个标记对应一个有真实用户互动的日期。 */
+    if (view.companion > 0.01) {
+      var days = Math.min(7, state.activeDays);
+      ctx.strokeStyle = rgba([112, 196, 169], 0.45 * view.companion);
+      for (var d = 0; d < days; d++) {
+        var dx = W * 0.08 + d * 18;
+        ctx.beginPath();
+        ctx.moveTo(dx, horizon + 12);
+        ctx.lineTo(dx, horizon + 22 + (d % 2) * 5);
+        ctx.stroke();
+      }
+    }
     if (view.warm <= 0.01) return;
 
     /* 地面：地平线以下一整条很淡的暖色带，让“有地面”可被感知而不是一块黑 */
@@ -482,10 +569,10 @@
     var rootA = view.rings;
     if (rootA <= 0.004 || rings.shown <= 0) return;
     var t = (now - T0) / 1000;
-    var cx = W * 0.5, cy = H * 0.57;
+    var cx = state.scene === "memory" ? W * 0.36 : W * 0.2, cy = H * 0.57;
 
     /* 树根：每一条都对应一条真实记忆 */
-    ctx.strokeStyle = rgba(mix(color, [242, 168, 92], 0.35), 0.1 * rootA);
+    ctx.strokeStyle = rgba(mix(color, [242, 168, 92], 0.35), 0.22 * rootA);
     ctx.lineWidth = 1;
     for (var q = 0; q < rings.shown; q++) {
       var ang = (q / Math.max(1, rings.shown)) * 6.2832 + Math.sin(q * 2.1) * 0.3;
@@ -507,7 +594,7 @@
       var r = (30 + k * 36) * (0.4 + 0.6 * born);
       var fade = Math.max(0, 1 - (r - 26) / 440) * born * rootA;
       if (fade <= 0.005) continue;
-      ctx.strokeStyle = rgba(color, 0.1 + 0.18 * fade);
+      ctx.strokeStyle = rgba(color, 0.16 + 0.3 * fade);
       ctx.lineWidth = 1;
       ctx.setLineDash([2 + (k % 3), 6 + k]);
       ctx.lineDashOffset = (t * 4) % 36;
@@ -544,38 +631,89 @@
     }
   }
 
+  /* 爱：双向回应，不用爱心或亲密值。两条方向相反的数据流来自真实偏好/修正。 */
+  function drawReciprocity(now) {
+    if (view.love <= 0.004) return;
+    var t = (now - T0) / 1000;
+    var x1 = W * 0.16, x2 = W * 0.84, y = H * 0.43;
+    ctx.strokeStyle = rgba([242, 164, 93], 0.22 * view.love);
+    ctx.beginPath(); ctx.moveTo(x1, y); ctx.lineTo(x2, y); ctx.stroke();
+    for (var dir = 0; dir < 2; dir++) {
+      var u = (t * 0.18 + dir * 0.5) % 1;
+      if (dir) u = 1 - u;
+      var x = x1 + (x2 - x1) * u;
+      ctx.fillStyle = rgba([255, 190, 117], 0.8 * view.love);
+      ctx.beginPath(); ctx.arc(x, y + (dir ? 6 : -6), 3, 0, 6.2832); ctx.fill();
+      ctx.strokeStyle = rgba([255, 190, 117], 0.28 * view.love);
+      ctx.beginPath(); ctx.arc(x, y + (dir ? 6 : -6), 9, 0, 6.2832); ctx.stroke();
+    }
+  }
+
+  /* 心：各层共存后的稳定结构，核心不跳动，避免把完成态做成情绪分数。 */
+  function drawCore() {
+    if (view.heart <= 0.004) return;
+    var cx = state.scene === "memory" ? W * 0.36 : W * 0.2, cy = H * 0.57;
+    var box = figureBox();
+    ctx.strokeStyle = rgba([242, 205, 139], 0.28 * view.heart);
+    ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(cx, cy); ctx.lineTo(box.x + box.w * 0.5, box.y + box.h * 0.45); ctx.stroke();
+    for (var k = 0; k < 3; k++) {
+      ctx.strokeStyle = rgba([242, 205, 139], (0.42 - k * 0.09) * view.heart);
+      ctx.beginPath(); ctx.arc(cx, cy, 15 + k * 14, 0, 6.2832); ctx.stroke();
+    }
+    ctx.fillStyle = rgba([255, 224, 165], 0.72 * view.heart);
+    ctx.beginPath(); ctx.arc(cx, cy, 7, 0, 6.2832); ctx.fill();
+  }
+
   function draw(now, dt) {
     if (!ctx) return;
     var snap = dt <= 0;
-    var targetFigure = state.humanPresent ? 1 : 0;
-    var targetSecond = state.sessionCount > 0 ? 1 : 0;
-    var targetWarm = state.memoryCount > 0 || state.sessionCount > 0 ? 1 : 0;
+    var level = levelOf();
+    var targetFigure = level >= 2 ? 1 : 0;
+    var targetSecond = level >= 2 ? 1 : 0;
+    var targetWarm = level >= 3 ? 1 : 0;
     var targetRings = state.memoryCount > 0 ? 1 : 0;
+    var targetCompanion = level >= 4 ? 1 : 0;
+    var targetLove = level >= 5 ? 1 : 0;
+    var targetHeart = level >= 6 ? 1 : 0;
     if (snap) {
       view.figure = targetFigure;
       view.secondBeat = targetSecond;
       view.warm = targetWarm;
       view.rings = targetRings;
+      view.companion = targetCompanion;
+      view.love = targetLove;
+      view.heart = targetHeart;
     } else {
       view.figure += (targetFigure - view.figure) * clear(dt, 3.2);
       view.secondBeat += (targetSecond - view.secondBeat) * clear(dt, 3.0);
       view.warm += (targetWarm - view.warm) * clear(dt, 1.1);
       view.rings += (targetRings - view.rings) * clear(dt, 2.4);
+      view.companion += (targetCompanion - view.companion) * clear(dt, 1.8);
+      view.love += (targetLove - view.love) * clear(dt, 1.5);
+      view.heart += (targetHeart - view.heart) * clear(dt, 1.3);
     }
 
-    colorNow = mix(MACHINE, WARM, view.warm * 0.5);
+    colorNow = mix(MACHINE, WARM, Math.min(0.75, view.warm * 0.35 + view.love * 0.3));
     now_ = now;
     yBase = H * 0.5;
 
     ctx.clearRect(0, 0, W, H);
+    drawAtmosphere();
     drawWorld(colorNow);
     drawCircuit(now, colorNow, state.machineReady);
     drawBeat(0, 0.72 + view.warm * 0.1, 80, 1);
     if (view.secondBeat > 0.01) {
-      drawBeat(34 * (1 - view.secondBeat * 0.8), 0.4 * view.secondBeat, 54 * view.secondBeat + 8, 1.2);
+      drawBeat(
+        34 * (1 - view.secondBeat * 0.8),
+        (0.4 + view.companion * 0.2) * view.secondBeat,
+        54 * view.secondBeat + 8 + view.companion * 8,
+        1.2 - view.companion * 0.2
+      );
     }
+    drawReciprocity(now);
     drawFigure(now, colorNow);
     drawRings(now, colorNow, snap);
+    drawCore();
   }
 
   /* ---------------------------------------------------------------- 主循环 */
@@ -618,6 +756,7 @@
   }
 
   window.addEventListener("resize", resize, { passive: true });
+  updateNote();
 
   if (cv) {
     resize();

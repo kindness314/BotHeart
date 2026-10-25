@@ -143,6 +143,28 @@ body {
 .bg-layers .frame .l { left: 0; } .bg-layers .frame .r { right: 0; }
 .bg-layers .ghost { position: absolute; right: 2%; bottom: -6%; font: 900 22vw/1 var(--serif-cn); color: transparent; -webkit-text-stroke: 1px var(--w-05); user-select: none; }
 .bg-layers .vig { position: absolute; inset: 0; background: radial-gradient(ellipse at 50% 42%, transparent 46%, var(--w-30) 100%); }
+.story-note {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+  max-width: 54%;
+  margin-left: auto;
+  padding: 0 10px;
+  border-left: 2px solid #137d93;
+  pointer-events: none;
+}
+.story-stage { flex: none; font: 700 11px var(--mono); letter-spacing: .08em; color: #075c71; }
+.story-reason { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: #34434c; }
+.story-note[data-level="4"] { border-color: #1d6c5a; }
+.story-note[data-level="4"] .story-stage { color: #1d6c5a; }
+.story-note[data-level="5"], .story-note[data-level="6"] { border-color: #8a4d16; }
+.story-note[data-level="5"] .story-stage, .story-note[data-level="6"] .story-stage { color: #8a4d16; }
+@media (max-width: 720px) {
+  .story-note { max-width: none; padding: 0 8px; }
+  .story-reason { display: none; }
+}
 
 /* ---------- 开机层 ---------- */
 #boot { position: fixed; inset: 0; z-index: 300; background: var(--bg-deep); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--s4); transition: opacity var(--t-fast) var(--ease); }
@@ -309,6 +331,7 @@ code {
 }
 
 .news .text {
+  flex: 1;
   padding: 0 var(--s4);
   align-self: center;
   min-width: 0;

@@ -343,7 +343,7 @@ const GROUP_PAGES = [
 const PAGE_LABELS = { status: "运行状态", settings: "设置", persona: "人设", memories: "记忆库", persons: "人物", plugins: "插件", approvals: "审批", qq: "QQ 接入", qqadmin: "QQ 管理", chat: "测试对话", history: "会话", tasks: "任务", logs: "日志" };
 /* ---------------- 叙事事实：只由真实 API / 数据库结果写入 ---------------- */
 
-const storyFacts = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, personCount: 0 };
+const storyFacts = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, personCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0 };
 
 function syncStory() {
   storyFacts.humanPresent = storyFacts.sessionCount > 0 || storyFacts.personCount > 0;
@@ -353,7 +353,19 @@ function syncStory() {
     humanPresent: storyFacts.humanPresent,
     memoryCount: storyFacts.memoryCount,
     sessionCount: storyFacts.sessionCount,
+    activeDays: storyFacts.activeDays,
+    preferenceCount: storyFacts.preferenceCount,
+    correctionCount: storyFacts.correctionCount,
   });
+}
+
+async function loadStoryFacts() {
+  const r = await api("/api/story");
+  for (const key of ["memoryCount", "sessionCount", "personCount", "activeDays", "preferenceCount", "correctionCount"]) {
+    const value = Number(r[key]);
+    if (Number.isFinite(value) && value >= 0) storyFacts[key] = Math.floor(value);
+  }
+  syncStory();
 }
 
 let currentTab = "status";
@@ -518,6 +530,7 @@ const bhNav = window.BHNav.create({
     currentTab = key;
     activeIdx = index;
     renderSubbar(index);
+    if (window.BHStory) window.BHStory.update({ scene: ["status", "session", "memory", "config"][groupOf(index)] });
     revealSeen(document.getElementById("page-" + key));
     if (key === "logs") refreshLogTimer();
     else clearInterval(logTimer);
@@ -541,6 +554,11 @@ async function primeStoryFacts() {
     console.warn("[BHStory] 首屏人物事实加载失败", e);
   }
   syncStory();
+  try {
+    await loadStoryFacts();
+  } catch (e) {
+    console.warn("[BHStory] 六层聚合事实加载失败", e);
+  }
 }
 primeStoryFacts();
 
@@ -1417,6 +1435,7 @@ async function loadMemories() {
         toast("已删除");
         loadMemories();
         loadStatus();
+        loadStoryFacts().catch((e) => console.warn("[BHStory] 记忆删除后事实刷新失败", e));
       } catch (e) {
         toast(e.message, true);
       }
@@ -1696,6 +1715,11 @@ async function sendChat() {
       await loadHistory();
     } catch (e) {
       console.warn("[BHHistory] 会话列表刷新失败", e);
+    }
+    try {
+      await loadStoryFacts();
+    } catch (e) {
+      console.warn("[BHStory] 对话后六层事实刷新失败", e);
     }
   }
 }
