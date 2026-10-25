@@ -1246,7 +1246,7 @@ _JS_REGION_MEASURE = """(() => {
     const py = Math.max(0, Math.round(y0 * dpr));
     const w = Math.min(cv.width - px, Math.max(1, Math.round((x1 - x0) * dpr)));
     const h = Math.min(cv.height - py, Math.max(1, Math.round((y1 - y0) * dpr)));
-    let dim = 0, solid = 0, warm = 0, opaque = 0;
+    let dim = 0, solid = 0, warm = 0, opaque = 0, hot90 = 0, hot110 = 0, hot130 = 0, peak = 0;
     let data;
     try { data = g.getImageData(px, py, w, h).data; } catch (e) { return null; }
     for (let i = 0; i < data.length; i += 4) {
@@ -1254,9 +1254,16 @@ _JS_REGION_MEASURE = """(() => {
       if (a >= 80) dim++;
       if (a >= 100) solid++;
       if (a >= 180) opaque++;
+      if (a >= 90) hot90++;
+      if (a >= 110) hot110++;
+      if (a >= 130) hot130++;
+      if (a > peak) peak = a;
       if (a >= 120 && data[i] > 170 && data[i + 1] > 120 && data[i + 2] < 190) warm++;
     }
-    return { dim: dim, solid: solid, warm: warm, opaque: opaque, pixels: w * h };
+    return {
+      dim: dim, solid: solid, warm: warm, opaque: opaque, pixels: w * h,
+      hot90: hot90, hot110: hot110, hot130: hot130, peak: peak,
+    };
   };
   /* 细线（日期刻度 alpha≈0.24）到不了任何阈值；按行隔行、列隔三取样返回原始像素做逐点比较。 */
   const strip = (x0, y0, x1, y1) => {
@@ -1297,6 +1304,10 @@ _JS_REGION_MEASURE = """(() => {
     core: box(catCx - 22, coreY - 20, catCx + 22, coreY + 20),
     ring: box(W * m.ringCx - 170, H * m.ringCy - 180, W * m.ringCx + 170, H * m.ringCy - 6),
     server: box(W - sRight - sW, feet - sH, W - sRight, feet + 2),
+    /* 活动数据带：地平线下方、服务器左侧；不含服务器与人物，只可能有数据路径与浮动点。 */
+    activity: box(W * 0.04, H * 0.58, W - 330, H * 0.71),
+    /* 02 点云右半：从她胸口的中心向右取，避开左侧服务器剪影，只留尚未成形的人。 */
+    cloud: box(catCx + 30, coreY - 70, Math.min(W - 4, catCx + 150), coreY + 70),
     ticks: strip(0, feet + 9, W, feet + 24),
   };
 })()"""
@@ -1317,6 +1328,180 @@ _JS_UPDATE_REGIONS = (
     + """;
 }"""
 )
+
+# 活动数据探针：只认三种“有事实才该出现”的落笔——
+#   中景世界数据路径（beginPath + 上百个 lineTo 的连续折线，drawFar 的山脊只有约 50 段），
+#   中景浮动点（r≈1.8、alpha=0.5 的实心圆）与 02 汇聚点云（r≈1.4、alpha=0.3），
+#   02 汇聚弧线（单条 bezier、横向跨度 ≤20% 画布；01 出站线跨度 >50%）。
+# 每条路径的计数发生在 stroke/fill 时，beginPath 清零，所以一次 update 只结算当帧真实落笔。
+_JS_ACTIVITY_PROBE_INSTALL = """
+(() => {
+  const proto = CanvasRenderingContext2D.prototype;
+  window.__bhActivity = { midPath: 0, midDots: 0, birthArcs: 0, birthCloud: 0, coreRadii: [] };
+  if (proto.__botheartActivityProbe) return true;
+  let live = false, lines = 0, quads = 0, beziers = 0, arcR = -1, x0 = null, x1 = null;
+  const begin = (ctx) => {
+    live = Boolean(ctx.canvas && ctx.canvas.id === 'story');
+    lines = 0; quads = 0; beziers = 0; arcR = -1; x0 = null; x1 = null;
+  };
+  const alphaOf = (raw) => {
+    const text = String(raw == null ? '' : raw);
+    if (text.indexOf('rgba(') !== 0) return 1;
+    const value = parseFloat(text.slice(text.lastIndexOf(',') + 1));
+    return Number.isFinite(value) ? value : 1;
+  };
+  const originalBegin = proto.beginPath;
+  proto.beginPath = function () { begin(this); return originalBegin.apply(this, arguments); };
+  const originalMove = proto.moveTo;
+  proto.moveTo = function (x) {
+    if (live && x0 === null) x0 = Number(x);
+    return originalMove.apply(this, arguments);
+  };
+  const originalLine = proto.lineTo;
+  proto.lineTo = function (x) {
+    if (live) { lines += 1; x1 = Number(x); }
+    return originalLine.apply(this, arguments);
+  };
+  const originalQuad = proto.quadraticCurveTo;
+  proto.quadraticCurveTo = function (cx, cy, x) {
+    if (live) { quads += 1; x1 = Number(x); }
+    return originalQuad.apply(this, arguments);
+  };
+  const originalBezier = proto.bezierCurveTo;
+  proto.bezierCurveTo = function (c1x, c1y, c2x, c2y, x) {
+    if (live) { beziers += 1; x1 = Number(x); }
+    return originalBezier.apply(this, arguments);
+  };
+  const originalArc = proto.arc;
+  proto.arc = function (x, y, r) {
+    if (live) {
+      arcR = Number(r);
+      /* 胸中核心的外环与核心点都以本地坐标 (0, -CHEST·f) 为圆心：
+         外环 r/y ≈ 0.034/CHEST，核心点 ≈0.015/CHEST。只收外环半径，供“不随时间脉动”取证。 */
+      const ry = Number(y);
+      if (Number(x) === 0 && ry < 0 && arcR > 0) {
+        const ratio = arcR / -ry;
+        if (ratio > 0.035 && ratio < 0.09) {
+          window.__bhActivity.coreRadii.push({ ratio: +ratio.toFixed(6), r: +arcR.toFixed(3) });
+        }
+      }
+    }
+    return originalArc.apply(this, arguments);
+  };
+  const originalFill = proto.fill;
+  proto.fill = function () {
+    if (live && arcR >= 0) {
+      const alpha = alphaOf(this.fillStyle);
+      if (arcR >= 1.75 && arcR <= 1.85 && alpha >= 0.45) window.__bhActivity.midDots += 1;
+      else if (arcR >= 1.35 && arcR <= 1.45 && alpha >= 0.2 && alpha <= 0.4) window.__bhActivity.birthCloud += 1;
+    }
+    return originalFill.apply(this, arguments);
+  };
+  const originalStroke = proto.stroke;
+  proto.stroke = function () {
+    if (live) {
+      const scale = this.getTransform().a;
+      if (lines >= 100 && quads === 0) {
+        window.__bhActivity.midPath += 1;
+      } else if (
+        beziers === 1 && lines === 0 && quads === 0
+        && x0 !== null && x1 !== null
+        && Math.abs(x1 - x0) * scale <= 0.2 * this.canvas.width
+      ) {
+        window.__bhActivity.birthArcs += 1;
+      }
+    }
+    return originalStroke.apply(this, arguments);
+  };
+  proto.__botheartActivityProbe = true;
+  return true;
+})()
+"""
+
+# 一次换景同时取回“活动落笔计数 + 分区像素”，两者必须同时为零/同时出现。
+_JS_UPDATE_ACTIVITY = (
+    """async (patch, scene, settle) => {
+  window.__bhActivity = { midPath: 0, midDots: 0, birthArcs: 0, birthCloud: 0, coreRadii: [] };
+  window.BHStory.update(Object.assign({}, patch, { scene: scene }));
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    const cam = (window.BHStory.getState() || {}).camera || {};
+    if (!cam.active) break;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  await new Promise((resolve) => setTimeout(resolve, settle));
+  return { counts: {
+    midPath: window.__bhActivity.midPath,
+    midDots: window.__bhActivity.midDots,
+    birthArcs: window.__bhActivity.birthArcs,
+    birthCloud: window.__bhActivity.birthCloud
+  }, regions: """
+    + _JS_REGION_MEASURE
+    + """ };
+}"""
+)
+
+# 胸中核心区域的时间稳定性：场景停稳后每隔 300ms 取一次核心外框的像素哈希，连续五帧必须完全一致；
+# 同时从绘制调用侧采集外环半径比（须恒为 0.034/CHEST）。核心点/光晕用 peaks 自证“确实画出来了”，
+# 避免“什么都没画也算稳定”。
+_JS_CORE_STABILITY = """
+async (payload) => {
+  const p = payload || {};
+  const facts = p.facts || {};
+  window.BHStory.update(Object.assign({}, facts, { scene: p.scene || 'config' }));
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    const cam = (window.BHStory.getState() || {}).camera || {};
+    if (!cam.active) break;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const m = window.BHStoryArt && window.BHStoryArt.METRICS;
+  const cv = document.getElementById('story');
+  if (!m || !cv) return { error: '缺少 BHStoryArt.METRICS 或 #story' };
+  const g = cv.getContext('2d');
+  const dpr = cv.width / Math.max(1, cv.clientWidth);
+  const W = cv.clientWidth, H = cv.clientHeight;
+  const F = H * m.catH;
+  const cx = W - m.catX;
+  const cy = H * m.groundY - F * m.chest;
+  const x0 = Math.max(0, Math.round((cx - 22) * dpr));
+  const y0 = Math.max(0, Math.round((cy - 20) * dpr));
+  const w = Math.max(1, Math.min(cv.width - x0, Math.round(44 * dpr)));
+  const h = Math.max(1, Math.min(cv.height - y0, Math.round(40 * dpr)));
+  const grab = () => {
+    const data = g.getImageData(x0, y0, w, h).data;
+    let hash = 0, peak = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      hash = (hash + data[i] + data[i + 1] * 3 + data[i + 2] * 7 + data[i + 3] * 11) | 0;
+      if (data[i + 3] > peak) peak = data[i + 3];
+    }
+    return { hash: hash, peak: peak };
+  };
+  /* 04 的淡入（人物/心核透明度）收敛后才开始计时；稳定核心的判据是“场景停稳之后
+     连续五帧完全一致”，不是“把入场动画也算作脉动”。旧实现的呼吸外环永不收敛，
+     只会留下单帧并让末态比值出现多个取值。 */
+  if (window.__bhActivity) window.__bhActivity.coreRadii = [];
+  const samples = [];
+  const sampleStart = performance.now();
+  let stableMs = -1;
+  while (performance.now() - sampleStart < 9000 && samples.length < 5) {
+    const frame = grab();
+    const previous = samples[samples.length - 1];
+    if (!previous || previous.hash === frame.hash) samples.push(frame);
+    else { samples.length = 0; samples.push(frame); }
+    if (samples.length === 5) { stableMs = Math.round(performance.now() - sampleStart); break; }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  const radii = (window.__bhActivity && window.__bhActivity.coreRadii) || [];
+  return {
+    samples: samples,
+    radii: radii,
+    box: { x: x0, y: y0, w: w, h: h },
+    cx: cx, cy: cy, f: F, chest: m.chest, stableMs: stableMs,
+  };
+}
+"""
 
 
 # Task 4A 猫娘审计：一次往返换景取样，返回几何（视口/画布/卡片右缘/指标）、
@@ -6769,6 +6954,112 @@ async def suite_narrative(env: CheckEnv) -> None:
             env.reporter.add("narrative", "猫娘形态按参考描摹可辨（猫耳/连帽衫/短发/尾巴）", ok_shape, text_shape)
             ok_ctrl, text_ctrl, _ = t4a_rule_controls()
             env.reporter.add("narrative", "4A 判据具备鉴别力（负控）", ok_ctrl, text_ctrl)
+
+            # ---- P2：机器未就绪时只剩暗色硬件轮廓，任何“活动数据”都不落笔 ----
+            # 真实像素（活动带/02 点云/服务器）+ 落笔指纹（数据路径/浮动点/汇聚弧/点云）双向取证：
+            # 未就绪四项计数必须全 0，就绪时必须全部出现；服务器像素在两种情况下都仍在。
+            await page.evaluate(_JS_ACTIVITY_PROBE_INSTALL)
+            await page.set_reduced_motion(True)
+            machine_off = facts(machineReady=False)
+            machine_on = facts(machineReady=True)
+            off_status = await page.call(_JS_UPDATE_ACTIVITY, machine_off, "status", 260) or {}
+            on_status = await page.call(_JS_UPDATE_ACTIVITY, machine_on, "status", 260) or {}
+            off_session = await page.call(_JS_UPDATE_ACTIVITY, machine_off, "session", 260) or {}
+            on_session = await page.call(_JS_UPDATE_ACTIVITY, machine_on, "session", 260) or {}
+
+            def activity_counts(row: Any) -> dict[str, Any]:
+                return row.get("counts") or {}
+
+            def activity_region(row: Any, name: str) -> dict[str, Any]:
+                return ((row.get("regions") or {}).get(name) or {})
+
+            off_band = activity_region(off_status, "activity")
+            on_band = activity_region(on_status, "activity")
+            off_cloud = activity_region(off_session, "cloud")
+            on_cloud = activity_region(on_session, "cloud")
+            off_server = activity_region(off_status, "server")
+            on_server = activity_region(on_status, "server")
+            ready_parts = {
+                "未就绪无数据路径": (activity_counts(off_status).get("midPath") or 0) == 0
+                and (activity_counts(off_session).get("midPath") or 0) == 0,
+                "未就绪无浮动点": (activity_counts(off_status).get("midDots") or 0) == 0
+                and (activity_counts(off_session).get("midDots") or 0) == 0,
+                "未就绪无 02 汇聚弧/点云": (activity_counts(off_session).get("birthArcs") or 0) == 0
+                and (activity_counts(off_session).get("birthCloud") or 0) == 0,
+                "就绪时数据路径与浮动点出现": (activity_counts(on_status).get("midPath") or 0) >= 1
+                and (activity_counts(on_status).get("midDots") or 0) >= 1,
+                "就绪时 02 汇聚弧与点云出现": (activity_counts(on_session).get("birthArcs") or 0) >= 1
+                and (activity_counts(on_session).get("birthCloud") or 0) >= 1,
+                "活动带无活动像素": int(off_band.get("hot130") or 0) == 0
+                and int(on_band.get("hot130") or 0) >= 1,
+                "02 点云像素随就绪出现": int(off_cloud.get("hot90") or 0) == 0
+                and int(on_cloud.get("hot90") or 0) >= 1,
+                "服务器在未就绪时仍可见": int(off_server.get("solid") or 0) >= 300
+                and int(on_server.get("solid") or 0) >= 300,
+            }
+            env.reporter.add(
+                "narrative",
+                "机器未就绪只剩暗色硬件轮廓",
+                all(ready_parts.values()),
+                f"判定={ready_parts}；落笔 未就绪 status={activity_counts(off_status)}"
+                f" session={activity_counts(off_session)}；就绪 status={activity_counts(on_status)}"
+                f" session={activity_counts(on_session)}"
+                f"；活动带 hot130 未就绪={off_band.get('hot130')} 就绪={on_band.get('hot130')}"
+                f"（peak {off_band.get('peak')}/{on_band.get('peak')}）"
+                f"；02 点云 hot90 未就绪={off_cloud.get('hot90')} 就绪={on_cloud.get('hot90')}"
+                f"（peak {off_cloud.get('peak')}/{on_cloud.get('peak')}）"
+                f"；服务器 solid 未就绪={off_server.get('solid')} 就绪={on_server.get('solid')}",
+            )
+
+            # ---- 胸中核心外环：不同时间的核心区像素必须完全一致 ----
+            await page.set_reduced_motion(False)
+            try:
+                core_stable = await page.call(
+                    _JS_CORE_STABILITY, {"facts": rich_facts, "scene": "config"}, timeout=30.0
+                ) or {}
+                samples = core_stable.get("samples") or []
+                hashes = [row.get("hash") for row in samples]
+                peaks = [int(row.get("peak") or 0) for row in samples]
+                radii = core_stable.get("radii") or []
+                ratios = [row.get("ratio") for row in radii]
+                expected_ratio = (
+                    0.034 / float(core_stable["chest"])
+                    if core_stable.get("chest")
+                    else None
+                )
+                ring_ok = (
+                    len(radii) >= 5
+                    and len(set(ratios)) == 1
+                    and expected_ratio is not None
+                    and abs(float(ratios[0]) - expected_ratio) <= 1e-4
+                )
+                stable_ok = (
+                    not core_stable.get("error")
+                    and len(samples) == 5
+                    and len(set(hashes)) == 1
+                    and min(peaks) >= 100
+                    and ring_ok
+                )
+                env.reporter.add(
+                    "narrative",
+                    "胸中核心外环不随时间脉动",
+                    stable_ok,
+                    f"核心框={core_stable.get('box')} 采样哈希={hashes}（5 帧须完全一致）"
+                    f" 稳定耗时={core_stable.get('stableMs')}ms"
+                    f" 峰值 alpha={peaks}（须 ≥100，证明核心确实在画面里）"
+                    f" 外环半径比={sorted(set(ratios))}（取 {len(radii)} 帧，须单一且 "
+                    f"≈{expected_ratio}，即 r=0.034·f）"
+                    f" 误差={core_stable.get('error')}",
+                )
+                log(
+                    f"核心稳定性：哈希={hashes} 峰值={peaks} 框={core_stable.get('box')}"
+                    f" 外环半径比={sorted(set(ratios))} 帧数={len(radii)}"
+                    f" 稳定耗时={core_stable.get('stableMs')}ms"
+                )
+            finally:
+                await page.set_reduced_motion(True)
+            # 采样把画面留在 04；后续窄屏断言会自己 update，但这里先归位到 01 的静止世界。
+            await page.call(_JS_UPDATE_REGIONS, rich_facts, "status", 120)
 
 
         # 窄屏：人物事实变化不生成任何人物局部，服务器与数据仍在画布上。

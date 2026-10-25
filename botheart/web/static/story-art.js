@@ -27,7 +27,8 @@
   var NARROW = 1100;
   /* 唯一的完整人物：猫娘。中心距画布右缘 CAT_X，身高 = H * CAT_H，部件框半宽 = CAT_HALF * 身高。
    * Cat Girl 参考 Kanna-Nakajima《[Original] Techno Cat Girl》(CC BY 4.0)：薄荷短发、黑连帽衫、
-   * 猫耳、尾巴、现代便装。全部用 Path2D 描摹，不加载任何图片或模型。 */
+   * 猫耳、尾巴、现代便装。全部用 Canvas 2D 路径（即时路径：beginPath/moveTo/ellipse 等）描摹，
+   * 不加载任何图片或模型。 */
   var CAT_X = 150;
   var CAT_H = 0.44;
   var CAT_HALF = 0.2;
@@ -161,25 +162,29 @@
     ctx.stroke();
     ctx.setLineDash([]);
 
-    ctx.beginPath();
-    for (var px = -W; px <= span + W; px += 12) {
-      var py = pathY(W, px) * H;
-      if (px === -W) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.strokeStyle = rgba(line, 0.22);
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    var phase = (now * 0.00004) % 1;
-    for (var i = 0; i < 7; i++) {
-      var u = (phase + i / 7) % 1;
-      var wx = -W * 0.4 + u * span * 1.2;
-      var wy = pathY(W, wx) * H;
-      ctx.fillStyle = rgba(mix(MACHINE, WARM, 0.15 + 0.5 * u), 0.5);
+    /* 数据路径与移动点都是“机器已就绪”的产物：未就绪时世界只剩暗色硬件轮廓，
+       地平线、站点与日期刻度属于长卷结构，仍按事实静态绘制。 */
+    if (state && state.machineReady) {
       ctx.beginPath();
-      ctx.arc(wx, wy, 1.8, 0, Math.PI * 2);
-      ctx.fill();
+      for (var px = -W; px <= span + W; px += 12) {
+        var py = pathY(W, px) * H;
+        if (px === -W) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = rgba(line, 0.22);
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      var phase = (now * 0.00004) % 1;
+      for (var i = 0; i < 7; i++) {
+        var u = (phase + i / 7) % 1;
+        var wx = -W * 0.4 + u * span * 1.2;
+        var wy = pathY(W, wx) * H;
+        ctx.fillStyle = rgba(mix(MACHINE, WARM, 0.15 + 0.5 * u), 0.5);
+        ctx.beginPath();
+        ctx.arc(wx, wy, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     var days = Math.max(0, Math.min(6, Number(state.activeDays) || 0));
@@ -842,7 +847,9 @@
         ctx.strokeStyle = "rgba(" + CORE + "," + 0.5 * k + ")";
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.arc(0, -CHEST * f, 0.034 * f + 0.006 * f * Math.sin(rt.now * 0.002), 0, Math.PI * 2);
+        /* 核心是“已经稳定下来的心”：外环用固定半径，不随时间鼓动；
+           数据流动画只留在中景路径与 02 汇聚层，核心区逐帧像素必须完全一致。 */
+        ctx.arc(0, -CHEST * f, 0.034 * f, 0, Math.PI * 2);
         ctx.stroke();
       }
     }
@@ -994,7 +1001,8 @@
     var srcX = W - SERVER_RIGHT - SERVER_W - 4;
     var targetX = W - CAT_X;
     var targetY = ground - f * CHEST;
-    if (rt.human && rt.wide) {
+    var ready = Boolean(rt.state.machineReady);
+    if (ready && rt.human && rt.wide) {
       /* 数据正在成形的光柱只属于 02：03/04 是已经成形的人，没有这一层，
        * 四段站位因此各有各的地面与轮廓。画在她之前，不压她的实心墨迹。 */
       var veil = ctx.createRadialGradient(
@@ -1006,21 +1014,25 @@
       ctx.fillStyle = veil;
       ctx.fillRect(targetX - 0.7 * f, ground - 1.08 * f, 1.4 * f, 1.14 * f);
     }
-    for (var i = 0; i < 4; i++) {
-      ctx.beginPath();
-      ctx.moveTo(srcX, ground - H * (0.30 - i * 0.035));
-      ctx.bezierCurveTo(
-        srcX - W * 0.1, ground - H * (0.46 + i * 0.05),
-        targetX + f * 0.34, targetY - f * (0.34 - i * 0.06),
-        targetX, targetY + (i - 1.5) * f * 0.09
-      );
-      ctx.strokeStyle = rgba(rt.line, 0.14 + i * 0.02);
-      ctx.lineWidth = 1;
-      ctx.stroke();
+    /* 汇聚弧与成形点云同属“数据抵达”这一层：机器未就绪时只有暗色服务器剪影，
+       不画弧线，也不画“正在长成的人”。 */
+    if (ready) {
+      for (var i = 0; i < 4; i++) {
+        ctx.beginPath();
+        ctx.moveTo(srcX, ground - H * (0.30 - i * 0.035));
+        ctx.bezierCurveTo(
+          srcX - W * 0.1, ground - H * (0.46 + i * 0.05),
+          targetX + f * 0.34, targetY - f * (0.34 - i * 0.06),
+          targetX, targetY + (i - 1.5) * f * 0.09
+        );
+        ctx.strokeStyle = rgba(rt.line, 0.14 + i * 0.02);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
     }
     if (rt.human && rt.wide) {
       drawCatGirl(ctx, rt, rt.view.figure || 0, false);
-    } else {
+    } else if (ready) {
       for (var d = 0; d < 9; d++) {
         var a = (d / 9) * Math.PI * 2 + 0.4;
         ctx.fillStyle = rgba(rt.line, 0.3);

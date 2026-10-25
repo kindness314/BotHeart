@@ -2,7 +2,7 @@
 
 ## BotHeart 猫娘背景（2026-10-26）
 
-运行时人物由 `botheart/web/static/story-art.js` 的 Canvas Path2D 绘制，不加载参考模型或图片。
+运行时人物由 `botheart/web/static/story-art.js` 的 Canvas 2D 路径（即时路径，`beginPath`/`moveTo`/`ellipse` 等）绘制，不加载参考模型或图片。
 
 最终选择：[Original] Techno Cat Girl — Kanna-Nakajima。
 

@@ -6,7 +6,7 @@
 
 **Architecture:** `story.js` 保留真实事实、六层、摄影机和 rAF 状态；新增 `story-art.js` 负责 Canvas 2D 世界与人物绘制，避免继续扩张单个 800+ 行文件。`navigation.js` 只负责 1200ms 前景镜头，`app.js` 只传当前 `page`，所有画面仍由一个 `#story` Canvas 输出。
 
-**Tech Stack:** 原生 JavaScript、Canvas 2D / Path2D、CSS、现有 Python + CDP UI 验证器；无新增依赖或外部素材。
+**Tech Stack:** 原生 JavaScript、Canvas 2D 路径（即时路径）、CSS、现有 Python + CDP UI 验证器；无新增依赖或外部素材。
 
 **Spec:** `docs/superpowers/specs/2026-10-25-botheart-world-canvas-design.md`
 
@@ -14,7 +14,7 @@
 
 - 四段固定为状态→机器、会话→数据诞生、记忆→陪伴成长、配置→成为人。
 - 六层只由真实事实驱动；空库没有人物，胸中核心只在第四段且“心”事实齐备时出现。
-- 只保留一个完整人物：猫娘，按 Techno Cat Girl（CC BY 4.0）参考描摹成 Canvas Path2D；“我”只用一只手表示，不画第二个全身人。
+- 只保留一个完整人物：猫娘，按 Techno Cat Girl（CC BY 4.0）参考描摹成 Canvas 2D 路径（即时路径）；“我”只用一只手表示，不画第二个全身人。
 - ≥1100px 为全部 13 页预留约 240px 右侧视觉带；<1100px 省略人物，不裁身体、不压缩正文。
 - 跨组 1200ms，只平移世界，不做人物半透明叠影；同组 240ms，摄影机不动。
 - 小栏目动画只在边缘播放一次，600–900ms 后稳定；减少动态直接终态。
@@ -219,7 +219,7 @@ git commit -m "feat: 小栏目增加边缘语义动画"
 
 **Interfaces:**
 - Consumes: Tasks 1–4 的四段、事实、时间层、边缘动画与 METRICS。
-- Produces: 单一猫娘 Path2D、代表“我”的单手 Path2D；不再存在第二全身人物；`METRICS` 提供新人物/手/服务器/边缘头顶几何。
+- Produces: 单一猫娘 Canvas 2D 路径（即时路径）、代表“我”的单手 Canvas 2D 路径（即时路径）；不再存在第二全身人物；`METRICS` 提供新人物/手/服务器/边缘头顶几何。
 
 - [ ] **Step 1: 写失败测试**
 
