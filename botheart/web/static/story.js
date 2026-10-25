@@ -21,6 +21,8 @@
   var PAGES = ["status", "chat", "history", "tasks", "logs", "memories", "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals"];
   /* 跨组镜头与 navigation.js 的 DURATION_CROSS_GROUP 同步：1200ms 走完四段长卷的换组位移。 */
   var WORLD_MOVE_MS = 1200;
+  /* 边缘短动作 800ms 一次：只由页键变化触发，不参与世界轴与时间层。 */
+  var EDGE_MS = 800;
   /* 时间沉淀三阶段按世界进度切分：0–15% 加速、15–75% 流逝、75–100% 沉积；结束即 idle。 */
   var TIME_ACCELERATE_END = 0.15;
   var TIME_ELAPSE_END = 0.75;
@@ -28,6 +30,7 @@
   var view = { figure: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
   var shot = { active: false, progress: 1, direction: 1 };
   var world = { from: 0, to: 0, x: 0, start: 0, duration: WORLD_MOVE_MS, active: false, progress: 1 };
+  var edge = { page: "status", start: 0, duration: EDGE_MS, active: false, progress: 1 };
   var rings = { shown: 0, births: [], initialized: false };
   /* 年轮生成时刻随 view 交给绘制模块：环的 900ms 生长只由真实记忆增加触发。 */
   view.ringBirths = rings.births;
@@ -219,6 +222,11 @@
     }
     if (typeof patch.page === "string" && PAGES.indexOf(patch.page) >= 0 && patch.page !== state.page) {
       state.page = patch.page;
+      /* 换页只重播该页的边缘短动作；人物、年轮、摄影机都保持原样。 */
+      edge.page = patch.page;
+      edge.start = now;
+      edge.active = !reduced();
+      edge.progress = edge.active ? 0 : 1;
       changed = true;
     }
     updateNote();
@@ -245,6 +253,20 @@
         world.progress = 1;
         world.active = false;
       }
+    }
+  }
+
+  /* 边缘动作的进度只由页键切换时刻决定：800ms 走完即停在终态，不循环、不回退。 */
+  function advanceEdge(now, snap) {
+    if (!edge.active) {
+      edge.progress = 1;
+      return;
+    }
+    var p = clamp01((now - edge.start) / edge.duration);
+    edge.progress = p;
+    if (p >= 1 || snap) {
+      edge.progress = 1;
+      edge.active = false;
     }
   }
 
@@ -275,6 +297,7 @@
       view.heart += (targetHeart - view.heart) * clear(dt, 1.3);
     }
     advanceWorld(now, snap);
+    advanceEdge(now, snap);
 
     ctx.clearRect(0, 0, W, H);
     ctx.save();
@@ -285,8 +308,9 @@
       ctx.rotate(0.007 * (1 - shot.progress) * shot.direction);
       ctx.translate(-W / 2, -H * 0.52);
     }
-    if (window.BHStoryArt && typeof window.BHStoryArt.drawWorld === "function") {
-      window.BHStoryArt.drawWorld(ctx, {
+    var art = window.BHStoryArt;
+    if (art && typeof art.drawWorld === "function") {
+      var frame = {
         W: W,
         H: H,
         now: now,
@@ -298,7 +322,10 @@
         view: view,
         world: world,
         time: timeState(),
-      });
+      };
+      art.drawWorld(ctx, frame);
+      /* 边缘短动作画在世界之后：它属于当前页的语义注脚，不改变已落笔的构图。 */
+      if (typeof art.drawPageEdge === "function") art.drawPageEdge(ctx, frame, edge);
     }
     ctx.restore();
   }
@@ -339,6 +366,9 @@
   function onMotionChange() {
     if (reduced()) {
       stop();
+      /* 减少动态：直接落到该页边缘终态，不留中间帧。 */
+      edge.active = false;
+      edge.progress = 1;
       draw(performance.now(), 0);
     } else {
       start();

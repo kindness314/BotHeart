@@ -4654,6 +4654,327 @@ async def sample_channel_failure_isolation(env: CheckEnv, person_name: str) -> N
         await page.evaluate("(() => { const i = document.getElementById('chatText'); if (i) i.value = ''; })()")
 
 
+# ---------------------------------------------------------------- 边缘动作探针（Task 4）
+# 边缘动作只在宽屏视觉带的右上留白绘制：右缘 240px 视觉带内、人物头顶之上，
+# 与 0.65H 的连续数据流带完全分离，所以这里的像素比较不会被流动数据污染。
+def _metrics_flat(values: list[Any]) -> list[float]:
+    """展开嵌套的只读指标组（如 METRICS.edge），所有数字仍逐项参与断言。"""
+    out: list[float] = []
+    for value in values:
+        if isinstance(value, dict):
+            out.extend(_metrics_flat(list(value.values())))
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            out.append(float(value))
+    return out
+
+
+_JS_EDGE_LIB = r"""
+  const facts = (payload && payload.facts) || {};
+  const canvas = document.getElementById('story');
+  if (!canvas) return { error: '缺少 #story 画布' };
+  const art = window.BHStoryArt;
+  if (!art || typeof art.drawPageEdge !== 'function'
+      || !art.METRICS || !art.METRICS.edge) {
+    return { error: 'BHStoryArt.drawPageEdge / METRICS.edge 缺失（Task 4 契约）' };
+  }
+  const M = art.METRICS.edge;
+  const ctx = canvas.getContext('2d');
+  const dpr = canvas.width / Math.max(1, canvas.clientWidth);
+  const cw = canvas.clientWidth;
+  const ch = canvas.clientHeight;
+  const gx = Math.round(cw - M.rightInset - M.width);
+  const gy = Math.round(Math.max(M.topMin, ch * M.top));
+  const gw = Math.round(M.width);
+  const gh = Math.round(M.height);
+  const dbx = Math.round(gx * dpr), dby = Math.round(gy * dpr);
+  const dbw = Math.round(gw * dpr), dbh = Math.round(gh * dpr);
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const cam = () => (window.BHStory.getState() || {}).camera || {};
+  const region = (c, x, y, w, h, step) => {
+    const data = c.getImageData(Math.round(x * dpr), Math.round(y * dpr),
+      Math.max(1, Math.round(w * dpr)), Math.max(1, Math.round(h * dpr))).data;
+    const sw = Math.max(1, Math.round(w * dpr));
+    const sh = Math.max(1, Math.round(h * dpr));
+    const out = [];
+    for (let yy = 0; yy < sh; yy += step) {
+      for (let xx = 0; xx < sw; xx += step) {
+        const i = (yy * sw + xx) * 4;
+        out.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+      }
+    }
+    return out;
+  };
+  const edgeValues = () => region(ctx, gx, gy, gw, gh, 1);
+  const centerValues = () => region(ctx, cw * 0.12, ch * 0.30, cw * 0.43, ch * 0.26, 3);
+  const flowValues = () => region(ctx, cw * 0.15, ch * 0.60, cw * 0.70, ch * 0.10, 6);
+  const bytes = (arr) => {
+    let out = '';
+    for (let i = 0; i < arr.length; i += 4096) {
+      out += String.fromCharCode.apply(null, arr.subarray(i, Math.min(arr.length, i + 4096)));
+    }
+    return out;
+  };
+  /* 把边缘带换算成“墨迹网格”：天空是竖向渐变，用左右各 8 列的列中位数估背景，
+     竖线、横线、斜线都会留下偏差；颜色只影响是否越界，不参与形状比较。 */
+  const columnMask = (data) => {
+    const w = dbw, h = dbh;
+    const med = [];
+    for (let x = 0; x < w; x++) {
+      const chans = [[], [], [], []];
+      for (let y = 0; y < h; y++) {
+        const i = (y * w + x) * 4;
+        for (let c = 0; c < 4; c++) chans[c].push(data[i + c]);
+      }
+      const row = [];
+      for (let c = 0; c < 4; c++) {
+        chans[c].sort((a, b) => a - b);
+        row.push(chans[c][chans[c].length >> 1]);
+      }
+      med.push(row);
+    }
+    const bg = [];
+    for (let x = 0; x < w; x++) {
+      const near = [];
+      for (let d = -8; d <= 8; d++) {
+        const xx = x + d;
+        if (xx >= 0 && xx < w) near.push(med[xx]);
+      }
+      const row = [];
+      for (let c = 0; c < 4; c++) {
+        const values = near.map((r) => r[c]).sort((a, b) => a - b);
+        row.push(values[values.length >> 1]);
+      }
+      bg.push(row);
+    }
+    const bits = new Uint8Array(Math.ceil((w * h) / 8));
+    let ink = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        let dev = 0;
+        for (let c = 0; c < 4; c++) dev = Math.max(dev, Math.abs(data[i + c] - bg[x][c]));
+        if (dev >= 14) {
+          const p = y * w + x;
+          bits[p >> 3] |= 1 << (p & 7);
+          ink++;
+        }
+      }
+    }
+    return { mask: bytes(bits), ink: ink, bits: w * h };
+  };
+  const liveMask = () => columnMask(ctx.getImageData(dbx, dby, dbw, dbh).data);
+  const offMask = (octx) => {
+    const data = octx.getImageData(dbx, dby, dbw, dbh).data;
+    const bits = new Uint8Array(Math.ceil((dbw * dbh) / 8));
+    let ink = 0;
+    let maxA = 0;
+    for (let p = 0; p < dbw * dbh; p++) {
+      const a = data[p * 4 + 3];
+      if (a > maxA) maxA = a;
+      if (a >= 3) {
+        bits[p >> 3] |= 1 << (p & 7);
+        ink++;
+      }
+    }
+    return { mask: bytes(bits), ink: ink, maxA: maxA, bits: dbw * dbh };
+  };
+"""
+
+_JS_EDGE_SAME_GROUP = (
+    """
+async (payload) => {
+"""
+    + _JS_EDGE_LIB
+    + """
+  const pages = (payload && payload.pages) || ['chat', 'history'];
+  window.BHStory.update(Object.assign({}, facts, { scene: 'session', page: pages[0] }));
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline && cam().active) await wait(40);
+  await wait(980);
+  const first = { cam: cam(), edge: edgeValues(), center: centerValues() };
+  window.BHStory.update({ page: pages[1] });
+  await wait(980);
+  const second = { cam: cam(), edge: edgeValues(), center: centerValues() };
+  return {
+    pages: pages,
+    first: first,
+    second: second,
+    box: { x: gx, y: gy, w: gw, h: gh, dpr: dpr },
+    narrow: cw < (art.METRICS.narrow || 1100),
+  };
+}
+"""
+)
+
+_JS_EDGE_SIGNATURES = (
+    """
+(payload) => {
+"""
+    + _JS_EDGE_LIB
+    + """
+  const off = document.createElement('canvas');
+  off.width = canvas.width;
+  off.height = canvas.height;
+  const octx = off.getContext('2d');
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const frame = {
+    W: cw, H: ch, now: 1000, dt: 16,
+    viewW: window.innerWidth, state: {}, view: {}, world: { x: 0 },
+  };
+  const draw = (page, progress, active) => {
+    octx.clearRect(0, 0, cw, ch);
+    art.drawPageEdge(octx, frame, { page: page, start: 0, duration: 800, active: active, progress: progress });
+    return offMask(octx);
+  };
+  const rows = {};
+  for (const page of (payload && payload.pages) || []) {
+    rows[page] = {
+      start: draw(page, 0, true),
+      term: draw(page, 1, true),
+      term2: draw(page, 1, false),
+    };
+  }
+  return { pages: (payload && payload.pages) || [], rows: rows, box: { x: gx, y: gy, w: gw, h: gh } };
+}
+"""
+)
+
+_JS_EDGE_ONESHOT = (
+    """
+async (payload) => {
+"""
+    + _JS_EDGE_LIB
+    + """
+  window.BHStory.update(Object.assign({}, facts, { scene: 'session', page: 'chat' }));
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline && cam().active) await wait(40);
+  await wait(980);
+  const home = { cam: cam(), edge: edgeValues() };
+  window.BHStory.update({ page: 'history' });
+  const t0 = performance.now();
+  const rows = [];
+  for (const at of [120, 420, 1100, 1550]) {
+    const remain = at - (performance.now() - t0);
+    if (remain > 0) await wait(remain);
+    rows.push({ at: at, t: +(performance.now() - t0).toFixed(1), edge: edgeValues(), flow: flowValues() });
+  }
+  return { home: home, rows: rows, cam: cam(), box: { x: gx, y: gy, w: gw, h: gh } };
+}
+"""
+)
+
+_JS_REDUCED_EDGE = (
+    """
+async (payload) => {
+"""
+    + _JS_EDGE_LIB
+    + """
+  if (!window.__bhEdgeDrawWrapped) {
+    window.__bhEdgeDraws = 0;
+    ['clearRect', 'fillRect', 'stroke', 'fill', 'arc', 'ellipse'].forEach((name) => {
+      const original = ctx[name];
+      if (typeof original !== 'function') return;
+      ctx[name] = function () {
+        window.__bhEdgeDraws = (window.__bhEdgeDraws || 0) + 1;
+        return original.apply(ctx, arguments);
+      };
+    });
+    window.__bhEdgeDrawWrapped = true;
+  }
+  let quiet = false;
+  for (let attempt = 0; attempt < 40 && !quiet; attempt += 1) {
+    const before = window.__bhEdgeDraws;
+    await wait(50);
+    quiet = (window.__bhEdgeDraws || 0) === before;
+  }
+  if (!quiet) return { error: '减少动态切换后画布仍在连续绘制' };
+  /* 先在减少动态下把页面停在 chat：终态是同步落笔的，不需要过渡帧。 */
+  window.BHStory.update(Object.assign({}, facts, { scene: 'session', page: 'chat' }));
+  await wait(60);
+  const home = { cam: cam(), edge: edgeValues(), mask: liveMask() };
+  window.__bhEdgeDraws = 0;
+  window.BHStory.update({ page: 'history' });
+  const immediate = { cam: cam(), edge: edgeValues(), mask: liveMask() };
+  await wait(320);
+  const draws = window.__bhEdgeDraws || 0;
+  const after = { cam: cam(), edge: edgeValues(), mask: liveMask() };
+  /* 换页自身的揭示帧会重绘几次；再看一个静置窗口，确认没有连续 rAF 在跑。 */
+  window.__bhEdgeDraws = 0;
+  await wait(300);
+  const idle = window.__bhEdgeDraws || 0;
+  return {
+    home: home, immediate: immediate, after: after, draws: draws, idle: idle,
+    box: { x: gx, y: gy, w: gw, h: gh },
+  };
+}
+"""
+)
+
+_EDGE_PAGES = [
+    "status", "chat", "history", "tasks", "logs", "memories", "persons",
+    "persona", "settings", "qq", "qqadmin", "plugins", "approvals",
+]
+
+
+def _mask_set(blob: str) -> set[int]:
+    raw = (blob or "").encode("latin-1")
+    out: set[int] = set()
+    for byte_index, value in enumerate(raw):
+        if not value:
+            continue
+        for bit in range(8):
+            if value >> bit & 1:
+                out.add(byte_index * 8 + bit)
+    return out
+
+
+def edge_signature_verdict(sampled: dict[str, Any], pages: list[str]) -> tuple[bool, str, dict[str, Any]]:
+    """13 页边缘终态必须形状互不相同：只比墨迹网格，颜色换色不算差异。"""
+    rows = sampled.get("rows") or {}
+    problems: list[str] = []
+    masks: dict[str, set[int]] = {}
+    inks: dict[str, int] = {}
+    for page in pages:
+        row = rows.get(page)
+        if not row:
+            problems.append(f"{page}=缺失")
+            continue
+        start = row.get("start") or {}
+        term = row.get("term") or {}
+        term2 = row.get("term2") or {}
+        mask = _mask_set(term.get("mask") or "")
+        again = _mask_set(term2.get("mask") or "")
+        masks[page] = mask
+        inks[page] = len(mask)
+        if len(mask) < 40:
+            problems.append(f"{page} 终态墨迹={len(mask)}（须≥40）")
+        max_alpha = int(term.get("maxA") or 0)
+        if max_alpha > 63 or max_alpha < 18:
+            problems.append(f"{page} 最大 alpha={max_alpha}/255（须 18–63，即 ≤0.24）")
+        if mask != again:
+            problems.append(f"{page} 终态重复绘制不一致")
+        start_ink = len(_mask_set(start.get("mask") or ""))
+        if start_ink > max(3, len(mask) // 25):
+            problems.append(f"{page} 起始帧墨迹={start_ink}（须约等于 0，动作从留白长出）")
+    pairs: list[tuple[str, str, float]] = []
+    for i, left in enumerate(pages):
+        for right in pages[i + 1:]:
+            a, b = masks.get(left), masks.get(right)
+            if not a or not b:
+                continue
+            union = a | b
+            diff = len(a ^ b) / max(1, len(union))
+            pairs.append((left, right, round(diff, 3)))
+            if diff < 0.30:
+                problems.append(f"{left}/{right} 形状差异={diff:.3f}（须≥0.30）")
+    ok = not problems and len(pairs) == len(pages) * (len(pages) - 1) / 2
+    weakest = min(pairs, key=lambda row: row[2]) if pairs else ("", "", 0.0)
+    return ok, (
+        f"13 页终态墨迹={inks}；最接近的一对 {weakest[0]}/{weakest[1]} 形状差异={weakest[2]}（须≥0.30）"
+        f"；问题={problems if problems else '无'}"
+    ), {"masks": masks, "inks": inks}
+
+
 async def suite_narrative(env: CheckEnv) -> None:
     """叙事契约：画布由真实 API/数据库状态驱动，页面索引不再驱动叙事。"""
     page = env.page
@@ -4688,6 +5009,10 @@ async def suite_narrative(env: CheckEnv) -> None:
             "时间层落笔断言具备鉴别力（layer 负控）",
             "人物叠影断言具备鉴别力（ghost 负控）",
             "减少动态跳过时间沉淀",
+            "同组边缘动作不改主体与摄影机",
+            "13 小栏目边缘终态可区分",
+            "边缘动作一次结束且稳定",
+            "减少动态直接显示边缘终态",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
             "页面索引叙事符号已移除",
@@ -5268,7 +5593,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             bool(metrics_probe)
             and bool(metrics_probe.get("frozen"))
             and all(key in metrics_keys for key in metrics_required)
-            and all(float(value) > 0 for value in (metrics_probe.get("values") or [])),
+            and bool(_metrics_flat((metrics_probe or {}).get("values") or []))
+            and all(value > 0 for value in _metrics_flat((metrics_probe or {}).get("values") or [])),
             f"METRICS={metrics_probe}（探针锚点与断点只从这里取，不接受第二套数字）",
         )
         if not await story_is_wide(page):
@@ -5701,6 +6027,152 @@ async def suite_narrative(env: CheckEnv) -> None:
                 await page.set_reduced_motion(motion_before_time)
             except FixtureError as exc:
                 log(f"还原动态偏好失败：{exc}")
+
+        # ---- 边缘动作：同组切页只重播该页的一次性短动作（Task 4）----
+        edge_sample: dict[str, Any] = {}
+        try:
+            await page.set_reduced_motion(False)
+            group = await page.call(
+                _JS_EDGE_SAME_GROUP,
+                {"facts": rich_facts, "pages": ["chat", "history"]},
+                timeout=40.0,
+            ) or {}
+            if group.get("error"):
+                raise UiCheckError(str(group["error"]))
+            if group.get("narrow"):
+                raise UiCheckError("边缘探针需要宽屏视觉带（当前视口被判定为窄屏）")
+            first = group.get("first") or {}
+            second = group.get("second") or {}
+            x1 = float((first.get("cam") or {}).get("x") or 0)
+            x2 = float((second.get("cam") or {}).get("x") or 0)
+            center_diff = pixel_diff(first.get("center"), second.get("center"))
+            edge_diff = pixel_diff(first.get("edge"), second.get("edge"))
+            same_group_ok = (
+                abs(x1 - x2) <= 0.001
+                and center_diff is not None
+                and center_diff <= 0.001
+                and edge_diff is not None
+                and edge_diff >= 0.01
+            )
+            log(
+                f"同组边缘：x {x1}→{x2}；中心主体差异={center_diff}；边缘终态差异={edge_diff}"
+            )
+            env.reporter.add(
+                "narrative",
+                "同组边缘动作不改主体与摄影机",
+                same_group_ok,
+                f"页面 {(group.get('pages') or [])} 切换后 world.x {x1}→{x2}（须不变）"
+                f"；中心主体区域差异={center_diff}（须≤0.001）"
+                f"；右侧边缘终态差异={edge_diff}（须≥0.01）"
+                f"；边缘带={group.get('box')}",
+            )
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", "同组边缘动作不改主体与摄影机", False, str(exc))
+
+        try:
+            oneshot = await page.call(_JS_EDGE_ONESHOT, {"facts": rich_facts}, timeout=45.0) or {}
+            if oneshot.get("error"):
+                raise UiCheckError(str(oneshot["error"]))
+            rows = oneshot.get("rows") or []
+            if len(rows) != 4:
+                raise UiCheckError(f"边缘采样帧数={len(rows)}（须 4）")
+            shift = pixel_diff((oneshot.get("home") or {}).get("edge"), rows[0].get("edge"))
+            early = pixel_diff(rows[0].get("edge"), rows[1].get("edge"))
+            late = pixel_diff(rows[1].get("edge"), rows[2].get("edge"))
+            stable = pixel_diff(rows[2].get("edge"), rows[3].get("edge"))
+            flow = pixel_diff(rows[2].get("flow"), rows[3].get("flow"))
+            final_cam = oneshot.get("cam") or {}
+            home_cam = (oneshot.get("home") or {}).get("cam") or {}
+            oneshot_ok = (
+                shift is not None and shift >= 0.004
+                and early is not None and early >= 0.004
+                and late is not None and late >= 0.004
+                and stable is not None and stable <= 0.0005
+                and abs(float(final_cam.get("x") or 0) - float(home_cam.get("x") or 0)) <= 0.001
+            )
+            log(
+                f"边缘一次结束：换页后差异={shift} 120→420ms={early} 420→1100ms={late}"
+                f" 1100→1550ms={stable}（须≤0.0005）数据流带差异={flow}（参考）"
+            )
+            env.reporter.add(
+                "narrative",
+                "边缘动作一次结束且稳定",
+                oneshot_ok,
+                f"采样时刻={[row.get('t') for row in rows]}"
+                f"；换页后边缘差异={shift}（须≥0.004）"
+                f"；120→420ms={early}、420→1100ms={late}（须≥0.004，动作在 800ms 内推进）"
+                f"；1100→1550ms={stable}（须≤0.0005，终态不再变化）"
+                f"；同时段 0.60–0.70H 数据流带差异={flow}（仅参考，边缘区与数据流带不重叠）"
+                f"；world.x {(oneshot.get('home') or {}).get('cam', {}).get('x')}→{final_cam.get('x')}（须不变）",
+            )
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", "边缘动作一次结束且稳定", False, str(exc))
+
+        try:
+            sig = await page.call(_JS_EDGE_SIGNATURES, {"pages": _EDGE_PAGES}, timeout=30.0) or {}
+            if sig.get("error"):
+                raise UiCheckError(str(sig["error"]))
+            sig_ok, sig_detail, sig_extra = edge_signature_verdict(sig, _EDGE_PAGES)
+            edge_sample = sig_extra
+            log(f"13 页边缘终态：{sig_detail}")
+            env.reporter.add("narrative", "13 小栏目边缘终态可区分", sig_ok, sig_detail)
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", "13 小栏目边缘终态可区分", False, str(exc))
+
+        try:
+            await page.set_reduced_motion(True)
+            reduced_edge = await page.call(_JS_REDUCED_EDGE, {"facts": rich_facts}, timeout=40.0) or {}
+            if reduced_edge.get("error"):
+                raise UiCheckError(str(reduced_edge["error"]))
+            home = reduced_edge.get("home") or {}
+            immediate = reduced_edge.get("immediate") or {}
+            after = reduced_edge.get("after") or {}
+            visible = pixel_diff(home.get("edge"), immediate.get("edge"))
+            frozen = pixel_diff(immediate.get("edge"), after.get("edge"))
+            live_mask = _mask_set((immediate.get("mask") or {}).get("mask") or "")
+
+            def _jaccard(left: set[int], right: set[int]) -> float:
+                union = left | right
+                return len(left & right) / len(union) if union else 0.0
+
+            term_masks = (edge_sample.get("masks") or {})
+            own = _jaccard(live_mask, term_masks.get("history") or set())
+            other = _jaccard(live_mask, term_masks.get("chat") or set())
+            instant_x = float((immediate.get("cam") or {}).get("x") or 0)
+            home_x = float((home.get("cam") or {}).get("x") or 0)
+            reduced_ok = (
+                visible is not None and visible >= 0.01
+                and frozen is not None and frozen <= 0.0005
+                and int(reduced_edge.get("idle") or 0) == 0
+                and abs(instant_x - home_x) <= 0.001
+                and term_masks
+                and own >= 0.55
+                and own > other
+            )
+            log(
+                f"减少动态边缘：换页差异={visible} 320ms 后差异={frozen}"
+                f" 静置绘制={reduced_edge.get('idle')}（揭示期 {reduced_edge.get('draws')}）"
+                f" 终态贴合 本页={own:.3f} 他页={other:.3f}"
+            )
+            env.reporter.add(
+                "narrative",
+                "减少动态直接显示边缘终态",
+                reduced_ok,
+                f"换页后差异={visible}（须≥0.01，终态可见）"
+                f"；320ms 后差异={frozen}（须≤0.0005，无中间动画）"
+                f"；静置 300ms 画布绘制次数={reduced_edge.get('idle')}（须为 0）"
+                f"，换页揭示期绘制={reduced_edge.get('draws')}"
+                f"；world.x {home_x}→{instant_x}（须不变）"
+                f"；终态墨迹与 history 页终态重合={own:.3f}（须≥0.55）"
+                f"，与 chat 页重合={other:.3f}（须更低，证明画的是本页终态而非空帧/他页）",
+            )
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", "减少动态直接显示边缘终态", False, str(exc))
+        finally:
+            try:
+                await page.set_reduced_motion(motion_before_time)
+            except FixtureError as exc:
+                log(f"还原动态偏好失败：{exc}")
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
         env.reporter.add("narrative", "旧私设预留框已移除", False, str(exc))
@@ -5716,7 +6188,10 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "时间层落笔断言具备鉴别力（layer 负控）", False, str(exc))
         env.reporter.add("narrative", "人物叠影断言具备鉴别力（ghost 负控）", False, str(exc))
         env.reporter.add("narrative", "减少动态跳过时间沉淀", False, str(exc))
-
+        env.reporter.add("narrative", "同组边缘动作不改主体与摄影机", False, str(exc))
+        env.reporter.add("narrative", "13 小栏目边缘终态可区分", False, str(exc))
+        env.reporter.add("narrative", "边缘动作一次结束且稳定", False, str(exc))
+        env.reporter.add("narrative", "减少动态直接显示边缘终态", False, str(exc))
 
 
 # ---------------------------------------------------------------- 全站契约（Task 6）

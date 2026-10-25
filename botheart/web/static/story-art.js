@@ -782,10 +782,349 @@
     drawTimePassage(ctx, rt, envelope, progress, ground);
   }
 
+  /* ---------------- 小栏目边缘短动作（13 页各自一次，800ms） ----------------
+   * 只画在宽屏视觉带右上的留白里：1px 线、alpha ≤0.24、运动光点 ≤3 个。
+   * 进度只来自 story.js 的 edge.progress（0→1 一次），这里不读时钟也不累积：
+   * progress=0 一笔不画，progress=1 是各页不同的终态形状，之后不再重复。
+   */
+  var EDGE_W = 220;
+  var EDGE_H = 48;
+  var EDGE_RIGHT = 32;
+  var EDGE_TOP = 0.155;
+  var EDGE_TOP_MIN = 136;
+  var EDGE_ALPHA = 0.24;
+
+  /* 生长进度：在 start..end 之间推进，其余时间停在 0/1。 */
+  function edgeGrow(p, start, end) {
+    if (end <= start) return p >= start ? 1 : 0;
+    return clamp01((p - start) / (end - start));
+  }
+
+  /* 长度为 0 的线在圆头下会留下一个点：alpha 也跟着生长一起抬起来。 */
+  function edgeGate(k) {
+    return k <= 0.004 ? 0 : Math.min(1, k * 2.2);
+  }
+
+  function edgeStroke(ctx, rt, k, build) {
+    var a = EDGE_ALPHA * clamp01(k);
+    if (a <= 0.004) return;
+    ctx.strokeStyle = rgba(rt.line, a);
+    ctx.beginPath();
+    build(ctx);
+    ctx.stroke();
+  }
+
+  function edgeSeg(ctx, rt, k, x0, y0, x1, y1) {
+    edgeStroke(ctx, rt, k, function (c) {
+      c.moveTo(x0, y0);
+      c.lineTo(x1, y1);
+    });
+  }
+
+  function edgeH(ctx, rt, k, x0, x1, y) {
+    edgeSeg(ctx, rt, k, x0, y, x1, y);
+  }
+
+  function edgeV(ctx, rt, k, x, y0, y1) {
+    edgeSeg(ctx, rt, k, x, y0, x, y1);
+  }
+
+  function edgeBox(ctx, rt, k, x, y, w, h) {
+    var a = EDGE_ALPHA * clamp01(k);
+    if (a <= 0.004) return;
+    ctx.strokeStyle = rgba(rt.line, a);
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  function edgeDot(ctx, rt, k, x, y, r) {
+    var a = EDGE_ALPHA * clamp01(k);
+    if (a <= 0.004) return;
+    ctx.fillStyle = rgba(rt.line, a);
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function edgeCircle(ctx, rt, k, x, y, r) {
+    edgeStroke(ctx, rt, k, function (c) {
+      c.arc(x, y, r, 0, Math.PI * 2);
+    });
+  }
+
+  /* 圆弧从缺口一端扫到另一端：t=0 不画，t=1 是完整弧段。 */
+  function edgeArc(ctx, rt, k, cx, cy, r, a0, a1, t) {
+    if (t <= 0.004) return;
+    edgeStroke(ctx, rt, k, function (c) {
+      c.arc(cx, cy, r, a0, a0 + (a1 - a0) * clamp01(t));
+    });
+  }
+
+  function edgePolyHead(pts, t) {
+    var total = 0;
+    var i;
+    for (i = 1; i < pts.length; i++) {
+      total += Math.abs(pts[i][0] - pts[i - 1][0]) + Math.abs(pts[i][1] - pts[i - 1][1]);
+    }
+    var target = total * clamp01(t);
+    if (target <= 0) return [pts[0][0], pts[0][1]];
+    var walked = 0;
+    for (i = 1; i < pts.length; i++) {
+      var x0 = pts[i - 1][0];
+      var y0 = pts[i - 1][1];
+      var x1 = pts[i][0];
+      var y1 = pts[i][1];
+      var seg = Math.abs(x1 - x0) + Math.abs(y1 - y0);
+      if (walked + seg <= target) {
+        walked += seg;
+        continue;
+      }
+      var f = (target - walked) / (seg || 1);
+      return [x0 + (x1 - x0) * f, y0 + (y1 - y0) * f];
+    }
+    return [pts[pts.length - 1][0], pts[pts.length - 1][1]];
+  }
+
+  /* 折线按长度部分落笔：一条路径一次 stroke，拐点不会叠墨。 */
+  function edgePoly(ctx, rt, k, pts, t) {
+    var total = 0;
+    var i;
+    for (i = 1; i < pts.length; i++) {
+      total += Math.abs(pts[i][0] - pts[i - 1][0]) + Math.abs(pts[i][1] - pts[i - 1][1]);
+    }
+    var target = total * clamp01(t);
+    if (target <= 0.6) return;
+    edgeStroke(ctx, rt, k, function (c) {
+      c.moveTo(pts[0][0], pts[0][1]);
+      var walked = 0;
+      for (var j = 1; j < pts.length; j++) {
+        var x0 = pts[j - 1][0];
+        var y0 = pts[j - 1][1];
+        var x1 = pts[j][0];
+        var y1 = pts[j][1];
+        var seg = Math.abs(x1 - x0) + Math.abs(y1 - y0);
+        if (walked + seg <= target) {
+          c.lineTo(x1, y1);
+          walked += seg;
+          continue;
+        }
+        var f = (target - walked) / (seg || 1);
+        c.lineTo(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+        return;
+      }
+    });
+  }
+
+  /* 二次曲线按参数部分落笔：用来做“曲线依次收束”的生长，而不是整条淡入。 */
+  function edgeQuad(ctx, rt, k, x0, y0, cx, cy, x1, y1, t) {
+    var steps = 28;
+    var last = Math.max(1, Math.round(steps * clamp01(t)));
+    if (clamp01(t) <= 0.01) return;
+    edgeStroke(ctx, rt, k, function (c) {
+      var i;
+      for (i = 0; i <= last; i++) {
+        var u = i / steps;
+        var inv = 1 - u;
+        var px = inv * inv * x0 + 2 * inv * u * cx + u * u * x1;
+        var py = inv * inv * y0 + 2 * inv * u * cy + u * u * y1;
+        if (i === 0) c.moveTo(px, py);
+        else c.lineTo(px, py);
+      }
+    });
+  }
+
+  /* 13 页各自的终态形状：结构互不相同，换色冒充不了页身份。 */
+  var EDGE_GLYPHS = {
+    /* 01 运行状态：一排服务器指示刻度依次点亮。 */
+    status: function (ctx, rt, p) {
+      edgeH(ctx, rt, edgeGrow(p, 0, 0.35), 18, 202, 40);
+      for (var i = 0; i < 5; i++) {
+        var k = edgeGrow(p, 0.12 + i * 0.13, 0.42 + i * 0.13);
+        edgeV(ctx, rt, edgeGate(k), 34 + i * 38, 38, 38 - 15 * k);
+      }
+    },
+
+    /* 02 测试对话：两端各自长出一半，接成一条连接线，再落三个消息块。 */
+    chat: function (ctx, rt, p) {
+      edgeCircle(ctx, rt, edgeGrow(p, 0, 0.3), 26, 24, 5);
+      edgeCircle(ctx, rt, edgeGrow(p, 0.05, 0.35), 194, 24, 5);
+      var k = edgeGrow(p, 0.1, 0.75);
+      edgeH(ctx, rt, edgeGate(k), 34, 34 + 74 * k, 24);
+      edgeH(ctx, rt, edgeGate(k), 186 - 74 * k, 186, 24);
+      for (var i = 0; i < 3; i++) {
+        edgeBox(ctx, rt, edgeGrow(p, 0.5 + i * 0.15, 0.8 + i * 0.15), 66 + i * 40, 34, 5, 5);
+      }
+    },
+
+    /* 03 会话：三条短路径依次归入同一个边缘节点。 */
+    history: function (ctx, rt, p) {
+      var ends = [[176, 14], [176, 24], [176, 34]];
+      for (var i = 0; i < 3; i++) {
+        var k = edgeGrow(p, 0.05 + i * 0.16, 0.55 + i * 0.16);
+        edgeQuad(ctx, rt, edgeGate(k), 14, 6 + i * 18, 96, 6 + i * 18, ends[i][0], ends[i][1], k);
+      }
+      edgeCircle(ctx, rt, edgeGrow(p, 0.55, 0.95), 188, 24, 6);
+      edgeDot(ctx, rt, edgeGrow(p, 0.75, 1), 188, 24, 2);
+    },
+
+    /* 04 任务：一个光点沿边缘路径走到终点后停下。 */
+    tasks: function (ctx, rt, p) {
+      var pts = [[12, 40], [52, 40], [52, 16], [120, 16], [120, 34], [178, 34]];
+      var k = edgeGrow(p, 0.05, 0.9);
+      edgePoly(ctx, rt, edgeGate(k), pts, k);
+      if (k > 0.02 && k < 0.98) {
+        var head = edgePolyHead(pts, k);
+        edgeDot(ctx, rt, 1, head[0], head[1], 1.6);
+      }
+    },
+
+    /* 05 日志：细刻度从下向上短暂滚动一段后停住。 */
+    logs: function (ctx, rt, p) {
+      for (var i = 0; i < 6; i++) {
+        var k = edgeGrow(p, i * 0.1, 0.4 + i * 0.1);
+        var y = 7 + i * 6 + (1 - k) * 12;
+        edgeH(ctx, rt, edgeGate(k), 18, 18 + (42 + (i % 3) * 38) * k, y);
+      }
+    },
+
+    /* 06 记忆库：年轮弧一圈圈从缺口处延伸出来。 */
+    memories: function (ctx, rt, p) {
+      var radii = [36, 28, 20];
+      for (var i = 0; i < 3; i++) {
+        var k = edgeGrow(p, 0.05 + i * 0.14, 0.6 + i * 0.14);
+        edgeArc(ctx, rt, edgeGate(k), 110, 52, radii[i], -Math.PI * 0.86, -Math.PI * 0.14, k);
+      }
+    },
+
+    /* 07 人物：一个轮廓节点与既有数据路径接通。 */
+    persons: function (ctx, rt, p) {
+      edgeCircle(ctx, rt, edgeGrow(p, 0, 0.25), 26, 15, 6);
+      var k = edgeGrow(p, 0.15, 0.8);
+      edgeSeg(ctx, rt, edgeGate(k), 34, 21, 34 + 112 * k, 21 + 16 * k);
+      edgeBox(ctx, rt, edgeGrow(p, 0.7, 1), 150, 30, 7, 7);
+    },
+
+    /* 08 人设：几段短划线重新排列成稳定参数刻度。 */
+    persona: function (ctx, rt, p) {
+      edgeV(ctx, rt, edgeGrow(p, 0, 0.3), 30, 6, 44);
+      var lens = [26, 54, 40, 68, 34];
+      for (var i = 0; i < 5; i++) {
+        var k = edgeGrow(p, 0.1 + i * 0.12, 0.5 + i * 0.12);
+        var jitter = (1 - k) * (i % 2 ? 5 : -5);
+        edgeH(ctx, rt, edgeGate(k), 34, 34 + lens[i] * k, 10 + i * 8 + jitter);
+      }
+    },
+
+    /* 09 设置：调节刻度移动到定位点后停下。 */
+    settings: function (ctx, rt, p) {
+      edgeH(ctx, rt, edgeGrow(p, 0, 0.3), 20, 200, 22);
+      for (var i = 0; i < 5; i++) {
+        edgeV(ctx, rt, edgeGrow(p, 0.15 + i * 0.08, 0.4 + i * 0.08), 48 + i * 28, 26, 31);
+      }
+      var k = edgeGrow(p, 0.2, 0.95);
+      edgeDot(ctx, rt, edgeGate(k), 48 + 112 * k, 38, 2.4);
+    },
+
+    /* 10 QQ 接入：两个端点各走一步并接通。 */
+    qq: function (ctx, rt, p) {
+      if (p >= 0.999) {
+        edgeStroke(ctx, rt, 1, function (c) {
+          c.moveTo(16, 40);
+          c.lineTo(16, 16);
+          c.lineTo(204, 16);
+          c.lineTo(204, 40);
+        });
+        return;
+      }
+      var left = edgeGrow(p, 0, 0.6);
+      var right = edgeGrow(p, 0.4, 1);
+      edgeStroke(ctx, rt, edgeGate(left), function (c) {
+        c.moveTo(16, 40);
+        c.lineTo(16, 16);
+        c.lineTo(16 + 94 * left, 16);
+      });
+      edgeStroke(ctx, rt, edgeGate(right), function (c) {
+        c.moveTo(204, 40);
+        c.lineTo(204, 16);
+        c.lineTo(204 - 94 * right, 16);
+      });
+    },
+
+    /* 11 QQ 管理：两条短通道依次接通到同一节点。 */
+    qqadmin: function (ctx, rt, p) {
+      edgePoly(ctx, rt, edgeGate(edgeGrow(p, 0, 0.55)), [[196, 10], [104, 10], [44, 22]], edgeGrow(p, 0, 0.55));
+      edgePoly(ctx, rt, edgeGate(edgeGrow(p, 0.4, 1)), [[196, 38], [104, 38], [44, 26]], edgeGrow(p, 0.4, 1));
+      edgeCircle(ctx, rt, edgeGrow(p, 0.3, 0.9), 36, 24, 6);
+      edgeDot(ctx, rt, edgeGrow(p, 0.75, 1), 36, 24, 1.8);
+    },
+
+    /* 12 插件：一个小模块沿边缘滑入插槽。 */
+    plugins: function (ctx, rt, p) {
+      edgeStroke(ctx, rt, edgeGrow(p, 0, 0.45), function (c) {
+        c.moveTo(132, 8);
+        c.lineTo(172, 8);
+        c.lineTo(172, 40);
+        c.lineTo(132, 40);
+      });
+      var k = edgeGrow(p, 0.3, 0.95);
+      edgeBox(ctx, rt, edgeGate(k), 40 + 112 * k, 15, 12, 12);
+    },
+
+    /* 13 审批：两侧括弧向中间合拢成门形后停下。 */
+    approvals: function (ctx, rt, p) {
+      edgeV(ctx, rt, edgeGrow(p, 0, 0.35), 64, 8, 40);
+      edgeV(ctx, rt, edgeGrow(p, 0.05, 0.4), 156, 8, 40);
+      var k = edgeGrow(p, 0.25, 0.9);
+      edgeH(ctx, rt, edgeGate(k), 66, 66 + 36 * k, 15);
+      edgeH(ctx, rt, edgeGate(k), 66, 66 + 36 * k, 33);
+      edgeH(ctx, rt, edgeGate(k), 154 - 36 * k, 154, 15);
+      edgeH(ctx, rt, edgeGate(k), 154 - 36 * k, 154, 33);
+    }
+  };
+
+  /* 边缘动作的落笔区：右侧视觉带上缘、人物头顶之上的留白。
+   * 1266×803 下画布 1314×851 → x 1062–1282、y 136–184（人物实心墨迹从 194 起）。 */
+  function edgeBoxOf(rt) {
+    var y0 = Math.max(EDGE_TOP_MIN, rt.H * EDGE_TOP);
+    var x0 = rt.W - EDGE_RIGHT - EDGE_W;
+    if (x0 < 8 || y0 + EDGE_H > rt.H * 0.42) return null;
+    return { x: x0, y: y0, w: EDGE_W, h: EDGE_H };
+  }
+
+  function drawPageEdge(ctx, frame, edge) {
+    if (!frame) return;
+    var rt = runtimeOf(frame);
+    if (!rt || !rt.wide) return;
+    var box = edgeBoxOf(rt);
+    if (!box) return;
+    var glyph = EDGE_GLYPHS[edge && edge.page];
+    if (typeof glyph !== "function") return;
+    var p = edge && typeof edge.progress === "number" ? clamp01(edge.progress) : 1;
+    ctx.save();
+    ctx.translate(box.x, box.y);
+    ctx.lineWidth = 1;
+    ctx.lineCap = "round";
+    glyph(ctx, rt, p);
+    ctx.restore();
+  }
+
   function drawWorld(ctx, frame) {
     var W = frame.W;
     var H = frame.H;
-    if (!(W > 1 && H > 1)) return;
+    var runtime = runtimeOf(frame);
+    if (!runtime) return;
+
+    drawSky(ctx, W, H, runtime.horizon, runtime.warm);
+    drawFar(ctx, W, H, runtime.horizon, runtime.frontier, runtime.warm);
+    drawMid(ctx, W, H, runtime.horizon, runtime.frontier, runtime.state, runtime.companion, runtime.warm, runtime.now);
+    for (var slot = 0; slot < SLOT_COUNT; slot++) drawStage(ctx, runtime, slot);
+    drawTimeLayer(ctx, runtime);
+  }
+
+  /* 两个绘制入口（世界 + 边缘动作）共用同一份运行时快照，颜色与断点只算一次。 */
+  function runtimeOf(frame) {
+    var W = frame.W;
+    var H = frame.H;
+    if (!(W > 1 && H > 1)) return null;
     var state = frame.state || {};
     var view = frame.view || {};
     var level = Number(frame.level) || 1;
@@ -811,12 +1150,7 @@
     };
     runtime.line = mix(MACHINE, WARM, Math.min(0.72, runtime.warm * 0.6 + (level >= 4 ? 0.12 : 0)));
     runtime.wide = (Number(frame.viewW) || W) >= NARROW;
-
-    drawSky(ctx, W, H, horizon, runtime.warm);
-    drawFar(ctx, W, H, horizon, runtime.frontier, runtime.warm);
-    drawMid(ctx, W, H, horizon, runtime.frontier, state, runtime.companion, runtime.warm, runtime.now);
-    for (var slot = 0; slot < SLOT_COUNT; slot++) drawStage(ctx, runtime, slot);
-    drawTimeLayer(ctx, runtime);
+    return runtime;
   }
 
   function worldOf(frame) {
@@ -836,7 +1170,15 @@
     ringCy: RING_CY,
     slots: SLOT_COUNT,
     narrow: NARROW,
+    edge: Object.freeze({
+      width: EDGE_W,
+      height: EDGE_H,
+      rightInset: EDGE_RIGHT,
+      top: EDGE_TOP,
+      topMin: EDGE_TOP_MIN,
+      alpha: EDGE_ALPHA,
+    }),
   });
 
-  window.BHStoryArt = Object.freeze({ drawWorld: drawWorld, METRICS: METRICS });
+  window.BHStoryArt = Object.freeze({ drawWorld: drawWorld, drawPageEdge: drawPageEdge, METRICS: METRICS });
 })();
