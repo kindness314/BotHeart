@@ -2,17 +2,15 @@
 
 ## BotHeart 猫娘背景（2026-10-26）
 
-运行时人物由 `botheart/web/static/story-art.js` 的 Canvas Path2D 绘制，不加载下列图片。下列资源仅作为手工描摹与造型参考。
+运行时人物由 `botheart/web/static/story-art.js` 的 Canvas Path2D 绘制，不加载参考模型或图片。
 
-| 参考 | 作者 | 用途 | 许可证 |
-|---|---|---|---|
-| [Anime Girl：Hachi](https://opengameart.org/content/anime-girl%EF%BC%9Ahachi)，`front_5.png` | HachiStudio | 完整身体、头身比例、发型、衣裙、手臂、双腿与站姿 | 原页列 CC0 / CC BY 3.0 / CC BY 4.0，本项目按 CC0 使用 |
-| [Character design nekomimi](https://opengameart.org/content/character-design-nekomimi) | eysselia | 猫耳与尾部造型 | 原页列 CC0 |
+最终选择：[Original] Techno Cat Girl — Kanna-Nakajima。
 
-许可证证据：
+- 原始模型页：https://sketchfab.com/3d-models/original-techno-cat-girl-76eff296dc7745f894ca45988ddad843
+- 作者：https://sketchfab.com/Kanna-nakajima
+- 参考造型：薄荷短发、猫耳、黑色连帽衫、尾巴与现代便装气质。
+- 许可证：Creative Commons Attribution 4.0 International（CC BY 4.0）。
+- 许可证全文：https://creativecommons.org/licenses/by/4.0/
+- 官方 API 许可证据：https://api.sketchfab.com/v3/models/76eff296dc7745f894ca45988ddad843 （`license.label = CC Attribution`，`isDownloadable = true`，模型描述为 Original）。
 
-- CC0：https://creativecommons.org/publicdomain/zero/1.0/
-- Hachi 文件：https://opengameart.org/sites/default/files/front_5.png
-- nekomimi 文件：https://opengameart.org/sites/default/files/nm2.png
-
-`nm2.png` 不是完整全身站姿，因此不作为身体底稿；只参考猫耳与尾部。两张参考均不进入产品资源目录，不需要网络请求或运行时署名。授权不明的人物图片不得用于本项目。
+参考只用于手工描摹和造型，不在产品中分发原模型。Canvas 派生路径保留本页作者、来源与许可证署名。授权不明的人物图片不得用于本项目。
