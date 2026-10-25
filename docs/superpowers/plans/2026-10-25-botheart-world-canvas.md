@@ -14,7 +14,7 @@
 
 - 四段固定为状态→机器、会话→数据诞生、记忆→陪伴成长、配置→成为人。
 - 六层只由真实事实驱动；空库没有人物，胸中核心只在第四段且“心”事实齐备时出现。
-- 少女原创全身剪影；“我”是中性短发、上衣、长裤，不复制少女。
+- 只保留一个完整人物：猫娘，按 CC0 参考描摹成 Canvas Path2D；“我”只用一只手表示，不画第二个全身人。
 - ≥1100px 为全部 13 页预留约 240px 右侧视觉带；<1100px 省略人物，不裁身体、不压缩正文。
 - 跨组 1200ms，只平移世界，不做人物半透明叠影；同组 240ms，摄影机不动。
 - 小栏目动画只在边缘播放一次，600–900ms 后稳定；减少动态直接终态。
@@ -23,7 +23,7 @@
 
 ## Review Focus
 
-- 空库或事实缺失：不能为了构图提前出现少女、“我”、陪伴刻度或心核；Task 2 用真实 API 与像素/状态验收。
+- 空库或事实缺失：不能为了构图提前出现猫娘、手、陪伴刻度或心核；Task 2 与 Task 4A 用真实 API 与像素/状态验收。
 - 900×640 和 <1100px：不能出现被裁切的人物局部或横向溢出；Task 1/2 分别验布局和人物策略。
 - 同组切页与连续滚轮：不能误移动世界摄影机或让边缘动画覆盖正文；Task 4 比较中心与边缘像素。
 - 减少动态运行时切换：必须停止 rAF、跳过时间层并保留完整终态；Task 3/4 覆盖。
@@ -210,6 +210,51 @@ git add botheart/web/static/story-art.js botheart/web/static/story.js scripts/pa
 git commit -m "feat: 小栏目增加边缘语义动画"
 ```
 
+### Task 4A: 猫娘描摹、单手陪伴与视觉带修复
+
+**Files:**
+- Modify: `botheart/web/static/story-art.js`
+- Modify: `scripts/panel_ui_check.py`
+- Modify: `docs/ASSETS.md`
+
+**Interfaces:**
+- Consumes: Tasks 1–4 的四段、事实、时间层、边缘动画与 METRICS。
+- Produces: 单一猫娘 Path2D、代表“我”的单手 Path2D；不再存在第二全身人物；`METRICS` 提供新人物/手/服务器/边缘头顶几何。
+
+- [ ] **Step 1: 写失败测试**
+
+- `猫娘完整位于实际视口`：1266×803 与 1800×1125 的真实截图/像素采样均包含头、猫耳、衣裙、双手、双腿和尾巴；Canvas 最右 24px 对应视口外区域不得被误算为可见，人物右侧至少 16px 视口净距。
+- `服务器与数据诞生源可见`：01/02 在右侧视觉带能测到服务器主体，不再被正文卡片遮挡。
+- `陪伴只有猫娘与单手`：03/04 有陪伴事实时出现手，无陪伴时消失；不存在第二个人头/躯干。02 不出现手。
+- `猫娘参考描摹形态可辨`：猫耳、非三角直裙、曲线发型和尾巴的实际路径存在；不允许继续沿用旧矩形头/三角裙/直线人形。
+- 保留四段、事实门槛、1200ms、边缘动画、减少动态与窄屏契约。
+
+- [ ] **Step 2: 运行 narrative 确认 RED**
+
+Run: `timeout 180 .venv/Scripts/python.exe scripts/panel_ui_check.py --suite narrative --viewport 1266x803 --fresh-data`
+Expected: 旧人物右裁、服务器被遮挡、第二全身人和旧几何形状相关断言失败。
+
+- [ ] **Step 3: 描摹并修复构图**
+
+- 以 `docs/ASSETS.md` 的 HachiStudio CC0 全身立绘描摹身体/衣裙/姿势，以 eysselia CC0 nekomimi 参考猫耳/尾部；只留 Canvas 路径，不加载图片。
+- 用有机曲线画头、猫耳、发、衣裙、双臂、双腿和尾巴，保留少量内部细节线；移除第二全身人物，改画从视觉带左侧伸向猫娘的手。
+- 服务器移到右侧视觉带：01 完整展示，02 缩小放在猫娘左侧，03/04 退为低亮度来源；数据路径仍指向真实来源。
+- 人物 Canvas 路径最右不得超过 `W-40`，并考虑画布外扩 24px；边缘头顶净距只按猫娘计算。
+
+- [ ] **Step 4: 验证**
+
+Run: `timeout 180 .venv/Scripts/python.exe scripts/panel_ui_check.py --suite narrative --viewport 1266x803 --fresh-data`
+Run: `timeout 100 .venv/Scripts/python.exe scripts/panel_ui_check.py --suite geometry --viewport 1800x1125`
+Run: `timeout 100 .venv/Scripts/python.exe scripts/panel_ui_check.py --suite site --viewport 900x640`
+Expected: 全部 PASS；主代理随后截取四段并目视确认猫娘美观、完整、单手陪伴与服务器来源。
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add botheart/web/static/story-art.js scripts/panel_ui_check.py docs/ASSETS.md
+git commit -m "feat: 描摹猫娘并以单手表达陪伴"
+```
+
 ### Task 5: 文档、真实视觉效果与全站验收
 
 **Files:**
@@ -236,7 +281,7 @@ Expected: 全绿；若减少动态套件按既有规则 SKIP，记录准确数�
 
 - [ ] **Step 3: 主代理执行真实视觉验收**
 
-- 在 1266×803 与 1800×1125 对四段分别截图，确认服务器/数据诞生/两人陪伴/胸中核心清晰，少女与“我”全身在视觉带内。
+- 在 1266×803 与 1800×1125 对四段分别截图，确认服务器/数据诞生/猫娘与单手陪伴/胸中核心清晰，猫娘全身在视觉带内且没有第二个全身人。
 - 对三段跨组各取中帧，确认加速/流逝/沉积可感知、无人物残影、正文可读。
 - 900×640 确认无人物局部、无溢出；减少动态确认直接终态。
 - 重启 `desktop/dist/BotHeart.exe` 指向本地 8097 预览，走查真实 WebView2。
