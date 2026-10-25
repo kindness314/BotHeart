@@ -1241,7 +1241,9 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
 }
 .chat-side { flex-shrink: 0; }
 .card-inner-split { gap: var(--s4); margin-top: var(--s3); }
-@media (max-width: 900px) { .chat-layout { grid-template-columns: 1fr; } }
+/* 窄屏不堆叠：通道列表是对话的上下文，堆叠会把对话区顶出首屏。
+   侧栏收窄一档，960px 起的桌面宽度保持原 240~300px 栏宽。 */
+@media (max-width: 900px) { .chat-layout { grid-template-columns: minmax(150px, 190px) minmax(0, 1fr); } }
 
 /* ---------- 对话 / 会话 ---------- */
 
@@ -1451,7 +1453,6 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
   .panel { padding: var(--s5) var(--s4) var(--s8); }
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .settings-grid { grid-template-columns: 1fr; }
-  .chat-layout { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 720px) {
