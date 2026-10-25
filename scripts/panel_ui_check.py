@@ -64,6 +64,7 @@ APP_JS = STATIC_DIR / "app.js"
 NAVIGATION_JS = STATIC_DIR / "navigation.js"
 STYLE_CSS = STATIC_DIR / "style.css"
 STORY_JS = STATIC_DIR / "story.js"
+STORY_ART_JS = STATIC_DIR / "story-art.js"
 
 # Task 5 四屏样本（运行状态 / 测试对话 / 会话 / 记忆库）的文案基线。
 FOUR_SCREENS = ("status", "chat", "history", "memories")
@@ -111,13 +112,16 @@ _GROUND_Y_RE = re.compile(r"var\s+GROUND_Y\s*=\s*([0-9.]+)\s*;")
 
 
 def story_ground_y(default: float = 0.72) -> float:
-    """地平线高度取自 story.js 源码：断言与实现只有一个数字，避免各写一份而飘移。"""
-    try:
-        text = STORY_JS.read_text(encoding="utf-8")
-    except OSError:
-        return default
-    found = _GROUND_Y_RE.search(text)
-    return float(found.group(1)) if found else default
+    """地平线高度取自绘制模块源码：断言与实现只有一个数字，避免各写一份而飘移。"""
+    for path in (STORY_ART_JS, STORY_JS):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        found = _GROUND_Y_RE.search(text)
+        if found:
+            return float(found.group(1))
+    return default
 
 
 COPY_NEWS_INITIAL = "正在读取本机状态…"
@@ -793,18 +797,24 @@ _JS_WORLD_HORIZON = """
   const rowAt = (y) => Math.min(cv.height - 1, Math.max(0, Math.round(y * dpr)));
   const scan = (y) => {
     const data = g.getImageData(0, y, cv.width, 1).data;
-    let count = 0, left = -1, right = -1;
+    let count = 0, left = -1, right = -1, sum = 0;
     for (let x = 0; x < cv.width; x++) {
-      if (data[x * 4 + 3] > 6) { count++; if (left < 0) left = x; right = x; }
+      const a = data[x * 4 + 3];
+      sum += a;
+      if (a > 6) { count++; if (left < 0) left = x; right = x; }
     }
-    return { count: count, left: left, right: right };
+    return { count: count, left: left, right: right, sum: sum };
   };
   const y0 = Math.round(cssH * 0.72);
   let best = { count: 0, left: -1, right: -1, y: rowAt(y0) };
   try {
+    /* 天空与地面整幅都有底色，靠“覆盖数”无法定位那条线；改用整行 alpha 总量找最实的一行。 */
     for (const y of [y0 - 1, y0, y0 + 1]) {
       const hit = scan(rowAt(y));
-      if (hit.count > best.count) best = { count: hit.count, left: hit.left, right: hit.right, y: rowAt(y) };
+      if (!hit.count) continue;
+      if (!best.count || hit.sum > best.sum) {
+        best = { count: hit.count, left: hit.left, right: hit.right, sum: hit.sum, y: rowAt(y) };
+      }
     }
   } catch (e) {
     return { error: String((e && e.message) || e) };
@@ -820,7 +830,58 @@ _JS_WORLD_HORIZON = """
 })()
 """
 
-# 对话区高度探针：QQ 管理页（共享 .chat-box，不应受样本页收口影响）与样本页的实际像素高度。
+# 段内事实探针：按视觉带/胸中核心/年轮节点/服务器区域取真实画布像素，
+# 证明“画出来的东西”随段位与真实事实变化，而不是只读状态字段。
+_JS_REGION_MEASURE = """(() => {
+  const cv = document.querySelector('#story');
+  if (!cv || !cv.getContext) return null;
+  const g = cv.getContext('2d');
+  const dpr = cv.width / Math.max(1, cv.clientWidth);
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (!(W > 1 && H > 1)) return null;
+  const box = (x0, y0, x1, y1) => {
+    const px = Math.max(0, Math.round(x0 * dpr));
+    const py = Math.max(0, Math.round(y0 * dpr));
+    const w = Math.min(cv.width - px, Math.max(1, Math.round((x1 - x0) * dpr)));
+    const h = Math.min(cv.height - py, Math.max(1, Math.round((y1 - y0) * dpr)));
+    let dim = 0, solid = 0, warm = 0, opaque = 0;
+    let data;
+    try { data = g.getImageData(px, py, w, h).data; } catch (e) { return null; }
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3];
+      if (a >= 80) dim++;
+      if (a >= 100) solid++;
+      if (a >= 180) opaque++;
+      if (a >= 120 && data[i] > 170 && data[i + 1] > 120 && data[i + 2] < 190) warm++;
+    }
+    return { dim: dim, solid: solid, warm: warm, opaque: opaque, pixels: w * h };
+  };
+  const feet = H * 0.72;
+  const F = H * 0.48, FM = H * 0.50;
+  const coreY = feet - F * 0.62;
+  return {
+    W: W,
+    H: H,
+    band: box(W - 240, H * 0.12, W - 2, feet - 2),
+    girl: box(W - 118, feet - F * 1.02, W - 38, feet + 4),
+    me: box(W - 230, feet - FM * 1.02, W - 140, feet + 4),
+    core: box(W - 100, coreY - 20, W - 56, coreY + 20),
+    ring: box(W * 0.52 - 170, H * 0.57 - 180, W * 0.52 + 170, H * 0.57 - 6),
+    server: box(W * 0.17, feet - H * 0.32, W * 0.35, feet + 2),
+  };
+})()"""
+
+_JS_UPDATE_REGIONS = (
+    """async (patch, scene, settle) => {
+  window.BHStory.update(Object.assign({}, patch, { scene: scene }));
+  await new Promise((resolve) => setTimeout(resolve, settle));
+  return """
+    + _JS_REGION_MEASURE
+    + """;
+}"""
+)
+
+
 _JS_CHAT_BOX_HEIGHT = """
 (() => {
   const panel = document.querySelector('#page-qqadmin');
@@ -1048,7 +1109,33 @@ class PageSession:
             % (json.dumps(TOKEN_KEY), json.dumps(token))
         )
         await self.cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": source})
+        self._css_viewport = (css_width, css_height)
+        self._device_scale = zoom / 100
         log(f"视口 CSS {css_width}x{css_height}（缩放 {zoom}%，DPR {zoom / 100:g}）")
+
+    async def set_viewport(self, width: int, height: int) -> None:
+        """临时切换 CSS 视口（用于在宽屏运行中验证窄屏契约），用 restore_viewport 还原。"""
+        scale = getattr(self, "_device_scale", 1)
+        await self.cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": scale,
+                "mobile": False,
+                "screenWidth": width,
+                "screenHeight": height,
+            },
+        )
+        await self.wait_for(
+            f"window.innerWidth === {width} && window.innerHeight === {height}",
+            timeout=5.0,
+        )
+
+    async def restore_viewport(self) -> None:
+        css_width, css_height = getattr(self, "_css_viewport", (0, 0))
+        if css_width and css_height:
+            await self.set_viewport(css_width, css_height)
 
     async def add_init_script(self, source: str) -> str:
         """在每个新文档加载前注入脚本（用于控制首屏请求顺序/画布探针）。"""
@@ -3852,12 +3939,13 @@ async def suite_narrative(env: CheckEnv) -> None:
         for name in (
             "BHStory.getState 字段完整",
             "六层状态均有直白层级与事实说明",
-            "六层画布构图可区分",
             "旧私设预留框已移除",
             "切页同步叙事 page",
             "13 屏宽屏视觉带",
             "窄屏不为人物压缩正文",
-            "同一层级四个大栏目构图可区分",
+            "四段世界长卷构图可区分",
+            "段内真实事实可见性",
+            "窄屏不绘制人物局部",
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
             "fresh-data 空库基线（真实 API）",
@@ -3974,6 +4062,12 @@ async def suite_narrative(env: CheckEnv) -> None:
         installed = await page.evaluate(_JS_RING_PROBE_INSTALL)
         if not installed:
             raise UiCheckError("年轮圆弧探针安装失败")
+        # 年轮长在 03 陪伴段：先把摄影机移到记忆段，否则生成动画在画布外，探针看不到。
+        await page.call(
+            "async () => { window.BHStory.update({ scene: 'memory' });"
+            " await new Promise((r) => setTimeout(r, 60)); return true; }"
+        )
+        await page.wait_for("(() => window.BHStory.getState().camera.x === 2)()", timeout=5.0)
         clicked = await page.evaluate(_JS_REFRESH_STATUS)
         if not clicked:
             raise UiCheckError("状态页缺少 #btnRefreshStatus，无法触发真实刷新")
@@ -4092,10 +4186,6 @@ async def suite_narrative(env: CheckEnv) -> None:
       };
     }"""
     try:
-        await page.call(
-            "() => { window.BHStory.update({ machineReady: true, humanPresent: true });"
-            " return window.BHStory.getState(); }"
-        )
         inner_w = int(await page.evaluate("window.innerWidth") or 0)
         human = bool((await page.story_state()).get("humanPresent"))
         band_rows: list[tuple[str, dict[str, Any]]] = []
@@ -4129,8 +4219,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             env.reporter.add(
                 "narrative",
                 "13 屏宽屏视觉带",
-                human and not band_errors,
-                f"innerWidth={inner_w} 人物事实={human} 越界={band_errors}"
+                not band_errors,
+                f"innerWidth={inner_w} 库内人物事实={human} 越界={band_errors}"
                 f" 右缘/宽度={[(key, row.get('right'), row.get('width'), row.get('marginRight')) for key, row in band_rows]}",
             )
         if inner_w >= 1100:
@@ -4236,6 +4326,12 @@ async def suite_narrative(env: CheckEnv) -> None:
                 timeout=25.0,
             )
             state = await page.story_state()
+            # 暖库首屏的历史年轮长在 03 段：进入记忆段后必须立刻是完成态，不得重放生长。
+            await page.call(
+                "async () => { window.BHStory.update({ scene: 'memory' });"
+                " await new Promise((r) => setTimeout(r, 60)); return true; }"
+            )
+            await page.wait_for("(() => window.BHStory.getState().camera.x === 2)()", timeout=5.0)
             await asyncio.sleep(1.15)
             samples = [
                 item
@@ -4333,19 +4429,12 @@ async def suite_narrative(env: CheckEnv) -> None:
                   window.BHStory.update(patch);
                   await new Promise((resolve) => setTimeout(resolve, 60));
                   const state = window.BHStory.getState();
-                  const canvas = document.getElementById('story');
-                  const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
-                  const samples = [];
-                  for (let i = 0; i < data.length; i += 997 * 4) {
-                    samples.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
-                  }
                   return {
                     level: state.level,
                     stage: (document.getElementById('storyStage') || {}).textContent || '',
                     reason: (document.getElementById('storyReason') || {}).textContent || '',
                     path: Array.from(document.querySelectorAll('#storyPath [data-stage]')).map((el) => (el.textContent || '').trim()),
                     activePath: Number((document.querySelector('#storyPath .on') || {}).dataset?.stage || 0),
-                    samples,
                   };
                 }""",
                 patch,
@@ -4392,51 +4481,193 @@ async def suite_narrative(env: CheckEnv) -> None:
             f"#characterSlot={slot_copy.get('slot')} 预留框节点={slot_copy.get('nodes')}"
             f" 文案残留={slot_copy.get('copy')} 图片资源={slot_copy.get('images')}",
         )
-        differences: list[float] = []
-        for previous, current in zip(stage_rows, stage_rows[1:]):
-            a, b = previous.get("samples") or [], current.get("samples") or []
-            if not a or len(a) != len(b):
-                differences.append(0.0)
-                continue
-            changed = sum(1 for x, y in zip(a, b) if abs(int(x) - int(y)) > 10)
-            differences.append(changed / len(a))
-        env.reporter.add(
-            "narrative",
-            "六层画布构图可区分",
-            len(differences) == 5 and all(value >= 0.08 for value in differences),
-            f"相邻层采样像素差异率={differences}（每层需 ≥8%）",
-        )
+        rich_facts = {
+            "machineReady": True,
+            "humanPresent": True,
+            "sessionCount": 3,
+            "memoryCount": 4,
+            "activeDays": 5,
+            "preferenceCount": 2,
+            "correctionCount": 1,
+        }
+        def facts(**over: Any) -> dict[str, Any]:
+            base = {
+                "machineReady": True,
+                "humanPresent": False,
+                "sessionCount": 0,
+                "memoryCount": 0,
+                "activeDays": 0,
+                "preferenceCount": 0,
+                "correctionCount": 0,
+            }
+            base.update(over)
+            return base
 
-        # 同一层级下，四个大栏目也必须有明显不同的观察构图，而不是共用一张背景。
-        scene_rows: list[dict[str, Any]] = []
-        for scene in ("status", "session", "memory", "config"):
-            row = await page.call(
-                """async (scene) => {
-                  window.BHStory.update({ scene });
-                  await new Promise((resolve) => setTimeout(resolve, 1000));
-                  const canvas = document.getElementById('story');
-                  const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
-                  const samples = [];
-                  for (let i = 0; i < data.length; i += 997 * 4) samples.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
-                  return { scene: window.BHStory.getState().scene, samples };
-                }""",
-                scene,
-            ) or {}
-            scene_rows.append(row)
-        scene_differences: list[float] = []
-        for i, left in enumerate(scene_rows):
-            for right in scene_rows[i + 1:]:
-                a, b = left.get("samples") or [], right.get("samples") or []
-                changed = sum(1 for x, y in zip(a, b) if abs(int(x) - int(y)) > 10) if len(a) == len(b) and a else 0
-                scene_differences.append(changed / len(a) if a else 0.0)
-        env.reporter.add(
-            "narrative",
-            "同一层级四个大栏目构图可区分",
-            [row.get("scene") for row in scene_rows] == ["status", "session", "memory", "config"]
-            and len(scene_differences) == 6
-            and all(value >= 0.08 for value in scene_differences),
-            f"四组六对画面差异率={scene_differences}（每对需 ≥8%）",
+        async def segment(patched: dict[str, Any], scene: str, settle: int = 260) -> dict[str, Any]:
+            return await page.call(_JS_UPDATE_REGIONS, patched, scene, settle) or {}
+
+        async def region(patched: dict[str, Any], scene: str, name: str, settle: int = 260) -> dict[str, Any]:
+            row = await segment(patched, scene, settle)
+            return (row.get(name) or {}) if row else {}
+
+
+        # 宽屏（画布 ≥1100）才有完整人物构图；窄屏的契约是“不画人物局部”，由下一项单独验证。
+        wide_canvas = float(
+            await page.evaluate("(() => document.getElementById('story').clientWidth)()") or 0
         )
+        if wide_canvas < 1100:
+            for name in ("四段世界长卷构图可区分", "段内真实事实可见性"):
+                env.reporter.skip(
+                    "narrative", name, f"画布宽 {wide_canvas:.0f} < 1100，人物与年轮按契约为宽屏专属"
+                )
+        else:
+            # 四段世界长卷：同一充实事实下，四段是同一世界的四处站位，稳定后两两可区分。
+            scene_rows: list[dict[str, Any]] = []
+            for scene in ("status", "session", "memory", "config"):
+                row = await page.call(
+                    """async (scene, facts) => {
+                      window.BHStory.update(Object.assign({}, facts, { scene: scene }));
+                      await new Promise((resolve) => setTimeout(resolve, 1000));
+                      const canvas = document.getElementById('story');
+                      const w = canvas.width, h = canvas.height;
+                      const data = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+                      /* 只比较“世界区”：天空与页边刻意连续，不能拿整幅画布的相同部分冲淡段位差异。 */
+                      const samples = [];
+                      for (let i = 0; i < data.length; i += 101 * 4) {
+                        const idx = i / 4, x = idx % w, y = Math.floor(idx / w);
+                        if (x < w * 0.12 || y < h * 0.12) continue;
+                        samples.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+                      }
+                      return { scene: window.BHStory.getState().scene, level: window.BHStory.getState().level, samples };
+                    }""",
+                    scene,
+                    rich_facts,
+                ) or {}
+                scene_rows.append(row)
+            scene_differences: list[float] = []
+            for i, left in enumerate(scene_rows):
+                for right in scene_rows[i + 1:]:
+                    a, b = left.get("samples") or [], right.get("samples") or []
+                    changed = sum(1 for x, y in zip(a, b) if abs(int(x) - int(y)) > 10) if len(a) == len(b) and a else 0
+                    scene_differences.append(changed / len(a) if a else 0.0)
+            env.reporter.add(
+                "narrative",
+                "四段世界长卷构图可区分",
+                [row.get("scene") for row in scene_rows] == ["status", "session", "memory", "config"]
+                and all(row.get("level") == 6 for row in scene_rows)
+                and len(scene_differences) == 6
+                and all(value >= 0.08 for value in scene_differences),
+                f"同一充实事实（level=6）四段六对画面差异率={scene_differences}（每对需 ≥8%）",
+            )
+
+            # 段内真实事实可见性：人物、“我”、年轮、胸中核心只在契约允许的段×事实出现。
+            stat_row = await segment(rich_facts, "status")
+            stat_01 = (stat_row.get("girl") or {}) if stat_row else {}
+            girl_full = {
+                scene: ((await region(rich_facts, scene, "girl")).get("opaque") or 0)
+                for scene in ("session", "memory", "config")
+            }
+            girl_empty = {
+                scene: ((await region(facts(), scene, "girl")).get("opaque") or 0)
+                for scene in ("session", "memory", "config")
+            }
+            ring0 = await region(facts(humanPresent=True, sessionCount=1), "memory", "ring", 1100)
+            ring1 = await region(facts(humanPresent=True, sessionCount=1, memoryCount=1), "memory", "ring", 1100)
+            ring4 = await region(facts(humanPresent=True, sessionCount=1, memoryCount=4), "memory", "ring", 1100)
+            companion_off = facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=1)
+            companion_on = facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=3)
+            me_off = {
+                scene: ((await region(companion_off, scene, "me")).get("opaque") or 0)
+                for scene in ("memory", "config")
+            }
+            me_on = {
+                scene: ((await region(companion_on, scene, "me")).get("opaque") or 0)
+                for scene in ("memory", "config")
+            }
+            heart_off = facts(humanPresent=True, sessionCount=3, memoryCount=4, activeDays=5, preferenceCount=2)
+            core_off = await region(heart_off, "config", "core")
+            core_memory = await region(rich_facts, "memory", "core")
+            core_on = await region(rich_facts, "config", "core")
+            visibility_parts = {
+                "01 机器永无少女": (stat_01.get("opaque") or 0) <= 20,
+                "02/03/04 有人物事实才有少女": (
+                    all(girl_full[scene] >= 4000 for scene in girl_full)
+                    and all(girl_empty[scene] <= 20 for scene in girl_empty)
+                ),
+                "03 年轮随有效记忆增长": (
+                    ring0.get("dim") or 0
+                ) <= 5 and (ring1.get("dim") or 0) >= 50 and (ring4.get("dim") or 0) >= (ring1.get("dim") or 0) * 1.8,
+                "03/04 陪伴事实后才有我": (
+                    all(me_off[scene] <= 20 for scene in me_off)
+                    and all(me_on[scene] >= 4000 for scene in me_on)
+                ),
+                "胸中核心只在 04 且心层齐备": (
+                    (core_off.get("warm") or 0) <= 5
+                    and (core_memory.get("warm") or 0) <= 5
+                    and (core_on.get("warm") or 0) >= 40
+                ),
+            }
+            env.reporter.add(
+                "narrative",
+                "段内真实事实可见性",
+                all(visibility_parts.values()),
+                f"判定={visibility_parts}；少女像素 有人物={girl_full} 无人物={girl_empty}"
+                f"；01 视觉带={stat_01.get('opaque')}"
+                f"；年轮 dim 0/1/4 条={ring0.get('dim')}/{ring1.get('dim')}/{ring4.get('dim')}"
+                f"；我像素 无陪伴={me_off} 有陪伴={me_on}（opaque≥180）"
+                f"；核心暖像素 无心意={core_off.get('warm')} 03段={core_memory.get('warm')} 04段={core_on.get('warm')}",
+            )
+
+        # 窄屏：人物事实变化不生成任何人物局部，服务器与数据仍在画布上。
+        narrow_detail = ""
+        narrow_ok = False
+        try:
+            await page.set_viewport(900, 640)
+            await page.wait_for(
+                "(() => { const cv = document.getElementById('story');"
+                " return !!cv && window.innerWidth >= 850 && window.innerWidth <= 910; })()",
+                timeout=8.0,
+            )
+            narrow_full = await segment(rich_facts, "config", 320)
+            narrow_empty = await segment(facts(), "config", 320)
+            band_full = ((narrow_full.get("band") or {}).get("opaque") or 0)
+            band_empty = ((narrow_empty.get("band") or {}).get("opaque") or 0)
+            band_girl = ((narrow_full.get("girl") or {}).get("opaque") or 0)
+            band_me = ((narrow_full.get("me") or {}).get("opaque") or 0)
+            server_full = ((narrow_full.get("server") or {}).get("solid") or 0)
+            # 半透明世界层叠加最多到 alpha≈120；alpha≥180 的实心像素只可能来自人物或机身。
+            narrow_ok = (
+                int(narrow_full.get("W") or 0) < 1100
+                and int(narrow_full.get("H") or 0) >= 400
+                and band_full <= 20
+                and band_empty <= 20
+                and band_girl <= 20
+                and band_me <= 20
+                and server_full >= 200
+            )
+            narrow_detail = (
+                f"900 宽 视觉带实心像素 有事实={band_full} 无事实={band_empty}"
+                f"；少女框={band_girl} 我框={band_me}（opaque 实心像素须为 0 级）"
+                f"；服务器区域={server_full}（须仍可读）；画布={narrow_full.get('W')}×{narrow_full.get('H')}"
+            )
+        except (FixtureError, UiCheckError) as exc:
+            measured: Any = {}
+            try:
+                measured = await page.evaluate(
+                    "(() => { const cv = document.getElementById('story');"
+                    " return { inner: window.innerWidth, cw: cv ? cv.clientWidth : 0,"
+                    " ch: cv ? cv.clientHeight : 0 }; })()"
+                )
+            except (FixtureError, UiCheckError):
+                measured = "无法读取"
+            narrow_detail = f"窄屏视口切换失败：{exc}；实测 {measured}"
+        finally:
+            try:
+                await page.restore_viewport()
+            except (FixtureError, UiCheckError) as exc:
+                narrow_detail = f"{narrow_detail}；还原视口失败：{exc}".strip("；")
+        env.reporter.add("narrative", "窄屏不绘制人物局部", narrow_ok, narrow_detail)
+
 
         # 连续世界轴：跨组不是背景淡入淡出，而是摄影机沿四段长轴横移。
         await page.set_reduced_motion(False)
@@ -4504,9 +4735,10 @@ async def suite_narrative(env: CheckEnv) -> None:
         )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
-        env.reporter.add("narrative", "六层画布构图可区分", False, str(exc))
         env.reporter.add("narrative", "旧私设预留框已移除", False, str(exc))
-        env.reporter.add("narrative", "同一层级四个大栏目构图可区分", False, str(exc))
+        env.reporter.add("narrative", "四段世界长卷构图可区分", False, str(exc))
+        env.reporter.add("narrative", "段内真实事实可见性", False, str(exc))
+        env.reporter.add("narrative", "窄屏不绘制人物局部", False, str(exc))
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
 
@@ -4611,6 +4843,7 @@ def static_site_contract(reporter: Reporter) -> None:
         INDEX_HTML.name: html,
         APP_JS.name: app,
         NAVIGATION_JS.name: _static_source(NAVIGATION_JS),
+        STORY_ART_JS.name: _static_source(STORY_ART_JS),
         STORY_JS.name: _static_source(STORY_JS),
         STYLE_CSS.name: _static_source(STYLE_CSS),
     }
@@ -4627,20 +4860,20 @@ def static_site_contract(reporter: Reporter) -> None:
             f"仍在 {len(hits)} 处出现：{hits[:6]}",
         )
 
-    # 5) 脚本必须以 defer 按 navigation → story → app 顺序加载（双界面先于业务接线）
+    # 5) 脚本必须以 defer 按 navigation → story-art → story → app 顺序加载（双界面先于业务接线）
     scripts: list[tuple[str, str]] = []
     for tag in _SCRIPT_TAG_RE.findall(html):
         src_match = _SCRIPT_SRC_RE.search(tag)
         if src_match:
             scripts.append((src_match.group(1), tag))
     names = [src.rsplit("/", 1)[-1] for src, _ in scripts]
-    expected = ["navigation.js", "story.js", "app.js"]
+    expected = ["navigation.js", "story-art.js", "story.js", "app.js"]
     order_ok = [name for name in names if name in expected] == expected
     defer_ok = all(" defer" in tag.lower() or "defer=" in tag.lower() for src, tag in scripts
                    if src.rsplit("/", 1)[-1] in expected)
     reporter.add(
         "site",
-        "脚本按 navigation → story → app 顺序 defer 加载",
+        "脚本按 navigation → story-art → story → app 顺序 defer 加载",
         order_ok and defer_ok,
         f"实际顺序 {names}，defer={defer_ok}",
     )
