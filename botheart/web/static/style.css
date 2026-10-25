@@ -1248,8 +1248,7 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
 .chat-box {
   display: flex;
   flex-direction: column;
-  /* 有上界的阅读区：1125px 高的屏幕上不再拉成一块无意义巨空 */
-  height: clamp(320px, 60vh, 600px);
+  height: calc(100vh - 280px);
   min-height: 320px;
   padding: 0;
   overflow: hidden;
@@ -1479,6 +1478,10 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
 
 /* 标题与内容之间留一档距离，层次自上而下：状态 → 操作 → 数据 */
 :is(#page-status, #page-chat, #page-history, #page-memories) .page-head + * { margin-top: var(--s2); }
+
+/* 只有「测试对话」「会话记录」给阅读区上界：1125px 高的屏幕上不再拉成一块无意义巨空。
+   .chat-box 是共享选择器（QQ 管理页也用它），这里按屏收口，其余 9 屏维持 calc(100vh - 280px)。 */
+:is(#page-chat, #page-history) .chat-box { height: clamp(320px, 60vh, 600px); }
 
 /* 状态页：状态文字是主角，闪烁与脉冲让位 */
 #page-status .sh-state .dot { animation: none; }

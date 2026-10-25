@@ -60,6 +60,20 @@ ALL_SUITES = ("geometry", "navigation", "accessibility", "narrative")
 
 # Task 5 四屏样本（运行状态 / 测试对话 / 会话 / 记忆库）的文案基线。
 FOUR_SCREENS = ("status", "chat", "history", "memories")
+STORY_JS = ROOT / "botheart" / "web" / "static" / "story.js"
+_GROUND_Y_RE = re.compile(r"var\s+GROUND_Y\s*=\s*([0-9.]+)\s*;")
+
+
+def story_ground_y(default: float = 0.72) -> float:
+    """地平线高度取自 story.js 源码：断言与实现只有一个数字，避免各写一份而飘移。"""
+    try:
+        text = STORY_JS.read_text(encoding="utf-8")
+    except OSError:
+        return default
+    found = _GROUND_Y_RE.search(text)
+    return float(found.group(1)) if found else default
+
+
 COPY_NEWS_INITIAL = "正在读取本机状态…"
 COPY_HISTORY_EMPTY = "还没有会话。第一段对话会从这里开始。"
 COPY_MEMORY_EMPTY = "还没有记忆。随着真实对话积累，这里会留下共同的轨迹。"
@@ -734,6 +748,25 @@ _JS_WORLD_HORIZON = """
     y: best.y, cssY: +(best.y / dpr).toFixed(1),
     count: best.count, ratio: +(best.count / Math.max(1, cv.width)).toFixed(3),
     span: best.right - best.left, bottomCount: bottom,
+  };
+})()
+"""
+
+# 对话区高度探针：QQ 管理页（共享 .chat-box，不应受样本页收口影响）与样本页的实际像素高度。
+_JS_CHAT_BOX_HEIGHT = """
+(() => {
+  const panel = document.querySelector('#page-qqadmin');
+  const box = panel ? panel.querySelector('.chat-box') : null;
+  if (!box) return null;
+  const msgs = panel.querySelector('.chat-messages');
+  const vh = window.innerHeight;
+  return {
+    vh: vh,
+    boxH: +box.getBoundingClientRect().height.toFixed(1),
+    boxStyleH: getComputedStyle(box).height,
+    boxExpect: +(vh - 280).toFixed(1),
+    msgH: msgs ? +msgs.getBoundingClientRect().height.toFixed(1) : null,
+    msgInline: msgs ? msgs.getAttribute('style') : null,
   };
 })()
 """
@@ -3073,7 +3106,47 @@ async def sample_screen_contract(env: CheckEnv) -> None:
             )
             log(f"banner 侧栏：底色={side.get('bg')!r} alpha={side.get('alpha')} 标记={side.get('mark')!r}")
 
-    # ---- 7) 世界层：地平线要落在可视区，不能被 pager 与整块卡片吃掉 ----
+    # ---- 6b) 对话区高度：只对样本两屏收口，共享 .chat-box（QQ 管理页）保持 calc(100vh - 280px) ----
+    try:
+        qq = await page.go_to("qqadmin") or ""
+        await page.evaluate("(() => { window.scrollTo(0, 0); })()")
+        qq_box = await page.evaluate(_JS_CHAT_BOX_HEIGHT) or {}
+        box_h = float(qq_box.get("boxH") or 0)
+        box_expect = float(qq_box.get("boxExpect") or 0)
+        qq_ok = (
+            qq == "qqadmin"
+            and box_expect > 0
+            and abs(box_h - box_expect) <= 1.0
+            and "44vh" in (qq_box.get("msgInline") or "")
+        )
+        reporter.add(
+            "narrative",
+            f"QQ 管理页对话区高度不受样本页收口影响（{viewport_label}）",
+            qq_ok,
+            f"终态={qq!r} .chat-box {box_h}（期望 100vh-280={box_expect}，样式 {qq_box.get('boxStyleH')!r}）"
+            f" 消息区内联样式={qq_box.get('msgInline')!r}",
+        )
+        log(f"QQ 对话区：.chat-box {box_h}/{box_expect}（{qq_box.get('boxStyleH')}） 内联={qq_box.get('msgInline')!r}")
+
+        # 同一视口下样本两屏仍然收口：高度 = clamp(320, 60vh, 600)
+        clamp_expect = min(600.0, max(320.0, float(qq_box.get("vh") or 0) * 0.6))
+        for key in ("chat", "history"):
+            await page.go_to(key)
+            sample = await page.evaluate(_JS_CHAT_BOX_HEIGHT.replace("#page-qqadmin", f"#page-{key}")) or {}
+            sample_h = float(sample.get("boxH") or 0)
+            reporter.add(
+                "narrative",
+                f"样本页对话区收上界（{key}，{viewport_label}）",
+                abs(sample_h - clamp_expect) <= 1.0,
+                f".chat-box {sample_h}（期望 clamp(320px, 60vh, 600px)={round(clamp_expect, 1)}）",
+            )
+            log(f"样本对话区 {key}：.chat-box {sample_h}/{round(clamp_expect, 1)}")
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", f"QQ 管理页对话区高度不受样本页收口影响（{viewport_label}）", False, str(exc))
+        for key in ("chat", "history"):
+            reporter.add("narrative", f"样本页对话区收上界（{key}，{viewport_label}）", False, str(exc))
+
+    # ---- 7) 画布：地平线画在 0.72H（只证明"线画在哪"，可视遮挡由截图验收） ----
     try:
         await page.go_to("status")
         await page.wait_for(
@@ -3084,27 +3157,21 @@ async def sample_screen_contract(env: CheckEnv) -> None:
         ratio = float(world.get("ratio") or 0)
         css_h = float(world.get("cssH") or 0)
         css_y = float(world.get("cssY") or -1)
-        band = css_y / css_h if css_h else -1
-        world_ok = (
-            not world.get("error")
-            and ratio >= 0.9
-            and 0.6 <= band <= 0.8
-            and float(world.get("bottomCount") or 0) < ratio * float(world.get("w") or 1) * 0.5
-        )
+        expect_y = round(css_h * story_ground_y(), 2)
+        delta = abs(css_y - expect_y) if expect_y else -1.0
+        # 覆盖满宽 = 画布上确实有一条横线；位置与 0.72H 的偏差必须在 1px 内。
+        world_ok = not world.get("error") and ratio >= 0.9 and delta >= 0 and delta <= 1.0
         reporter.add(
             "narrative",
-            f"背景地平线落在可视区（{viewport_label}）",
+            f"画布地平线位于 0.72H（{viewport_label}）",
             world_ok,
-            f"误差={world.get('error')} 行 {world.get('cssY')}/{css_h}（{band:.2f}H）"
-            f" 覆盖={world.get('ratio')} 跨距={world.get('span')} dpr={world.get('dpr')}"
-            f" 底部0.94H行像素={world.get('bottomCount')}",
+            f"误差={world.get('error')} 行 {css_y}/{css_h}（期望 {expect_y}，偏差 {delta}px）"
+            f" 覆盖={ratio} 跨距={world.get('span')} dpr={world.get('dpr')}"
+            f" 0.94H行像素={world.get('bottomCount')}",
         )
-        log(
-            f"世界层：地平线 {world.get('cssY')}/{css_h}（{band:.2f}H）覆盖={world.get('ratio')}"
-            f" 跨距={world.get('span')} 底行={world.get('bottomCount')}"
-        )
+        log(f"画布地平线：行 {css_y}/{css_h} 期望 {expect_y} 偏差 {delta}px 覆盖={ratio} 跨距={world.get('span')}")
     except (FixtureError, UiCheckError) as exc:
-        reporter.add("narrative", f"背景地平线落在可视区（{viewport_label}）", False, str(exc))
+        reporter.add("narrative", f"画布地平线位于 0.72H（{viewport_label}）", False, str(exc))
     await page.go_to("status")
     await page.evaluate("(() => { const p = document.querySelector('.panel'); if (p) p.scrollTop = 0; })()")
 
@@ -3267,7 +3334,9 @@ async def suite_narrative(env: CheckEnv) -> None:
             "空记忆下一步（真实空库）",
             *[f"空态主文案与下一步可见（{key}，{env.args.viewport}）" for key in ("chat", "history", "memories")],
             f"状态页 banner 侧栏低存在感（status，{env.args.viewport}）",
-            f"背景地平线落在可视区（{env.args.viewport}）",
+            f"画布地平线位于 0.72H（{env.args.viewport}）",
+            f"QQ 管理页对话区高度不受样本页收口影响（{env.args.viewport}）",
+            *[f"样本页对话区收上界（{key}，{env.args.viewport}）" for key in ("chat", "history")],
             "读取失败文案（运行状态）",
             "轮播中被判失败后文案保持",
             "读取失败文案（会话）",
