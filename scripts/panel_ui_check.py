@@ -589,17 +589,34 @@ _JS_FIGURE_PROBE_INSTALL = """
   window.__bhFaceFrames = window.__bhFaceFrames || [];
   if (proto.__botheartFaceProbe) return true;
   let current = [];
+  /* 汇聚线（drawTimePassage target=1）：一条 beginPath → moveTo → 单个 quadraticCurveTo 的
+     横跨大半幅画面的曲线。只记这种形状的落笔墨量，别的图层不会被算进来；
+     每帧的相位取“这一帧开始绘制时”的快照（flush 在下一帧 clearRect 时结算，不能读当下的状态）。 */
+  let passage = [];
+  /* 复用同一个对象，避免每帧上百条路径都分配内存把浏览器拖慢（采样节奏一慢，墨量统计就失真）。 */
+  const path = { live: false, x0: null, x1: null, quads: 0, others: 0 };
+  let painted = 0;
+  let prevCam = null;
   const flush = () => {
-    if (current.length) {
-      /* 记下摄影机与世界宽度：人物随世界轴平移，判叠影前要把屏幕坐标换算回世界坐标。 */
-      const cam = (window.BHStory && window.BHStory.getState && window.BHStory.getState().camera) || {};
+    const state = (window.BHStory && window.BHStory.getState && window.BHStory.getState()) || {};
+    const cam = state.camera || {};
+    /* 记下摄影机与世界宽度：人物随世界轴平移，判叠影前要把屏幕坐标换算回世界坐标。 */
+    if (current.length || painted) {
+      const time = (prevCam || cam).time || {};
       window.__bhFaceFrames.push({
-        camX: Number(cam.x) || 0,
+        camX: Number((prevCam || cam).x) || 0,
         w: (document.getElementById('story') || {}).clientWidth || 0,
         faces: current,
+        passage: passage.slice(),
+        phase: time.phase == null ? 'missing' : String(time.phase),
+        local: Number.isFinite(Number(time.local)) ? Number(time.local) : null,
       });
     }
+    prevCam = cam;
     current = [];
+    passage = [];
+    painted = 0;
+    path.live = false;
     if (window.__bhFaceFrames.length > 900) window.__bhFaceFrames.splice(0, 300);
   };
   const originalClear = proto.clearRect;
@@ -612,10 +629,17 @@ _JS_FIGURE_PROBE_INSTALL = """
   proto.fill = function () {
     const canvas = this.canvas;
     if (canvas && canvas.id === 'story') {
+      painted += 1;
       const match = /^rgba\\(150, 174, 196, ([0-9.]+)\\)$/.exec(String(this.fillStyle || ''));
       if (match) current.push({ a: Number(match[1]), x: +(this.getTransform().e).toFixed(1) });
     }
     return originalFill.apply(this, arguments);
+  };
+  const originalFillRect = proto.fillRect;
+  proto.fillRect = function () {
+    const canvas = this.canvas;
+    if (canvas && canvas.id === 'story') painted += 1;
+    return originalFillRect.apply(this, arguments);
   };
   /* 时间层的落笔指纹：drawTimeRings 是唯一画“压扁地面弧”的地方（ry≈0.2rx 且起止角固定），
      真实年轮用 arc 画同心圆、服务器投影与人物肩部椭圆的 ry/rx 都不是 0.2，因此不会误命中。 */
@@ -624,7 +648,38 @@ _JS_FIGURE_PROBE_INSTALL = """
   const originalBegin = proto.beginPath;
   proto.beginPath = function () {
     window.__bhSigPath = false;
+    path.live = Boolean(this.canvas && this.canvas.id === 'story');
+    path.x0 = null;
+    path.x1 = null;
+    path.quads = 0;
+    path.others = 0;
     return originalBegin.apply(this, arguments);
+  };
+  const originalMoveTo = proto.moveTo;
+  proto.moveTo = function (x, y) {
+    if (path.live) {
+      if (path.x0 === null) path.x0 = Number(x);
+      path.others += 1;
+    }
+    return originalMoveTo.apply(this, arguments);
+  };
+  const originalQuad = proto.quadraticCurveTo;
+  proto.quadraticCurveTo = function (cx, cy, x, y) {
+    if (path.live) {
+      path.quads += 1;
+      path.x1 = Number(x);
+    }
+    return originalQuad.apply(this, arguments);
+  };
+  const originalLineTo = proto.lineTo;
+  proto.lineTo = function () {
+    if (path.live) path.others += 1;
+    return originalLineTo.apply(this, arguments);
+  };
+  const originalBezier = proto.bezierCurveTo;
+  proto.bezierCurveTo = function () {
+    if (path.live) path.others += 1;
+    return originalBezier.apply(this, arguments);
   };
   const originalEllipse = proto.ellipse;
   proto.ellipse = function (x, y, rx, ry, rotation, start, end) {
@@ -651,19 +706,37 @@ _JS_FIGURE_PROBE_INSTALL = """
       },
       set(value) {
         /* 记下赋值时的原始字符串：canvas 会把 alpha=1 的颜色规范化成十六进制，读回来就丢了墨量。 */
+        this.__bhStyle = String(value);
         if (window.__bhSigPath) window.__bhSigAlpha = String(value);
         return styleDesc.set.call(this, value);
       },
     });
     proto.__botheartStyleProbe = true;
   }
+  const alphaOfStyle = (raw) => {
+    const text = String(raw == null ? '' : raw);
+    /* 渐变/图案无法从字符串取 alpha，按不透明处理（时间层只用 rgba 上色）。 */
+    if (text.indexOf('rgba(') !== 0) return 1;
+    const value = parseFloat(text.slice(text.lastIndexOf(',') + 1));
+    return Number.isFinite(value) ? value : 1;
+  };
   const originalStroke = proto.stroke;
   proto.stroke = function () {
-    if (window.__bhSigPath && this.canvas && this.canvas.id === 'story') {
-      const raw = String(window.__bhSigAlpha || '');
-      const alpha = parseFloat(raw.slice(raw.lastIndexOf(',') + 1));
-      window.__bhArcStrokes.push(Number.isFinite(alpha) ? alpha : -1);
-      if (window.__bhArcStrokes.length > 2000) window.__bhArcStrokes.splice(0, 500);
+    if (this.canvas && this.canvas.id === 'story') {
+      painted += 1;
+      /* 汇聚线：单条二次曲线、横跨 ≥30% 画布宽、没有直线段。
+         机身轮廓/人物手臂都是 moveTo+lineTo，人物前的地面弧线跨度不到 30%，都不会命中。 */
+      if (path.live && path.quads === 1 && path.others === 1 && path.x0 !== null && path.x1 !== null) {
+        /* 只在候选路径上取一次变换矩阵：整条曲线中间没有换过坐标系，两端用同一个矩阵换算即可。 */
+        const m = this.getTransform();
+        if (Math.abs((path.x1 - path.x0) * m.a) >= 0.3 * this.canvas.width) {
+          passage.push(alphaOfStyle(this.__bhStyle));
+        }
+      }
+      if (window.__bhSigPath) {
+        window.__bhArcStrokes.push(alphaOfStyle(window.__bhSigAlpha));
+        if (window.__bhArcStrokes.length > 2000) window.__bhArcStrokes.splice(0, 500);
+      }
     }
     window.__bhSigPath = false;
     return originalStroke.apply(this, arguments);
@@ -671,13 +744,21 @@ _JS_FIGURE_PROBE_INSTALL = """
   const originalText = proto.fillText;
   proto.fillText = function () {
     const canvas = this.canvas;
-    if (canvas && canvas.id === 'story') window.__bhTextDraws = (window.__bhTextDraws || 0) + 1;
+    if (canvas && canvas.id === 'story') {
+      painted += 1;
+      trailing = [];
+      window.__bhTextDraws = (window.__bhTextDraws || 0) + 1;
+    }
     return originalText.apply(this, arguments);
   };
   const originalStrokeText = proto.strokeText;
   proto.strokeText = function () {
     const canvas = this.canvas;
-    if (canvas && canvas.id === 'story') window.__bhTextDraws = (window.__bhTextDraws || 0) + 1;
+    if (canvas && canvas.id === 'story') {
+      painted += 1;
+      trailing = [];
+      window.__bhTextDraws = (window.__bhTextDraws || 0) + 1;
+    }
     return originalStrokeText.apply(this, arguments);
   };
   proto.__botheartFaceProbe = true;
@@ -697,7 +778,8 @@ _JS_FIGURE_FRAMES = """
 _JS_TIME_LAYER_SAMPLE = """
 async (payload) => {
   const facts = (payload && payload.facts) || payload || {};
-  const negative = Boolean(payload && payload.negative);
+  const negative = String((payload && payload.negative) || '');
+  const scene = payload && payload.target === 'session' ? 'session' : 'config';
   const canvas = document.getElementById('story');
   if (!canvas) return { error: '缺少 #story 画布' };
   const ctx = canvas.getContext('2d');
@@ -738,10 +820,12 @@ async (payload) => {
   window.__bhTextDraws = 0;
   window.__bhTimeArcs = 0;
   drain();
-  /* 负控（只在测试探针里）：吞掉时间层的压扁地面弧，并在人物位置多画一层同色填充。
-     用来证明“时间层落笔”和“人物叠影”两条断言真的有鉴别力，不写进任何产品文件。 */
+  /* 负控（只在测试探针里，不写进任何产品文件）：
+     - layer：只吞掉时间层的压扁地面弧，证明“落笔/墨量/收尾”三条断言各自真的有鉴别力；
+     - ghost：只在人物位置多画一层同色填充，证明人物叠影断言单独也有鉴别力。
+     两者分开跑，任何一条都不能靠另一条的失败来兜底。 */
   let restore = null;
-  if (negative) {
+  if (negative === 'layer') {
     const wrappedEllipse = proto.ellipse;
     proto.ellipse = function (x, y, rx, ry, rotation, start, end) {
       if (
@@ -760,7 +844,7 @@ async (payload) => {
   }
   let ghost = false;
   const maybeGhost = () => {
-    if (!negative || ghost) return;
+    if (negative !== 'ghost' || ghost) return;
     ghost = true;
     ctx.save();
     ctx.fillStyle = 'rgba(150, 174, 196, 0.34)';
@@ -772,7 +856,7 @@ async (payload) => {
   };
   const beforeSnap = sample();
   const before = { cam: cam(), pixels: beforeSnap.pixels, band: beforeSnap.band };
-  window.BHStory.update({ scene: 'config' });
+  window.BHStory.update({ scene: scene });
   maybeGhost();
   const rows = [];
   const tail = [];
@@ -812,6 +896,7 @@ async (payload) => {
     tail: tail,
     negative: negative,
     ghost: ghost,
+    target: scene,
     frames: window.__bhFaceFrames || [],
     textDraws: window.__bhTextDraws || 0,
   };
@@ -3787,6 +3872,9 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         "arcs": arcs,
         "ink": {name: round(value, 3) for name, value in ink.items()},
         "layer": layer_ok,
+        "ink_ok": ink_ok,
+        "tail_ok": tail_ok,
+        "ghost_free": ghost_free,
         "tail_ink": None if tail_ink is None else round(tail_ink, 4),
         "tail_ratio": None if tail_ratio is None else round(tail_ratio, 3),
         "monotonic": monotonic,
@@ -3815,16 +3903,138 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
     return ok, text, detail
 
 
-def time_layer_negative_verdict(neg: dict[str, Any]) -> tuple[bool, str]:
-    """负控：吞掉时间层落笔、注入一帧人物重绘后，新断言必须判定失败。"""
+def time_passage_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """status→session（world.to=1）：汇聚线只在跨组里出现，收尾必须跟包络一起归零。
+
+    探针只认 `drawTimePassage` 的那四条曲线（单条二次曲线、横跨 ≥30% 画布宽），
+    记的是 stroke 时的 alpha 与所在帧的相位；因此这条断言不会被别的淡墨（年轮/光尘/横纹）代替，
+    也不会像整幅像素差异那样被世界位移淹没。
+    """
+    frames = [frame for frame in (sampled.get("frames") or []) if isinstance(frame, dict)]
+
+    def lines_of(frame: dict[str, Any]) -> list[float]:
+        return [float(a) for a in (frame.get("passage") or []) if isinstance(a, (int, float))]
+
+    def phase_of(frame: dict[str, Any]) -> str:
+        return str(frame.get("phase"))
+
+    elapse = [frame for frame in frames if phase_of(frame) == "elapse"]
+    elapse_ink = [max(lines_of(frame)) for frame in elapse if lines_of(frame)]
+    peak = max(elapse_ink) if elapse_ink else 0.0
+    tail_frames = [
+        frame
+        for frame in frames
+        if phase_of(frame) == "settle"
+        and isinstance(frame.get("local"), (int, float))
+        and float(frame["local"]) >= 0.85
+    ]
+    tail_ink = [max(lines_of(frame)) for frame in tail_frames if lines_of(frame)]
+    tail_worst = max(tail_ink) if tail_ink else 0.0
+    idle_lines = sum(len(lines_of(frame)) for frame in frames if phase_of(frame) == "idle")
+
+    frames_ok = len(frames) >= 20 and len(elapse_ink) >= 3
+    # 正向锚点：流逝期满时四条线都在，且墨量与画面上其他图层同量级（否则探针根本没看到它们）
+    anchor_ok = peak >= 0.1 and all(len(lines_of(frame)) >= 4 for frame in elapse if lines_of(frame))
+    # 收尾：沉积段 l≥0.85 的帧里，汇聚线墨量必须已经退到峰值的四分之一以下、且肉眼不可见
+    tail_ok = bool(tail_frames) and tail_worst <= 0.05 and tail_worst <= 0.25 * peak
+    idle_a = (sampled.get("idleA") or {}).get("cam") or {}
+    idle_time = idle_a.get("time") or {}
+    before_x = float(((sampled.get("before") or {}).get("cam") or {}).get("x") or 0)
+    terminal_ok = (
+        sampled.get("target") == "session"
+        and idle_time.get("phase") == "idle"
+        and idle_a.get("active") is False
+        and abs(float(idle_a.get("x") or 0) - 1) <= 0.02
+        and abs(before_x) <= 0.02
+        and idle_lines == 0
+    )
+    ok = frames_ok and anchor_ok and tail_ok and terminal_ok
+    detail = {
+        "target": sampled.get("target"),
+        "frames": len(frames),
+        "elapse_frames": len(elapse_ink),
+        "peak": round(peak, 4),
+        "anchor": anchor_ok,
+        "tail_frames": len(tail_frames),
+        "tail_ink": round(tail_worst, 4),
+        "tail": tail_ok,
+        "idle_lines": idle_lines,
+        "terminal": terminal_ok,
+    }
+    text = (
+        f"目标段={detail['target']} 帧数={detail['frames']}（须≥20）"
+        f"；流逝期满汇聚线={detail['elapse_frames']} 帧、峰值墨量={detail['peak']}（须≥0.1 且每帧 4 条）"
+        f"；沉积收尾帧={detail['tail_frames']} 汇聚线最浓={detail['tail_ink']}"
+        f"（须≤0.05 且 ≤{round(0.25 * peak, 4)}，即随包络归零）"
+        f"；idle 汇聚线={detail['idle_lines']}（须为 0）"
+        f"；终态 x={idle_a.get('x')} active={idle_a.get('active')} {idle_time}（须为 session / idle）"
+        f"；跨组前 x={before_x}"
+    )
+    return ok, text, detail
+
+
+def time_layer_layer_negative_verdict(neg: dict[str, Any]) -> tuple[bool, str]:
+    """layer 负控：只吞时间层落笔、不注入人物重绘。
+
+    时间层的三条断言（落笔/墨量/收尾）必须各自判 False，且人物重复必须为 0——
+    也就是说这个负控不能靠“人物叠影必然失败”来兜底。
+    """
     ok, _, detail = time_layer_verdict(neg)
     arcs = detail.get("arcs") or {}
-    duplicate = int(detail.get("duplicate_faces") or 0)
     arcs_zero = all(int(arcs.get(name) or 0) == 0 for name in ("accelerate", "elapse", "settle", "idle"))
-    powered = (not ok) and arcs_zero and duplicate > 0
+    duplicate = int(detail.get("duplicate_faces") or 0)
+    layer_off = detail.get("layer") is False
+    ink_off = detail.get("ink_ok") is False
+    tail_off = detail.get("tail_ok") is False
+    powered = (
+        (not ok)
+        and arcs_zero
+        and layer_off
+        and ink_off
+        and tail_off
+        and duplicate == 0
+        and bool(detail.get("order"))
+        and neg.get("negative") == "layer"
+        and not neg.get("ghost")
+    )
     return powered, (
-        f"负控判定={ok}（须为 False）落笔={arcs}（须全 0，共 {arcs_zero}）"
-        f"人物重复={duplicate}（须>0）注入重绘={bool(neg.get('ghost'))}"
+        f"负控判定={ok}（须为 False）；落笔={arcs}（须全 0，共 {arcs_zero}）"
+        f"；时间层三断言 layer={detail.get('layer')} 墨量={detail.get('ink_ok')} 收尾={detail.get('tail_ok')}"
+        f"（须全为 False）"
+        f"；人物重复={duplicate} 叠影判定={detail.get('ghost_free')}（须为 0/True，禁止靠叠影兜底）"
+        f"；注入={neg.get('negative')} 人物重绘={bool(neg.get('ghost'))}（须不注入）"
+        f"；阶段顺序={detail.get('order')}（须为 True）"
+    )
+
+
+def time_layer_ghost_negative_verdict(neg: dict[str, Any]) -> tuple[bool, str]:
+    """ghost 负控：只注入一帧人物重绘、不动时间层。
+
+    人物叠影断言必须单独判 False，而时间层三条断言仍为 True——
+    也就是说人物判据不能靠“时间层不出墨”来兜底。
+    """
+    ok, _, detail = time_layer_verdict(neg)
+    duplicate = int(detail.get("duplicate_faces") or 0)
+    ghost_off = detail.get("ghost_free") is False
+    layer_on = (
+        detail.get("layer") is True
+        and detail.get("ink_ok") is True
+        and detail.get("tail_ok") is True
+    )
+    powered = (
+        (not ok)
+        and duplicate > 0
+        and ghost_off
+        and layer_on
+        and neg.get("negative") == "ghost"
+        and bool(neg.get("ghost"))
+    )
+    return powered, (
+        f"负控判定={ok}（须为 False）；人物重复={duplicate}（须>0）叠影判定={detail.get('ghost_free')}"
+        f"（须为 False）"
+        f"；时间层三断言 layer={detail.get('layer')} 墨量={detail.get('ink_ok')} 收尾={detail.get('tail_ok')}"
+        f"（须仍为 True，禁止靠时间层不出墨兜底）"
+        f"；注入={neg.get('negative')} 人物重绘={bool(neg.get('ghost'))}（须为 True）"
     )
 
 
@@ -4474,7 +4684,9 @@ async def suite_narrative(env: CheckEnv) -> None:
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
             "时间沉淀镜头分阶段且终态清理",
-            "时间沉淀断言具备鉴别力（负控）",
+            "时间汇聚线随包络归零（status→session）",
+            "时间层落笔断言具备鉴别力（layer 负控）",
+            "人物叠影断言具备鉴别力（ghost 负控）",
             "减少动态跳过时间沉淀",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
@@ -5379,18 +5591,60 @@ async def suite_narrative(env: CheckEnv) -> None:
             ok, detail, _ = time_layer_verdict(sampled)
             log(f"时间沉淀采样：{detail}")
             env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", ok, detail)
-            # 负控：同样跑一遍，但让时间层不落笔、并在人物位置重绘一层
-            neg = await page.call(
-                _JS_TIME_LAYER_SAMPLE, {"facts": time_facts, "negative": True}, timeout=45.0
+            # N1：status→session 的汇聚线（drawTimePassage target=1）也必须随包络归零
+            passage = await page.call(
+                _JS_TIME_LAYER_SAMPLE,
+                {"facts": time_facts, "target": "session"},
+                timeout=45.0,
             ) or {}
-            if neg.get("error"):
-                raise UiCheckError(str(neg["error"]))
-            powered, neg_detail = time_layer_negative_verdict(neg)
-            log(f"时间沉淀负控：{neg_detail}")
-            env.reporter.add("narrative", "时间沉淀断言具备鉴别力（负控）", powered, neg_detail)
+            if passage.get("error"):
+                raise UiCheckError(str(passage["error"]))
+            passage_ok, passage_detail, _ = time_passage_verdict(passage)
+            log(f"时间汇聚线采样：{passage_detail}")
+            env.reporter.add(
+                "narrative", "时间汇聚线随包络归零（status→session）", passage_ok, passage_detail
+            )
         except (FixtureError, UiCheckError) as exc:
             env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))
-            env.reporter.add("narrative", "时间沉淀断言具备鉴别力（负控）", False, str(exc))
+            env.reporter.add(
+                "narrative", "时间汇聚线随包络归零（status→session）", False, str(exc)
+            )
+
+        # N2：两条负控各跑一遍，互不兜底
+        try:
+            neg_layer = await page.call(
+                _JS_TIME_LAYER_SAMPLE,
+                {"facts": time_facts, "negative": "layer"},
+                timeout=45.0,
+            ) or {}
+            if neg_layer.get("error"):
+                raise UiCheckError(str(neg_layer["error"]))
+            layer_powered, layer_detail = time_layer_layer_negative_verdict(neg_layer)
+            log(f"时间层 layer 负控：{layer_detail}")
+            env.reporter.add(
+                "narrative", "时间层落笔断言具备鉴别力（layer 负控）", layer_powered, layer_detail
+            )
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add(
+                "narrative", "时间层落笔断言具备鉴别力（layer 负控）", False, str(exc)
+            )
+        try:
+            neg_ghost = await page.call(
+                _JS_TIME_LAYER_SAMPLE,
+                {"facts": time_facts, "negative": "ghost"},
+                timeout=45.0,
+            ) or {}
+            if neg_ghost.get("error"):
+                raise UiCheckError(str(neg_ghost["error"]))
+            ghost_powered, ghost_detail = time_layer_ghost_negative_verdict(neg_ghost)
+            log(f"人物叠影 ghost 负控：{ghost_detail}")
+            env.reporter.add(
+                "narrative", "人物叠影断言具备鉴别力（ghost 负控）", ghost_powered, ghost_detail
+            )
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add(
+                "narrative", "人物叠影断言具备鉴别力（ghost 负控）", False, str(exc)
+            )
         finally:
             try:
                 await page.set_reduced_motion(True)
@@ -5458,7 +5712,9 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
         env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))
-        env.reporter.add("narrative", "时间沉淀断言具备鉴别力（负控）", False, str(exc))
+        env.reporter.add("narrative", "时间汇聚线随包络归零（status→session）", False, str(exc))
+        env.reporter.add("narrative", "时间层落笔断言具备鉴别力（layer 负控）", False, str(exc))
+        env.reporter.add("narrative", "人物叠影断言具备鉴别力（ghost 负控）", False, str(exc))
         env.reporter.add("narrative", "减少动态跳过时间沉淀", False, str(exc))
 
 

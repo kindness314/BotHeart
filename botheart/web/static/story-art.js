@@ -729,7 +729,8 @@
         ctx.beginPath();
         ctx.moveTo(sourceX, y0);
         ctx.quadraticCurveTo((sourceX + girlX) / 2, y0 - H * 0.12 * envelope, girlX, chestY + (i - 1.5) * H * 0.04);
-        ctx.strokeStyle = rgba(rt.line, (0.07 + 0.1 * envelope) * (1 - 0.15 * i));
+        /* 整条汇聚线的墨量都挂在包络上：收尾时和 accel/settle 一样归零，idle 前不留 0.07 的底墨。 */
+        ctx.strokeStyle = rgba(rt.line, 0.17 * envelope * (1 - 0.15 * i));
         ctx.stroke();
       }
       return;
