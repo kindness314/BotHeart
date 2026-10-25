@@ -590,7 +590,15 @@ _JS_FIGURE_PROBE_INSTALL = """
   if (proto.__botheartFaceProbe) return true;
   let current = [];
   const flush = () => {
-    if (current.length) window.__bhFaceFrames.push(current);
+    if (current.length) {
+      /* 记下摄影机与世界宽度：人物随世界轴平移，判叠影前要把屏幕坐标换算回世界坐标。 */
+      const cam = (window.BHStory && window.BHStory.getState && window.BHStory.getState().camera) || {};
+      window.__bhFaceFrames.push({
+        camX: Number(cam.x) || 0,
+        w: (document.getElementById('story') || {}).clientWidth || 0,
+        faces: current,
+      });
+    }
     current = [];
     if (window.__bhFaceFrames.length > 900) window.__bhFaceFrames.splice(0, 300);
   };
@@ -608,6 +616,57 @@ _JS_FIGURE_PROBE_INSTALL = """
       if (match) current.push({ a: Number(match[1]), x: +(this.getTransform().e).toFixed(1) });
     }
     return originalFill.apply(this, arguments);
+  };
+  /* 时间层的落笔指纹：drawTimeRings 是唯一画“压扁地面弧”的地方（ry≈0.2rx 且起止角固定），
+     真实年轮用 arc 画同心圆、服务器投影与人物肩部椭圆的 ry/rx 都不是 0.2，因此不会误命中。 */
+  window.__bhArcStrokes = window.__bhArcStrokes || [];
+  window.__bhSigPath = false;
+  const originalBegin = proto.beginPath;
+  proto.beginPath = function () {
+    window.__bhSigPath = false;
+    return originalBegin.apply(this, arguments);
+  };
+  const originalEllipse = proto.ellipse;
+  proto.ellipse = function (x, y, rx, ry, rotation, start, end) {
+    const canvas = this.canvas;
+    if (
+      canvas && canvas.id === 'story'
+      && Math.abs(ry - 0.2 * rx) < 0.01
+      && Math.abs(Number(start) - Math.PI * 1.04) < 0.01
+    ) {
+      window.__bhTimeArcs = (window.__bhTimeArcs || 0) + 1;
+      window.__bhSigPath = true;
+      window.__bhSigStyle = String(this.strokeStyle || '');
+    }
+    return originalEllipse.apply(this, arguments);
+  };
+  /* 落笔墨量：strokeStyle 在 ellipse 之后才设置，所以在 stroke 时取 alpha——
+     这样“收尾是否还有可见墨水”有直接证据，而不是只数形状个数。 */
+  const styleDesc = Object.getOwnPropertyDescriptor(proto, 'strokeStyle');
+  if (styleDesc && styleDesc.set && !proto.__botheartStyleProbe) {
+    Object.defineProperty(proto, 'strokeStyle', {
+      configurable: true,
+      get() {
+        return styleDesc.get.call(this);
+      },
+      set(value) {
+        /* 记下赋值时的原始字符串：canvas 会把 alpha=1 的颜色规范化成十六进制，读回来就丢了墨量。 */
+        if (window.__bhSigPath) window.__bhSigAlpha = String(value);
+        return styleDesc.set.call(this, value);
+      },
+    });
+    proto.__botheartStyleProbe = true;
+  }
+  const originalStroke = proto.stroke;
+  proto.stroke = function () {
+    if (window.__bhSigPath && this.canvas && this.canvas.id === 'story') {
+      const raw = String(window.__bhSigAlpha || '');
+      const alpha = parseFloat(raw.slice(raw.lastIndexOf(',') + 1));
+      window.__bhArcStrokes.push(Number.isFinite(alpha) ? alpha : -1);
+      if (window.__bhArcStrokes.length > 2000) window.__bhArcStrokes.splice(0, 500);
+    }
+    window.__bhSigPath = false;
+    return originalStroke.apply(this, arguments);
   };
   const originalText = proto.fillText;
   proto.fillText = function () {
@@ -636,15 +695,36 @@ _JS_FIGURE_FRAMES = """
 # 跨组 1200ms 采样：每 ~28ms 取一次 camera.time 与整幅画布抽样像素，
 # 结束时再取两帧静止样本，用来证明临时时间层已经清理。
 _JS_TIME_LAYER_SAMPLE = """
-async (facts) => {
+async (payload) => {
+  const facts = (payload && payload.facts) || payload || {};
+  const negative = Boolean(payload && payload.negative);
   const canvas = document.getElementById('story');
   if (!canvas) return { error: '缺少 #story 画布' };
   const ctx = canvas.getContext('2d');
+  const proto = CanvasRenderingContext2D.prototype;
+  const drain = () => {
+    const strokes = window.__bhArcStrokes || [];
+    window.__bhArcStrokes = [];
+    return strokes;
+  };
   const sample = () => {
     const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const W = canvas.width;
+    const H = canvas.height;
     const values = [];
     for (let i = 0; i < data.length; i += 997 * 4) values.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
-    return values;
+    /* 地面窄带：时间刻痕/扩张弧/光尘/沉积横纹都落在这一带，比整幅差异更贴近“时间层落笔”。 */
+    const band = [];
+    const top = Math.max(0, Math.round(H * 0.72) - 4);
+    const bottom = Math.min(H - 1, Math.round(H * 0.72) + 16);
+    for (let y = top; y <= bottom; y += 2) {
+      for (let x = 0; x < W; x += 9) {
+        const idx = (y * W + x) * 4;
+        band.push(data[idx], data[idx + 1], data[idx + 2], data[idx + 3]);
+      }
+    }
+    const strokes = drain();
+    return { pixels: values, band: band, arcs: strokes.length, alphas: strokes };
   };
   const cam = () => (window.BHStory.getState() || {}).camera || {};
   window.BHStory.update(Object.assign({}, facts, { scene: 'status' }));
@@ -656,32 +736,82 @@ async (facts) => {
   await new Promise((resolve) => setTimeout(resolve, 260));
   if (window.__bhFaceFrames) window.__bhFaceFrames.length = 0;
   window.__bhTextDraws = 0;
-  const before = { cam: cam(), pixels: sample() };
+  window.__bhTimeArcs = 0;
+  drain();
+  /* 负控（只在测试探针里）：吞掉时间层的压扁地面弧，并在人物位置多画一层同色填充。
+     用来证明“时间层落笔”和“人物叠影”两条断言真的有鉴别力，不写进任何产品文件。 */
+  let restore = null;
+  if (negative) {
+    const wrappedEllipse = proto.ellipse;
+    proto.ellipse = function (x, y, rx, ry, rotation, start, end) {
+      if (
+        this.canvas && this.canvas.id === 'story'
+        && Math.abs(ry - 0.2 * rx) < 0.01
+        && Math.abs(Number(start) - Math.PI * 1.04) < 0.01
+      ) {
+        window.__bhSigPath = false;
+        return undefined;
+      }
+      return wrappedEllipse.apply(this, arguments);
+    };
+    restore = () => {
+      proto.ellipse = wrappedEllipse;
+    };
+  }
+  let ghost = false;
+  const maybeGhost = () => {
+    if (!negative || ghost) return;
+    ghost = true;
+    ctx.save();
+    ctx.fillStyle = 'rgba(150, 174, 196, 0.34)';
+    ctx.translate(Math.round(canvas.clientWidth) - 78, 0);
+    ctx.beginPath();
+    ctx.fill();
+    ctx.fill();
+    ctx.restore();
+  };
+  const beforeSnap = sample();
+  const before = { cam: cam(), pixels: beforeSnap.pixels, band: beforeSnap.band };
   window.BHStory.update({ scene: 'config' });
+  maybeGhost();
   const rows = [];
+  const tail = [];
   const started = performance.now();
   while (performance.now() - started < 1460) {
     const state = cam();
     const time = state.time || {};
+    const snap = sample();
+    tail.push(...snap.alphas);
+    while (tail.length > 6) tail.shift();
     rows.push({
       t: +(performance.now() - started).toFixed(1),
       phase: String(time.phase == null ? 'missing' : time.phase),
       p: Number.isFinite(Number(time.progress)) ? Number(time.progress) : null,
+      l: Number.isFinite(Number(time.local)) ? Number(time.local) : null,
       x: Number(state.x),
       active: Boolean(state.active),
-      pixels: sample(),
+      pixels: snap.pixels,
+      band: snap.band,
+      arcs: snap.arcs,
+      alphas: snap.alphas,
     });
     await new Promise((resolve) => setTimeout(resolve, 28));
   }
   await new Promise((resolve) => setTimeout(resolve, 320));
-  const idleA = { cam: cam(), pixels: sample() };
+  const idleASnap = sample();
+  const idleA = { cam: cam(), pixels: idleASnap.pixels, band: idleASnap.band, arcs: idleASnap.arcs };
   await new Promise((resolve) => setTimeout(resolve, 260));
-  const idleB = { cam: cam(), pixels: sample() };
+  const idleBSnap = sample();
+  const idleB = { cam: cam(), pixels: idleBSnap.pixels, band: idleBSnap.band, arcs: idleBSnap.arcs };
+  if (restore) restore();
   return {
     before: before,
     rows: rows,
     idleA: idleA,
     idleB: idleB,
+    tail: tail,
+    negative: negative,
+    ghost: ghost,
     frames: window.__bhFaceFrames || [],
     textDraws: window.__bhTextDraws || 0,
   };
@@ -723,6 +853,7 @@ async (facts) => {
   if (!quiet) return { error: '减少动态切换后画布仍在连续绘制' };
   window.BHStory.update(Object.assign({}, facts, { scene: 'status' }));
   await new Promise((resolve) => setTimeout(resolve, 260));
+  const before = { cam: cam(), pixels: sample() };
   window.BHStory.update({ scene: 'config' });
   const immediate = cam();
   const pixelsA = sample();
@@ -731,7 +862,14 @@ async (facts) => {
   const draws = window.__bhDrawCount || 0;
   const after = cam();
   const pixelsB = sample();
-  return { immediate: immediate, after: after, draws: draws, pixelsA: pixelsA, pixelsB: pixelsB };
+  return {
+    before: before,
+    immediate: immediate,
+    after: after,
+    draws: draws,
+    pixelsA: pixelsA,
+    pixelsB: pixelsB,
+  };
 }
 """
 
@@ -3516,7 +3654,7 @@ def pixel_diff(left: list[Any] | None, right: list[Any] | None) -> float | None:
 
 
 def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-    """跨组 1200ms：accelerate→elapse→settle→idle 分阶段可见，终态清理且不漂移。"""
+    """跨组 1200ms：三段时间层真的落笔、终态清理、收尾无残墨、人物无叠影。"""
     rows = [row for row in (sampled.get("rows") or []) if isinstance(row, dict)]
     order = ("accelerate", "elapse", "settle", "idle")
     phases = [str(row.get("phase")) for row in rows]
@@ -3525,6 +3663,8 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
     order_ok = all(first[name] >= 0 for name in order) and all(
         first[left] < first[right] for left, right in zip(order, order[1:])
     )
+
+    # 世界位移差异（旁证：只能说明镜头在动，不能说明时间层落笔）
     phase_diff: dict[str, float] = {}
     for name in ("accelerate", "elapse", "settle"):
         diffs: list[float] = []
@@ -3539,7 +3679,43 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
                     diffs.append(diff)
             previous = row.get("pixels") or []
         phase_diff[name] = max(diffs) if diffs else 0.0
-    changed = all(phase_diff[name] >= 0.03 for name in phase_diff)
+
+    # 时间层落笔指纹：drawTimeRings 画出的压扁地面弧（ry≈0.2rx）在 stroke 时的 alpha
+    arcs: dict[str, int] = {}
+    ink: dict[str, float] = {}
+    for name in ("accelerate", "elapse", "settle", "idle"):
+        alphas = [
+            float(a)
+            for row in rows
+            if str(row.get("phase")) == name
+            for a in (row.get("alphas") or [])
+        ]
+        arcs[name] = sum(int(row.get("arcs") or 0) for row in rows if str(row.get("phase")) == name)
+        ink[name] = max(alphas) if alphas else 0.0
+    idle_arcs = int((sampled.get("idleA") or {}).get("arcs") or 0) + int(
+        (sampled.get("idleB") or {}).get("arcs") or 0
+    )
+    layer_ok = (
+        all(arcs[name] >= 3 for name in ("accelerate", "elapse", "settle"))
+        and arcs["idle"] == 0
+        and idle_arcs == 0
+    )
+    ink_ok = (
+        all(ink[name] >= 0.02 for name in ("accelerate", "elapse", "settle"))
+        and max(ink.values()) <= 0.45
+    )
+    # 收尾连续性：进入 idle 之前最后几笔必须淡到不可见，不能在清理时整层跳掉
+    tail = [float(a) for a in (sampled.get("tail") or []) if isinstance(a, (int, float))]
+    tail_ink = max(tail) if tail else None
+    settle_ink = float(ink.get("settle") or 0)
+    tail_ratio = (tail_ink / settle_ink) if (tail_ink is not None and settle_ink > 0) else None
+    # 收尾既要肉眼不可见（≤0.02），也要相对沉积峰值已经衰减到极小（≤0.15），两条都满足才叫“淡出而非跳变”
+    tail_ok = (
+        tail_ink is not None
+        and tail_ink <= 0.02
+        and tail_ratio is not None
+        and tail_ratio <= 0.15
+    )
 
     progress = [float(row.get("p") or 0) for row in rows if str(row.get("phase")) != "missing"]
     monotonic = all(b >= a - 0.001 for a, b in zip(progress, progress[1:])) if progress else False
@@ -3559,51 +3735,97 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         (sampled.get("idleA") or {}).get("pixels"), (sampled.get("idleB") or {}).get("pixels")
     )
     idle_clean = idle_diff is not None and idle_diff <= 0.02
+    # 终态必须是新段画面，而不是跨组前的旧画面
+    before = sampled.get("before") or {}
+    before_cam = before.get("cam") or {}
+    before_x = float(before_cam.get("x") or 0)
+    before_diff = pixel_diff(before.get("pixels"), (sampled.get("idleA") or {}).get("pixels"))
+    drawn_new_ok = (
+        abs(before_x) <= 0.02 and before_diff is not None and before_diff >= 0.05
+    )
 
-    frames = [frame for frame in (sampled.get("frames") or []) if isinstance(frame, list) and frame]
-    faded = sum(1 for frame in frames for face in frame if float((face or {}).get("a") or 0) < 0.30)
+    # 人物叠影：人物随世界轴平移，先把屏幕 x 换算回世界坐标再判重；
+    # 同一世界位置在一帧里出现两次 = 半透明叠影，与 alpha 高低无关（合法淡入不算）。
+    frames = [
+        frame
+        for frame in (sampled.get("frames") or [])
+        if isinstance(frame, dict) and (frame.get("faces") or [])
+    ]
     duplicate = 0
+    face_alpha: list[float] = []
     for frame in frames:
-        xs = sorted(float((face or {}).get("x") or 0) for face in frame)
+        cam_x = float(frame.get("camX") or 0)
+        width = float(frame.get("w") or 0)
+        xs = sorted(
+            round(float((face or {}).get("x") or 0) + cam_x * width, 1)
+            for face in (frame.get("faces") or [])
+        )
+        face_alpha.extend(float((face or {}).get("a") or 0) for face in (frame.get("faces") or []))
         duplicate += sum(1 for a, b in zip(xs, xs[1:]) if abs(b - a) < 2.0)
-    overload = sum(1 for frame in frames if len(frame) > 4)
+    ghost_free = bool(frames) and duplicate == 0
     text_draws = int(sampled.get("textDraws") or 0)
-    figures_ok = bool(frames) and faded == 0 and duplicate == 0 and overload == 0
+
+    ok = (
+        order_ok
+        and all(phase_diff[name] >= 0.03 for name in phase_diff)
+        and layer_ok
+        and ink_ok
+        and tail_ok
+        and monotonic
+        and reached_one
+        and idle_settled
+        and idle_clean
+        and drawn_new_ok
+        and ghost_free
+        and text_draws == 0
+    )
     detail = {
         "order": order_ok,
         "counts": counts,
         "first": first,
         "phase_diff": {name: round(value, 4) for name, value in phase_diff.items()},
+        "arcs": arcs,
+        "ink": {name: round(value, 3) for name, value in ink.items()},
+        "layer": layer_ok,
+        "tail_ink": None if tail_ink is None else round(tail_ink, 4),
+        "tail_ratio": None if tail_ratio is None else round(tail_ratio, 3),
         "monotonic": monotonic,
         "reached_one": reached_one,
         "idle_settled": idle_settled,
         "idle_diff": None if idle_diff is None else round(idle_diff, 4),
+        "before_x": before_x,
+        "before_diff": None if before_diff is None else round(before_diff, 4),
         "figure_frames": len(frames),
-        "faded_faces": faded,
         "duplicate_faces": duplicate,
-        "overload_frames": overload,
+        "face_alpha_min": round(min(face_alpha), 3) if face_alpha else None,
         "text_draws": text_draws,
     }
-    ok = (
-        order_ok
-        and changed
-        and monotonic
-        and reached_one
-        and idle_settled
-        and idle_clean
-        and figures_ok
-        and text_draws == 0
-    )
     text = (
         f"阶段顺序={order_ok} 采样帧数={counts} 首现下标={first}"
-        f"；阶段像素差异 {detail['phase_diff']}（每段须≥0.03）"
+        f"；时间层落笔 {arcs}（前三段每段须≥3，idle 须为 0）最大墨量 {detail['ink']}"
+        f"；收尾墨量={detail['tail_ink']}（须≤0.02）占沉积峰值={detail['tail_ratio']}（须≤0.15）"
+        f"；整幅差异 {detail['phase_diff']}（须≥0.03，仅作旁证）"
         f"；进度单调={monotonic} 终值=1 判定={reached_one}"
         f"；终态 {idle_time} x={idle_a.get('x')} active={idle_a.get('active')}"
         f"；静止差异={detail['idle_diff']}（须≤0.02）"
-        f"；人物帧 {len(frames)} 半透明人脸={faded} 同位置重复={duplicate} 超量帧={overload}"
+        f"；跨组前 x={before_x} 与终帧差异={detail['before_diff']}（须≥0.05）"
+        f"；人物帧 {len(frames)} 同世界位置重复={duplicate} 最低 alpha={detail['face_alpha_min']}"
         f"；时间层文字绘制={text_draws}（须为 0）"
     )
     return ok, text, detail
+
+
+def time_layer_negative_verdict(neg: dict[str, Any]) -> tuple[bool, str]:
+    """负控：吞掉时间层落笔、注入一帧人物重绘后，新断言必须判定失败。"""
+    ok, _, detail = time_layer_verdict(neg)
+    arcs = detail.get("arcs") or {}
+    duplicate = int(detail.get("duplicate_faces") or 0)
+    arcs_zero = all(int(arcs.get(name) or 0) == 0 for name in ("accelerate", "elapse", "settle", "idle"))
+    powered = (not ok) and arcs_zero and duplicate > 0
+    return powered, (
+        f"负控判定={ok}（须为 False）落笔={arcs}（须全 0，共 {arcs_zero}）"
+        f"人物重复={duplicate}（须>0）注入重绘={bool(neg.get('ghost'))}"
+    )
 
 
 async def sample_screen_contract(env: CheckEnv) -> None:
@@ -4252,6 +4474,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
             "时间沉淀镜头分阶段且终态清理",
+            "时间沉淀断言具备鉴别力（负控）",
             "减少动态跳过时间沉淀",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
@@ -5148,14 +5371,26 @@ async def suite_narrative(env: CheckEnv) -> None:
         try:
             await page.set_reduced_motion(False)
             await page.evaluate(_JS_FIGURE_PROBE_INSTALL)
-            sampled = await page.call(_JS_TIME_LAYER_SAMPLE, time_facts, timeout=45.0) or {}
+            sampled = await page.call(
+                _JS_TIME_LAYER_SAMPLE, {"facts": time_facts}, timeout=45.0
+            ) or {}
             if sampled.get("error"):
                 raise UiCheckError(str(sampled["error"]))
             ok, detail, _ = time_layer_verdict(sampled)
             log(f"时间沉淀采样：{detail}")
             env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", ok, detail)
+            # 负控：同样跑一遍，但让时间层不落笔、并在人物位置重绘一层
+            neg = await page.call(
+                _JS_TIME_LAYER_SAMPLE, {"facts": time_facts, "negative": True}, timeout=45.0
+            ) or {}
+            if neg.get("error"):
+                raise UiCheckError(str(neg["error"]))
+            powered, neg_detail = time_layer_negative_verdict(neg)
+            log(f"时间沉淀负控：{neg_detail}")
+            env.reporter.add("narrative", "时间沉淀断言具备鉴别力（负控）", powered, neg_detail)
         except (FixtureError, UiCheckError) as exc:
             env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))
+            env.reporter.add("narrative", "时间沉淀断言具备鉴别力（负控）", False, str(exc))
         finally:
             try:
                 await page.set_reduced_motion(True)
@@ -5173,6 +5408,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             immediate_time = immediate.get("time") or {}
             after_time = after.get("time") or {}
             reduced_diff = pixel_diff(reduced_run.get("pixelsA"), reduced_run.get("pixelsB"))
+            reduced_before = reduced_run.get("before") or {}
+            reduced_new = pixel_diff(reduced_before.get("pixels"), reduced_run.get("pixelsA"))
             reduced_ok = (
                 immediate_time.get("phase") == "idle"
                 and abs(float(immediate_time.get("progress", -1)) - 1.0) <= 0.001
@@ -5183,11 +5420,14 @@ async def suite_narrative(env: CheckEnv) -> None:
                 and int(reduced_run.get("draws") or 0) == 0
                 and reduced_diff is not None
                 and reduced_diff <= 0.02
+                and reduced_new is not None
+                and reduced_new >= 0.05
             )
             log(
                 f"减少动态采样：立即 {immediate_time} x={immediate.get('x')}"
                 f"；320ms 后 {after_time} x={after.get('x')}"
                 f"；画布绘制次数={reduced_run.get('draws')} 静止差异={reduced_diff}"
+                f"；新段差异={reduced_new}"
             )
             env.reporter.add(
                 "narrative",
@@ -5196,6 +5436,8 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"跨组后立即 {immediate_time} x={immediate.get('x')} active={immediate.get('active')}"
                 f"；320ms 后 {after_time} x={after.get('x')}"
                 f"；期间画布绘制次数={reduced_run.get('draws')}（须为 0）"
+                f"；跨组前 x={(reduced_before.get('cam') or {}).get('x')}"
+                f" 与新段差异={reduced_new}（须≥0.05，证明终态不是旧画面）"
                 f"；静止差异={reduced_diff}（须≤0.02）",
             )
         except (FixtureError, UiCheckError) as exc:
@@ -5216,6 +5458,7 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
         env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))
+        env.reporter.add("narrative", "时间沉淀断言具备鉴别力（负控）", False, str(exc))
         env.reporter.add("narrative", "减少动态跳过时间沉淀", False, str(exc))
 
 

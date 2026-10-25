@@ -633,11 +633,11 @@
     return v - Math.floor(v);
   }
 
-  /* 阶段包络：加速期升起，流逝期满，沉积期退去。 */
+  /* 阶段包络：加速期升起，流逝期满，沉积期退到零——local=1 时与 idle 完全一致，不留残墨。 */
   function timeEnvelope(phase, local) {
     if (phase === "accelerate") return 0.35 + 0.65 * local;
     if (phase === "elapse") return 1;
-    if (phase === "settle") return 1 - 0.72 * local;
+    if (phase === "settle") return 1 - local;
     return 0;
   }
 
@@ -695,16 +695,17 @@
     }
   }
 
-  /* 沉积：光尘落定后地面留下短横纹，只在沉积阶段存在。 */
-  function drawTimeBed(ctx, rt, local, ground) {
+  /* 沉积：光尘落定后地面留下短横纹，只在沉积阶段存在；两端都归零，进出都没有断点。 */
+  function drawTimeBed(ctx, rt, envelope, local, ground) {
     var W = rt.W;
     var k = clamp01(local);
-    if (k <= 0.01) return;
+    var ink = 0.15 * envelope * Math.sin(Math.PI * k);
+    if (ink <= 0.004) return;
     ctx.lineWidth = 1;
     for (var i = 0; i < 5; i++) {
       var width = W * (0.05 + 0.11 * hash01(i + 21)) * (0.4 + 0.6 * k);
       var cx = W * (0.1 + 0.19 * i) + W * 0.02 * Math.sin(k * 4 + i);
-      ctx.strokeStyle = rgba(rt.line, 0.15 * k * (1 - 0.22 * i));
+      ctx.strokeStyle = rgba(rt.line, ink * (1 - 0.22 * i));
       ctx.beginPath();
       ctx.moveTo(cx - width / 2, ground + 4 + i * 2.2);
       ctx.lineTo(cx + width / 2, ground + 4 + i * 2.2);
@@ -776,7 +777,7 @@
     drawTimeScars(ctx, rt, envelope, progress, ground);
     drawTimeRings(ctx, rt, envelope, progress, ground);
     drawTimeDust(ctx, rt, envelope, progress, ground);
-    if (phase === "settle") drawTimeBed(ctx, rt, clamp01(time.local), ground);
+    if (phase === "settle") drawTimeBed(ctx, rt, envelope, clamp01(time.local), ground);
     drawTimePassage(ctx, rt, envelope, progress, ground);
   }
 
