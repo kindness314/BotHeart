@@ -5330,6 +5330,7 @@ def edge_signature_verdict(sampled: dict[str, Any], pages: list[str]) -> tuple[b
 # 判定全部基于画布真实像素与真实视口几何，不看源码里有没有某个形状名称。
 _CAT_LEGACY_ME_X = 176.0
 _CAT_VIEW_MARGIN = 16.0
+_CAT_HAND_MARGIN = 24.0
 
 
 def _cat_frame(audit: dict[str, Any]) -> dict[str, float]:
@@ -5367,6 +5368,9 @@ def _cat_layout(audit: dict[str, Any]) -> dict[str, Any]:
     h_top = float(hand.get("y") or 0) or 0.44 * f
     h_h = float(hand.get("h") or 0) or 0.09 * f
     hand_box = (W - h_right - h_w, feet - h_top, W - h_right, feet - h_top + h_h)
+    # 她自己的剪影右界 = 手框左缘 - 1：手框已经把手的所有墨迹包住，这样切出来的
+    # 列扫描只会读到猫娘的墨迹；读到贴着这条守护线，就说明她的袖口已经伸进手框。
+    her_right = max(cx + 0.05 * f, hand_box[0] - 1.0)
     boxes = {
         "ears": (cx - 0.09 * f, feet - 1.08 * f, cx + 0.09 * f, feet - 0.86 * f),
         "hair": (cx - 0.10 * f, feet - 0.94 * f, cx + 0.10 * f, feet - 0.70 * f),
@@ -5375,7 +5379,10 @@ def _cat_layout(audit: dict[str, Any]) -> dict[str, Any]:
         "handRight": (cx + 0.05 * f, feet - 0.52 * f, cx + 0.16 * f, feet - 0.36 * f),
         "legs": (cx - 0.10 * f, feet - 0.34 * f, cx + 0.10 * f, feet - 0.02 * f),
         "tail": (cx + 0.05 * f, feet - 0.58 * f, min(W - 1, cx + 0.30 * f), feet - 0.14 * f),
-        "catAll": (cx - 0.20 * f, feet - 1.10 * f, W - 1, feet + 4),
+        # 猫娘专属框：从她的中心一直到手框左缘，伸进来的手一个像素都不参与。
+        "cat": (cx - 0.20 * f, feet - 1.10 * f, her_right, feet + 4),
+        # 手部高度带上的她：读出来的 maxX 就是“她右袖/肩在这条带上的最外缘”。
+        "catAtHand": (cx - 0.20 * f, hand_box[1], her_right, hand_box[3]),
         "server": server_box,
         "hand": hand_box,
     }
@@ -5394,23 +5401,98 @@ def _cat_layout(audit: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def cat_viewport_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, str, dict[str, Any]]:
+def _sample_problems(samples: dict[str, dict[str, Any]], required: tuple[str, ...]) -> list[str]:
+    """采样清单本身要成立：一个都不能缺，一个都不能报错（否则判据读到的是空气）。"""
+    problems = [f"{label} 采样缺失（须真的采到）" for label in required if label not in samples]
+    for label, audit in samples.items():
+        if not audit:
+            problems.append(f"{label} 采样为空")
+        elif audit.get("error"):
+            problems.append(f"{label} 采样失败={audit.get('error')}")
+    return problems
+
+
+def hand_clearance_verdict(
+    samples: dict[str, dict[str, Any]],
+    required: tuple[str, ...] = ("1266px", "1800px"),
+    min_gap: float = 12.0,
+) -> tuple[bool, str, dict[str, Any]]:
+    """陪伴的手与猫娘右袖之间的水平净距：两个视口都必须真的分开。
+
+    两个读数都来自像素：手的左缘取自手框里的实心墨迹最小 x，她右袖的外缘取自
+    “手部高度带”里她剪影的最大 x（扫描窗右界 0.155f，手在 0.17f 之外，互不污染）。
+    """
+    problems = _sample_problems(samples, required)
+    rows: dict[str, Any] = {}
+    for label, audit in samples.items():
+        if not audit or audit.get("error"):
+            continue
+        layout = _cat_layout(audit)
+        W = layout["frame"]["W"]
+        hand_left = layout["hand"][0]
+        stats = audit.get("boxes") or {}
+        hand = stats.get("hand") or {}
+        side = stats.get("catAtHand") or {}
+        hand_min = hand.get("minX")
+        hand_max = hand.get("maxX")
+        arm_max = side.get("maxX")
+        opaque = int(hand.get("opaque") or 0)
+        gap = None
+        if hand_min is not None and arm_max is not None:
+            gap = round(float(hand_min) - float(arm_max), 1)
+        hand_right_gap = None if hand_max is None else round(W - float(hand_max), 1)
+        rows[label] = {
+            "hand_opaque": opaque,
+            "hand_minX": hand_min,
+            "arm_maxX": arm_max,
+            "gap": gap,
+            "canvas_right_gap": hand_right_gap,
+        }
+        if opaque < 150:
+            problems.append(f"{label} 手部实心像素={opaque}（须≥150，陪伴要有手）")
+        if arm_max is not None and float(arm_max) >= hand_left - 1.5:
+            problems.append(
+                f"{label} 猫娘右缘 canvas x={arm_max} 已经顶到手框左缘 x={hand_left:.0f}"
+                "（她的袖口与手重叠，读不到净距）"
+            )
+        if gap is None:
+            problems.append(f"{label} 净距无法测量（手或袖口没有实心墨迹）")
+        elif gap < min_gap:
+            problems.append(
+                f"{label} 手左缘 canvas x={hand_min} 与她右袖 x={arm_max} 的净距={gap}px"
+                f"（须≥{min_gap:.0f}px，否则手指压在袖口上）"
+            )
+        if hand_right_gap is not None and hand_right_gap < _CAT_HAND_MARGIN:
+            problems.append(
+                f"{label} 手掌右缘 canvas x={hand_max}（须≤{W - _CAT_HAND_MARGIN:.0f}，"
+                f"离画布右缘 {hand_right_gap}px，否则掌被切掉）"
+            )
+    return (not problems), (
+        f"净距（手左缘-她右袖右缘/画布右缘净开）="
+        f"{ {k: (v['gap'], v['canvas_right_gap']) for k, v in rows.items()} }"
+        f"（须≥{min_gap:.0f}px）；问题={problems or '无'}"
+    ), {"rows": rows, "problems": problems}
+
+
+def cat_viewport_verdict(
+    samples: dict[str, dict[str, Any]],
+    required: tuple[str, ...] = ("1266px", "1800px"),
+) -> tuple[bool, str, dict[str, Any]]:
     """猫娘完整落在真实视口内：头/猫耳/连帽上衣/双手/双腿/尾巴都真的有墨，且右侧留足净距。
 
     画布比视口宽 48px 且左上角偏移 -24px：右缘净距必须按 `canvas.left + maxX` 换算回视口，
     直接用画布宽度会凭空多算 24px（这正是旧构图被裁却仍能“通过”的原因）。
+    右缘只量猫娘自己（`cat` 框到 ±0.20f）；伸进来的手另有 `hand_clearance_verdict` 单独把关。
     """
     parts: dict[str, Any] = {}
-    problems: list[str] = []
+    problems: list[str] = _sample_problems(samples, required)
     for label, audit in samples.items():
         if not audit or audit.get("error"):
-            problems.append(f"{label} 采样失败={audit.get('error') if audit else '空'}")
             continue
         layout = _cat_layout(audit)
         fr = layout["frame"]
         W = fr["W"]
         view_w = float((audit.get("view") or {}).get("w") or 0)
-        boxes = layout["boxes"]
         stats = audit.get("boxes") or {}
         need = {
             "ears": 120, "hair": 1200, "torso": 2000,
@@ -5422,10 +5504,10 @@ def cat_viewport_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, str,
             part_row[name] = opaque
             if opaque < minimum:
                 problems.append(f"{label} {name} 实心像素={opaque}（须≥{minimum}）")
-        cat_all = stats.get("catAll") or {}
-        max_x = cat_all.get("maxX")
+        cat_only = stats.get("cat") or {}
+        max_x = cat_only.get("maxX")
         if max_x is None:
-            problems.append(f"{label} 人物框内没有任何实心墨迹")
+            problems.append(f"{label} 猫娘框内没有任何实心墨迹")
             right_gap = None
             view_gap = None
         else:
@@ -5433,9 +5515,9 @@ def cat_viewport_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, str,
             right_gap = round(W - max_x, 1)
             view_gap = round(view_w - (fr["left"] + max_x), 1)
             if max_x > W - 40:
-                problems.append(f"{label} 人物右缘 canvas x={max_x}（须≤{W - 40:.0f}）")
+                problems.append(f"{label} 猫娘右缘 canvas x={max_x}（须≤{W - 40:.0f}）")
             if view_gap < _CAT_VIEW_MARGIN:
-                problems.append(f"{label} 人物右缘距视口右界={view_gap}px（须≥{_CAT_VIEW_MARGIN:.0f}）")
+                problems.append(f"{label} 猫娘右缘距视口右界={view_gap}px（须≥{_CAT_VIEW_MARGIN:.0f}）")
         if fr["left"] > -12 or W - view_w < 12:
             problems.append(
                 f"{label} 画布偏移={fr['left']} 画布宽-视口宽={W - view_w:.0f}"
@@ -5446,10 +5528,10 @@ def cat_viewport_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, str,
             "canvas_right_gap": right_gap,
             "viewport_right_gap": view_gap,
         }
-    ok = not problems and len(parts) >= 1
+    ok = not problems and all(label in parts for label in required)
     text = (
-        f"视口样本={list(samples)}；逐区实心像素={ {k: v['parts'] for k, v in parts.items()} }"
-        f"；右缘净距（画布/视口）={ {k: (v['canvas_right_gap'], v['viewport_right_gap']) for k, v in parts.items()} }"
+        f"视口样本={list(samples)}（须含 {list(required)}）；逐区实心像素={ {k: v['parts'] for k, v in parts.items()} }"
+        f"；猫娘右缘净距（画布/视口）={ {k: (v['canvas_right_gap'], v['viewport_right_gap']) for k, v in parts.items()} }"
         f"；问题={problems or '无'}"
     )
     return ok, text, {"parts": parts, "problems": problems}
@@ -5508,14 +5590,16 @@ def server_band_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, str, 
     ), {"rows": rows, "problems": problems}
 
 
-def companion_hand_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, str, dict[str, Any]]:
+def companion_hand_verdict(
+    samples: dict[str, dict[str, Any]],
+    required: tuple[str, ...] = ("on03", "off03", "on04", "off04", "band02"),
+) -> tuple[bool, str, dict[str, Any]]:
     """陪伴只剩“猫娘 + 一只手”：手随陪伴事实出现，且视觉带里没有第二个人的墨迹。"""
-    problems: list[str] = []
+    problems: list[str] = _sample_problems(samples, required)
     hand_pixels: dict[str, int] = {}
     residual: dict[str, Any] = {}
     for label, audit in samples.items():
         if not audit or audit.get("error"):
-            problems.append(f"{label} 采样失败")
             continue
         stats = (audit.get("boxes") or {}).get("hand") or {}
         opaque = int(stats.get("opaque") or 0)
@@ -5526,6 +5610,10 @@ def companion_hand_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, st
             problems.append(f"{label} 手部实心像素={opaque}（须≥150，陪伴要一只手真的伸向猫娘）")
         if label.startswith("off") and opaque > 20:
             problems.append(f"{label} 手部实心像素={opaque}（须≤20，无陪伴事实时不画手）")
+        if label.startswith("band") and opaque > 20:
+            problems.append(
+                f"{label} 手部实心像素={opaque}（须≤20，02 段人物还没成形，手不该出现）"
+            )
         if int(band.get("opaque") or 0) < 800:
             problems.append(f"{label} 视觉带实心墨迹={band.get('opaque')}（须≥800，猫娘真的在带内）")
         if float(band.get("ratio") or 0) > 0.02:
@@ -5535,9 +5623,57 @@ def companion_hand_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, st
             )
     ok = not problems and any(label.startswith("on") for label in hand_pixels)
     return ok, (
-        f"手部实心像素={hand_pixels}（on 段须≥150，off 段须≤20）"
+        f"手部实心像素={hand_pixels}（on 段须≥150，off/band 段须≤20）"
         f"；视觉带未归属=（像素, 占比）{residual}（须≤2%）；问题={problems or '无'}"
     ), {"hand": hand_pixels, "residual": residual, "problems": problems}
+
+
+_HEAD_CROWN_MAX = 0.90
+
+
+def _cat_head_block(inked: list[tuple[float, list[Any]]]) -> list[float]:
+    """把“头”从头骨/发型那一段切出来：猫耳合拢之后收，第一次比自己宽出 25%（且 ≥8px）就收尾。
+
+    这个切法锚在她自己的头顶宽度上（耳根合拢后的最宽行），所以肩线、帽兜、脖子
+    再宽也不会被算进头区——旧的 `top+0.10f .. top+0.26f` 硬窗正是靠这些越界行让
+    矩形头蒙过关的。
+    """
+    spans: list[float] = []
+    for _y, runs in inked:
+        if len(runs) != 1:
+            continue
+        span = float(runs[0][1]) - float(runs[0][0])
+        if len(spans) >= 3:
+            base = max(spans[:3])
+            if span >= max(base * 1.25, base + 8):
+                break
+        spans.append(span)
+    return spans
+
+
+def _cat_head_curve(head: list[float], f: float) -> tuple[list[str], dict[str, Any]]:
+    """头区宽度必须“头顶窄、颧骨宽”：矩形头（自上而下一样宽）在这里必然不达标。"""
+    n = len(head)
+    if n < 9:
+        return [f"头区可测行={n}（须≥9，头要能被行扫描量出来）"], {"rows": n}
+    cheek = max(head)
+    crown = head[int(round(0.25 * (n - 1)))]
+    ratio = (crown / cheek) if cheek > 0 else 0.0
+    detail = {
+        "rows": n,
+        "cheek": round(cheek, 1),
+        "crown": round(crown, 1),
+        "ratio": round(ratio, 2),
+    }
+    problems: list[str] = []
+    if cheek < 0.11 * f:
+        problems.append(f"头宽={cheek:.1f}（须≥{0.11 * f:.1f}）")
+    if ratio > _HEAD_CROWN_MAX:
+        problems.append(
+            f"头区头顶宽={crown:.0f} 与最宽处={cheek:.0f} 几乎一样（比={ratio:.2f}，"
+            f"须≤{_HEAD_CROWN_MAX:.2f}，否则就是矩形头）"
+        )
+    return problems, detail
 
 
 def cat_shape_verdict(audit: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -5572,18 +5708,10 @@ def cat_shape_verdict(audit: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]
     if not narrow:
         problems.append(f"猫耳不成对：头顶 {len(ear_rows)} 行里成对窄簇={len(narrow)}（须≥1，两簇之间要断开）")
 
-    # 2. 头不是矩形：头区各行宽度必须中间宽、上下窄。
-    head_rows = [span(runs) for y, runs in inked if top + 0.10 * f <= y <= top + 0.26 * f]
-    if len(head_rows) < 6:
-        problems.append(f"头区可测行={len(head_rows)}（须≥6）")
-    else:
-        widest, thinnest = max(head_rows), min(head_rows)
-        ratio = (widest - thinnest) / widest if widest > 0 else 0
-        detail["head"] = {"widest": round(widest, 1), "thinnest": round(thinnest, 1), "curve": round(ratio, 3)}
-        if widest < 0.11 * f:
-            problems.append(f"头宽={widest:.1f}（须≥{0.11 * f:.1f}）")
-        if ratio < 0.15:
-            problems.append(f"头区宽度几乎不变（曲线幅度={ratio:.2f}，须≥0.15，否则就是矩形头）")
+    # 2. 头不是矩形：先按肩线把头区切出来，再要求头顶明显窄于太阳穴（下面是圆/椭圆，不是一块方板）。
+    head_problems, head_detail = _cat_head_curve(_cat_head_block(inked), f)
+    detail["head"] = head_detail
+    problems.extend(head_problems)
 
     # 3. 连帽上衣：躯干剪影有收放，不是一块直板。
     torso_rows = [span(runs) for y, runs in inked if -0.70 * f <= y <= -0.44 * f]
@@ -5649,6 +5777,99 @@ def cat_shape_verdict(audit: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]
         problems.append(f"尾巴起点偏移={tail_dx}（须在身体列带之外，≥{0.04 * f:.1f}）")
 
     return (not problems), f"形态={detail}；问题={problems or '无'}", {"detail": detail, "problems": problems}
+
+
+def _fake_cat_audit(
+    hand_opaque: int = 600,
+    hand_min: float = 1240.0,
+    hand_max: float = 1272.0,
+    arm_max: float = 1220.0,
+    cat_max: float = 1218.0,
+) -> dict[str, Any]:
+    """造一份形状合法的 1266×803 审计读数，只用来给各条判据做负控。"""
+    return {
+        "canvas": {"w": 1314.0, "h": 851.0, "left": -24.0},
+        "view": {"w": 1266.0, "h": 803.0},
+        "cardRight": 984.0,
+        "metrics": {
+            "groundY": 0.72, "catX": 150.0, "catH": 0.44,
+            "hand": {"x": 42.0, "w": 32.0, "y": 217.0, "h": 30.0},
+            "server": {"rightInset": 234.0, "width": 58.0, "height": 255.0},
+        },
+        "boxes": {
+            name: {"opaque": 3000, "solid": 3200, "maxX": cat_max}
+            for name in ("ears", "hair", "torso", "handLeft", "handRight", "legs", "tail", "cat")
+        },
+        "band": {"opaque": 5000, "outside": 0, "ratio": 0.0},
+        "_overrides": {"hand_opaque": hand_opaque, "hand_min": hand_min,
+                       "hand_max": hand_max, "arm_max": arm_max, "cat_max": cat_max},
+    }
+
+
+def _audit_with_boxes(fake: dict[str, Any]) -> dict[str, Any]:
+    """把负控读数补上 `_fake_cat_audit` 里的手/袖/猫娘右缘三个像素读数。"""
+    audit = {k: v for k, v in fake.items() if k != "_overrides"}
+    o = fake["_overrides"]
+    boxes = dict(fake["boxes"])
+    boxes["hand"] = {"opaque": o["hand_opaque"], "minX": o["hand_min"], "maxX": o["hand_max"]}
+    boxes["catAtHand"] = {"opaque": 900, "maxX": o["arm_max"]}
+    boxes["cat"] = dict(boxes["cat"], maxX=o["cat_max"])
+    audit["boxes"] = boxes
+    return audit
+
+
+def t4a_rule_controls() -> tuple[bool, str, dict[str, Any]]:
+    """Task 4A 各条判据的负控：用合成输入证明它们真的会否掉坏的形状/几何（不是永远为真的伪测试）。
+
+    只测判据本身，不碰画布：头区曲线（矩形头）、02 段手部上限、采样清单、手与袖的净距。
+    """
+    checks: dict[str, bool] = {}
+    notes: list[str] = []
+
+    rectangle_head = [60.0] * 14
+    round_head = [6.0, 22.0, 38.0, 50.0, 57.0, 61.0, 63.0, 63.0, 62.0, 60.0, 58.0, 55.0, 53.0, 52.0]
+    rect_problems, rect_detail = _cat_head_curve(rectangle_head, 380.0)
+    round_problems, round_detail = _cat_head_curve(round_head, 380.0)
+    checks["矩形头被判据否掉"] = bool(rect_problems)
+    checks["圆头被判据接受"] = not round_problems
+    notes.append(f"矩形头={rect_detail} 否={rect_problems or '无'}")
+    notes.append(f"圆头={round_detail} 否={round_problems or '无'}")
+
+    fake_ok = _audit_with_boxes(_fake_cat_audit())
+    fake_hand_02 = _audit_with_boxes(_fake_cat_audit(hand_opaque=40))
+    ok_02_clean, text_02_clean, _ = companion_hand_verdict({
+        "on03": fake_ok, "off03": _audit_with_boxes(_fake_cat_audit(hand_opaque=0)),
+        "on04": fake_ok, "off04": _audit_with_boxes(_fake_cat_audit(hand_opaque=0)),
+        "band02": _audit_with_boxes(_fake_cat_audit(hand_opaque=0)),
+    })
+    ok_02_dirty, text_02_dirty, _ = companion_hand_verdict({
+        "on03": fake_ok, "off03": _audit_with_boxes(_fake_cat_audit(hand_opaque=0)),
+        "on04": fake_ok, "off04": _audit_with_boxes(_fake_cat_audit(hand_opaque=0)),
+        "band02": fake_hand_02,
+    })
+    checks["02 段手部 0 像素通过"] = ok_02_clean
+    checks["02 段手部 40 像素被否掉"] = not ok_02_dirty
+    notes.append(f"02 干净={text_02_clean}")
+    notes.append(f"02 脏={text_02_dirty}")
+
+    missing_problems = _sample_problems({"1266px": fake_ok}, ("1266px", "1800px"))
+    error_problems = _sample_problems({"1266px": fake_ok, "1800px": {"error": "采不到"}},
+                                      ("1266px", "1800px"))
+    ok_missing, text_missing, _ = cat_viewport_verdict({"1266px": fake_ok})
+    checks["缺 1800 样本被否掉"] = bool(missing_problems) and not ok_missing
+    checks["1800 采样异常被否掉"] = bool(error_problems)
+    notes.append(f"缺样本={missing_problems}；异常={error_problems}；判定={text_missing}")
+
+    tight = hand_clearance_verdict({"1266px": _audit_with_boxes(
+        _fake_cat_audit(hand_min=1230.0, arm_max=1241.0))}, required=())
+    loose = hand_clearance_verdict({"1266px": _audit_with_boxes(_fake_cat_audit())}, required=())
+    checks["-11px 净距被否掉"] = not tight[0]
+    checks["20px 净距被接受"] = loose[0]
+    notes.append(f"紧={tight[1]}")
+    notes.append(f"松={loose[1]}")
+
+    ok = all(checks.values())
+    return ok, f"负控={checks}；" + "；".join(notes), {"checks": checks}
 
 
 async def suite_narrative(env: CheckEnv) -> None:
@@ -6480,6 +6701,8 @@ async def suite_narrative(env: CheckEnv) -> None:
                 viewport_samples["1800px"] = await cat_audit(rich_facts, "config", layout_big)
                 big_detail = f"；大视口 画布={layout_big['frame']['W']:.0f}x{layout_big['frame']['H']:.0f}"
             except (FixtureError, UiCheckError) as exc:
+                # 采样失败必须写进样本里：两个视口都得真的采到，缺一个 / 报一次错就是 FAIL。
+                viewport_samples["1800px"] = {"error": str(exc)}
                 big_detail = f"；1800x1125 采样失败：{exc}"
             finally:
                 try:
@@ -6497,8 +6720,12 @@ async def suite_narrative(env: CheckEnv) -> None:
                 "on04": audit_04, "off04": audit_04_off, "band02": audit_02,
             })
             env.reporter.add("narrative", "陪伴只有猫娘与一只伸出的手", ok_hand, text_hand)
+            ok_clear, text_clear, _ = hand_clearance_verdict(viewport_samples)
+            env.reporter.add("narrative", "陪伴的手与猫娘右袖保持净距（1266/1800）", ok_clear, text_clear)
             ok_shape, text_shape, _ = cat_shape_verdict(audit_03)
             env.reporter.add("narrative", "猫娘形态按参考描摹可辨（猫耳/连帽衫/短发/尾巴）", ok_shape, text_shape)
+            ok_ctrl, text_ctrl, _ = t4a_rule_controls()
+            env.reporter.add("narrative", "4A 判据具备鉴别力（负控）", ok_ctrl, text_ctrl)
 
 
         # 窄屏：人物事实变化不生成任何人物局部，服务器与数据仍在画布上。

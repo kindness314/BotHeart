@@ -31,11 +31,16 @@
   var CAT_X = 150;
   var CAT_H = 0.44;
   var CAT_HALF = 0.2;
-  /* “我”只剩从画面右侧伸过来的一只手：袖口、手掌、四指。 */
-  var HAND_RIGHT = 36;
-  var HAND_W = 48;
+  /* “我”只剩从画面右侧伸过来的一只手：袖口、手掌、四指。
+   * 前景元素按屏幕像素定大小，不随她身高缩放——1800 视口下她更靠右，手若跟着 f 缩放
+   * 必然压到她的袖口和头发上。左缘由她右袖外缘（CAT_ARM_EDGE）加 HAND_GAP 推出来。 */
+  var HAND_GAP = 18;
+  var HAND_RX = 8;
+  var HAND_RY = 11;
+  var FINGER = 12;
+  var FINGER_BASE = 2;
   var HAND_TOP = 0.6;
-  var HAND_H = 0.12;
+  var CAT_ARM_EDGE = 0.15;
   /* 机器是起源，退到右侧视觉带里：卡片右缘之外、猫娘左侧。 */
   var SERVER_RIGHT = 234;
   var SERVER_W = 58;
@@ -51,7 +56,7 @@
   /* 手与机器的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
    * METRICS 冻结的只是顶层，这两个嵌套对象是活的单一来源。 */
   var LIVE = {
-    hand: { x: HAND_RIGHT, w: HAND_W, y: 0, h: 0 },
+    hand: { x: 0, w: 0, y: 0, h: 0 },
     server: { rightInset: SERVER_RIGHT, width: SERVER_W, height: 0 },
   };
 
@@ -893,30 +898,47 @@
     ctx.fill();
   }
 
-  /* “我”只剩一只手：从画面右侧伸进视觉带，掌与四指停在她身边。
-   * 整只手的墨迹都收在 HAND_W × HAND_H 的盒子里（她的右臂最右约 0.137f，盒子左缘在它之外），
-   * 袖子用横向渐变在她右侧淡出，实心墨迹因此不会越过 W-40。 */
+  /* “我”只剩一只手：从画面右侧伸进来，掌心与四指停在她右袖之外 HAND_GAP 处。
+   * 盒子由 handGeom 按她右袖外缘推出来（左缘 = 袖外缘 + 净距），指尖、掌、袖全部落在盒里，
+   * 因此两个视口都读得到同一段净距，掌右缘也不会越过 W-24。 */
+  function handGeom(rt) {
+    var W = rt.W;
+    var f = rt.H * CAT_H;
+    var cx = W - CAT_X;
+    var wy = rt.H * GROUND_Y - HAND_TOP * f;
+    /* 掌心 → 指墨迹最外缘：指根偏移 + 指长 + 圆头笔的半线宽与余量。 */
+    var reach = FINGER_BASE + FINGER + 6;
+    var px = Math.min(cx + CAT_ARM_EDGE * f + HAND_GAP + reach, W - 24 - HAND_RX - 2);
+    return {
+      px: px,
+      wy: wy,
+      left: px - reach - 2,
+      right: px + HAND_RX + 2,
+      top: wy - HAND_RY - 4,
+      bottom: wy + HAND_RY + 4,
+    };
+  }
+
   function drawCompanionHand(ctx, rt, alpha) {
     var k = clamp01(alpha);
     if (k <= 0.004 || !rt.wide) return;
     var W = rt.W;
-    var f = rt.H * CAT_H;
-    var ground = rt.H * GROUND_Y;
-    var px = W - HAND_RIGHT - HAND_W / 2;
-    var wy = ground - 0.54 * f;
+    var g = handGeom(rt);
+    var px = g.px;
+    var wy = g.wy;
     var skin = mix(SKIN, WARM, 0.22 + rt.warm * 0.4);
 
-    /* 袖子：从右缘伸进来，越过 W-34 之前淡到不可见。 */
-    var sleeve = ctx.createLinearGradient(px, 0, W - 34, 0);
+    /* 袖子：从右缘伸进来，越过 W-2 之前淡到不可见。 */
+    var sleeve = ctx.createLinearGradient(px, 0, W - 2, 0);
     sleeve.addColorStop(0, "rgba(" + BODY + "," + 0.95 * k + ")");
-    sleeve.addColorStop(0.55, "rgba(" + BODY + "," + 0.85 * k + ")");
+    sleeve.addColorStop(0.6, "rgba(" + BODY + "," + 0.8 * k + ")");
     sleeve.addColorStop(1, "rgba(" + BODY + ",0)");
     ctx.fillStyle = sleeve;
     ctx.beginPath();
-    ctx.moveTo(px + 0.006 * f, wy - 0.033 * f);
-    ctx.quadraticCurveTo(W - 60, wy - 0.05 * f, W - 6, wy - 0.062 * f);
-    ctx.lineTo(W - 6, wy + 0.086 * f);
-    ctx.quadraticCurveTo(W - 60, wy + 0.07 * f, px + 0.008 * f, wy + 0.033 * f);
+    ctx.moveTo(px - 2, wy - 13);
+    ctx.quadraticCurveTo(W - 40, wy - 17, W - 6, wy - 20);
+    ctx.lineTo(W - 6, wy + 20);
+    ctx.quadraticCurveTo(W - 40, wy + 17, px - 2, wy + 13);
     ctx.closePath();
     ctx.fill();
 
@@ -924,32 +946,41 @@
     ctx.strokeStyle = rgba(mix(MINT, [120, 170, 170], 0.4), 0.5 * k);
     ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.moveTo(px + 0.014 * f, wy - 0.03 * f);
-    ctx.lineTo(px + 0.014 * f, wy + 0.03 * f);
+    ctx.moveTo(px - 1, wy - 10);
+    ctx.lineTo(px - 1, wy + 10);
     ctx.stroke();
 
     /* 掌与指的淡入比袖子快一档：手一出现就是实心的一只手，袖口边缘还留着过渡。 */
     var solid = Math.min(1, 1.25 * k);
+    var shade = mix(skin, [148, 120, 104], 0.45);
     ctx.fillStyle = rgba(skin, 0.96 * solid);
     ctx.beginPath();
-    ctx.ellipse(px, wy, 0.03 * f, 0.032 * f, 0, 0, Math.PI * 2);
+    ctx.ellipse(px, wy, HAND_RX, HAND_RY, 0, 0, Math.PI * 2);
+    ctx.fill();
+    /* 腕根一小片暗面：把手掌从袖口里“拔”出来，指根与掌心因此有分界。 */
+    ctx.fillStyle = rgba(shade, 0.35 * solid);
+    ctx.beginPath();
+    ctx.ellipse(px + 3, wy + 1, HAND_RX * 0.62, HAND_RY * 0.7, 0, 0, Math.PI * 2);
     ctx.fill();
 
     /* 四指朝她的方向微曲、长短不一，拇指压在下缘：一眼是手，不是一块色块。 */
     ctx.strokeStyle = rgba(skin, 0.95 * solid);
-    ctx.lineWidth = 0.011 * f;
+    ctx.lineWidth = 4;
     ctx.lineCap = "round";
     for (var i = 0; i < 4; i++) {
-      var fy = wy - 0.024 * f + i * 0.014 * f;
-      var len = 0.05 * f - Math.abs(i - 1.4) * 0.006 * f;
+      var fy = wy - 9 + i * 6;
+      var len = FINGER - Math.abs(i - 1.4) * 1.6;
       ctx.beginPath();
-      ctx.moveTo(px - 0.006 * f, fy);
-      ctx.quadraticCurveTo(px - 0.006 * f - len * 0.6, fy - 0.004 * f, px - 0.006 * f - len, fy - 0.012 * f + i * 0.003 * f);
+      ctx.moveTo(px - 6, fy);
+      ctx.quadraticCurveTo(px - 6 - len * 0.6, fy - 1.5, px - 6 - len, fy - 3 + i);
       ctx.stroke();
     }
+    /* 拇指比四指暗半档，压在下缘，指根不会和四指糊成一块。 */
+    ctx.strokeStyle = rgba(shade, 0.9 * solid);
+    ctx.lineWidth = 4.2;
     ctx.beginPath();
-    ctx.moveTo(px - 0.004 * f, wy + 0.026 * f);
-    ctx.quadraticCurveTo(px - 0.022 * f, wy + 0.032 * f, px - 0.034 * f, wy + 0.012 * f);
+    ctx.moveTo(px - 2, wy + 9);
+    ctx.quadraticCurveTo(px - 10, wy + 12, px - 14, wy + 5);
     ctx.stroke();
   }
 
@@ -1593,8 +1624,11 @@
     runtime.line = mix(MACHINE, WARM, Math.min(0.72, runtime.warm * 0.6 + (level >= 4 ? 0.12 : 0)));
     runtime.wide = (Number(frame.viewW) || W) >= NARROW;
     /* 手与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
-    LIVE.hand.y = HAND_TOP * H * CAT_H;
-    LIVE.hand.h = HAND_H * H * CAT_H;
+    var hg = handGeom(runtime);
+    LIVE.hand.x = W - hg.right;
+    LIVE.hand.w = hg.right - hg.left;
+    LIVE.hand.y = H * GROUND_Y - hg.top;
+    LIVE.hand.h = hg.bottom - hg.top;
     LIVE.server.height = SERVER_H * H;
     return runtime;
   }
