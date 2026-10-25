@@ -656,7 +656,9 @@ async () => {
   const memRows = doc.querySelector('#memRows');
   return {
     news: text('#errtext'),
-    memEmpty: text('#memEmpty'),
+    memEmpty: text('#memEmpty .se-main'),
+    memNext: text('#memEmpty .se-next'),
+    chatEmpty: text('#chatEmpty .se-next'),
     historyInitial: historyChannels ? (historyChannels.textContent || '').trim() : null,
     memoryInitial: memRows ? (memRows.textContent || '').trim() : null,
   };
@@ -681,6 +683,8 @@ _JS_SCREEN_TEXT = """
     historyMessages: '#historyMessages',
     memRows: '#memRows',
     memEmpty: '#memEmpty',
+    memEmptyMain: '#memEmpty .se-main',
+    memEmptyNext: '#memEmpty .se-next',
   };
   const out = { key: key, texts: {} };
   for (const name in nodes) {
@@ -693,6 +697,44 @@ _JS_SCREEN_TEXT = """
     };
   }
   return out;
+})()
+"""
+
+# 世界层探针：地平线是画布上真实画出来的一条线，取像素判断它落在哪一行。
+_JS_WORLD_HORIZON = """
+(() => {
+  const cv = document.querySelector('#story');
+  if (!cv || !cv.getContext) return null;
+  const g = cv.getContext('2d');
+  const dpr = cv.width / Math.max(1, cv.clientWidth);
+  const cssH = cv.clientHeight;
+  const rowAt = (y) => Math.min(cv.height - 1, Math.max(0, Math.round(y * dpr)));
+  const scan = (y) => {
+    const data = g.getImageData(0, y, cv.width, 1).data;
+    let count = 0, left = -1, right = -1;
+    for (let x = 0; x < cv.width; x++) {
+      if (data[x * 4 + 3] > 6) { count++; if (left < 0) left = x; right = x; }
+    }
+    return { count: count, left: left, right: right };
+  };
+  const y0 = Math.round(cssH * 0.72);
+  let best = { count: 0, left: -1, right: -1, y: rowAt(y0) };
+  try {
+    for (const y of [y0 - 1, y0, y0 + 1]) {
+      const hit = scan(rowAt(y));
+      if (hit.count > best.count) best = { count: hit.count, left: hit.left, right: hit.right, y: rowAt(y) };
+    }
+  } catch (e) {
+    return { error: String((e && e.message) || e) };
+  }
+  let bottom = 0;
+  try { bottom = scan(rowAt(cssH * 0.94)).count; } catch (e) { bottom = -1; }
+  return {
+    w: cv.width, h: cv.height, dpr: +dpr.toFixed(2), cssH: cssH,
+    y: best.y, cssY: +(best.y / dpr).toFixed(1),
+    count: best.count, ratio: +(best.count / Math.max(1, cv.width)).toFixed(3),
+    span: best.right - best.left, bottomCount: bottom,
+  };
 })()
 """
 
@@ -762,6 +804,46 @@ _JS_SCREEN_LAYOUT = """
   addReadable('chatInput', '#chatText');
   addReadable('memEmpty', '#memEmpty');
   addReadable('memRows', '#memRows');
+
+  /* 空态层级：主文案 + 下一步都必须真的画出来（看得见、非零高度） */
+  const seBox = (el) => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return {
+      text: (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
+      visible: r.width > 1 && r.height > 1 && st.display !== 'none' && st.visibility !== 'hidden',
+      top: +r.top.toFixed(1),
+      bottom: +r.bottom.toFixed(1),
+      h: +r.height.toFixed(1),
+    };
+  };
+  const emptyEl = panel.querySelector('.screen-empty:not(.hidden)');
+  const empty = emptyEl
+    ? {
+        sel: '#' + (emptyEl.id || '') + (emptyEl.id ? '' : '.' + String(emptyEl.className).trim().split(/\\s+/).join('.')),
+        main: seBox(emptyEl.querySelector('.se-main')),
+        next: seBox(emptyEl.querySelector('.se-next')),
+        box: seBox(emptyEl),
+      }
+    : null;
+
+  /* 状态页 banner 右侧：曾经是一整面实心主题色，必须退回线框/渐变 */
+  const side = panel.querySelector('#banner .side');
+  let bannerSide = null;
+  if (side) {
+    const st = getComputedStyle(side);
+    const m = /rgba?\\(([^)]+)\\)/.exec(st.backgroundColor || '');
+    const parts = m ? m[1].split(',').map((x) => Number(x.trim())) : [];
+    bannerSide = {
+      bg: st.backgroundColor,
+      alpha: parts.length === 4 ? +parts[3].toFixed(3) : parts.length === 3 ? 1 : 0,
+      bgImage: (st.backgroundImage || '').slice(0, 60),
+      hasGradient: (st.backgroundImage || '').indexOf('gradient') >= 0,
+      mark: ((side.querySelector('b') || {}).textContent || '').trim(),
+      w: +side.getBoundingClientRect().width.toFixed(1),
+    };
+  }
   return {
     key: key,
     viewport: { w: window.innerWidth, h: window.innerHeight },
@@ -791,6 +873,8 @@ _JS_SCREEN_LAYOUT = """
         }
       : null,
     readable: readable,
+    empty: empty,
+    bannerSide: bannerSide,
   };
 })()
 """
@@ -2570,6 +2654,37 @@ async def sample_screen_contract(env: CheckEnv) -> None:
     vw, vh = (int(v) for v in str(env.args.viewport).lower().split("x"))
     viewport_label = f"{vw}x{vh}"
 
+    async def empty_verdict(name: str, main_contains: str, next_contains: str) -> None:
+        """空态必须两级可读：主文案 + 下一步，且整块落在首屏里。"""
+        check = f"空态主文案与下一步可见（{name}，{viewport_label}）"
+        try:
+            layout = await page.evaluate(_JS_SCREEN_LAYOUT) or {}
+            panel = layout.get("panel") or {}
+            block = layout.get("empty") or {}
+            main = block.get("main") or {}
+            nxt = block.get("next") or {}
+            box = block.get("box") or {}
+            ok = (
+                main.get("visible") is True
+                and nxt.get("visible") is True
+                and main_contains in (main.get("text") or "")
+                and next_contains in (nxt.get("text") or "")
+                and float(box.get("h") or 0) > 40
+                and float(box.get("top") or -1) >= float(panel.get("top") or 0) - 1
+                and float(box.get("bottom") or 1e9) <= float(panel.get("bottom") or 0) + 1
+            )
+            reporter.add(
+                "narrative",
+                check,
+                ok,
+                f"块={block.get('sel')} 主文案={main.get('text')!r} 下一步={nxt.get('text')!r}"
+                f" 盒 {box.get('top')}~{box.get('bottom')} h={box.get('h')}"
+                f" 屏={panel.get('top')}~{panel.get('bottom')}",
+            )
+            log(f"空态 {name}：主文案={main.get('text')!r} 下一步={nxt.get('text')!r} 盒={box.get('top')}~{box.get('bottom')}")
+        except (FixtureError, UiCheckError) as exc:
+            reporter.add("narrative", check, False, str(exc))
+
     # ---- 1) 服务端初始文档文案：首屏未渲染完成前也读得出在做什么 ----
     try:
         doc_copy = await page.call(_JS_INITIAL_DOC_COPY, timeout=20.0) or {}
@@ -2583,7 +2698,19 @@ async def sample_screen_contract(env: CheckEnv) -> None:
             "narrative",
             "空记忆文案（初始文档）",
             doc_copy.get("memEmpty") == COPY_MEMORY_EMPTY,
-            f"#memEmpty 初始={doc_copy.get('memEmpty')!r}（期望 {COPY_MEMORY_EMPTY!r}）",
+            f"#memEmpty .se-main 初始={doc_copy.get('memEmpty')!r}（期望 {COPY_MEMORY_EMPTY!r}）",
+        )
+        reporter.add(
+            "narrative",
+            "空记忆下一步（初始文档）",
+            bool((doc_copy.get("memNext") or "").strip()),
+            f"#memEmpty .se-next 初始={doc_copy.get('memNext')!r}",
+        )
+        reporter.add(
+            "narrative",
+            "空对话引导（初始文档）",
+            "记录会保存在本机" in (doc_copy.get("chatEmpty") or ""),
+            f"#chatEmpty .se-next 初始={doc_copy.get('chatEmpty')!r}（期望提到“记录会保存在本机”）",
         )
         initial_hint = doc_copy.get("historyInitial") or ""
         reporter.add(
@@ -2593,7 +2720,13 @@ async def sample_screen_contract(env: CheckEnv) -> None:
             f"#historyChannels 初始={initial_hint!r}（期望以 '正在读取' 开头）",
         )
     except (FixtureError, UiCheckError) as exc:
-        for name in ("首屏新闻条初始文案", "空记忆文案（初始文档）", "会话屏初始读取提示"):
+        for name in (
+            "首屏新闻条初始文案",
+            "空记忆文案（初始文档）",
+            "空记忆下一步（初始文档）",
+            "空对话引导（初始文档）",
+            "会话屏初始读取提示",
+        ):
             reporter.add("narrative", name, False, str(exc))
 
     # ---- 2) 空态：真实空库下由 loader 渲染 ----
@@ -2614,25 +2747,47 @@ async def sample_screen_contract(env: CheckEnv) -> None:
         )
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "空会话文案（真实空库）", False, str(exc))
+    await empty_verdict("history", "选择左侧通道查看聊天记录", "这里就会出现记录")
 
     try:
         await page.go_to("memories")
         await page.wait_for(
-            "(() => { const el = document.querySelector('#memEmpty');"
+            "(() => { const el = document.querySelector('#memEmpty .se-main');"
             f" if (!el) return false; const r = el.getBoundingClientRect();"
             f" return r.height > 1 && el.textContent.trim() === {json.dumps(COPY_MEMORY_EMPTY)}; }})()",
             timeout=15.0,
         )
         screen = await page.evaluate(_JS_SCREEN_TEXT) or {}
-        entry = (screen.get("texts") or {}).get("memEmpty") or {}
+        texts = screen.get("texts") or {}
+        entry = texts.get("memEmptyMain") or {}
+        next_entry = texts.get("memEmptyNext") or {}
         reporter.add(
             "narrative",
             "空记忆文案（真实空库）",
             entry.get("text") == COPY_MEMORY_EMPTY and entry.get("visible") is True,
-            f"#memEmpty={entry.get('text')!r} visible={entry.get('visible')}",
+            f"#memEmpty .se-main={entry.get('text')!r} visible={entry.get('visible')}",
+        )
+        reporter.add(
+            "narrative",
+            "空记忆下一步（真实空库）",
+            bool((next_entry.get("text") or "").strip()) and next_entry.get("visible") is True,
+            f"#memEmpty .se-next={next_entry.get('text')!r} visible={next_entry.get('visible')}",
         )
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "空记忆文案（真实空库）", False, str(exc))
+    await empty_verdict("memories", "还没有记忆", "只有真实发生的对话会被记住")
+
+    # ---- 2c) 测试对话空态：空白区要有引导，不再是纯网格 ----
+    try:
+        await page.go_to("chat")
+        await page.wait_for(
+            "(() => { const el = document.querySelector('#chatEmpty .se-next');"
+            " if (!el) return false; return el.getBoundingClientRect().height > 1; })()",
+            timeout=15.0,
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", f"空态主文案与下一步可见（chat，{viewport_label}）", False, str(exc))
+    await empty_verdict("chat", "这里还没有对话", "记录会保存在本机")
 
     # ---- 3) 读取失败：文案只陈述失败与可重试，不猜测数据安全 ----
     await page.go_to("status")
@@ -2785,7 +2940,7 @@ async def sample_screen_contract(env: CheckEnv) -> None:
     try:
         await page.evaluate("(() => { const b = document.querySelector('#btnMemoryQuery'); if (b) b.click(); })()")
         await page.wait_for(
-            "(() => { const el = document.querySelector('#memEmpty');"
+            "(() => { const el = document.querySelector('#memEmpty .se-main');"
             f" if (!el) return false; const r = el.getBoundingClientRect();"
             f" return r.height > 1 && el.textContent.trim() === {json.dumps(COPY_MEMORY_EMPTY)}; }})()",
             timeout=15.0,
@@ -2899,6 +3054,57 @@ async def sample_screen_contract(env: CheckEnv) -> None:
             )
         except (FixtureError, UiCheckError) as exc:
             reporter.add("narrative", f"四屏构图无溢出且主操作在首屏（{key}，{viewport_label}）", False, str(exc))
+
+        # 状态页 banner 右侧：不能是实心主题色块
+        if key == "status":
+            side = layout.get("bannerSide") or {}
+            side_ok = (
+                float(side.get("w") or 0) > 20
+                and float(side.get("alpha") or 0) <= 0.12
+                and bool(side.get("hasGradient"))
+                and bool(side.get("mark"))
+            )
+            reporter.add(
+                "narrative",
+                f"状态页 banner 侧栏低存在感（{key}，{viewport_label}）",
+                side_ok,
+                f"底色={side.get('bg')!r} alpha={side.get('alpha')} 渐变={side.get('hasGradient')}"
+                f" 竖排标记={side.get('mark')!r} 宽={side.get('w')}",
+            )
+            log(f"banner 侧栏：底色={side.get('bg')!r} alpha={side.get('alpha')} 标记={side.get('mark')!r}")
+
+    # ---- 7) 世界层：地平线要落在可视区，不能被 pager 与整块卡片吃掉 ----
+    try:
+        await page.go_to("status")
+        await page.wait_for(
+            "(() => { const cv = document.querySelector('#story'); return !!cv && cv.width > 1; })()",
+            timeout=10.0,
+        )
+        world = await page.evaluate(_JS_WORLD_HORIZON) or {}
+        ratio = float(world.get("ratio") or 0)
+        css_h = float(world.get("cssH") or 0)
+        css_y = float(world.get("cssY") or -1)
+        band = css_y / css_h if css_h else -1
+        world_ok = (
+            not world.get("error")
+            and ratio >= 0.9
+            and 0.6 <= band <= 0.8
+            and float(world.get("bottomCount") or 0) < ratio * float(world.get("w") or 1) * 0.5
+        )
+        reporter.add(
+            "narrative",
+            f"背景地平线落在可视区（{viewport_label}）",
+            world_ok,
+            f"误差={world.get('error')} 行 {world.get('cssY')}/{css_h}（{band:.2f}H）"
+            f" 覆盖={world.get('ratio')} 跨距={world.get('span')} dpr={world.get('dpr')}"
+            f" 底部0.94H行像素={world.get('bottomCount')}",
+        )
+        log(
+            f"世界层：地平线 {world.get('cssY')}/{css_h}（{band:.2f}H）覆盖={world.get('ratio')}"
+            f" 跨距={world.get('span')} 底行={world.get('bottomCount')}"
+        )
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("narrative", f"背景地平线落在可视区（{viewport_label}）", False, str(exc))
     await page.go_to("status")
     await page.evaluate("(() => { const p = document.querySelector('.panel'); if (p) p.scrollTop = 0; })()")
 
@@ -3053,9 +3259,15 @@ async def suite_narrative(env: CheckEnv) -> None:
             "运行时恢复动态后画布重新绘制",
             "首屏新闻条初始文案",
             "空记忆文案（初始文档）",
+            "空记忆下一步（初始文档）",
+            "空对话引导（初始文档）",
             "会话屏初始读取提示",
             "空会话文案（真实空库）",
             "空记忆文案（真实空库）",
+            "空记忆下一步（真实空库）",
+            *[f"空态主文案与下一步可见（{key}，{env.args.viewport}）" for key in ("chat", "history", "memories")],
+            f"状态页 banner 侧栏低存在感（status，{env.args.viewport}）",
+            f"背景地平线落在可视区（{env.args.viewport}）",
             "读取失败文案（运行状态）",
             "轮播中被判失败后文案保持",
             "读取失败文案（会话）",

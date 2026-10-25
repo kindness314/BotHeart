@@ -400,7 +400,10 @@
       </div>
       <div class="card">
         <div id="memRows"><p class="hint">正在读取记忆…</p></div>
-        <p id="memEmpty" class="mem-empty hidden">还没有记忆。随着真实对话积累，这里会留下共同的轨迹。</p>
+        <div id="memEmpty" class="screen-empty hidden">
+          <p class="se-main">还没有记忆。随着真实对话积累，这里会留下共同的轨迹。</p>
+          <p class="se-next">先在「测试对话」里聊几句；只有真实发生的对话会被记住。</p>
+        </div>
       </div>
     </div></section>
 
@@ -632,7 +635,12 @@
         <button id="btnChatClear" class="btn" type="button">清空</button>
       </div>
       <div class="card chat-box">
-        <div id="chatMessages" class="chat-messages"></div>
+        <div id="chatMessages" class="chat-messages">
+          <div class="screen-empty" id="chatEmpty">
+            <p class="se-main">这里还没有对话。</p>
+            <p class="se-next">从这里开始一次真实对话，记录会保存在本机。</p>
+          </div>
+        </div>
         <div class="chat-input">
           <input type="text" id="chatText" placeholder="输入一句话，测试 bot 如何回应…" autocomplete="off">
           <button id="btnChatSend" class="btn btn-primary" type="button">发送</button>
@@ -652,7 +660,10 @@
         </div>
         <div class="card chat-box chat-main">
           <div id="historyMessages" class="chat-messages">
-            <p class="hint">选择左侧通道查看聊天记录</p>
+            <div class="screen-empty">
+              <p class="se-main">选择左侧通道查看聊天记录</p>
+              <p class="se-next">还没有会话时，先在「测试对话」里说一句话，这里就会出现记录。</p>
+            </div>
           </div>
           <div class="row" style="justify-content: center;">
             <button id="btnHistoryMore" class="btn hidden" type="button">加载更早</button>

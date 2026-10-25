@@ -604,8 +604,10 @@ h2 { font: 700 18px var(--serif-cn); letter-spacing: .08em; color: var(--fg-hi);
   position: absolute;
   right: 0; top: 0; bottom: 0;
   width: 14%;
-  background: var(--theme);
-  clip-path: polygon(18px 0, 100% 0, 100% 100%, 0 100%);
+  /* 低存在感：这一块原来是一整面实心主题色，抢走了状态文字的位置。
+     现在只留一条细边 + 极淡的青色渐变 + 点阵，作为版面的刻度而不是色块。 */
+  background: linear-gradient(90deg, transparent 0, rgba(24, 209, 255, .05) 58%, rgba(24, 209, 255, .11) 100%);
+  border-left: 1px solid var(--w-16);
 }
 
 .banner .side b {
@@ -613,18 +615,18 @@ h2 { font: 700 18px var(--serif-cn); letter-spacing: .08em; color: var(--fg-hi);
   right: var(--s3); bottom: var(--s3);
   writing-mode: vertical-rl;
   font: 400 11px var(--mono);
-  letter-spacing: .3em;
-  color: var(--ink-on-accent);
+  letter-spacing: .34em;
+  color: var(--w-46);
 }
 
 .banner .side::after {
   content: "";
   position: absolute;
   inset: 0;
-  background-image: radial-gradient(var(--w-22) 1.2px, transparent 1.4px);
+  background-image: radial-gradient(var(--w-16) 1.2px, transparent 1.4px);
   background-size: 6px 6px;
-  -webkit-mask-image: linear-gradient(90deg, var(--ink-0), transparent 75%);
-  mask-image: linear-gradient(90deg, var(--ink-0), transparent 75%);
+  -webkit-mask-image: linear-gradient(90deg, rgba(255, 255, 255, .55), transparent 68%);
+  mask-image: linear-gradient(90deg, rgba(255, 255, 255, .55), transparent 68%);
 }
 
 .halo-ring {
@@ -818,7 +820,9 @@ h3 {
 .mem .del:hover { color: var(--danger); }
 .cat { display: inline-block; width: 20px; height: 20px; margin-right: var(--s2); vertical-align: -4px;
   background: var(--pink); -webkit-mask: var(--cat-mask) center / contain no-repeat; mask: var(--cat-mask) center / contain no-repeat; }
-.mem-empty { border-top: 1px dashed var(--w-16); padding: var(--s4) 2px 0; color: var(--muted); font-size: 12.5px; }
+/* 记忆空态：卡片里的一块居中提示区（样式走 .screen-empty）
+   记忆卡本身贴着内容高度，给空态一个下限，让两行提示落在结果区中间而不是贴在顶部 */
+#memEmpty.screen-empty { min-height: clamp(180px, 26vh, 300px); padding: var(--s7) var(--s5); }
 
 /* ---------- 分页条 ---------- */
 
@@ -1027,6 +1031,33 @@ input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--theme); 
 }
 .empty-state.table-empty { border: none; background: none; margin: 0; padding: var(--s5) 0; }
 
+/* 四屏空态提示区：主文案一句 + 下一步一句，层级靠字号、字重与间距，不靠图标或色块 */
+.screen-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s2);
+  text-align: center;
+  padding: var(--s7) var(--s5);
+  border: 1px dashed var(--w-12);
+  clip-path: var(--cut-sm);
+  background: var(--w-03);
+}
+.screen-empty .se-main {
+  margin: 0;
+  font: 700 14px/1.7 var(--serif-cn);
+  letter-spacing: .06em;
+  color: var(--fg-dim);
+}
+.screen-empty .se-next {
+  margin: 0;
+  max-width: 32em;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--muted);
+}
+
 /* ---------- 服务状态卡 ---------- */
 
 .svc-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
@@ -1217,7 +1248,8 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
 .chat-box {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 280px);
+  /* 有上界的阅读区：1125px 高的屏幕上不再拉成一块无意义巨空 */
+  height: clamp(320px, 60vh, 600px);
   min-height: 320px;
   padding: 0;
   overflow: hidden;
@@ -1225,6 +1257,16 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
 }
 
 .chat-messages { flex: 1; overflow-y: auto; padding: var(--s4); scrollbar-width: thin; }
+
+/* 消息区空态铺满阅读区并居中：一眼看出“这里等一句话”，而不是顶部一行小字 */
+.chat-messages > .screen-empty {
+  height: 100%;
+  min-height: 180px;
+  padding: var(--s6);
+  border: none;
+  background: none;
+  clip-path: none;
+}
 
 .bubble {
   max-width: 72%;

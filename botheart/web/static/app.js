@@ -1648,8 +1648,17 @@ $("#apprStatus").addEventListener("change", () => {
 
 /* ---------------- 测试对话页 ---------------- */
 
+/* 消息区空态：DOM 常驻一份，清空后要放回去，否则面板又变成一片黑 */
+const CHAT_EMPTY_HTML =
+  '<div class="screen-empty" id="chatEmpty">' +
+  '<p class="se-main">这里还没有对话。</p>' +
+  '<p class="se-next">从这里开始一次真实对话，记录会保存在本机。</p>' +
+  "</div>";
+
 function appendChat(role, text) {
   const box = $("#chatMessages");
+  const empty = $("#chatEmpty");
+  if (empty) empty.remove();
   const div = document.createElement("div");
   div.className = "bubble " + role;
   div.textContent = text;
@@ -1695,7 +1704,7 @@ $("#chatText").addEventListener("keydown", (e) => {
   if (e.key === "Enter") sendChat();
 });
 $("#btnChatClear").addEventListener("click", () => {
-  $("#chatMessages").innerHTML = "";
+  $("#chatMessages").innerHTML = CHAT_EMPTY_HTML;
 });
 
 /* ---------------- 会话记录页 ---------------- */
@@ -1802,7 +1811,11 @@ async function loadHistoryMessages(older) {
   if (!older) {
     box.innerHTML = "";
     if (!items.length) {
-      box.innerHTML = '<p class="empty-state">该通道暂无消息</p>';
+      box.innerHTML =
+        '<div class="screen-empty">' +
+        '<p class="se-main">该通道暂无消息</p>' +
+        '<p class="se-next">换个通道看看，或回到「测试对话」说一句。</p>' +
+        "</div>";
     }
   }
   const prevHeight = box.scrollHeight;

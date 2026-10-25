@@ -16,6 +16,9 @@
   var MACHINE = [24, 209, 255];
   var WARM = [255, 148, 51];
   var MAX_RINGS = 9;
+  /* 地平线高度：必须落在视口里看得见的区域。0.94 会被底部 pager 挡住，
+     等于世界层不存在；0.72 让地面与人物站在内容区下缘，页边与卡片间隙都能看到。 */
+  var GROUND_Y = 0.72;
   var REDUCE_QUERY = "(prefers-reduced-motion: reduce)";
 
   var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0 };
@@ -66,16 +69,15 @@
 
   var figureMask = null, figureTint = null;
 
-  /* 人物在世界里的位置与比例：站在右侧地面上，不再铺满整块画布。
-     背景资源与绘制共用同一 box，避免两处常量漂移。 */
+  /* 人物在世界里的位置与比例：站在右侧地面上，不铺满画布，也不压出地平线去 */
   function figureBox() {
-    var fh = Math.round(H * 0.76);
-    var fw = Math.round(W * 0.46);
+    var fh = Math.round(H * 0.58);
+    var fw = Math.round(Math.min(W * 0.42, fh * 1.15));
     return {
       w: fw,
       h: fh,
-      x: Math.round(W - fw * 1.15),
-      y: Math.round(H * 0.94) - fh,
+      x: Math.round(W - fw * 1.12),
+      y: Math.round(H * GROUND_Y) - fh,
     };
   }
 
@@ -434,28 +436,46 @@
     ctx.globalAlpha = 1;
   }
 
-  /* 世界构图：地平线 + 地面环境光。光只在真实事实（记忆 / 会话）出现后亮起，
-     亮度与色温都来自 state，不用计时器制造“情绪”。 */
+  /* 世界构图：地平线 + 地面环境光。线始终看得见（冷色基线），
+     只有真实记忆 / 会话出现后地面才暖起来——亮度与色温都来自 state，不用计时器制造“情绪”。 */
   function drawWorld(color) {
-    var horizon = Math.round(H * 0.94);
-    ctx.setLineDash([2, 10]);
-    ctx.strokeStyle = rgba(color, 0.08 + view.warm * 0.05);
+    var horizon = Math.round(H * GROUND_Y) + 0.5;
+
+    /* 地平线：实线定调，下方一条虚线给地面一个尺度
+       亮度要能在页边与卡片间隙里被看见（≈+20 个色阶），但只是 1px 线，不压正文 */
+    ctx.strokeStyle = rgba(color, 0.18 + view.warm * 0.14);
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(W * 0.08, horizon);
-    ctx.lineTo(W * 0.92, horizon);
+    ctx.moveTo(0, horizon);
+    ctx.lineTo(W, horizon);
+    ctx.stroke();
+
+    ctx.setLineDash([2, 10]);
+    ctx.strokeStyle = rgba(color, 0.07 + view.warm * 0.06);
+    ctx.beginPath();
+    ctx.moveTo(0, horizon + 7);
+    ctx.lineTo(W, horizon + 7);
     ctx.stroke();
     ctx.setLineDash([]);
 
     if (view.warm <= 0.01) return;
+
+    /* 地面：地平线以下一整条很淡的暖色带，让“有地面”可被感知而不是一块黑 */
+    var band = ctx.createLinearGradient(0, horizon, 0, H);
+    band.addColorStop(0, rgba(mix(color, WARM, 0.7), 0.16 * view.warm));
+    band.addColorStop(1, rgba(color, 0));
+    ctx.fillStyle = band;
+    ctx.fillRect(0, horizon, W, H - horizon);
+
+    /* 人物脚下的环境光：位置来自 figureBox，强度来自真实事实 */
     var box = figureBox();
     var cx = box.x + box.w * 0.5;
-    var radius = Math.max(box.w, 220) * 1.25;
+    var radius = Math.max(box.w, 260) * 1.1;
     var g = ctx.createRadialGradient(cx, horizon, 0, cx, horizon, radius);
-    g.addColorStop(0, rgba(mix(MACHINE, WARM, 0.7), 0.1 * view.warm));
+    g.addColorStop(0, rgba(mix(MACHINE, WARM, 0.7), 0.18 * view.warm));
     g.addColorStop(1, rgba(color, 0));
     ctx.fillStyle = g;
-    ctx.fillRect(cx - radius, horizon - radius, radius * 2, radius);
+    ctx.fillRect(cx - radius, horizon - radius * 0.5, radius * 2, radius);
   }
 
   function drawRings(now, color, snap) {
