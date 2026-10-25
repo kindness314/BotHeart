@@ -1,12 +1,13 @@
 /* BotHeart 叙事画布 —— 只由真实运行状态驱动。
  *
  *   window.BHStory.update({ machineReady?, humanPresent?, memoryCount?, sessionCount?,
- *     activeDays?, preferenceCount?, correctionCount?, scene? })
- *   window.BHStory.getState() → 真实事实 + level + scene 只读快照
+ *     activeDays?, preferenceCount?, correctionCount?, scene?, page? })
+ *   window.BHStory.getState() → 真实事实 + level + scene + page 只读快照
  *
  * 四个功能组只改变观察重点，不推进阶段。六层只由真实事实累积：
  * 机器 → 人 → 成长 → 陪伴（不同日期互动）→ 爱（偏好/修正）→ 心（各层共存）。
  * 每层构图与直白说明同时变化；减少动态跟随系统偏好随时停止/启动。
+ * page 是 13 屏之一的页键（默认 status），只记录当前页，不新增路由、不推进世界轴。
  */
 (function () {
   "use strict";
@@ -22,8 +23,10 @@
   var STAGE_NAMES = ["连接中", "机器", "人", "成长", "陪伴", "爱", "心"];
   var SCENES = ["status", "session", "memory", "config"];
   var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
+  /* 13 屏页键：只用于世界构图，不新增路由；未知页键保持上一个已知页面。 */
+  var PAGES = ["status", "chat", "history", "tasks", "logs", "memories", "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals"];
   var WORLD_MOVE_MS = 850;
-  var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status" };
+  var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status", page: "status" };
   var view = { figure: 0, secondBeat: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
   var sceneWeights = { status: 1, session: 0, memory: 0, config: 0 };
   var shot = { active: false, progress: 1, direction: 1 };
@@ -81,6 +84,7 @@
       preferenceCount: state.preferenceCount,
       correctionCount: state.correctionCount,
       scene: state.scene,
+      page: state.page,
       level: levelOf(),
       camera: cameraSnapshot(),
     };
@@ -288,6 +292,10 @@
       }
       changed = true;
     }
+    if (typeof patch.page === "string" && PAGES.indexOf(patch.page) >= 0 && patch.page !== state.page) {
+      state.page = patch.page;
+      changed = true;
+    }
     updateNote();
     if (changed && !running) {
       if (world.active) start();
@@ -422,7 +430,7 @@
     ctx.fillRect(0, 0, W, H);
 
     if (level === 2) {
-      /* 人：右侧打开一个明确的空间入口，对应私设预留位。 */
+      /* 人：右侧打开一个明确的空间入口，对应宽屏右侧视觉带。 */
       var dx = W - 210, dy = H * 0.13, dw = 170, dh = H * 0.57;
       ctx.fillStyle = rgba(color, 0.09 * view.figure);
       ctx.fillRect(dx, dy, dw, dh);
@@ -523,7 +531,7 @@
     ctx.fillStyle = band;
     ctx.fillRect(0, horizon, W, H - horizon);
 
-    /* 私设预留位脚下的环境光；不加载任何现成人物资产。 */
+    /* 视觉带脚下的环境光；不加载任何现成人物资产。 */
     var cx = W - 110;
     var radius = 280;
     var g = ctx.createRadialGradient(cx, horizon, 0, cx, horizon, radius);

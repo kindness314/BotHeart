@@ -536,7 +536,7 @@ const bhNav = window.BHNav.create({
     currentTab = key;
     activeIdx = index;
     renderSubbar(index);
-    if (window.BHStory) window.BHStory.update({ scene: ["status", "session", "memory", "config"][groupOf(index)] });
+    if (window.BHStory) window.BHStory.update({ scene: ["status", "session", "memory", "config"][groupOf(index)], page: TAB_ORDER[index] });
     revealSeen(document.getElementById("page-" + key));
     if (key === "logs") refreshLogTimer();
     else clearInterval(logTimer);

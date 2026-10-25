@@ -3853,7 +3853,10 @@ async def suite_narrative(env: CheckEnv) -> None:
             "BHStory.getState 字段完整",
             "六层状态均有直白层级与事实说明",
             "六层画布构图可区分",
-            "私设预留位完整可见且不加载现成人物",
+            "旧私设预留框已移除",
+            "切页同步叙事 page",
+            "13 屏宽屏视觉带",
+            "窄屏不为人物压缩正文",
             "同一层级四个大栏目构图可区分",
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
@@ -4071,6 +4074,93 @@ async def suite_narrative(env: CheckEnv) -> None:
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "切页不清零且主色稳定", False, str(exc))
 
+    # ---- 页面契约 + 世界视觉带：一次遍历 13 屏，同时取页键与面板右缘 ----
+    band_probe = """(key) => {
+      const el = document.querySelector('#page-' + key + ' .panel-in');
+      if (!el) return { missing: true };
+      const rect = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      const doc = document.documentElement;
+      return {
+        page: window.BHStory.getState().page,
+        right: Math.round(rect.right * 10) / 10,
+        width: Math.round(rect.width * 10) / 10,
+        marginRight: st.marginRight,
+        innerWidth: window.innerWidth,
+        overflowX: doc.scrollWidth - doc.clientWidth,
+        bodyOverflowX: document.body.scrollWidth - window.innerWidth,
+      };
+    }"""
+    try:
+        await page.call(
+            "() => { window.BHStory.update({ machineReady: true, humanPresent: true });"
+            " return window.BHStory.getState(); }"
+        )
+        inner_w = int(await page.evaluate("window.innerWidth") or 0)
+        human = bool((await page.story_state()).get("humanPresent"))
+        band_rows: list[tuple[str, dict[str, Any]]] = []
+        for key in PAGE_KEYS:
+            await page.go_to(key)
+            await page.settle()
+            band_rows.append((key, await page.call(band_probe, key) or {}))
+        page_errors = [(key, row.get("page")) for key, row in band_rows if row.get("page") != key]
+        env.reporter.add(
+            "narrative",
+            "切页同步叙事 page",
+            not page_errors,
+            f"13 屏 getState().page 与页键不一致={page_errors}"
+            f" 全部=[{[(key, row.get('page')) for key, row in band_rows]}]",
+        )
+        if inner_w < 1100:
+            env.reporter.skip(
+                "narrative",
+                "13 屏宽屏视觉带",
+                f"当前 innerWidth={inner_w} < 1100，视觉带按契约为宽屏专属",
+            )
+        else:
+            band_errors = [
+                (key, row)
+                for key, row in band_rows
+                if row.get("missing")
+                or float(row.get("right") or 0) > inner_w - 220 + 0.5
+                or int(row.get("overflowX") or 0) > 1
+                or int(row.get("bodyOverflowX") or 0) > 1
+            ]
+            env.reporter.add(
+                "narrative",
+                "13 屏宽屏视觉带",
+                human and not band_errors,
+                f"innerWidth={inner_w} 人物事实={human} 越界={band_errors}"
+                f" 右缘/宽度={[(key, row.get('right'), row.get('width'), row.get('marginRight')) for key, row in band_rows]}",
+            )
+        if inner_w >= 1100:
+            env.reporter.skip(
+                "narrative",
+                "窄屏不为人物压缩正文",
+                f"当前 innerWidth={inner_w} ≥ 1100，窄屏规则不适用",
+            )
+        else:
+            narrow_errors = []
+            for key, row in band_rows:
+                margin = str(row.get("marginRight") or "0px").replace("px", "").strip() or "0"
+                try:
+                    margin_px = float(margin)
+                except ValueError:
+                    margin_px = 0.0
+                if row.get("missing") or margin_px >= 200 or int(row.get("overflowX") or 0) > 1:
+                    narrow_errors.append((key, row.get("marginRight"), row.get("overflowX")))
+            env.reporter.add(
+                "narrative",
+                "窄屏不为人物压缩正文",
+                not narrow_errors,
+                f"innerWidth={inner_w} 仍套用视觉带的屏={narrow_errors}"
+                f" 右边距={[(key, row.get('marginRight')) for key, row in band_rows]}",
+            )
+    except (FixtureError, UiCheckError) as exc:
+        env.reporter.add("narrative", "切页同步叙事 page", False, str(exc))
+        env.reporter.add("narrative", "13 屏宽屏视觉带", False, str(exc))
+        env.reporter.add("narrative", "窄屏不为人物压缩正文", False, str(exc))
+
     # ---- 真实会话：走面板 sendChat → 后端落库 → 重新读取 /api/channels ----
     try:
         await page.go_to("chat")
@@ -4255,13 +4345,6 @@ async def suite_narrative(env: CheckEnv) -> None:
                     reason: (document.getElementById('storyReason') || {}).textContent || '',
                     path: Array.from(document.querySelectorAll('#storyPath [data-stage]')).map((el) => (el.textContent || '').trim()),
                     activePath: Number((document.querySelector('#storyPath .on') || {}).dataset?.stage || 0),
-                    slot: (() => {
-                      const el = document.getElementById('characterSlot');
-                      if (!el) return null;
-                      const r = el.getBoundingClientRect();
-                      const st = getComputedStyle(el);
-                      return { visible: r.width > 100 && r.height > 300 && r.left >= 0 && r.right <= innerWidth && st.display !== 'none' && st.visibility !== 'hidden', empty: !el.querySelector('img,svg,video,canvas'), left: r.left, right: r.right, height: r.height };
-                    })(),
                     samples,
                   };
                 }""",
@@ -4283,21 +4366,31 @@ async def suite_narrative(env: CheckEnv) -> None:
             descriptions_ok,
             f"层级/说明={[(r.get('level'), r.get('stage'), r.get('reason')) for r in stage_rows]}",
         )
-        slot_ok = len(stage_rows) == 6
-        if slot_ok:
-            first = stage_rows[0].get("slot")
-            slot_ok = not first or not first.get("visible")
-        if slot_ok:
-            for row in stage_rows[1:]:
-                slot = row.get("slot") or {}
-                if not slot.get("visible") or not slot.get("empty"):
-                    slot_ok = False
-                    break
+        slot_copy = await page.call(
+            """() => {
+              const slot = document.getElementById('characterSlot');
+              const nodes = document.querySelectorAll('.character-slot, [data-character-slot]');
+              const text = (document.body.textContent || '').replace(/\\s+/g, ' ');
+              const images = performance.getEntriesByType('resource')
+                .filter((entry) => entry.initiatorType === 'img')
+                .map((entry) => entry.name);
+              return {
+                slot: !!slot,
+                nodes: nodes.length,
+                copy: text.includes('CHARACTER SLOT') || text.includes('私设预留'),
+                images,
+              };
+            }"""
+        ) or {}
         env.reporter.add(
             "narrative",
-            "私设预留位完整可见且不加载现成人物",
-            slot_ok,
-            f"各层预留位={[(r.get('level'), r.get('slot')) for r in stage_rows]}",
+            "旧私设预留框已移除",
+            not slot_copy.get("slot")
+            and int(slot_copy.get("nodes") or 0) == 0
+            and not slot_copy.get("copy")
+            and not slot_copy.get("images"),
+            f"#characterSlot={slot_copy.get('slot')} 预留框节点={slot_copy.get('nodes')}"
+            f" 文案残留={slot_copy.get('copy')} 图片资源={slot_copy.get('images')}",
         )
         differences: list[float] = []
         for previous, current in zip(stage_rows, stage_rows[1:]):
@@ -4412,7 +4505,7 @@ async def suite_narrative(env: CheckEnv) -> None:
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
         env.reporter.add("narrative", "六层画布构图可区分", False, str(exc))
-        env.reporter.add("narrative", "私设预留位完整可见且不加载现成人物", False, str(exc))
+        env.reporter.add("narrative", "旧私设预留框已移除", False, str(exc))
         env.reporter.add("narrative", "同一层级四个大栏目构图可区分", False, str(exc))
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
