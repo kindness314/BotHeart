@@ -56,11 +56,56 @@ ADMIN_TOKEN = "ui-check-token"
 TOKEN_KEY = "botheart_admin_token"
 DEFAULT_VIEWPORT = "1280x840"
 DEFAULT_SUITE = "geometry"
-ALL_SUITES = ("geometry", "navigation", "accessibility", "narrative")
+ALL_SUITES = ("geometry", "navigation", "accessibility", "narrative", "site")
+
+STATIC_DIR = ROOT / "botheart" / "web" / "static"
+INDEX_HTML = STATIC_DIR / "index.html"
+APP_JS = STATIC_DIR / "app.js"
+NAVIGATION_JS = STATIC_DIR / "navigation.js"
+STYLE_CSS = STATIC_DIR / "style.css"
+STORY_JS = STATIC_DIR / "story.js"
 
 # Task 5 四屏样本（运行状态 / 测试对话 / 会话 / 记忆库）的文案基线。
 FOUR_SCREENS = ("status", "chat", "history", "memories")
-STORY_JS = ROOT / "botheart" / "web" / "static" / "story.js"
+
+# Task 6 全站契约：旧 track/弹簧/幽灵阶段/心电脉冲必须从静态实现中彻底移除。
+# 每项是（报告名，正则）；``id="track"`` 与 getElementById 也算残留。
+LEGACY_SYMBOLS: tuple[tuple[str, str], ...] = (
+    ("#track", r"""#track\b|id\s*=\s*["']track["']|getElementById\(\s*["']track["']"""),
+    ("springV", r"\bspringV\b"),
+    ("arrive-r", r"\barrive-r\b"),
+    ("__pulse", r"\b__pulse\b"),
+    ("__storyP", r"\b__storyP\b"),
+    ("STOPS", r"\bSTOPS\b"),
+    ("MIDS", r"\bMIDS\b"),
+)
+
+# 13 屏的 loader 落点：任一锚点显示真实内容（文字/子节点/输入值，且不是占位符）即视为已加载。
+SITE_ANCHORS: dict[str, tuple[str, ...]] = {
+    "status": ("#statusGrid", "#shState", "#shLine"),
+    "chat": ("#chatEmpty", "#chatMessages"),
+    "history": ("#historyChannels",),
+    "tasks": ("#taskStats", "#taskRows", "#taskEmpty"),
+    "logs": ("#logContent",),
+    "memories": ("#memRows", "#memEmpty"),
+    "persons": ("#personList",),
+    "persona": ("#pName", "#pConstitution"),
+    "settings": ("#settingsStatus", "#setLlmBaseUrl"),
+    "qq": ("#qqBadge", "#napcatProcessStatus", "#qqConnState"),
+    "qqadmin": ("#qqReqList", "#qqChatList", "#qqAccountHint"),
+    "plugins": ("#pluginList",),
+    "approvals": ("#apprRows", "#apprEmpty"),
+}
+
+# 静态解析：``$("#x")`` 选择器、index.html 的 id、TAB_ORDER/TAB_LOADERS 与脚本顺序。
+_DOLLAR_SELECTOR_RE = re.compile(r"""\$\(\s*(['"])(#[^'"]+)\1\s*\)""")
+_HTML_ID_RE = re.compile(r'\bid="([^"]+)"')
+_SECTION_ID_RE = re.compile(r'<section class="panel" id="page-([\w-]+)"')
+_TAB_ORDER_RE = re.compile(r"const\s+TAB_ORDER\s*=\s*\[(.*?)\]\s*;", re.S)
+_TAB_LOADERS_RE = re.compile(r"const\s+TAB_LOADERS\s*=\s*\{(.*?)\n\}\s*;", re.S)
+_JS_STRING_RE = re.compile(r"""["']([\w-]+)["']""")
+_SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>", re.I)
+_SCRIPT_SRC_RE = re.compile(r"""\bsrc\s*=\s*["']([^"']+)["']""", re.I)
 _GROUND_Y_RE = re.compile(r"var\s+GROUND_Y\s*=\s*([0-9.]+)\s*;")
 
 
@@ -1590,6 +1635,176 @@ _JS_STRUCTURE = """
 }))()
 """
 
+# 全站单屏探针：loader 落点是否已显示真实内容、是否仍有占位符、横向溢出与可聚焦控件。
+_JS_SITE_SCREEN = """
+(payload) => {
+  const key = payload.key;
+  const anchors = payload.anchors || [];
+  const PLACEHOLDER = /^(正在读取|加载中|检测中|读取中)[….．\\s]*$/;
+  const panel = document.getElementById('page-' + key);
+  if (!panel) return { panelFound: false, key: key };
+  const parent = panel.parentElement;
+  const clip = parent && parent.classList.contains('page-clip') ? parent : panel;
+  const clipRect = clip.getBoundingClientRect();
+  const panelRect = panel.getBoundingClientRect();
+  const seen = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 1 && r.height > 1 && st.display !== 'none' && st.visibility !== 'hidden'
+      && Number(st.opacity || 1) > 0.05;
+  };
+  const describe = (el) => {
+    const r = el.getBoundingClientRect();
+    const text = (el.textContent || '').trim().replace(/\\s+/g, ' ');
+    const value = typeof el.value === 'string' ? el.value.trim() : '';
+    return {
+      visible: seen(el),
+      text: text.slice(0, 60),
+      textPlaceholder: PLACEHOLDER.test(text),
+      value: value.slice(0, 40),
+      valuePlaceholder: PLACEHOLDER.test(value),
+      childCount: el.children ? el.children.length : 0,
+      rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+    };
+  };
+  const anchorStates = anchors.map((sel) => {
+    const el = panel.querySelector(sel);
+    if (!el) return { sel: sel, missing: true, visible: false };
+    const state = describe(el);
+    state.sel = sel;
+    return state;
+  });
+  const loaded = anchorStates.some((a) => a && !a.missing && a.visible && (
+    (a.textPlaceholder === false && a.text.length > 0) ||
+    (a.valuePlaceholder === false && a.value.length > 0) ||
+    a.childCount > 0
+  ));
+  /* 可见的“加载中…/检测中…”残留：叶子节点文字或输入框值 */
+  const leftovers = [];
+  for (const el of panel.querySelectorAll('*')) {
+    if (!seen(el)) continue;
+    const text = (el.textContent || '').trim();
+    const value = typeof el.value === 'string' ? el.value.trim() : '';
+    if (!el.children.length && text && text.length <= 12 && PLACEHOLDER.test(text)) {
+      leftovers.push('text:' + text);
+    } else if (value && PLACEHOLDER.test(value)) {
+      leftovers.push('value:' + value);
+    }
+  }
+  /* 横向溢出：与四屏探针同法，被自身可滚动祖先裁掉的元素不算越界 */
+  const clippedBy = (el) => {
+    let p = el.parentElement;
+    while (p && p !== panel) {
+      const st = getComputedStyle(p);
+      if (/(auto|scroll|hidden|clip)/.test(st.overflowX)) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  const contentRight = panelRect.left + panel.clientWidth;
+  let worst = null;
+  for (const el of panel.querySelectorAll('*')) {
+    const b = el.getBoundingClientRect();
+    if (b.width < 1 || b.height < 1) continue;
+    if (clippedBy(el)) continue;
+    const over = b.right - contentRight;
+    if (over > 1 && (!worst || over > worst.over)) {
+      worst = {
+        over: +over.toFixed(1),
+        tag: el.tagName.toLowerCase(),
+        cls: el.className && typeof el.className === 'string' ? el.className : '',
+        text: (el.textContent || '').trim().slice(0, 40),
+      };
+    }
+  }
+  let visibleText = 0;
+  let controls = 0;
+  for (const el of panel.querySelectorAll('*')) {
+    if (!seen(el)) continue;
+    if (!el.children.length) visibleText += (el.textContent || '').trim().length;
+    if (/^(button|input|select|textarea|a)$/.test(el.tagName.toLowerCase())) controls += 1;
+  }
+  return {
+    panelFound: true,
+    key: key,
+    clipW: +clipRect.width.toFixed(1),
+    hidden: clip.getAttribute('aria-hidden') === 'true' || clip.hasAttribute('inert'),
+    panelClientW: panel.clientWidth,
+    panelScrollW: panel.scrollWidth,
+    panelScrollLeft: panel.scrollLeft,
+    doc: { clientW: document.documentElement.clientWidth, scrollW: document.documentElement.scrollWidth },
+    overflow: worst,
+    anchors: anchorStates,
+    loaded: loaded,
+    leftovers: leftovers.slice(0, 4),
+    visibleText: visibleText,
+    controls: controls,
+  };
+}
+"""
+
+# 当前屏第一个可用焦点目标：focus()（让浏览器自行滚动到位）后必须仍在面板视口内，且不得产生横向滚动。
+_JS_SITE_FOCUS = """
+(() => {
+  const visible = [];
+  for (const panel of document.querySelectorAll('section.panel')) {
+    const parent = panel.parentElement;
+    const clip = parent && parent.classList.contains('page-clip') ? parent : panel;
+    const r = clip.getBoundingClientRect();
+    if (r.width > 1 && clip.getAttribute('aria-hidden') !== 'true' && !clip.hasAttribute('inert')) {
+      visible.push(panel);
+    }
+  }
+  if (visible.length !== 1) return { ok: false, reason: 'visible-count:' + visible.length };
+  const panel = visible[0];
+  const key = (panel.id || '').replace(/^page-/, '');
+  const candidates = Array.from(panel.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]'
+  )).filter((el) => {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 1 && r.height > 1 && st.display !== 'none' && st.visibility !== 'hidden'
+      && Number(st.opacity || 1) > 0.05;
+  });
+  const target = candidates[0];
+  if (!target) return { ok: false, reason: 'no-focusable', key: key };
+  target.focus();
+  const focused = document.activeElement === target;
+  const rect = target.getBoundingClientRect();
+  const box = panel.getBoundingClientRect();
+  const inside = rect.width > 0 && rect.height > 0
+    && rect.top >= box.top - 0.5 && rect.left >= box.left - 0.5
+    && rect.bottom <= box.bottom + 0.5 && rect.right <= box.right + 0.5
+    && rect.top >= -0.5 && rect.left >= -0.5
+    && rect.bottom <= window.innerHeight + 0.5 && rect.right <= window.innerWidth + 0.5;
+  const st = getComputedStyle(target);
+  const outline = st.outlineStyle && st.outlineStyle !== 'none' && parseFloat(st.outlineWidth) > 0
+    ? st.outlineStyle + ' ' + st.outlineWidth
+    : '';
+  return {
+    ok: focused && inside,
+    key: key,
+    focused: focused,
+    inside: inside,
+    tag: target.tagName.toLowerCase(),
+    label: ((target.getAttribute('aria-label') || target.textContent || target.value || '') + '')
+      .trim().replace(/\\s+/g, ' ').slice(0, 24),
+    scrollLeft: panel.scrollLeft,
+    scrollTop: Math.round(panel.scrollTop),
+    rect: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) },
+    panel: {
+      top: Math.round(box.top), bottom: Math.round(box.bottom),
+      left: Math.round(box.left), right: Math.round(box.right),
+    },
+    outline: outline,
+    focusVisible: (() => {
+      try { return target.matches(':focus-visible'); } catch (err) { return null; }
+    })(),
+  };
+})()
+"""
+
 _JS_FOCUS_VISIBLE = """
 (() => {
   const el = document.querySelector('#tabbar .tab.active') || document.querySelector('#tabbar .tab');
@@ -2103,7 +2318,7 @@ async def suite_navigation(env: CheckEnv) -> None:
             "转场中内容区锁定且导航可合并意图",
             "正文可选中且不误切页",
             "拖拽最多切一页且不选文字",
-            "拖拽未过阈值回弹",
+            "慢速小幅拖拽回弹",
             "反向甩回不切页",
         ):
             reporter.skip("navigation", name, "依赖 window.BHNav")
@@ -2354,7 +2569,7 @@ async def suite_navigation(env: CheckEnv) -> None:
     try:
         if pair is None:
             reporter.skip("navigation", "拖拽最多切一页且不选文字", "缺少可拖拽的同组页对")
-            reporter.skip("navigation", "拖拽未过阈值回弹", "缺少可拖拽的同组页对")
+            reporter.skip("navigation", "慢速小幅拖拽回弹", "缺少可拖拽的同组页对")
             reporter.skip("navigation", "反向甩回不切页", "缺少可拖拽的同组页对")
         else:
             start_key, next_key = pair
@@ -2386,19 +2601,23 @@ async def suite_navigation(env: CheckEnv) -> None:
                 f"拖拽中双页同时可见={both_visible}；选中文字={selection!r}",
             )
 
-            # 未过阈值：回弹回原页
+            # 未过阈值：慢速小幅拖拽必须回弹。
+            # 快速甩动是另一条合法提交路径（速度 > DRAG_VELOCITY），由「拖拽最多切一页」覆盖；
+            # 这里用 45ms/步的慢速手势（≈0.19 px/ms），只验证位移不足时回弹，避免速度判定造成偶发。
             await page.go_to(start_key)
             await page.settle()
-            await page.drag(point["x"] + 40, point["y"], point["x"] - 30, point["y"], steps=6)
+            slow_path = [(point["x"] + 40 - 7 * step, point["y"]) for step in range(11)]
+            await page.drag_path(slow_path, step_ms=45.0)
             await asyncio.sleep(0.6)
             await page.settle()
             bounced = await page.active_page()
             scroll_after = await page.active_scroll()
             reporter.add(
                 "navigation",
-                "拖拽未过阈值回弹",
+                "慢速小幅拖拽回弹",
                 bounced == start_key and abs(int(scroll_after.get("scrollTop") or 0)) <= 2,
-                f"小幅拖拽后停在 {bounced!r}（期望 {start_key!r}），scrollTop={scroll_after.get('scrollTop')}",
+                f"慢速左拖 70px（未到 140px 距离阈值）后停在 {bounced!r}（期望 {start_key!r}），"
+                f"scrollTop={scroll_after.get('scrollTop')}",
             )
 
             # 反向甩回：向外拖（激活但未过阈值）后反向快速甩回，速度方向是撤销，必须回弹
@@ -2430,7 +2649,7 @@ async def suite_navigation(env: CheckEnv) -> None:
             )
     except UiCheckError as exc:
         reporter.add("navigation", "拖拽最多切一页且不选文字", False, str(exc))
-        reporter.add("navigation", "拖拽未过阈值回弹", False, str(exc))
+        reporter.add("navigation", "慢速小幅拖拽回弹", False, str(exc))
         reporter.add("navigation", "反向甩回不切页", False, str(exc))
 
 
@@ -3676,12 +3895,244 @@ async def suite_narrative(env: CheckEnv) -> None:
     await sample_channel_failure_isolation(env, "叙事验证人物")
 
 
+# ---------------------------------------------------------------- 全站契约（Task 6）
+
+
+def _static_source(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FixtureError(f"读取静态文件失败 {path}: {exc}") from exc
+
+
+def _line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def static_site_contract(reporter: Reporter) -> None:
+    """静态契约：DOM 引用完整、旧符号清零、13 屏 loader 覆盖、脚本加载顺序。
+
+    这些检查不需要浏览器，先把“实现层面是否真的只剩一套框架”钉死；
+    动态套件再验证每屏 loader 落点、溢出与焦点。
+    """
+    html = _static_source(INDEX_HTML)
+    app = _static_source(APP_JS)
+    html_ids = set(_HTML_ID_RE.findall(html))
+    sections = _SECTION_ID_RE.findall(html)
+
+    # 1) app.js 的 $("…") 选择器必须都能在 index.html 找到 id（§Global Constraints）
+    selectors = sorted({match.group(2) for match in _DOLLAR_SELECTOR_RE.finditer(app)})
+    missing: list[str] = []
+    for selector in selectors:
+        raw = selector[1:]
+        first = re.split(r"[\s>.:\[]", raw, maxsplit=1)[0]
+        if not first or first not in html_ids:
+            missing.append(selector)
+    reporter.add(
+        "site",
+        'app.js 的 $("…") 选择器均在 index.html 中存在',
+        not missing,
+        f"共 {len(selectors)} 个选择器；index.html 缺失 {len(missing)} 个：{missing[:8]}",
+    )
+
+    # 2) 13 屏 section 与 PAGE_KEYS 一一对应
+    reporter.add(
+        "site",
+        "index.html 的 13 个 section.panel 与 PAGE_KEYS 一致",
+        len(sections) == 13
+        and set(sections) == set(PAGE_KEYS)
+        and len(set(sections)) == len(sections),
+        f"实际 {len(sections)} 个：{sections}；PAGE_KEYS 缺失 {sorted(set(PAGE_KEYS) - set(sections))}"
+        f" 多余 {sorted(set(sections) - set(PAGE_KEYS))}",
+    )
+
+    # 3) TAB_ORDER / TAB_LOADERS 必须完整覆盖 13 屏（不能有“迁移中漏挂 loader”的屏）
+    order_match = _TAB_ORDER_RE.search(app)
+    loaders_match = _TAB_LOADERS_RE.search(app)
+    order = _JS_STRING_RE.findall(order_match.group(1)) if order_match else []
+    loaders = re.findall(r"(\w+)\s*:", loaders_match.group(1)) if loaders_match else []
+    reporter.add(
+        "site",
+        "TAB_ORDER 与 PAGE_KEYS 顺序一致",
+        order == list(PAGE_KEYS),
+        f"TAB_ORDER={order}；期望 {list(PAGE_KEYS)}",
+    )
+    reporter.add(
+        "site",
+        "TAB_LOADERS 覆盖 13 屏",
+        len(loaders) == 13 and set(loaders) == set(PAGE_KEYS),
+        f"实际 {len(loaders)} 个：{loaders}；缺失 {sorted(set(PAGE_KEYS) - set(loaders))}",
+    )
+    anchored = set(SITE_ANCHORS)
+    reporter.add(
+        "site",
+        "验证器的 13 屏 loader 落点与 TAB_ORDER 对齐",
+        anchored == set(PAGE_KEYS) and all(SITE_ANCHORS[key] for key in PAGE_KEYS),
+        f"锚点缺失 {sorted(set(PAGE_KEYS) - anchored)}；多余 {sorted(anchored - set(PAGE_KEYS))}",
+    )
+
+    # 4) 旧 track / 弹簧 / 幽灵阶段 / 脉冲在全部静态资源中无残留
+    static_sources = {
+        INDEX_HTML.name: html,
+        APP_JS.name: app,
+        NAVIGATION_JS.name: _static_source(NAVIGATION_JS),
+        STORY_JS.name: _static_source(STORY_JS),
+        STYLE_CSS.name: _static_source(STYLE_CSS),
+    }
+    for label, pattern in LEGACY_SYMBOLS:
+        regex = re.compile(pattern)
+        hits: list[str] = []
+        for name, text in static_sources.items():
+            for match in regex.finditer(text):
+                hits.append(f"{name}:{_line_of(text, match.start())}")
+        reporter.add(
+            "site",
+            f"旧符号无残留（{label}）",
+            not hits,
+            f"仍在 {len(hits)} 处出现：{hits[:6]}",
+        )
+
+    # 5) 脚本必须以 defer 按 navigation → story → app 顺序加载（双界面先于业务接线）
+    scripts: list[tuple[str, str]] = []
+    for tag in _SCRIPT_TAG_RE.findall(html):
+        src_match = _SCRIPT_SRC_RE.search(tag)
+        if src_match:
+            scripts.append((src_match.group(1), tag))
+    names = [src.rsplit("/", 1)[-1] for src, _ in scripts]
+    expected = ["navigation.js", "story.js", "app.js"]
+    order_ok = [name for name in names if name in expected] == expected
+    defer_ok = all(" defer" in tag.lower() or "defer=" in tag.lower() for src, tag in scripts
+                   if src.rsplit("/", 1)[-1] in expected)
+    reporter.add(
+        "site",
+        "脚本按 navigation → story → app 顺序 defer 加载",
+        order_ok and defer_ok,
+        f"实际顺序 {names}，defer={defer_ok}",
+    )
+
+
+async def _wait_site_ready(page: PageSession, key: str, timeout: float = 8.0) -> dict[str, Any]:
+    """等某一屏的 loader 落点出现真实内容且不再有占位符；超时返回最后一次探测结果。"""
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while True:
+        last = await page.call(
+            _JS_SITE_SCREEN, {"key": key, "anchors": list(SITE_ANCHORS[key])}
+        ) or {}
+        if last.get("loaded") and not last.get("leftovers"):
+            return last
+        if time.monotonic() >= deadline:
+            return last
+        await asyncio.sleep(0.15)
+
+
+async def suite_site(env: CheckEnv) -> None:
+    """全站契约：13 屏加载、内容可见、无横向溢出、焦点不被裁到视口外。"""
+    page = env.page
+    reporter = env.reporter
+    vw, vh = (int(value) for value in str(env.args.viewport).lower().split("x"))
+    viewport_label = f"{vw}x{vh}"
+
+    static_site_contract(reporter)
+
+    structure = await page.evaluate(_JS_STRUCTURE) or {}
+    reporter.add(
+        "site",
+        "运行时 13 屏与双界面框架同时存在",
+        int(structure.get("panels") or 0) == 13 and int(structure.get("clips") or 0) == 13,
+        f"panels={structure.get('panels')} clips={structure.get('clips')}",
+    )
+
+    errors_before = len(page.cdp.page_errors)
+    failures: list[str] = []
+
+    for key in PAGE_KEYS:
+        try:
+            landed = await page.go_to(key)
+            if landed != key:
+                raise UiCheckError(f"未到达 {key!r}，停在 {landed!r}")
+            await page.settle()
+            probe = await _wait_site_ready(page, key)
+            anchors = probe.get("anchors") or []
+            content_ok = (
+                bool(probe.get("panelFound"))
+                and bool(probe.get("loaded"))
+                and not probe.get("leftovers")
+                and not probe.get("hidden")
+                and int(probe.get("visibleText") or 0) > 0
+            )
+            reporter.add(
+                "site",
+                f"13 屏 loader 与内容可见（{key}，{viewport_label}）",
+                content_ok,
+                f"可见文字={probe.get('visibleText')} 控件={probe.get('controls')}"
+                f" 占位残留={probe.get('leftovers')} aria-hidden/inert={probe.get('hidden')}"
+                f" 锚点={[(a.get('sel'), a.get('visible'), a.get('text') or a.get('value'), a.get('childCount')) for a in anchors]}",
+            )
+
+            doc = probe.get("doc") or {}
+            overflow = probe.get("overflow")
+            no_overflow = (
+                int(probe.get("panelScrollW") or 0) <= int(probe.get("panelClientW") or 0) + 1
+                and int(doc.get("scrollW") or 0) <= int(doc.get("clientW") or 0) + 1
+                and overflow is None
+            )
+            reporter.add(
+                "site",
+                f"13 屏无横向溢出（{key}，{viewport_label}）",
+                no_overflow,
+                f"panel {probe.get('panelClientW')}/{probe.get('panelScrollW')}"
+                f" doc {doc.get('clientW')}/{doc.get('scrollW')} 越界={overflow}",
+            )
+
+            focus = await page.evaluate(_JS_SITE_FOCUS) or {}
+            if focus.get("reason") == "no-focusable":
+                reporter.skip(
+                    "site",
+                    f"13 屏焦点不落在不可见处（{key}，{viewport_label}）",
+                    "该屏没有可聚焦控件（跳过，不伪装通过）",
+                )
+            else:
+                focus_ok = (
+                    bool(focus.get("ok"))
+                    and focus.get("key") == key
+                    and int(focus.get("scrollLeft") or 0) == 0
+                )
+                reporter.add(
+                    "site",
+                    f"13 屏焦点不落在不可见处（{key}，{viewport_label}）",
+                    focus_ok,
+                    f"焦点={focus.get('tag')}[{focus.get('label')!r}] 生效={focus.get('focused')}"
+                    f" 在面板视口内={focus.get('inside')} 页={focus.get('key')}"
+                    f" scrollLeft={focus.get('scrollLeft')} rect={focus.get('rect')} 面板={focus.get('panel')}"
+                    f" outline={focus.get('outline')!r} focus-visible={focus.get('focusVisible')}",
+                )
+        except (FixtureError, UiCheckError) as exc:
+            failures.append(f"{key}: {exc}")
+            for name in (
+                f"13 屏 loader 与内容可见（{key}，{viewport_label}）",
+                f"13 屏无横向溢出（{key}，{viewport_label}）",
+                f"13 屏焦点不落在不可见处（{key}，{viewport_label}）",
+            ):
+                reporter.add("site", name, False, str(exc))
+
+    new_errors = list(page.cdp.page_errors[errors_before:])
+    reporter.add(
+        "site",
+        "13 屏切换无未捕获脚本异常",
+        not new_errors,
+        f"{len(new_errors)} 条：{new_errors[:4]}",
+    )
+    if failures:
+        log(f"全站套件逐屏失败 {len(failures)} 屏：{failures[:4]}")
+
 
 SUITES: dict[str, Callable[[CheckEnv], Awaitable[None]]] = {
     "geometry": suite_geometry,
     "navigation": suite_navigation,
     "accessibility": suite_accessibility,
     "narrative": suite_narrative,
+    "site": suite_site,
 }
 
 
