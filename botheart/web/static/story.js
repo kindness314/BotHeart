@@ -23,6 +23,7 @@
   var SCENES = ["status", "session", "memory", "config"];
   var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status" };
   var view = { figure: 0, secondBeat: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
+  var sceneWeights = { status: 1, session: 0, memory: 0, config: 0 };
   var rings = { shown: 0, births: [], initialized: false };
 
   function levelOf() {
@@ -579,6 +580,63 @@
     }
   }
 
+  /* 大栏目是观察构图，不推进世界层级：同一层级也必须一眼看出状态/会话/记忆/配置不同。 */
+  function drawSceneFrame() {
+    var w = sceneWeights.status;
+    if (w > 0.004) {
+      /* 状态：遥测网格与纵向总线。 */
+      ctx.strokeStyle = rgba([54, 170, 207], 0.22 * w);
+      for (var x = 0; x <= W; x += 96) {
+        ctx.beginPath(); ctx.moveTo(x, H * 0.12); ctx.lineTo(x, H * 0.84); ctx.stroke();
+      }
+      for (var y = H * 0.12; y <= H * 0.84; y += 96) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+      }
+      ctx.fillStyle = rgba([54, 170, 207], 0.06 * w);
+      ctx.fillRect(W * 0.72, H * 0.12, W * 0.08, H * 0.72);
+    }
+    w = sceneWeights.session;
+    if (w > 0.004) {
+      /* 会话：左右两个空间与一条连续回应路径。 */
+      ctx.strokeStyle = rgba([75, 190, 178], 0.42 * w);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(W * 0.07, H * 0.18, W * 0.25, H * 0.55);
+      ctx.strokeRect(W * 0.68, H * 0.18, W * 0.25, H * 0.55);
+      ctx.beginPath(); ctx.moveTo(W * 0.32, H * 0.45); ctx.bezierCurveTo(W * 0.44, H * 0.24, W * 0.56, H * 0.66, W * 0.68, H * 0.45); ctx.stroke();
+      ctx.fillStyle = rgba([75, 190, 178], 0.07 * w);
+      ctx.fillRect(W * 0.07, H * 0.18, W * 0.25, H * 0.55);
+      ctx.fillRect(W * 0.68, H * 0.18, W * 0.25, H * 0.55);
+    }
+    w = sceneWeights.memory;
+    if (w > 0.004) {
+      /* 记忆：左侧扩大的年轮与向右延伸的沉积轨迹。 */
+      var cx = W * 0.32, cy = H * 0.55;
+      ctx.strokeStyle = rgba([137, 139, 220], 0.34 * w);
+      for (var r = 70; r <= 350; r += 70) {
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.2832); ctx.stroke();
+      }
+      for (var k = 0; k < 5; k++) {
+        var yy = H * (0.2 + k * 0.13);
+        ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(W * 0.92, yy); ctx.stroke();
+      }
+      ctx.fillStyle = rgba([137, 139, 220], 0.06 * w);
+      ctx.fillRect(0, H * 0.12, W * 0.58, H * 0.72);
+    }
+    w = sceneWeights.config;
+    if (w > 0.004) {
+      /* 配置：规则、稳定、低色彩的参数框架。 */
+      ctx.strokeStyle = rgba([137, 154, 166], 0.34 * w);
+      for (var i = 0; i < 4; i++) {
+        for (var j = 0; j < 3; j++) {
+          ctx.strokeRect(W * (0.05 + i * 0.24), H * (0.15 + j * 0.24), W * 0.2, H * 0.18);
+        }
+      }
+      ctx.fillStyle = rgba([137, 154, 166], 0.055 * w);
+      ctx.fillRect(W * 0.05, H * 0.15, W * 0.92, H * 0.66);
+    }
+    ctx.lineWidth = 1;
+  }
+
   /* 心：各层共存后的稳定结构，核心不跳动，避免把完成态做成情绪分数。 */
   function drawCore() {
     if (view.heart <= 0.004) return;
@@ -622,6 +680,11 @@
       view.love += (targetLove - view.love) * clear(dt, 1.5);
       view.heart += (targetHeart - view.heart) * clear(dt, 1.3);
     }
+    SCENES.forEach(function (name) {
+      var target = name === state.scene ? 1 : 0;
+      if (snap) sceneWeights[name] = target;
+      else sceneWeights[name] += (target - sceneWeights[name]) * clear(dt, 4.0);
+    });
 
     colorNow = mix(MACHINE, WARM, Math.min(0.75, view.warm * 0.35 + view.love * 0.3));
     now_ = now;
@@ -629,6 +692,7 @@
 
     ctx.clearRect(0, 0, W, H);
     drawAtmosphere();
+    drawSceneFrame();
     drawWorld(colorNow);
     drawCircuit(now, colorNow, state.machineReady);
     drawBeat(0, 0.72 + view.warm * 0.1, 80, 1);

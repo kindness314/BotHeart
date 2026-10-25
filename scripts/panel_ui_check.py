@@ -2317,6 +2317,10 @@ async def suite_navigation(env: CheckEnv) -> None:
             "到达底部后滚轮切下一页",
             "空对话页一次滚轮切下一页",
             "空会话页一次滚轮切下一页",
+            "日志页外层无无效滚动",
+            "长日志内部先滚动再切页",
+            "长日志内部先滚动阅读",
+            "短日志一次滚轮切下一页",
             "向上翻回长页回到页面顶端",
             "回退长页后焦点在首屏",
             "连续导航最终目标正确",
@@ -2440,6 +2444,67 @@ async def suite_navigation(env: CheckEnv) -> None:
         except UiCheckError as exc:
             reporter.add("navigation", f"空页无无效纵向滚动（{key}）", False, str(exc))
             reporter.add("navigation", check_name, False, str(exc))
+
+    # ---- 日志：外层不得有空白滚动；内部长日志读到底后才允许切页 ----
+    try:
+        await page.go_to("logs")
+        await page.evaluate("(() => { const a = document.getElementById('logAuto'); if (a && a.checked) a.click(); })()")
+        probe = await page.evaluate(
+            """(() => {
+              const p = document.getElementById('page-logs');
+              const log = document.getElementById('logContent');
+              const r = log.getBoundingClientRect();
+              return { outerH: p.scrollHeight, outerClient: p.clientHeight, logH: log.scrollHeight,
+                logClient: log.clientHeight, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            })()"""
+        ) or {}
+        reporter.add(
+            "navigation",
+            "日志页外层无无效滚动",
+            int(probe.get("outerH") or 0) <= int(probe.get("outerClient") or 0) + 1,
+            f"外层 scrollHeight/clientHeight={probe.get('outerH')}/{probe.get('outerClient')}",
+        )
+        await asyncio.sleep(0.9)
+        await page.wheel(float(probe["x"]), float(probe["y"]), 180)
+        await asyncio.sleep(0.3)
+        internal = await page.evaluate(
+            "(() => ({ top: document.getElementById('logContent').scrollTop, key: document.querySelector('.panel[aria-hidden=\"false\"]')?.id }))()"
+        ) or {}
+        reporter.add(
+            "navigation",
+            "长日志内部先滚动阅读",
+            int(internal.get("top") or 0) > 0,
+            f"长日志第一次滚轮后内部 scrollTop={internal.get('top')}（应大于 0，页面仍读日志）",
+        )
+        await page.evaluate("(() => { const l = document.getElementById('logContent'); l.scrollTop = l.scrollHeight; })()")
+        await asyncio.sleep(0.9)
+        await page.wheel(float(probe["x"]), float(probe["y"]), 180)
+        await asyncio.sleep(0.9)
+        landed = await page.active_page()
+        reporter.add(
+            "navigation",
+            "长日志内部先滚动再切页",
+            int(internal.get("top") or 0) > 0 and landed == "memories",
+            f"内部首滚 scrollTop={internal.get('top')}；内部到底后落在 {landed!r}（期望 memories）",
+        )
+
+        await page.go_to("logs")
+        await page.evaluate("(() => { const p = document.getElementById('page-logs'); const l = document.getElementById('logContent'); p.scrollTop = 0; l.textContent = '短日志'; l.scrollTop = 0; })()")
+        await asyncio.sleep(0.9)
+        await page.wheel(float(probe["x"]), float(probe["y"]), 180)
+        await asyncio.sleep(0.9)
+        short_landed = await page.active_page()
+        reporter.add(
+            "navigation",
+            "短日志一次滚轮切下一页",
+            short_landed == "memories",
+            f"短日志一次向下滚轮后落在 {short_landed!r}（期望 memories）",
+        )
+    except UiCheckError as exc:
+        reporter.add("navigation", "日志页外层无无效滚动", False, str(exc))
+        reporter.add("navigation", "长日志内部先滚动再切页", False, str(exc))
+        reporter.add("navigation", "长日志内部先滚动阅读", False, str(exc))
+        reporter.add("navigation", "短日志一次滚轮切下一页", False, str(exc))
 
     # ---- 向上翻回长页：应回到标题顶端，而不是恢复上次的阅读中段 ----
     try:
@@ -3647,6 +3712,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "六层状态均有直白层级与事实说明",
             "六层画布构图可区分",
             "私设预留位完整可见且不加载现成人物",
+            "同一层级四个大栏目构图可区分",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
             "页面索引叙事符号已移除",
@@ -4103,10 +4169,42 @@ async def suite_narrative(env: CheckEnv) -> None:
             len(differences) == 5 and all(value >= 0.08 for value in differences),
             f"相邻层采样像素差异率={differences}（每层需 ≥8%）",
         )
+
+        # 同一层级下，四个大栏目也必须有明显不同的观察构图，而不是共用一张背景。
+        scene_rows: list[dict[str, Any]] = []
+        for scene in ("status", "session", "memory", "config"):
+            row = await page.call(
+                """async (scene) => {
+                  window.BHStory.update({ scene });
+                  await new Promise((resolve) => setTimeout(resolve, 60));
+                  const canvas = document.getElementById('story');
+                  const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+                  const samples = [];
+                  for (let i = 0; i < data.length; i += 997 * 4) samples.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+                  return { scene: window.BHStory.getState().scene, samples };
+                }""",
+                scene,
+            ) or {}
+            scene_rows.append(row)
+        scene_differences: list[float] = []
+        for i, left in enumerate(scene_rows):
+            for right in scene_rows[i + 1:]:
+                a, b = left.get("samples") or [], right.get("samples") or []
+                changed = sum(1 for x, y in zip(a, b) if abs(int(x) - int(y)) > 10) if len(a) == len(b) and a else 0
+                scene_differences.append(changed / len(a) if a else 0.0)
+        env.reporter.add(
+            "narrative",
+            "同一层级四个大栏目构图可区分",
+            [row.get("scene") for row in scene_rows] == ["status", "session", "memory", "config"]
+            and len(scene_differences) == 6
+            and all(value >= 0.08 for value in scene_differences),
+            f"四组六对画面差异率={scene_differences}（每对需 ≥8%）",
+        )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
         env.reporter.add("narrative", "六层画布构图可区分", False, str(exc))
         env.reporter.add("narrative", "私设预留位完整可见且不加载现成人物", False, str(exc))
+        env.reporter.add("narrative", "同一层级四个大栏目构图可区分", False, str(exc))
 
 
 

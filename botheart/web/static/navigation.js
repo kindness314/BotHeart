@@ -482,6 +482,23 @@
       }
     }
 
+
+    function nestedScrollCanConsume(target, panel, deltaY) {
+      var el = target;
+      while (el && el !== panel) {
+        if (el.nodeType === 1) {
+          var st = window.getComputedStyle(el);
+          var scrollable = /(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 2;
+          if (scrollable) {
+            var atTop = el.scrollTop <= 0;
+            var atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+            if ((deltaY > 0 && !atBottom) || (deltaY < 0 && !atTop)) return true;
+          }
+        }
+        el = el.parentElement;
+      }
+      return false;
+    }
     function onWheel(event) {
       var panel = pages[index] && pages[index].element;
       if (Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.2) {
@@ -494,6 +511,7 @@
         return;
       }
       if (!panel) return;
+      if (nestedScrollCanConsume(event.target, panel, event.deltaY)) return;
       var atTop = panel.scrollTop <= 0;
       var atBottom = panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 2;
       if ((event.deltaY > 0 && atBottom) || (event.deltaY < 0 && atTop)) {
