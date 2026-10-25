@@ -2974,33 +2974,58 @@ async def suite_accessibility(env: CheckEnv) -> None:
         )
 
         probe = await page.evaluate(_JS_DRAWER_STATE) or {}
-        rack_x = probe.get("probeRight")
-        if rack_x is None:
-            raise UiCheckError("无法定位抽屉把手")
         rect = await page.evaluate(
             "(() => { const r = document.querySelector('.drawer-tab').getBoundingClientRect();"
             " return { left: r.left, top: r.top, w: r.width, h: r.height }; })()"
-        )
-        await page.click_at(float(rect["left"]) + float(rect["w"]) / 2, float(rect["top"]) + float(rect["h"]) / 2)
+        ) or {}
+        x = float(rect["left"]) + float(rect["w"]) / 2
+        y = float(rect["top"]) + float(rect["h"]) / 2
+
+        await page.cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
         await asyncio.sleep(0.25)
-        clicked = await page.evaluate(_JS_DRAWER_STATE) or {}
+        hovered = await page.evaluate(_JS_DRAWER_STATE) or {}
+        await page.evaluate("closeDrawer(false)")
+        await page.click_at(x, y)
+        await asyncio.sleep(0.25)
+        clicked_closed = await page.evaluate(_JS_DRAWER_STATE) or {}
+        env.reporter.add(
+            "accessibility",
+            "侧栏悬停不打开且闭合点击不打开",
+            not hovered.get("open") and not clicked_closed.get("open"),
+            f"hover open={hovered.get('open')}，闭合点击 open={clicked_closed.get('open')}",
+        )
+
+        await page.evaluate("closeDrawer(false)")
+        await page.drag(x, y, x + 90, y, steps=8)
+        await asyncio.sleep(0.3)
+        swiped = await page.evaluate(_JS_DRAWER_STATE) or {}
+        await page.click_at(x + 90, y)
+        await asyncio.sleep(0.25)
+        clicked_open = await page.evaluate(_JS_DRAWER_STATE) or {}
+        env.reporter.add(
+            "accessibility",
+            "侧栏右滑打开且点击关闭",
+            bool(swiped.get("open")) and not clicked_open.get("open"),
+            f"右滑 open={swiped.get('open')}，打开后点击 open={clicked_open.get('open')}",
+        )
+
+        await page.evaluate("(() => { const t = document.querySelector('.drawer-tab'); t.focus(); return true; })()")
+        await page.press_key("Enter", "Enter", 13, "\r")
         await page.press_key("Escape", "Escape", 27)
         await asyncio.sleep(0.25)
         after_escape = await page.evaluate(_JS_DRAWER_STATE) or {}
         focus_after = await page.focus_state()
         env.reporter.add(
             "accessibility",
-            "抽屉点击开合、Escape 关闭并归还焦点",
-            bool(clicked.get("open"))
-            and not after_escape.get("open")
+            "抽屉 Escape 关闭并归还焦点",
+            not after_escape.get("open")
             and focus_after.get("tag") == str(drawer.get("tag") or "button")
             and focus_after.get("visible") is True,
-            f"点击后 open={clicked.get('open')}，Escape 后 open={after_escape.get('open')}，"
-            f"焦点={focus_after.get('tag')} visible={focus_after.get('visible')} rect={focus_after.get('rect')}",
+            f"Escape 后 open={after_escape.get('open')}，焦点={focus_after.get('tag')} visible={focus_after.get('visible')}",
         )
     except UiCheckError as exc:
         for name in ("抽屉齿条命中区（指针≥24px / 触摸≥44px）", "抽屉 Enter/Space 可开合",
-                     "抽屉点击开合、Escape 关闭并归还焦点"):
+                     "侧栏悬停不打开且闭合点击不打开", "侧栏右滑打开且点击关闭", "抽屉 Escape 关闭并归还焦点"):
             env.reporter.add("accessibility", name, False, str(exc))
 
     # ---- dots：Enter / Space 切页 ----

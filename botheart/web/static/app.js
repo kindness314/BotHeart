@@ -427,10 +427,11 @@ const QUICK_ACTS = {
   "refresh-approvals": () => loadApprovals().catch((e) => toast(e.message, true)),
 };
 
-/* 抽屉：宽屏默认展开，直接看见组内子页；窄屏默认收起。hover/点击/键盘仍可开合，Escape 归还焦点 */
+/* 抽屉：宽屏默认展开。点击只关闭；右滑打开；Enter/Space 为键盘等价路径，Escape 关闭。 */
 let drawerPinned = window.innerWidth >= 1100;
-let drawerHover = false;
 let drawerOpenState = null;
+let drawerSwipe = null;
+let suppressDrawerClick = false;
 function drawerParts() {
   const bar = $("#subbar");
   const tab = bar ? bar.querySelector(".drawer-tab") : null;
@@ -439,41 +440,64 @@ function drawerParts() {
 function syncDrawer() {
   const { bar, tab } = drawerParts();
   if (!bar) return;
-  const open = drawerPinned || drawerHover;
+  const open = drawerPinned;
   if (open !== drawerOpenState) {
     bar.classList.toggle("open", open);
     drawerOpenState = open;
   }
   if (!tab) return;
   tab.setAttribute("aria-expanded", open ? "true" : "false");
-  tab.setAttribute("aria-label", open ? "收起导航" : "展开导航");
+  tab.setAttribute("aria-label", open ? "收起导航" : "向右滑动展开导航");
 }
 function closeDrawer(returnFocus) {
   drawerPinned = false;
-  drawerHover = false;
   syncDrawer();
   const { tab } = drawerParts();
   if (returnFocus && tab) tab.focus({ preventScroll: true });
 }
-document.addEventListener("pointerover", (e) => {
-  if (reduceMotion()) return;
-  if (!e.target.closest || !e.target.closest("#subbar")) return;
-  drawerHover = true;
-  syncDrawer();
+
+$("#subbar").addEventListener("pointerdown", (e) => {
+  const tab = e.target.closest(".drawer-tab");
+  if (!tab || e.button !== 0) return;
+  drawerSwipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
+  suppressDrawerClick = false;
+  try { tab.setPointerCapture(e.pointerId); } catch (_) { /* 老 WebView 不支持时仍监听本元素 */ }
+  e.stopPropagation();
 });
-document.addEventListener("pointerout", (e) => {
-  if (reduceMotion()) return;
-  if (!e.target.closest || !e.target.closest("#subbar")) return;
-  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#subbar")) return;
-  drawerHover = false;
-  syncDrawer();
+$("#subbar").addEventListener("pointermove", (e) => {
+  if (!drawerSwipe || e.pointerId !== drawerSwipe.id) return;
+  const dx = e.clientX - drawerSwipe.x;
+  const dy = e.clientY - drawerSwipe.y;
+  if (dx >= 32 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+    drawerPinned = true;
+    suppressDrawerClick = true;
+    drawerSwipe = null;
+    syncDrawer();
+    e.preventDefault();
+    e.stopPropagation();
+  }
 });
+function endDrawerSwipe(e) {
+  if (drawerSwipe && e.pointerId === drawerSwipe.id) drawerSwipe = null;
+  e.stopPropagation();
+}
+$("#subbar").addEventListener("pointerup", endDrawerSwipe);
+$("#subbar").addEventListener("pointercancel", endDrawerSwipe);
+
 $("#subbar").addEventListener("click", (e) => {
   const tab = e.target.closest(".drawer-tab");
   if (tab) {
+    if (suppressDrawerClick) {
+      suppressDrawerClick = false;
+      e.preventDefault();
+      return;
+    }
     const { bar } = drawerParts();
-    drawerPinned = !(drawerPinned || (bar && bar.classList.contains("open")));
-    drawerHover = false;
+    if (bar && bar.classList.contains("open")) {
+      drawerPinned = false; // 指针点击只关闭
+    } else if (e.detail === 0) {
+      drawerPinned = true; // 键盘触发 click（Enter/Space）仍可打开
+    }
     syncDrawer();
     tab.focus({ preventScroll: true });
     return;
