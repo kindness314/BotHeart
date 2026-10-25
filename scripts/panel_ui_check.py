@@ -2883,6 +2883,56 @@ async def suite_accessibility(env: CheckEnv) -> None:
             )
     except UiCheckError as exc:
         env.reporter.add("accessibility", "宽屏展开侧栏不遮挡正文", False, str(exc))
+
+    # ---- 开合顺滑：正文不能跳宽，侧栏不能越过终态回弹 ----
+    try:
+        await page.set_reduced_motion(False)
+        motion = await page.call(
+            """async () => {
+              const bar = document.getElementById('subbar');
+              const tab = bar.querySelector('.drawer-tab');
+              const content = document.querySelector('#page-status .panel-in');
+              const rect = () => { const r = content.getBoundingClientRect(); return { left: r.left, width: r.width }; };
+              if (!bar.classList.contains('open')) { tab.click(); await new Promise(r => setTimeout(r, 500)); }
+              const before = rect();
+              tab.click();
+              await new Promise(r => setTimeout(r, 500));
+              const closed = rect();
+              tab.click();
+              const positions = [];
+              const start = performance.now();
+              while (performance.now() - start < 500) {
+                await new Promise(requestAnimationFrame);
+                positions.push(bar.getBoundingClientRect().left);
+              }
+              const final = rect();
+              return { before, closed, final, positions, duration: getComputedStyle(bar).transitionDuration };
+            }"""
+        ) or {}
+        def same_rect(a, b):
+            return abs(float(a.get("left") or 0) - float(b.get("left") or 0)) <= 0.5 and abs(float(a.get("width") or 0) - float(b.get("width") or 0)) <= 0.5
+        stable = same_rect(motion.get("before") or {}, motion.get("closed") or {}) and same_rect(
+            motion.get("before") or {}, motion.get("final") or {}
+        )
+        env.reporter.add(
+            "accessibility",
+            "侧栏开合不引起正文重排",
+            stable,
+            f"before={motion.get('before')} closed={motion.get('closed')} final={motion.get('final')}",
+        )
+        positions = [float(x) for x in motion.get("positions") or []]
+        duration_ms = max((float(x.rstrip("s")) for x in str(motion.get("duration") or "0").split(",")), default=0.0) * 1000
+        env.reporter.add(
+            "accessibility",
+            "侧栏动画短且不越界回弹",
+            bool(positions) and max(positions) <= 0.5 and duration_ms <= 250,
+            f"最大 left={max(positions) if positions else None}（终态 0，不应 >0.5），transition={motion.get('duration')}",
+        )
+    except UiCheckError as exc:
+        env.reporter.add("accessibility", "侧栏开合不引起正文重排", False, str(exc))
+        env.reporter.add("accessibility", "侧栏动画短且不越界回弹", False, str(exc))
+    finally:
+        await page.set_reduced_motion(True)
     try:
         await page.go_to("status")
         # 宽屏默认展开后，先收起来再独立验证开合路径；不把初始状态当测试假设。

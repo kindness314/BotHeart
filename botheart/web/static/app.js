@@ -430,6 +430,7 @@ const QUICK_ACTS = {
 /* 抽屉：宽屏默认展开，直接看见组内子页；窄屏默认收起。hover/点击/键盘仍可开合，Escape 归还焦点 */
 let drawerPinned = window.innerWidth >= 1100;
 let drawerHover = false;
+let drawerOpenState = null;
 function drawerParts() {
   const bar = $("#subbar");
   const tab = bar ? bar.querySelector(".drawer-tab") : null;
@@ -439,8 +440,10 @@ function syncDrawer() {
   const { bar, tab } = drawerParts();
   if (!bar) return;
   const open = drawerPinned || drawerHover;
-  bar.classList.toggle("open", open);
-  document.body.classList.toggle("subnav-open", open);
+  if (open !== drawerOpenState) {
+    bar.classList.toggle("open", open);
+    drawerOpenState = open;
+  }
   if (!tab) return;
   tab.setAttribute("aria-expanded", open ? "true" : "false");
   tab.setAttribute("aria-label", open ? "收起导航" : "展开导航");

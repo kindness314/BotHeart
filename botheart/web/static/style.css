@@ -425,12 +425,13 @@ body.dragging-track ::selection { background: transparent; }
   gap: 10px;
   /* 收起：整列左移出屏，只留 14px 齿条在屏内 */
   transform: translateX(calc(-100% + 14px));
-  transition: transform 420ms cubic-bezier(.34, 1.4, .34, 1); /* 弹性抽屉 */
+  will-change: transform;
+  transition: transform 200ms cubic-bezier(.2, .8, .2, 1);
 }
 .subbar.open { transform: translateX(0); }
-/* 宽屏展开时不覆盖正文：把侧栏宽度留在面板 padding 内；收起后正文自动拿回空间。 */
+/* 宽屏始终预留侧栏空间：开合只移动侧栏，不让正文在两种宽度间跳动。 */
 @media (min-width: 1100px) {
-  body.subnav-open .panel { padding-left: calc(var(--s7) + 128px); }
+  .panel { padding-left: calc(var(--s7) + 128px); }
 }
 /* 抽屉把手：视觉齿条仍是 14px，但按钮本体 44x96 保证指针/触摸命中区 */
 .subbar .drawer-tab {
