@@ -5173,14 +5173,23 @@ async (payload) => {
   const bhD = Math.round(bh * dpr);
   const band = ctx.getImageData(Math.round(bx * dpr), Math.round(by * dpr), bwD, bhD).data;
   const bandMask = columnMask(band, bwD, bhD, 120);
+  /* 人物头顶：在她自己的列带里从上往下扫第一行实心墨迹（alpha≥180，世界层≤120）。
+     列带按 METRICS 推导、不写死 y 区间——旧写法扫的是画布坐标 y∈[132,240]，
+     只对 851px 高的画布成立，1440x900 下她的头顶在该窗口之外，被误判成
+     “视觉带内未测到人物墨迹”。列带只取她头部宽度（±0.12·catH），机身、卡片都不在里面。 */
+  const fCx = cw - art.METRICS.catX;
+  const fHalf = Math.max(24, art.METRICS.catH * 0.12);
+  const fwD = Math.round(Math.min(cw, fCx + fHalf) * dpr) - Math.round(Math.max(0, fCx - fHalf) * dpr);
+  const figData = ctx.getImageData(Math.round(Math.max(0, fCx - fHalf) * dpr), 0,
+    Math.max(1, fwD), canvas.height).data;
+  const fhD = canvas.height;
   let figTop = -1;
   let edgeTop = -1;
   let edgeBottom = -1;
-  for (let y = 0; y < bhD; y++) {
-    for (let x = 0; x < bwD; x++) {
-      if (band[(y * bwD + x) * 4 + 3] < 120) continue;
-      figTop = by + Math.round(y / dpr);
-      y = bhD;
+  for (let y = 0; y < fhD && figTop < 0; y++) {
+    for (let x = 0; x < fwD; x++) {
+      if (figData[(y * fwD + x) * 4 + 3] < 180) continue;
+      figTop = Math.round(y / dpr);
       break;
     }
   }
@@ -5412,9 +5421,21 @@ def _sample_problems(samples: dict[str, dict[str, Any]], required: tuple[str, ..
     return problems
 
 
+def viewport_required_labels(cur_w: float, big_label: str = "1800px") -> tuple[str, ...]:
+    """必须采到的视口样本：当前视口一个 + 1800 补充样本一个（当前视口就是 1800 时合一）。
+
+    标签跟着真实视口走，不写死 1266：否则任何非 1266 的宽屏 narrative 都会因为
+    “1266px 采样缺失”而假红，和画面好坏无关。
+    """
+    labels = [f"{int(cur_w)}px"]
+    if big_label not in labels:
+        labels.append(big_label)
+    return tuple(labels)
+
+
 def hand_clearance_verdict(
     samples: dict[str, dict[str, Any]],
-    required: tuple[str, ...] = ("1266px", "1800px"),
+    required: tuple[str, ...],
     min_gap: float = 12.0,
 ) -> tuple[bool, str, dict[str, Any]]:
     """陪伴的手与猫娘右袖之间的水平净距：两个视口都必须真的分开。
@@ -5476,7 +5497,7 @@ def hand_clearance_verdict(
 
 def cat_viewport_verdict(
     samples: dict[str, dict[str, Any]],
-    required: tuple[str, ...] = ("1266px", "1800px"),
+    required: tuple[str, ...],
 ) -> tuple[bool, str, dict[str, Any]]:
     """猫娘完整落在真实视口内：头/猫耳/连帽上衣/双手/双腿/尾巴都真的有墨，且右侧留足净距。
 
@@ -5855,7 +5876,7 @@ def t4a_rule_controls() -> tuple[bool, str, dict[str, Any]]:
     missing_problems = _sample_problems({"1266px": fake_ok}, ("1266px", "1800px"))
     error_problems = _sample_problems({"1266px": fake_ok, "1800px": {"error": "采不到"}},
                                       ("1266px", "1800px"))
-    ok_missing, text_missing, _ = cat_viewport_verdict({"1266px": fake_ok})
+    ok_missing, text_missing, _ = cat_viewport_verdict({"1266px": fake_ok}, required=("1266px", "1800px"))
     checks["缺 1800 样本被否掉"] = bool(missing_problems) and not ok_missing
     checks["1800 采样异常被否掉"] = bool(error_problems)
     notes.append(f"缺样本={missing_problems}；异常={error_problems}；判定={text_missing}")
@@ -5863,6 +5884,26 @@ def t4a_rule_controls() -> tuple[bool, str, dict[str, Any]]:
     tight = hand_clearance_verdict({"1266px": _audit_with_boxes(
         _fake_cat_audit(hand_min=1230.0, arm_max=1241.0))}, required=())
     loose = hand_clearance_verdict({"1266px": _audit_with_boxes(_fake_cat_audit())}, required=())
+    # 标签必须跟着当前视口走：1440 宽屏下“1440px + 1800px”两个样本在场就该通过，
+    # 少一个 / 其中一个报错都必须 FAIL（不写死 1266，也不放宽成“有样本就算过”）。
+    ok_1440 = hand_clearance_verdict(
+        {"1440px": fake_ok, "1800px": fake_ok}, required=viewport_required_labels(1440))
+    ok_1440_view = cat_viewport_verdict(
+        {"1440px": fake_ok, "1800px": fake_ok}, required=viewport_required_labels(1440))
+    bad_1440 = hand_clearance_verdict(
+        {"1440px": fake_ok}, required=viewport_required_labels(1440))
+    bad_1440_view = cat_viewport_verdict(
+        {"1440px": fake_ok}, required=viewport_required_labels(1440))
+    bad_1800 = hand_clearance_verdict(
+        {"1440px": fake_ok, "1800px": {"error": "采不到"}},
+        required=viewport_required_labels(1440))
+    merged = viewport_required_labels(1800)
+    checks["1440 宽屏样本齐全即通过"] = ok_1440[0] and ok_1440_view[0]
+    checks["1440 缺 1800 补充样本被否掉"] = not bad_1440[0] and not bad_1440_view[0]
+    checks["1800 补充样本异常被否掉（净距）"] = not bad_1800[0]
+    checks["当前视口就是 1800 时标签合一"] = merged == ("1800px",)
+    notes.append(f"1440 齐全={ok_1440[1]}；1440 缺样本={bad_1440[1]}；1800 异常={bad_1800[1]}")
+
     checks["-11px 净距被否掉"] = not tight[0]
     checks["20px 净距被接受"] = loose[0]
     notes.append(f"紧={tight[1]}")
@@ -6687,7 +6728,9 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f" 卡片右缘={geometry.get('cardRight')} 指标键={((geometry.get('metrics') or {}).get('keys'))}"
             )
 
-            viewport_samples = {f"{inner_w}px": audit_04}
+            # 样本标签跟着真实视口走（不写死 1266），判据再按这组标签要求“必须采到”。
+            view_required = viewport_required_labels(inner_w)
+            viewport_samples = {view_required[0]: audit_04}
             big_detail = ""
             try:
                 await page.set_viewport(1800, 1125)
@@ -6711,7 +6754,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                 except (FixtureError, UiCheckError) as exc:
                     big_detail = f"{big_detail}；还原视口失败：{exc}".strip("；")
 
-            ok_parts, text_parts, _ = cat_viewport_verdict(viewport_samples)
+            ok_parts, text_parts, _ = cat_viewport_verdict(viewport_samples, required=view_required)
             env.reporter.add("narrative", "猫娘完整落在实际视口内", ok_parts, text_parts + big_detail)
             ok_server, text_server, _ = server_band_verdict({"status": audit_01, "session": audit_02})
             env.reporter.add("narrative", "机器退入右侧视觉带且不被卡片遮挡", ok_server, text_server)
@@ -6720,8 +6763,8 @@ async def suite_narrative(env: CheckEnv) -> None:
                 "on04": audit_04, "off04": audit_04_off, "band02": audit_02,
             })
             env.reporter.add("narrative", "陪伴只有猫娘与一只伸出的手", ok_hand, text_hand)
-            ok_clear, text_clear, _ = hand_clearance_verdict(viewport_samples)
-            env.reporter.add("narrative", "陪伴的手与猫娘右袖保持净距（1266/1800）", ok_clear, text_clear)
+            ok_clear, text_clear, _ = hand_clearance_verdict(viewport_samples, required=view_required)
+            env.reporter.add("narrative", "陪伴的手与猫娘右袖保持净距（当前视口/1800）", ok_clear, text_clear)
             ok_shape, text_shape, _ = cat_shape_verdict(audit_03)
             env.reporter.add("narrative", "猫娘形态按参考描摹可辨（猫耳/连帽衫/短发/尾巴）", ok_shape, text_shape)
             ok_ctrl, text_ctrl, _ = t4a_rule_controls()
