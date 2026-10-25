@@ -428,6 +428,7 @@ function syncDrawer() {
   if (!bar) return;
   const open = drawerPinned || drawerHover;
   bar.classList.toggle("open", open);
+  document.body.classList.toggle("subnav-open", open);
   if (!tab) return;
   tab.setAttribute("aria-expanded", open ? "true" : "false");
   tab.setAttribute("aria-label", open ? "收起导航" : "展开导航");

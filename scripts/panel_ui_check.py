@@ -2316,8 +2316,8 @@ async def suite_navigation(env: CheckEnv) -> None:
             "到达底部后滚轮切下一页",
             "空对话页一次滚轮切下一页",
             "空会话页一次滚轮切下一页",
-            "返回时保留 scrollTop",
-            "返回长页后焦点在面板视口内",
+            "向上翻回长页回到页面顶端",
+            "回退长页后焦点在首屏",
             "连续导航最终目标正确",
             "转场中内容区锁定且导航可合并意图",
             "正文可选中且不误切页",
@@ -2440,63 +2440,67 @@ async def suite_navigation(env: CheckEnv) -> None:
             reporter.add("navigation", f"空页无无效纵向滚动（{key}）", False, str(exc))
             reporter.add("navigation", check_name, False, str(exc))
 
-    # ---- 返回保留 scrollTop ----
+    # ---- 向上翻回长页：应回到标题顶端，而不是恢复上次的阅读中段 ----
     try:
         await page.go_to("status")
         long_key = await page.longest_page(120)
-        if long_key is None:
-            reporter.skip("navigation", "返回时保留 scrollTop", "没有可滚动长页")
+        index = PAGE_KEYS.index(long_key) if long_key else -1
+        if long_key is None or index + 1 >= len(PAGE_KEYS):
+            reporter.skip("navigation", "向上翻回长页回到页面顶端", "没有带后继页的可滚动长页")
         else:
-            index = PAGE_KEYS.index(long_key)
+            later_key = PAGE_KEYS[index + 1]
             await page.go_to(long_key)
             await page.set_scroll(long_key, "middle")
             before = await page.active_scroll()
             saved = int(before.get("scrollTop") or 0)
-            road_back = PAGE_KEYS[(index + 3) % len(PAGE_KEYS)]
-            await page.go_to(road_back)
-            await page.go_to(long_key)
+            await page.go_to(later_key)
+            stage = await page.stage_rect()
+            await asyncio.sleep(0.9)
+            await page.wheel(stage["x"] + stage["w"] / 2, stage["y"] + stage["h"] / 2, -160)
+            await asyncio.sleep(0.9)
             after = await page.active_scroll()
             restored = int(after.get("scrollTop") or 0)
             reporter.add(
                 "navigation",
-                "返回时保留 scrollTop",
-                saved > 0 and abs(restored - saved) <= 2,
-                f"{long_key} 离开前 scrollTop={saved}，返回后 {restored}（±2px）",
+                "向上翻回长页回到页面顶端",
+                saved > 0 and after.get("key") == long_key and restored <= 1,
+                f"{long_key} 离开前 scrollTop={saved}，从 {later_key} 向上翻回后 key={after.get('key')!r} "
+                f"scrollTop={restored}（期望 0）",
             )
     except UiCheckError as exc:
-        reporter.add("navigation", "返回时保留 scrollTop", False, str(exc))
+        reporter.add("navigation", "向上翻回长页回到页面顶端", False, str(exc))
 
-    # ---- 恢复 scrollTop 的同时，焦点必须真的落在面板视口内（不被 page-clip 裁掉） ----
+    # ---- 回顶后焦点也应落在首屏，不得跟随旧滚动位置到页面中段 ----
     try:
         await page.go_to("status")
         long_key = await page.longest_page(300)
-        if long_key is None:
-            reporter.skip("navigation", "返回长页后焦点在面板视口内", "没有可滚动长页")
+        index = PAGE_KEYS.index(long_key) if long_key else -1
+        if long_key is None or index + 1 >= len(PAGE_KEYS):
+            reporter.skip("navigation", "回退长页后焦点在首屏", "没有带后继页的可滚动长页")
         else:
-            index = PAGE_KEYS.index(long_key)
+            later_key = PAGE_KEYS[index + 1]
             await page.go_to(long_key)
             await page.set_scroll(long_key, "middle")
             before = await page.active_scroll()
             saved = int(before.get("scrollTop") or 0)
-            road_back = PAGE_KEYS[(index + 4) % len(PAGE_KEYS)]
-            await page.go_to(road_back)
+            await page.go_to(later_key)
             await page.go_to(long_key)
             await page.settle()
             state = await page.focus_state()
             restored = int(state.get("scrollTop") or 0)
             reporter.add(
                 "navigation",
-                "返回长页后焦点在面板视口内",
-                bool(state.get("inStage"))
+                "回退长页后焦点在首屏",
+                saved > 0
+                and bool(state.get("inStage"))
                 and bool(state.get("visible"))
                 and state.get("panelKey") == long_key
-                and abs(restored - saved) <= 2,
-                f"{long_key} scrollTop={saved} → {restored}（±2px），焦点={state.get('tag')} "
-                f"在面板视口内={state.get('visible')} 所属页={state.get('panelKey')} "
-                f"rect={state.get('rect')} 面板={state.get('panel')}",
+                and restored <= 1,
+                f"{long_key} scrollTop={saved} → {restored}（期望 0），焦点={state.get('tag')} "
+                f"在首屏={state.get('visible')} 所属页={state.get('panelKey')} rect={state.get('rect')}",
             )
     except UiCheckError as exc:
-        reporter.add("navigation", "返回长页后焦点在面板视口内", False, str(exc))
+        reporter.add("navigation", "回退长页后焦点在首屏", False, str(exc))
 
     # ---- 连续导航：快速三次 next 必须累计到 +3 ----
     try:
@@ -2788,6 +2792,31 @@ async def suite_accessibility(env: CheckEnv) -> None:
         )
     except UiCheckError as exc:
         env.reporter.add("accessibility", "宽屏子栏目默认可见，窄屏默认折叠", False, str(exc))
+
+    # ---- 展开侧栏不能覆盖宽内容页：设置页在 1266px 下原来会被遮住 69px ----
+    try:
+        wide = int(str(env.args.viewport).lower().split("x")[0]) >= 1100
+        if not wide:
+            env.reporter.skip("accessibility", "宽屏展开侧栏不遮挡正文", "窄屏采用覆盖式折叠抽屉")
+        else:
+            await page.go_to("settings")
+            await page.settle()
+            clearance = await page.evaluate(
+                """(() => {
+                  const bar = document.getElementById('subbar').getBoundingClientRect();
+                  const content = document.querySelector('#page-settings .panel-in').getBoundingClientRect();
+                  return { sidebarRight: bar.right, contentLeft: content.left, gap: content.left - bar.right };
+                })()"""
+            ) or {}
+            env.reporter.add(
+                "accessibility",
+                "宽屏展开侧栏不遮挡正文",
+                float(clearance.get("gap") or 0) >= 8,
+                f"侧栏右缘={clearance.get('sidebarRight')} 正文左缘={clearance.get('contentLeft')} "
+                f"间距={clearance.get('gap')}（需 ≥8px）",
+            )
+    except UiCheckError as exc:
+        env.reporter.add("accessibility", "宽屏展开侧栏不遮挡正文", False, str(exc))
     try:
         await page.go_to("status")
         # 宽屏默认展开后，先收起来再独立验证开合路径；不把初始状态当测试假设。

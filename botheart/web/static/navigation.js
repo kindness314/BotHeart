@@ -234,7 +234,7 @@
       return panel;
     }
 
-    /* 切页落定后把焦点送进新页：不聚焦视口外元素，不改变已恢复的 scrollTop */
+    /* 切页落定后把焦点送进新页：不聚焦视口外元素，不改变目标页 scrollTop */
     function focusPage(page) {
       if (!page) return;
       var panel = page.element;
@@ -317,6 +317,8 @@
         : sameGroup ? DURATION_SAME_GROUP : DURATION_CROSS_GROUP;
       var entered = clamp(Number(startProgress) || 0, 0, 1);
 
+      /* 向后翻回是重新阅读该页：从标题顶端开始；前进重访仍保留原阅读位置。 */
+      if (to.index < from.index) to.element.scrollTop = 0;
       activate(to, source);
       measure();
       pages.forEach(function (page) {

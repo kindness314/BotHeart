@@ -380,6 +380,10 @@ body.dragging-track ::selection { background: transparent; }
   transition: transform 420ms cubic-bezier(.34, 1.4, .34, 1); /* 弹性抽屉 */
 }
 .subbar.open { transform: translateX(0); }
+/* 宽屏展开时不覆盖正文：把侧栏宽度留在面板 padding 内；收起后正文自动拿回空间。 */
+@media (min-width: 1100px) {
+  body.subnav-open .panel { padding-left: calc(var(--s7) + 128px); }
+}
 /* 抽屉把手：视觉齿条仍是 14px，但按钮本体 44x96 保证指针/触摸命中区 */
 .subbar .drawer-tab {
   position: absolute;
