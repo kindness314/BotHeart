@@ -791,7 +791,12 @@
   var EDGE_H = 48;
   var EDGE_RIGHT = 32;
   var EDGE_TOP = 0.155;
-  var EDGE_TOP_MIN = 136;
+  /* 画布坐标：顶栏 76 + 新闻条 30 + 画布上移 24 = 130，再留 4px。 */
+  var EDGE_TOP_MIN = 134;
+  var EDGE_HEAD_GAP = 8;
+  /* 人物实际绘制的最高点（描边算在内）：少女发顶二次曲线顶 -0.9976f，我 = 头椭圆 -0.983f。 */
+  var GIRL_TOP = 1.005;
+  var ME_TOP = 0.984;
   var EDGE_ALPHA = 0.24;
 
   /* 生长进度：在 start..end 之间推进，其余时间停在 0/1。 */
@@ -836,8 +841,9 @@
     ctx.strokeRect(x, y, w, h);
   }
 
-  function edgeDot(ctx, rt, k, x, y, r) {
-    var a = EDGE_ALPHA * clamp01(k);
+  /* weight：光点压在线端上时用 0.5，避免两笔叠墨把 alpha 顶到上限以上。 */
+  function edgeDot(ctx, rt, k, x, y, r, weight) {
+    var a = EDGE_ALPHA * clamp01(k) * (weight == null ? 1 : weight);
     if (a <= 0.004) return;
     ctx.fillStyle = rgba(rt.line, a);
     ctx.beginPath();
@@ -972,8 +978,9 @@
       var k = edgeGrow(p, 0.05, 0.9);
       edgePoly(ctx, rt, edgeGate(k), pts, k);
       if (k > 0.02 && k < 0.98) {
+        /* 笔头落在刚画过的折线上：光点只做半强度，叠墨后仍不超过 0.24。 */
         var head = edgePolyHead(pts, k);
-        edgeDot(ctx, rt, 1, head[0], head[1], 1.6);
+        edgeDot(ctx, rt, 1, head[0], head[1], 1.6, 0.5);
       }
     },
 
@@ -1083,10 +1090,17 @@
 
   /* 边缘动作的落笔区：右侧视觉带上缘、人物头顶之上的留白。
    * 1266×803 下画布 1314×851 → x 1062–1282、y 136–184（人物实心墨迹从 194 起）。 */
+  /* 最高人物的头顶（两人都在时的最坏情况）：动作带必须留出净距，放不下就省略。 */
+  function edgeHeadTop(rt) {
+    var feet = rt.H * GROUND_Y;
+    return Math.min(feet - GIRL_TOP * GIRL_H * rt.H, feet - ME_TOP * ME_H * rt.H);
+  }
+
   function edgeBoxOf(rt) {
     var y0 = Math.max(EDGE_TOP_MIN, rt.H * EDGE_TOP);
     var x0 = rt.W - EDGE_RIGHT - EDGE_W;
-    if (x0 < 8 || y0 + EDGE_H > rt.H * 0.42) return null;
+    if (x0 < 8) return null;
+    if (y0 + EDGE_H + EDGE_HEAD_GAP > edgeHeadTop(rt)) return null;
     return { x: x0, y: y0, w: EDGE_W, h: EDGE_H };
   }
 
@@ -1176,6 +1190,7 @@
       rightInset: EDGE_RIGHT,
       top: EDGE_TOP,
       topMin: EDGE_TOP_MIN,
+      headGap: EDGE_HEAD_GAP,
       alpha: EDGE_ALPHA,
     }),
   });

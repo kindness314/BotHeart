@@ -173,6 +173,10 @@ class UiCheckError(RuntimeError):
     """页面行为断言前置条件不满足（例如无法判定当前页）。"""
 
 
+class _SkipEdge(Exception):
+    """窄屏显式 skip：已经登记 skip 记录，不再补 FAIL。"""
+
+
 # ---------------------------------------------------------------- 输出与断言
 
 
@@ -4705,6 +4709,42 @@ _JS_EDGE_LIB = r"""
     return out;
   };
   const edgeValues = () => region(ctx, gx, gy, gw, gh, 1);
+  /* I1：整帧减去边缘盒——少女、我、年轮、服务器都在里面，主体一动就会变。 */
+  const restValues = () => {
+    const step = 4;
+    const full = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const sw = canvas.width;
+    const out = [];
+    for (let y = 0; y < ch; y += step) {
+      const inBand = y >= gy - 2 && y <= gy + gh + 2;
+      for (let x = 0; x < cw; x += step) {
+        if (inBand && x >= gx - 2 && x <= gx + gw + 2) continue;
+        const i = (Math.round(y * dpr) * sw + Math.round(x * dpr)) * 4;
+        out.push(full.data[i], full.data[i + 1], full.data[i + 2], full.data[i + 3]);
+      }
+    }
+    return out;
+  };
+  const restDiff = (a, b) => {
+    if (!a || !b || a.length !== b.length) return 1;
+    let moved = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      if (Math.abs(a[i] - b[i]) > 10 || Math.abs(a[i + 1] - b[i + 1]) > 10
+          || Math.abs(a[i + 2] - b[i + 2]) > 10 || Math.abs(a[i + 3] - b[i + 3]) > 10) moved++;
+    }
+    return moved / Math.max(1, a.length / 4);
+  };
+  /* 等整帧静止（同组揭示/镜头收尾结束）：连续两帧零变化才算落定。 */
+  const settleStill = async (rounds) => {
+    let prev = restValues();
+    for (let i = 0; i < (rounds || 40); i++) {
+      await wait(60);
+      const now = restValues();
+      if (restDiff(prev, now) === 0) return now;
+      prev = now;
+    }
+    return restValues();
+  };
   const centerValues = () => region(ctx, cw * 0.12, ch * 0.30, cw * 0.43, ch * 0.26, 3);
   const flowValues = () => region(ctx, cw * 0.15, ch * 0.60, cw * 0.70, ch * 0.10, 6);
   const bytes = (arr) => {
@@ -4716,8 +4756,11 @@ _JS_EDGE_LIB = r"""
   };
   /* 把边缘带换算成“墨迹网格”：天空是竖向渐变，用左右各 8 列的列中位数估背景，
      竖线、横线、斜线都会留下偏差；颜色只影响是否越界，不参与形状比较。 */
-  const columnMask = (data) => {
-    const w = dbw, h = dbh;
+  /* maxAlpha：只认半透明笔迹（边缘动作用 ≤0.24 的墨），不透明的人物/卡片墨迹
+     即使落进同一块取样区也不算边缘笔画。 */
+  const columnMask = (data, width, height, maxAlpha) => {
+    const w = width || dbw, h = height || dbh;
+    const capA = maxAlpha == null ? 255 : maxAlpha;
     const med = [];
     for (let x = 0; x < w; x++) {
       const chans = [[], [], [], []];
@@ -4753,7 +4796,7 @@ _JS_EDGE_LIB = r"""
         const i = (y * w + x) * 4;
         let dev = 0;
         for (let c = 0; c < 4; c++) dev = Math.max(dev, Math.abs(data[i + c] - bg[x][c]));
-        if (dev >= 14) {
+        if (dev >= 14 && data[i + 3] < capA) {
           const p = y * w + x;
           bits[p >> 3] |= 1 << (p & 7);
           ink++;
@@ -4762,7 +4805,7 @@ _JS_EDGE_LIB = r"""
     }
     return { mask: bytes(bits), ink: ink, bits: w * h };
   };
-  const liveMask = () => columnMask(ctx.getImageData(dbx, dby, dbw, dbh).data);
+  const liveMask = () => columnMask(ctx.getImageData(dbx, dby, dbw, dbh).data, dbw, dbh, 120);
   const offMask = (octx) => {
     const data = octx.getImageData(dbx, dby, dbw, dbh).data;
     const bits = new Uint8Array(Math.ceil((dbw * dbh) / 8));
@@ -4790,16 +4833,19 @@ async (payload) => {
   window.BHStory.update(Object.assign({}, facts, { scene: 'session', page: pages[0] }));
   const deadline = performance.now() + 5000;
   while (performance.now() < deadline && cam().active) await wait(40);
-  await wait(980);
-  const first = { cam: cam(), edge: edgeValues(), center: centerValues() };
+  await wait(1000);
+  const restA = await settleStill(40);
+  const first = { cam: cam(), edge: edgeValues(), rest: restA };
   window.BHStory.update({ page: pages[1] });
-  await wait(980);
-  const second = { cam: cam(), edge: edgeValues(), center: centerValues() };
+  await wait(200);
+  const restB = await settleStill(40);
+  const second = { cam: cam(), edge: edgeValues(), rest: restB };
   return {
     pages: pages,
     first: first,
     second: second,
     box: { x: gx, y: gy, w: gw, h: gh, dpr: dpr },
+    restSamples: first.rest.length / 4,
     narrow: cw < (art.METRICS.narrow || 1100),
   };
 }
@@ -4830,6 +4876,8 @@ _JS_EDGE_SIGNATURES = (
   for (const page of (payload && payload.pages) || []) {
     rows[page] = {
       start: draw(page, 0, true),
+      mid: draw(page, 0.5, true),
+      mid2: draw(page, 0.35, true),
       term: draw(page, 1, true),
       term2: draw(page, 1, false),
     };
@@ -4859,6 +4907,114 @@ async (payload) => {
     rows.push({ at: at, t: +(performance.now() - t0).toFixed(1), edge: edgeValues(), flow: flowValues() });
   }
   return { home: home, rows: rows, cam: cam(), box: { x: gx, y: gy, w: gw, h: gh } };
+}
+"""
+)
+
+_JS_EDGE_NARROW = (
+    """
+(payload) => {
+"""
+    + _JS_EDGE_LIB
+    + """
+  /* 窄屏契约的真实断言：同一个生产 drawPageEdge、同一组坐标，只改 frame.viewW。
+     窄视图必须一笔不落；再把 viewW 抬到断点以上作为负控，证明这套采样确实看得见落墨。 */
+  const off = document.createElement('canvas');
+  off.width = canvas.width;
+  off.height = canvas.height;
+  const octx = off.getContext('2d');
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const draw = (viewW, page, viewH) => {
+    const H = viewH || ch;
+    octx.clearRect(0, 0, cw, ch);
+    art.drawPageEdge(octx, {
+      W: cw, H: H, now: 1000, dt: 16, viewW: viewW,
+      state: {}, view: {}, world: { x: 0 },
+    }, { page: page, start: 0, duration: 800, active: false, progress: 1 });
+    return offMask(octx);
+  };
+  const narrowGate = art.METRICS.narrow || 1100;
+  const page = (payload && payload.page) || 'chat';
+  const viewW = window.innerWidth || cw;
+  /* 矮视口（960x640）本身放不下视觉带，所以负控用画布高 900 的同一组 x：
+     有这个空间还画不出来，只能是窄屏闸门在起作用。 */
+  const tall = Math.max(ch, 900);
+  const atView = draw(viewW, page, ch);
+  const narrowTall = draw(viewW, page, tall);
+  const wideTall = draw(narrowGate + 240, page, tall);
+  return {
+    page: page,
+    viewW: viewW,
+    narrowGate: narrowGate,
+    canvasH: ch,
+    tallH: tall,
+    narrowInk: atView.ink,
+    narrowMaxA: atView.maxA,
+    narrowTallInk: narrowTall.ink,
+    wideInk: wideTall.ink,
+    wideMaxA: wideTall.maxA,
+    box: { x: gx, y: gy, w: gw, h: gh },
+  };
+}
+"""
+)
+
+_JS_EDGE_PROD_SAMPLE = (
+    """
+async (payload) => {
+"""
+    + _JS_EDGE_LIB
+    + """
+  /* 真实生产链路：页键由 app.js 导航写入 state.page，story.js 自己推进 edge，
+     BHStoryArt.drawPageEdge 落墨。这里只读页面上的画布，不直接调 glyph。 */
+  window.BHStory.update(Object.assign({}, facts, payload.patch || {}));
+  await settleStill(30);
+  const live = liveMask();
+  const state = window.BHStory.getState() || {};
+  /* 视觉带 x∈[W-252,W-32]、y∈[132,240]：新闻条下方到人物胸前，只用来看
+     「边缘带是否压到人物」与「窄屏是否真的没有边缘墨迹」。 */
+  const bx = Math.round(cw - 252), bw = 220, by = 132, bh = 108;
+  const bwD = Math.round(bw * dpr);
+  const bhD = Math.round(bh * dpr);
+  const band = ctx.getImageData(Math.round(bx * dpr), Math.round(by * dpr), bwD, bhD).data;
+  const bandMask = columnMask(band, bwD, bhD, 120);
+  let figTop = -1;
+  let edgeTop = -1;
+  let edgeBottom = -1;
+  for (let y = 0; y < bhD; y++) {
+    for (let x = 0; x < bwD; x++) {
+      if (band[(y * bwD + x) * 4 + 3] < 120) continue;
+      figTop = by + Math.round(y / dpr);
+      y = bhD;
+      break;
+    }
+  }
+  const bits = live.mask;
+  for (let i = 0; i < bits.length; i++) {
+    const v = bits.charCodeAt(i);
+    if (!v) continue;
+    for (let b = 0; b < 8; b++) {
+      if (!(v & (1 << b))) continue;
+      const p = i * 8 + b;
+      const row = Math.floor(p / dbw);
+      if (edgeTop < 0) edgeTop = row;
+      edgeBottom = row;
+    }
+  }
+  return {
+    page: state.page || '',
+    live: live,
+    bandInk: bandMask.ink,
+    band: (payload && payload.withBand) ? region(ctx, bx, by, bw, bh, 2) : null,
+    figTop: figTop,
+    edgeTop: edgeTop < 0 ? -1 : gy + edgeTop,
+    edgeBottom: edgeBottom < 0 ? -1 : gy + edgeBottom,
+    box: { x: gx, y: gy, w: gw, h: gh },
+    viewW: window.innerWidth || cw,
+    canvasW: cw,
+    narrowGate: (art.METRICS.narrow || 1100),
+    rest: (payload && payload.withRest) ? restValues() : null,
+  };
 }
 """
 )
@@ -4910,12 +5066,6 @@ async (payload) => {
 """
 )
 
-_EDGE_PAGES = [
-    "status", "chat", "history", "tasks", "logs", "memories", "persons",
-    "persona", "settings", "qq", "qqadmin", "plugins", "approvals",
-]
-
-
 def _mask_set(blob: str) -> set[int]:
     raw = (blob or "").encode("latin-1")
     out: set[int] = set()
@@ -4956,6 +5106,11 @@ def edge_signature_verdict(sampled: dict[str, Any], pages: list[str]) -> tuple[b
         start_ink = len(_mask_set(start.get("mask") or ""))
         if start_ink > max(3, len(mask) // 25):
             problems.append(f"{page} 起始帧墨迹={start_ink}（须约等于 0，动作从留白长出）")
+        # I4：alpha 上限必须对动画中间帧同样成立（光点/笔头与线重叠时也不许叠墨）。
+        for label, key in (("progress=0.5", "mid"), ("progress=0.35", "mid2")):
+            mid_alpha = int((row.get(key) or {}).get("maxA") or 0)
+            if mid_alpha > 66:
+                problems.append(f"{page} {label} 最大 alpha={mid_alpha}/255（须≤66，允许抗锯齿舍入）")
     pairs: list[tuple[str, str, float]] = []
     for i, left in enumerate(pages):
         for right in pages[i + 1:]:
@@ -5013,6 +5168,9 @@ async def suite_narrative(env: CheckEnv) -> None:
             "13 小栏目边缘终态可区分",
             "边缘动作一次结束且稳定",
             "减少动态直接显示边缘终态",
+            "13 页真实切页边缘落墨可区分",
+            "边缘带与人物头顶净距≥8px",
+            "窄屏省略边缘动作",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
             "页面索引叙事符号已移除",
@@ -6029,13 +6187,46 @@ async def suite_narrative(env: CheckEnv) -> None:
                 log(f"还原动态偏好失败：{exc}")
 
         # ---- 边缘动作：同组切页只重播该页的一次性短动作（Task 4）----
+        # 边缘动作是宽屏视觉带的专属契约：窄屏按设计省略，相关断言显式 skip，
+        # 窄屏契约由「窄屏省略边缘动作」「窄屏不绘制人物局部」两条真实断言覆盖。
         edge_sample: dict[str, Any] = {}
+        edge_wide = await story_is_wide(page)
+        edge_narrow_reason = (
+            f"视口 {inner_w}px 未达断点 {gate_narrow:.0f}px，边缘动作按契约省略（不覆盖正文）"
+        )
+        # 宽屏也可能放不下视觉带（如 1440x700）：此时按契约省略，
+        # 由「边缘带与人物头顶净距≥8px」证明省略是几何必需，其余墨迹断言显式 skip。
+        band_probe: dict[str, Any] = {}
+        edge_draws = False
+        edge_band_reason = "宽屏视觉带与人物头顶净距不足，按契约省略（不压人物）"
+        edge_probe: dict[str, Any] = {}
+        if edge_wide:
+            try:
+                # 是否落笔由生产 drawPageEdge 在离屏画布上按当前视口/画布高实画一次决定，
+                # 不从真机画布上猜（1440x700 的背景半透明墨迹会被误判成边缘笔画）。
+                edge_probe = await page.call(
+                    _JS_EDGE_NARROW, {"page": "status"}, timeout=30.0
+                ) or {}
+                if edge_probe.get("error"):
+                    raise UiCheckError(str(edge_probe["error"]))
+                band_probe = await page.call(
+                    _JS_EDGE_PROD_SAMPLE, {"facts": rich_facts}, timeout=30.0
+                ) or {}
+                edge_draws = int(edge_probe.get("narrowInk") or 0) > 0
+            except (FixtureError, UiCheckError) as exc:
+                log(f"边缘视觉带探测失败：{exc}")
         try:
-            await page.set_reduced_motion(False)
+            await page.set_reduced_motion(True)
+            if not edge_wide:
+                env.reporter.skip("narrative", "同组边缘动作不改主体与摄影机", edge_narrow_reason)
+                raise _SkipEdge()
+            if not edge_draws:
+                env.reporter.skip("narrative", "同组边缘动作不改主体与摄影机", edge_band_reason)
+                raise _SkipEdge()
             group = await page.call(
                 _JS_EDGE_SAME_GROUP,
                 {"facts": rich_facts, "pages": ["chat", "history"]},
-                timeout=40.0,
+                timeout=60.0,
             ) or {}
             if group.get("error"):
                 raise UiCheckError(str(group["error"]))
@@ -6045,31 +6236,46 @@ async def suite_narrative(env: CheckEnv) -> None:
             second = group.get("second") or {}
             x1 = float((first.get("cam") or {}).get("x") or 0)
             x2 = float((second.get("cam") or {}).get("x") or 0)
-            center_diff = pixel_diff(first.get("center"), second.get("center"))
+            rest_diff = pixel_diff(first.get("rest"), second.get("rest"))
             edge_diff = pixel_diff(first.get("edge"), second.get("edge"))
             same_group_ok = (
                 abs(x1 - x2) <= 0.001
-                and center_diff is not None
-                and center_diff <= 0.001
+                and rest_diff is not None
+                and rest_diff <= 0.001
                 and edge_diff is not None
                 and edge_diff >= 0.01
             )
             log(
-                f"同组边缘：x {x1}→{x2}；中心主体差异={center_diff}；边缘终态差异={edge_diff}"
+                f"同组边缘：x {x1}→{x2}；整帧除边缘盒差异={rest_diff}"
+                f"（样本={group.get('restSamples')}）；边缘终态差异={edge_diff}"
             )
             env.reporter.add(
                 "narrative",
                 "同组边缘动作不改主体与摄影机",
                 same_group_ok,
                 f"页面 {(group.get('pages') or [])} 切换后 world.x {x1}→{x2}（须不变）"
-                f"；中心主体区域差异={center_diff}（须≤0.001）"
+                f"；整帧减边缘盒差异={rest_diff}（须≤0.001，人数/年轮/服务器若漂移即失败）"
                 f"；右侧边缘终态差异={edge_diff}（须≥0.01）"
                 f"；边缘带={group.get('box')}",
             )
+        except _SkipEdge:
+            pass
         except (FixtureError, UiCheckError) as exc:
             env.reporter.add("narrative", "同组边缘动作不改主体与摄影机", False, str(exc))
+        finally:
+            # 同组比较要静止帧；紧接着的一次性动作断言要真实动画，这里必须还原。
+            try:
+                await page.set_reduced_motion(False)
+            except FixtureError as exc:
+                log(f"还原动态偏好失败：{exc}")
 
         try:
+            if not edge_wide:
+                env.reporter.skip("narrative", "边缘动作一次结束且稳定", edge_narrow_reason)
+                raise _SkipEdge()
+            if not edge_draws:
+                env.reporter.skip("narrative", "边缘动作一次结束且稳定", edge_band_reason)
+                raise _SkipEdge()
             oneshot = await page.call(_JS_EDGE_ONESHOT, {"facts": rich_facts}, timeout=45.0) or {}
             if oneshot.get("error"):
                 raise UiCheckError(str(oneshot["error"]))
@@ -6105,21 +6311,37 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；同时段 0.60–0.70H 数据流带差异={flow}（仅参考，边缘区与数据流带不重叠）"
                 f"；world.x {(oneshot.get('home') or {}).get('cam', {}).get('x')}→{final_cam.get('x')}（须不变）",
             )
+        except _SkipEdge:
+            pass
         except (FixtureError, UiCheckError) as exc:
             env.reporter.add("narrative", "边缘动作一次结束且稳定", False, str(exc))
 
         try:
-            sig = await page.call(_JS_EDGE_SIGNATURES, {"pages": _EDGE_PAGES}, timeout=30.0) or {}
+            if not edge_wide:
+                env.reporter.skip("narrative", "13 小栏目边缘终态可区分", edge_narrow_reason)
+                raise _SkipEdge()
+            if not edge_draws:
+                env.reporter.skip("narrative", "13 小栏目边缘终态可区分", edge_band_reason)
+                raise _SkipEdge()
+            sig = await page.call(_JS_EDGE_SIGNATURES, {"pages": list(PAGE_KEYS)}, timeout=30.0) or {}
             if sig.get("error"):
                 raise UiCheckError(str(sig["error"]))
-            sig_ok, sig_detail, sig_extra = edge_signature_verdict(sig, _EDGE_PAGES)
+            sig_ok, sig_detail, sig_extra = edge_signature_verdict(sig, list(PAGE_KEYS))
             edge_sample = sig_extra
             log(f"13 页边缘终态：{sig_detail}")
             env.reporter.add("narrative", "13 小栏目边缘终态可区分", sig_ok, sig_detail)
+        except _SkipEdge:
+            pass
         except (FixtureError, UiCheckError) as exc:
             env.reporter.add("narrative", "13 小栏目边缘终态可区分", False, str(exc))
 
         try:
+            if not edge_wide:
+                env.reporter.skip("narrative", "减少动态直接显示边缘终态", edge_narrow_reason)
+                raise _SkipEdge()
+            if not edge_draws:
+                env.reporter.skip("narrative", "减少动态直接显示边缘终态", edge_band_reason)
+                raise _SkipEdge()
             await page.set_reduced_motion(True)
             reduced_edge = await page.call(_JS_REDUCED_EDGE, {"facts": rich_facts}, timeout=40.0) or {}
             if reduced_edge.get("error"):
@@ -6166,8 +6388,157 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；终态墨迹与 history 页终态重合={own:.3f}（须≥0.55）"
                 f"，与 chat 页重合={other:.3f}（须更低，证明画的是本页终态而非空帧/他页）",
             )
+        except _SkipEdge:
+            pass
         except (FixtureError, UiCheckError) as exc:
             env.reporter.add("narrative", "减少动态直接显示边缘终态", False, str(exc))
+            env.reporter.add("narrative", "13 页真实切页边缘落墨可区分", False, str(exc))
+            env.reporter.add("narrative", "边缘带与人物头顶净距≥8px", False, str(exc))
+            env.reporter.add("narrative", "窄屏省略边缘动作", False, str(exc))
+        finally:
+            try:
+                await page.set_reduced_motion(motion_before_time)
+            except FixtureError as exc:
+                log(f"还原动态偏好失败：{exc}")
+
+        # ---- 边缘动作真实生产链路：真实切页 → state.page → 生产画布落墨（Task 4 fix1）----
+        try:
+            def _jaccard2(left: set[int], right: set[int]) -> float:
+                union = left | right
+                return len(left & right) / len(union) if union else 0.0
+
+            await page.set_reduced_motion(True)
+            if not edge_wide:
+                # 窄屏不是全 skip：用生产 drawPageEdge + 同一组坐标做真实断言，
+                # 并把 viewW 抬到断点以上当负控，证明这套采样确实能看见落墨。
+                narrow = await page.call(_JS_EDGE_NARROW, {"page": "chat"}, timeout=30.0) or {}
+                if narrow.get("error"):
+                    raise UiCheckError(str(narrow["error"]))
+                live_band = await page.call(
+                    _JS_EDGE_PROD_SAMPLE, {"facts": rich_facts, "withBand": True}, timeout=40.0
+                ) or {}
+                narrow_ok = (
+                    float(narrow.get("viewW") or 0) < float(narrow.get("narrowGate") or 0)
+                    and int(narrow.get("narrowInk") or 0) == 0
+                    and int(narrow.get("narrowTallInk") or 0) == 0
+                    and int(narrow.get("wideInk") or 0) > 0
+                )
+                log(
+                    f"窄屏边缘：生产 drawPageEdge 窄视图墨迹={narrow.get('narrowInk')}"
+                    f" 窄视图+900 高={narrow.get('narrowTallInk')}（均须 0）"
+                    f" 宽视图负控={narrow.get('wideInk')}（须>0）"
+                    f" 真机右缘带墨迹={live_band.get('bandInk')}"
+                )
+                env.reporter.add(
+                    "narrative",
+                    "窄屏省略边缘动作",
+                    narrow_ok,
+                    f"视口 {narrow.get('viewW')}px < 断点 {narrow.get('narrowGate')}px："
+                    f"同一组坐标、同一个 BHStoryArt.drawPageEdge 在窄视图下墨迹={narrow.get('narrowInk')}"
+                    f"、最大 alpha={narrow.get('narrowMaxA')}（须全 0）；同一窄视图把画布高抬到 "
+                    f"{narrow.get('tallH')}px（视觉带放得下）墨迹={narrow.get('narrowTallInk')}（须仍为 0，"
+                    f"证明省略是窄屏闸门而不是画布太矮）；只把 frame.viewW 抬到断点以上负控墨迹="
+                    f"{narrow.get('wideInk')}、最大 alpha={narrow.get('wideMaxA')}（须>0，证明采样具备鉴别力）；"
+                    f"真机画布右缘带半透明墨迹={live_band.get('bandInk')}（仅参考：世界轴滚动会带来背景差异）",
+                )
+                env.reporter.skip("narrative", "13 页真实切页边缘落墨可区分", edge_narrow_reason)
+                env.reporter.skip("narrative", "边缘带与人物头顶净距≥8px", edge_narrow_reason)
+                raise _SkipEdge()
+
+            prod = {}
+            for index, key in enumerate(PAGE_KEYS):
+                reached = await page.go_to(key)
+                payload = {"facts": rich_facts} if index == 0 else {}
+                sample = await page.call(_JS_EDGE_PROD_SAMPLE, payload, timeout=30.0) or {}
+                if sample.get("error"):
+                    raise UiCheckError(str(sample["error"]))
+                sample["reached"] = reached
+                prod[key] = sample
+
+            term_masks = (edge_sample.get("masks") or {})
+            prod_masks = {}
+            prod_ink = {}
+            problems: list[str] = []
+            for key in PAGE_KEYS:
+                sample = prod[key]
+                if sample.get("reached") != key or sample.get("page") != key:
+                    problems.append(f"{key} 终态页={sample.get('page')!r} 点击={sample.get('reached')!r}")
+                mask = _mask_set((sample.get("live") or {}).get("mask") or "")
+                prod_masks[key] = mask
+                prod_ink[key] = len(mask)
+                if len(mask) < 40:
+                    problems.append(f"{key} 生产画布边缘墨迹={len(mask)}（须≥40，glyph 未落墨）")
+                    continue
+                own = _jaccard2(mask, term_masks.get(key) or set())
+                others = max(
+                    (_jaccard2(mask, term_masks.get(other) or set()) for other in PAGE_KEYS if other != key),
+                    default=0.0,
+                )
+                if not term_masks:
+                    problems.append(f"{key} 缺少离屏终态参考")
+                elif own < 0.55 or own <= others:
+                    problems.append(
+                        f"{key} 与本页 glyph 重合={own:.3f}、最高他页={others:.3f}（须本页最高且≥0.55）"
+                    )
+            pairs: list[tuple[str, str, float]] = []
+            for i, left in enumerate(PAGE_KEYS):
+                for right in PAGE_KEYS[i + 1:]:
+                    diff = _jaccard2(prod_masks[left], prod_masks[right])
+                    pairs.append((left, right, round(1 - diff, 3)))
+                    if 1 - diff < 0.30:
+                        problems.append(f"生产画布 {left}/{right} 形状差异={1 - diff:.3f}（须≥0.30）")
+            weakest = min(pairs, key=lambda row: row[2]) if pairs else ("", "", 0.0)
+            log(
+                f"真实切页边缘：墨迹={prod_ink}；最接近的一对 {weakest[0]}/{weakest[1]}"
+                f" 形状差异={weakest[2]}（须≥0.30）"
+            )
+            if not edge_draws:
+                env.reporter.skip("narrative", "13 页真实切页边缘落墨可区分", edge_band_reason)
+            else:
+                env.reporter.add(
+                    "narrative",
+                    "13 页真实切页边缘落墨可区分",
+                    not problems and len(pairs) == len(PAGE_KEYS) * (len(PAGE_KEYS) - 1) // 2,
+                    f"逐页真实点击 {len(PAGE_KEYS)} 次后读取生产画布（非离屏直调）："
+                    f"墨迹={prod_ink}；最接近的一对 {weakest[0]}/{weakest[1]} 差异={weakest[2]}（须≥0.30）"
+                    f"；每页画布边缘笔迹须与本页 glyph 最贴合；问题={problems if problems else '无'}",
+                )
+
+            # C1：边缘带必须给人物头顶留出 ≥8px 净距；放不下就省略（并以几何证明省略是必需）。
+            fig_tops = [int(sample.get("figTop")) for sample in prod.values()
+                        if int(sample.get("figTop") if sample.get("figTop") is not None else -1) >= 0]
+            edge_bottoms = [int(sample.get("edgeBottom")) for sample in prod.values()
+                            if int(sample.get("edgeBottom") if sample.get("edgeBottom") is not None else -1) >= 0]
+            first_box = prod[PAGE_KEYS[0]].get("box") or {}
+            naive_bottom = int(first_box.get("y") or 0) + int(first_box.get("h") or 0)
+            fig_top = min(fig_tops) if fig_tops else -1
+            edge_bottom = max(edge_bottoms) if edge_bottoms else -1
+            if fig_top < 0:
+                raise UiCheckError("视觉带内未测到人物墨迹（rich 事实下人物应可见）")
+            if edge_draws and edge_bottom >= 0:
+                c1_ok = edge_bottom + 8 <= fig_top
+                c1_detail = (
+                    f"边缘最低行={edge_bottom} + 8px 净距 ≤ 人物头顶={fig_top}（须成立）"
+                    f"；盒={first_box}；逐页头顶={ {key: prod[key].get('figTop') for key in PAGE_KEYS} }"
+                )
+            else:
+                c1_ok = fig_top < naive_bottom
+                c1_detail = (
+                    f"边缘动作已省略（离屏实画 {len(prod)} 页均无边缘笔画）；人物头顶={fig_top}"
+                    f" < 原版面盒底={naive_bottom}"
+                    f"（须成立，证明省略是几何必需而不是漏画）；盒={first_box}"
+                )
+            log(
+                f"边缘带净距：落笔={edge_draws} "
+                f"edgeBottom={edge_bottom if edge_draws else -1} figTop={fig_top} 盒底={naive_bottom}"
+            )
+            env.reporter.add("narrative", "边缘带与人物头顶净距≥8px", c1_ok, c1_detail)
+        except _SkipEdge:
+            pass
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", "13 页真实切页边缘落墨可区分", False, str(exc))
+            env.reporter.add("narrative", "边缘带与人物头顶净距≥8px", False, str(exc))
+            env.reporter.add("narrative", "窄屏省略边缘动作", False, str(exc))
         finally:
             try:
                 await page.set_reduced_motion(motion_before_time)
@@ -6192,6 +6563,9 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "13 小栏目边缘终态可区分", False, str(exc))
         env.reporter.add("narrative", "边缘动作一次结束且稳定", False, str(exc))
         env.reporter.add("narrative", "减少动态直接显示边缘终态", False, str(exc))
+        env.reporter.add("narrative", "13 页真实切页边缘落墨可区分", False, str(exc))
+        env.reporter.add("narrative", "边缘带与人物头顶净距≥8px", False, str(exc))
+        env.reporter.add("narrative", "窄屏省略边缘动作", False, str(exc))
 
 
 # ---------------------------------------------------------------- 全站契约（Task 6）
