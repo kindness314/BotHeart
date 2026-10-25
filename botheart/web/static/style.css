@@ -156,6 +156,13 @@ body {
   pointer-events: none;
 }
 .story-stage { flex: none; font: 700 11px var(--mono); letter-spacing: .08em; color: #075c71; }
+.story-path { display: flex; align-items: center; gap: 2px; white-space: nowrap; font: 500 9.5px var(--sans); color: #7b858a; }
+.story-path [data-stage] { padding: 1px 3px; }
+.story-path [data-stage].done { color: #416d65; }
+.story-path [data-stage].on { color: #075c71; font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
+.story-note[data-level="4"] .story-path .on { color: #1d6c5a; }
+.story-note[data-level="5"] .story-path .on, .story-note[data-level="6"] .story-path .on { color: #8a4d16; }
+@media (max-width: 1100px) { .story-path { display: none; } }
 .story-reason { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: #34434c; }
 .story-note[data-level="4"] { border-color: #1d6c5a; }
 .story-note[data-level="4"] .story-stage { color: #1d6c5a; }
@@ -1503,6 +1510,12 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
 
 /* 内容比工具页窄一档：表单/表格不被拉满整屏，两侧留出背景世界 */
 :is(#page-status, #page-chat, #page-history, #page-memories) .panel-in { max-width: 1040px; }
+/* 人物出现后，四个核心页面在右侧留出完整人物可见的世界空间。 */
+@media (min-width: 1100px) {
+  body[data-story-human="true"] :is(#page-status, #page-chat, #page-history, #page-memories) .panel-in {
+    margin-right: 240px;
+  }
+}
 
 /* 标题与内容之间留一档距离，层次自上而下：状态 → 操作 → 数据 */
 :is(#page-status, #page-chat, #page-history, #page-memories) .page-head + * { margin-top: var(--s2); }

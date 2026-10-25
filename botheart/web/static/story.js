@@ -46,6 +46,15 @@
     var reason = document.getElementById("storyReason");
     if (note) note.dataset.level = String(level);
     if (stage) stage.textContent = "0" + level + " " + STAGE_NAMES[level];
+    document.body.dataset.storyHuman = level >= 2 ? "true" : "false";
+    var path = document.getElementById("storyPath");
+    if (path) {
+      Array.prototype.forEach.call(path.querySelectorAll("[data-stage]"), function (el) {
+        var n = Number(el.dataset.stage);
+        el.classList.toggle("on", n === level);
+        el.classList.toggle("done", n < level);
+      });
+    }
     if (!reason) return;
     if (level === 0) reason.textContent = "正在读取真实运行与互动记录";
     else if (level === 1) reason.textContent = "系统在线 · 等待第一次真实对话";
@@ -105,14 +114,14 @@
 
   var figureMask = null, figureTint = null;
 
-  /* 人物在世界里的位置与比例：站在右侧地面上，不铺满画布，也不压出地平线去 */
+  /* 人物使用完整轮廓，站在右侧预留的世界空间；不再 cover 裁掉头和躯干。 */
   function figureBox() {
-    var fh = Math.round(H * 0.58);
-    var fw = Math.round(Math.min(W * 0.42, fh * 1.15));
+    var fh = Math.round(H * 0.62);
+    var fw = Math.round(Math.min(W * 0.2, fh * 0.5));
     return {
       w: fw,
       h: fh,
-      x: Math.round(W - fw * 1.12),
+      x: Math.round(W - fw - 20),
       y: Math.round(H * GROUND_Y) - fh,
     };
   }
@@ -124,7 +133,7 @@
     var base = document.createElement("canvas");
     base.width = fw; base.height = fh;
     var bctx = base.getContext("2d");
-    var s = Math.max(fw / figures.naturalWidth, fh / figures.naturalHeight) * 0.94;
+    var s = Math.min(fw / figures.naturalWidth, fh / figures.naturalHeight) * 0.96;
     var dw = figures.naturalWidth * s, dh = figures.naturalHeight * s;
     bctx.globalAlpha = 1;
     bctx.drawImage(figures, (fw - dw) / 2, fh - dh, dw, dh);
@@ -456,7 +465,7 @@
     var fyo = box.y + Math.sin(t * 0.42) * 1.5;
     ctx.save();
     /* 人物是世界的背景层：给文案与表格让路，不做全屏插画 */
-    ctx.globalAlpha = a * (state.scene === "session" ? 0.82 : 0.68);
+    ctx.globalAlpha = a * (state.scene === "session" ? 0.92 : 0.82);
     ctx.drawImage(figureTint || figureMask, fxo, fyo, fw, fh);
     ctx.globalCompositeOperation = "lighter";
     ctx.globalAlpha = a * 0.07;
