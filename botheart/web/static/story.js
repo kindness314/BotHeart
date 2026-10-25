@@ -19,7 +19,11 @@
   var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
   /* 13 屏页键：只用于世界构图，不新增路由；未知页键保持上一个已知页面。 */
   var PAGES = ["status", "chat", "history", "tasks", "logs", "memories", "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals"];
-  var WORLD_MOVE_MS = 850;
+  /* 跨组镜头与 navigation.js 的 DURATION_CROSS_GROUP 同步：1200ms 走完四段长卷的换组位移。 */
+  var WORLD_MOVE_MS = 1200;
+  /* 时间沉淀三阶段按世界进度切分：0–15% 加速、15–75% 流逝、75–100% 沉积；结束即 idle。 */
+  var TIME_ACCELERATE_END = 0.15;
+  var TIME_ELAPSE_END = 0.75;
   var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status", page: "status" };
   var view = { figure: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
   var shot = { active: false, progress: 1, direction: 1 };
@@ -91,6 +95,28 @@
     };
   }
 
+  /* 时间沉淀只存在于跨组位移期间；落地即 idle，临时时间层一笔都不留。 */
+  function timePhase() {
+    if (!world.active) return "idle";
+    if (world.progress < TIME_ACCELERATE_END) return "accelerate";
+    if (world.progress < TIME_ELAPSE_END) return "elapse";
+    return "settle";
+  }
+
+  /* local 是“本阶段内的进度”：阶段边界只写在 story.js 一处，绘制模块不再自带一套阈值。 */
+  function timeState() {
+    var phase = timePhase();
+    var p = clamp01(world.progress);
+    var local = phase === "accelerate"
+      ? p / TIME_ACCELERATE_END
+      : phase === "elapse"
+        ? (p - TIME_ACCELERATE_END) / (TIME_ELAPSE_END - TIME_ACCELERATE_END)
+        : phase === "settle"
+          ? (p - TIME_ELAPSE_END) / (1 - TIME_ELAPSE_END)
+          : 1;
+    return { phase: phase, progress: +p.toFixed(4), local: +clamp01(local).toFixed(4) };
+  }
+
   function cameraSnapshot() {
     return {
       x: +world.x.toFixed(4),
@@ -98,6 +124,7 @@
       to: world.to,
       progress: +world.progress.toFixed(4),
       active: world.active,
+      time: timeState(),
       layers: worldLayers(),
     };
   }
@@ -270,6 +297,7 @@
         viewW: window.innerWidth || W,
         view: view,
         world: world,
+        time: timeState(),
       });
     }
     ctx.restore();

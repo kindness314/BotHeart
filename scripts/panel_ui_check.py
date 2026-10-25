@@ -580,6 +580,161 @@ _JS_RING_PROBE_INSTALL = """
 
 _JS_RING_RADII = "(() => window.__ringRadii || [])()"
 
+# 人物残影探针：drawFigure 只在人脸处用 rgba(150,174,196,…) 填充，因此按帧统计这套填充
+# 就能判断“同一帧里出现过几份人物、每份是不是半透明副本”。帧边界取 draw() 的 clearRect。
+# 同一探针顺便统计 fillText/strokeText：时间刻痕不得写出虚构年份、日期或计数。
+_JS_FIGURE_PROBE_INSTALL = """
+(() => {
+  const proto = CanvasRenderingContext2D.prototype;
+  window.__bhFaceFrames = window.__bhFaceFrames || [];
+  if (proto.__botheartFaceProbe) return true;
+  let current = [];
+  const flush = () => {
+    if (current.length) window.__bhFaceFrames.push(current);
+    current = [];
+    if (window.__bhFaceFrames.length > 900) window.__bhFaceFrames.splice(0, 300);
+  };
+  const originalClear = proto.clearRect;
+  proto.clearRect = function () {
+    const canvas = this.canvas;
+    if (canvas && canvas.id === 'story') flush();
+    return originalClear.apply(this, arguments);
+  };
+  const originalFill = proto.fill;
+  proto.fill = function () {
+    const canvas = this.canvas;
+    if (canvas && canvas.id === 'story') {
+      const match = /^rgba\\(150, 174, 196, ([0-9.]+)\\)$/.exec(String(this.fillStyle || ''));
+      if (match) current.push({ a: Number(match[1]), x: +(this.getTransform().e).toFixed(1) });
+    }
+    return originalFill.apply(this, arguments);
+  };
+  const originalText = proto.fillText;
+  proto.fillText = function () {
+    const canvas = this.canvas;
+    if (canvas && canvas.id === 'story') window.__bhTextDraws = (window.__bhTextDraws || 0) + 1;
+    return originalText.apply(this, arguments);
+  };
+  const originalStrokeText = proto.strokeText;
+  proto.strokeText = function () {
+    const canvas = this.canvas;
+    if (canvas && canvas.id === 'story') window.__bhTextDraws = (window.__bhTextDraws || 0) + 1;
+    return originalStrokeText.apply(this, arguments);
+  };
+  proto.__botheartFaceProbe = true;
+  return true;
+})()
+"""
+
+_JS_FIGURE_FRAMES = """
+(() => ({
+  frames: window.__bhFaceFrames || [],
+  textDraws: window.__bhTextDraws || 0,
+}))()
+"""
+
+# 跨组 1200ms 采样：每 ~28ms 取一次 camera.time 与整幅画布抽样像素，
+# 结束时再取两帧静止样本，用来证明临时时间层已经清理。
+_JS_TIME_LAYER_SAMPLE = """
+async (facts) => {
+  const canvas = document.getElementById('story');
+  if (!canvas) return { error: '缺少 #story 画布' };
+  const ctx = canvas.getContext('2d');
+  const sample = () => {
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const values = [];
+    for (let i = 0; i < data.length; i += 997 * 4) values.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+    return values;
+  };
+  const cam = () => (window.BHStory.getState() || {}).camera || {};
+  window.BHStory.update(Object.assign({}, facts, { scene: 'status' }));
+  const settleBy = performance.now() + 6000;
+  while (performance.now() < settleBy) {
+    if (!cam().active) break;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  if (window.__bhFaceFrames) window.__bhFaceFrames.length = 0;
+  window.__bhTextDraws = 0;
+  const before = { cam: cam(), pixels: sample() };
+  window.BHStory.update({ scene: 'config' });
+  const rows = [];
+  const started = performance.now();
+  while (performance.now() - started < 1460) {
+    const state = cam();
+    const time = state.time || {};
+    rows.push({
+      t: +(performance.now() - started).toFixed(1),
+      phase: String(time.phase == null ? 'missing' : time.phase),
+      p: Number.isFinite(Number(time.progress)) ? Number(time.progress) : null,
+      x: Number(state.x),
+      active: Boolean(state.active),
+      pixels: sample(),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 28));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  const idleA = { cam: cam(), pixels: sample() };
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const idleB = { cam: cam(), pixels: sample() };
+  return {
+    before: before,
+    rows: rows,
+    idleA: idleA,
+    idleB: idleB,
+    frames: window.__bhFaceFrames || [],
+    textDraws: window.__bhTextDraws || 0,
+  };
+}
+"""
+
+# 减少动态：跨组必须立刻到终态，且画布不再重绘（时间层不播放动画）。
+_JS_REDUCED_TIME_SAMPLE = """
+async (facts) => {
+  const canvas = document.getElementById('story');
+  if (!canvas) return { error: '缺少 #story 画布' };
+  const ctx = canvas.getContext('2d');
+  const sample = () => {
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const values = [];
+    for (let i = 0; i < data.length; i += 997 * 4) values.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+    return values;
+  };
+  const cam = () => (window.BHStory.getState() || {}).camera || {};
+  if (!window.__bhStoryDrawWrapped) {
+    window.__bhDrawCount = 0;
+    ['clearRect', 'fillRect', 'stroke', 'fill', 'arc', 'ellipse'].forEach((name) => {
+      const original = ctx[name];
+      if (typeof original !== 'function') return;
+      ctx[name] = function () {
+        window.__bhDrawCount = (window.__bhDrawCount || 0) + 1;
+        return original.apply(ctx, arguments);
+      };
+    });
+    window.__bhStoryDrawWrapped = true;
+  }
+  /* 偏好切换是异步的：等到画布真正静下来再跨组，否则测到的是上一个还开着的循环。 */
+  let quiet = false;
+  for (let attempt = 0; attempt < 40 && !quiet; attempt += 1) {
+    const before = window.__bhDrawCount;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    quiet = (window.__bhDrawCount || 0) === before;
+  }
+  if (!quiet) return { error: '减少动态切换后画布仍在连续绘制' };
+  window.BHStory.update(Object.assign({}, facts, { scene: 'status' }));
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  window.BHStory.update({ scene: 'config' });
+  const immediate = cam();
+  const pixelsA = sample();
+  window.__bhDrawCount = 0;
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  const draws = window.__bhDrawCount || 0;
+  const after = cam();
+  const pixelsB = sample();
+  return { immediate: immediate, after: after, draws: draws, pixelsA: pixelsA, pixelsB: pixelsB };
+}
+"""
+
 
 _JS_DELAY_STATUS = """
 (() => {
@@ -913,7 +1068,7 @@ _JS_REGION_MEASURE = """(() => {
 _JS_UPDATE_REGIONS = (
     """async (patch, scene, settle) => {
   window.BHStory.update(Object.assign({}, patch, { scene: scene }));
-  /* 换景要走 850ms 世界轴：采样前等摄影机停稳，不在转场中途取像素。 */
+  /* 换景要走 1200ms 世界轴：采样前等摄影机停稳，不在转场中途取像素。 */
   const deadline = performance.now() + 5000;
   while (performance.now() < deadline) {
     const cam = (window.BHStory.getState() || {}).camera || {};
@@ -2207,7 +2362,7 @@ async def suite_geometry(env: CheckEnv) -> None:
     )
 
     checks = (
-        "跨组转场时长 850ms",
+        "跨组转场时长 1200ms",
         "跨组电影镜头层",
         "同组不播放电影镜头层",
         "双裁切宽度守恒（误差≤2px）",
@@ -2230,7 +2385,7 @@ async def suite_geometry(env: CheckEnv) -> None:
         same = measure_transition(same_frames, "chat", "history", same_stage_w)
 
         if env.args.reduce_motion:
-            for name in ("跨组转场时长 850ms", "同组转场时长 240ms", "跨组电影镜头层", "同组不播放电影镜头层"):
+            for name in ("跨组转场时长 1200ms", "同组转场时长 240ms", "跨组电影镜头层", "同组不播放电影镜头层"):
                 env.reporter.skip("geometry", name, "--reduce-motion 下直接交换，不测量时长和镜头层")
             env.reporter.add(
                 "geometry",
@@ -2242,9 +2397,9 @@ async def suite_geometry(env: CheckEnv) -> None:
             cross_ms = cross["duration"]
             env.reporter.add(
                 "geometry",
-                "跨组转场时长 850ms",
-                cross_ms is not None and 765 <= cross_ms <= 935,
-                f"实测 {cross_ms} ms（期望 850±85）",
+                "跨组转场时长 1200ms",
+                cross_ms is not None and 1080 <= cross_ms <= 1320,
+                f"实测 {cross_ms} ms（期望 1200±120）",
             )
             same_ms = same["duration"]
             env.reporter.add(
@@ -3353,6 +3508,104 @@ def first_frame_ring_verdict(samples: list[dict[str, Any]]) -> tuple[bool, str]:
     )
 
 
+def pixel_diff(left: list[Any] | None, right: list[Any] | None) -> float | None:
+    """两帧抽样像素的差异率：通道差 >10 的比例。"""
+    if not left or not right or len(left) != len(right):
+        return None
+    return sum(1 for a, b in zip(left, right) if abs(int(a) - int(b)) > 10) / len(left)
+
+
+def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """跨组 1200ms：accelerate→elapse→settle→idle 分阶段可见，终态清理且不漂移。"""
+    rows = [row for row in (sampled.get("rows") or []) if isinstance(row, dict)]
+    order = ("accelerate", "elapse", "settle", "idle")
+    phases = [str(row.get("phase")) for row in rows]
+    first = {name: (phases.index(name) if name in phases else -1) for name in order}
+    counts = {name: phases.count(name) for name in order}
+    order_ok = all(first[name] >= 0 for name in order) and all(
+        first[left] < first[right] for left, right in zip(order, order[1:])
+    )
+    phase_diff: dict[str, float] = {}
+    for name in ("accelerate", "elapse", "settle"):
+        diffs: list[float] = []
+        previous: list[Any] | None = None
+        for row in rows:
+            if str(row.get("phase")) != name:
+                previous = None
+                continue
+            if previous is not None:
+                diff = pixel_diff(previous, row.get("pixels") or [])
+                if diff is not None:
+                    diffs.append(diff)
+            previous = row.get("pixels") or []
+        phase_diff[name] = max(diffs) if diffs else 0.0
+    changed = all(phase_diff[name] >= 0.03 for name in phase_diff)
+
+    progress = [float(row.get("p") or 0) for row in rows if str(row.get("phase")) != "missing"]
+    monotonic = all(b >= a - 0.001 for a, b in zip(progress, progress[1:])) if progress else False
+    reached_one = bool(progress) and abs(progress[-1] - 1.0) <= 0.001
+
+    idle_a = (sampled.get("idleA") or {}).get("cam") or {}
+    idle_b = (sampled.get("idleB") or {}).get("cam") or {}
+    idle_time = idle_a.get("time") or {}
+    idle_settled = (
+        idle_time.get("phase") == "idle"
+        and abs(float(idle_time.get("progress", -1)) - 1.0) <= 0.001
+        and idle_a.get("active") is False
+        and abs(float(idle_a.get("x") or 0) - 3) <= 0.02
+        and (idle_b.get("time") or {}).get("phase") == "idle"
+    )
+    idle_diff = pixel_diff(
+        (sampled.get("idleA") or {}).get("pixels"), (sampled.get("idleB") or {}).get("pixels")
+    )
+    idle_clean = idle_diff is not None and idle_diff <= 0.02
+
+    frames = [frame for frame in (sampled.get("frames") or []) if isinstance(frame, list) and frame]
+    faded = sum(1 for frame in frames for face in frame if float((face or {}).get("a") or 0) < 0.30)
+    duplicate = 0
+    for frame in frames:
+        xs = sorted(float((face or {}).get("x") or 0) for face in frame)
+        duplicate += sum(1 for a, b in zip(xs, xs[1:]) if abs(b - a) < 2.0)
+    overload = sum(1 for frame in frames if len(frame) > 4)
+    text_draws = int(sampled.get("textDraws") or 0)
+    figures_ok = bool(frames) and faded == 0 and duplicate == 0 and overload == 0
+    detail = {
+        "order": order_ok,
+        "counts": counts,
+        "first": first,
+        "phase_diff": {name: round(value, 4) for name, value in phase_diff.items()},
+        "monotonic": monotonic,
+        "reached_one": reached_one,
+        "idle_settled": idle_settled,
+        "idle_diff": None if idle_diff is None else round(idle_diff, 4),
+        "figure_frames": len(frames),
+        "faded_faces": faded,
+        "duplicate_faces": duplicate,
+        "overload_frames": overload,
+        "text_draws": text_draws,
+    }
+    ok = (
+        order_ok
+        and changed
+        and monotonic
+        and reached_one
+        and idle_settled
+        and idle_clean
+        and figures_ok
+        and text_draws == 0
+    )
+    text = (
+        f"阶段顺序={order_ok} 采样帧数={counts} 首现下标={first}"
+        f"；阶段像素差异 {detail['phase_diff']}（每段须≥0.03）"
+        f"；进度单调={monotonic} 终值=1 判定={reached_one}"
+        f"；终态 {idle_time} x={idle_a.get('x')} active={idle_a.get('active')}"
+        f"；静止差异={detail['idle_diff']}（须≤0.02）"
+        f"；人物帧 {len(frames)} 半透明人脸={faded} 同位置重复={duplicate} 超量帧={overload}"
+        f"；时间层文字绘制={text_draws}（须为 0）"
+    )
+    return ok, text, detail
+
+
 async def sample_screen_contract(env: CheckEnv) -> None:
     """四屏样本契约：初始/空/错误文案、失败后输入保留、关闭动画后的下一步、构图。
 
@@ -3998,6 +4251,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             "窄屏不绘制人物局部",
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
+            "时间沉淀镜头分阶段且终态清理",
+            "减少动态跳过时间沉淀",
             "fresh-data 空库基线（真实 API）",
             "空库叙事状态为零且机器就绪",
             "页面索引叙事符号已移除",
@@ -4821,7 +5076,13 @@ async def suite_narrative(env: CheckEnv) -> None:
                 return values;
               };
               window.BHStory.update({ scene: 'status' });
-              await new Promise((resolve) => setTimeout(resolve, 1000));
+              /* 回位也要走完整的 1200ms 世界轴：轮询到停稳再取起点，别用固定等待猜时长。 */
+              const deadline = performance.now() + 4000;
+              while (performance.now() < deadline) {
+                const cam = (window.BHStory.getState() || {}).camera || {};
+                if (!cam.active) break;
+                await new Promise((resolve) => setTimeout(resolve, 40));
+              }
               const start = window.BHStory.getState().camera;
               const startPixels = sample();
               window.BHStory.update({ scene: 'config' });
@@ -4872,6 +5133,78 @@ async def suite_narrative(env: CheckEnv) -> None:
             and pixel_diffs[0] >= 0.03 and pixel_diffs[1] >= 0.03 and start_end_diff >= 0.03,
             f"层位移 far/mid/near={far:.1f}/{mid:.1f}/{near:.1f}；运动期差异率={pixel_diffs[:2]}，起终点差异={start_end_diff}",
         )
+
+        # ---- 时间沉淀：跨组 1200ms 内 accelerate→elapse→settle→idle（Task 3）----
+        time_facts = {
+            "machineReady": True,
+            "humanPresent": True,
+            "sessionCount": 3,
+            "memoryCount": 3,
+            "activeDays": 5,
+            "preferenceCount": 2,
+            "correctionCount": 1,
+        }
+        motion_before_time = bool(await page.evaluate(_JS_REDUCED))
+        try:
+            await page.set_reduced_motion(False)
+            await page.evaluate(_JS_FIGURE_PROBE_INSTALL)
+            sampled = await page.call(_JS_TIME_LAYER_SAMPLE, time_facts, timeout=45.0) or {}
+            if sampled.get("error"):
+                raise UiCheckError(str(sampled["error"]))
+            ok, detail, _ = time_layer_verdict(sampled)
+            log(f"时间沉淀采样：{detail}")
+            env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", ok, detail)
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))
+        finally:
+            try:
+                await page.set_reduced_motion(True)
+            except FixtureError as exc:
+                log(f"恢复减少动态失败：{exc}")
+
+        # ---- 减少动态：跨组直接终态，时间层不播放（画布不再重绘）----
+        try:
+            await page.set_reduced_motion(True)
+            reduced_run = await page.call(_JS_REDUCED_TIME_SAMPLE, time_facts, timeout=30.0) or {}
+            if reduced_run.get("error"):
+                raise UiCheckError(str(reduced_run["error"]))
+            immediate = reduced_run.get("immediate") or {}
+            after = reduced_run.get("after") or {}
+            immediate_time = immediate.get("time") or {}
+            after_time = after.get("time") or {}
+            reduced_diff = pixel_diff(reduced_run.get("pixelsA"), reduced_run.get("pixelsB"))
+            reduced_ok = (
+                immediate_time.get("phase") == "idle"
+                and abs(float(immediate_time.get("progress", -1)) - 1.0) <= 0.001
+                and immediate.get("active") is False
+                and abs(float(immediate.get("x") or 0) - 3) <= 0.02
+                and after_time.get("phase") == "idle"
+                and abs(float(after.get("x") or 0) - 3) <= 0.02
+                and int(reduced_run.get("draws") or 0) == 0
+                and reduced_diff is not None
+                and reduced_diff <= 0.02
+            )
+            log(
+                f"减少动态采样：立即 {immediate_time} x={immediate.get('x')}"
+                f"；320ms 后 {after_time} x={after.get('x')}"
+                f"；画布绘制次数={reduced_run.get('draws')} 静止差异={reduced_diff}"
+            )
+            env.reporter.add(
+                "narrative",
+                "减少动态跳过时间沉淀",
+                reduced_ok,
+                f"跨组后立即 {immediate_time} x={immediate.get('x')} active={immediate.get('active')}"
+                f"；320ms 后 {after_time} x={after.get('x')}"
+                f"；期间画布绘制次数={reduced_run.get('draws')}（须为 0）"
+                f"；静止差异={reduced_diff}（须≤0.02）",
+            )
+        except (FixtureError, UiCheckError) as exc:
+            env.reporter.add("narrative", "减少动态跳过时间沉淀", False, str(exc))
+        finally:
+            try:
+                await page.set_reduced_motion(motion_before_time)
+            except FixtureError as exc:
+                log(f"还原动态偏好失败：{exc}")
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
         env.reporter.add("narrative", "旧私设预留框已移除", False, str(exc))
@@ -4882,6 +5215,8 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "窄屏不绘制人物局部", False, str(exc))
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
+        env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))
+        env.reporter.add("narrative", "减少动态跳过时间沉淀", False, str(exc))
 
 
 

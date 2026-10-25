@@ -14,7 +14,8 @@
   var EASE_IN_OUT_QUAD = function (u) {
     return u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
   };
-  var DURATION_CROSS_GROUP = 850;
+  /* 跨组是“时间沉淀”镜头：0–180ms 加速、180–900ms 流逝、900–1200ms 沉积。 */
+  var DURATION_CROSS_GROUP = 1200;
   var DURATION_SAME_GROUP = 240;
   var DURATION_SNAP_BACK = 180;
   var WHEEL_LOCK_HORIZONTAL = 600;

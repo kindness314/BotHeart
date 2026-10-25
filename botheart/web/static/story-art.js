@@ -620,6 +620,166 @@
   }
 
 
+  /* ---------------- 时间沉淀层（跨组 1200ms） ----------------
+   * 只按 frame.time 的进度落笔：加速蓄势 → 流逝掠过 → 沉积落地。idle 一笔都不画，
+   * 所以减少动态与转场结束后都不会留下临时时间层。形状由进度与固定哈希决定，
+   * 不读时钟、不累积，同一进度重复绘制得到同一画面。
+   */
+  var TIME_MARKS = 13;
+  var TIME_DUST = 16;
+
+  function hash01(i) {
+    var v = Math.sin(i * 12.9898) * 43758.5453;
+    return v - Math.floor(v);
+  }
+
+  /* 阶段包络：加速期升起，流逝期满，沉积期退去。 */
+  function timeEnvelope(phase, local) {
+    if (phase === "accelerate") return 0.35 + 0.65 * local;
+    if (phase === "elapse") return 1;
+    if (phase === "settle") return 1 - 0.72 * local;
+    return 0;
+  }
+
+  /* 掠过的时间刻痕：只有长短，不写年份、日期或计数。 */
+  function drawTimeScars(ctx, rt, envelope, progress, ground) {
+    var W = rt.W;
+    var H = rt.H;
+    ctx.lineWidth = 1;
+    for (var i = 0; i < TIME_MARKS; i++) {
+      var u = (i / TIME_MARKS + progress * 1.35) % 1;
+      var x = u * (W + 120) - 60;
+      var tall = H * (0.028 + 0.07 * hash01(i + 1));
+      var alpha = 0.16 * envelope * (0.35 + 0.65 * Math.sin(u * Math.PI));
+      if (alpha <= 0.004) continue;
+      ctx.strokeStyle = rgba(rt.line, alpha);
+      ctx.beginPath();
+      ctx.moveTo(x, ground - tall);
+      ctx.lineTo(x, ground - tall * 0.3);
+      ctx.stroke();
+    }
+  }
+
+  /* 扩张弧只画成地面椭圆弧：真实记忆年轮仍是唯一的同心圆。 */
+  function drawTimeRings(ctx, rt, envelope, progress, ground) {
+    var cx = rt.W * 0.5;
+    var grow = 0.35 + 0.65 * progress;
+    for (var i = 0; i < 3; i++) {
+      var r = rt.W * (0.05 + 0.05 * i) + rt.W * 0.18 * grow;
+      var alpha = 0.13 * envelope * (1 - 0.4 * progress) * (1 - 0.22 * i);
+      if (alpha <= 0.004) continue;
+      ctx.beginPath();
+      ctx.ellipse(cx, ground, r, r * 0.2, 0, Math.PI * 1.04, Math.PI * 1.96);
+      ctx.strokeStyle = rgba(mix(MACHINE, WARM, 0.35 + 0.35 * progress), alpha);
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+    }
+  }
+
+  /* 下沉光尘：起点由固定哈希给出，落点永远是地面；进度到 1 时全部落到地面上。 */
+  function drawTimeDust(ctx, rt, envelope, progress, ground) {
+    var W = rt.W;
+    var H = rt.H;
+    for (var i = 0; i < TIME_DUST; i++) {
+      var startY = rt.horizon - H * (0.04 + 0.28 * hash01(i + 11));
+      var stagger = 0.14 * hash01(i + 5);
+      var fall = clamp01((progress - stagger) / (1 - stagger));
+      var y = startY + (ground - startY) * fall;
+      var x = W * (0.04 + 0.92 * hash01(i + 3)) + W * 0.012 * Math.sin(progress * 5 + i);
+      var alpha = 0.42 * envelope * (1 - 0.6 * fall);
+      if (alpha <= 0.006) continue;
+      ctx.fillStyle = rgba(mix(MACHINE, WARM, 0.2 + 0.5 * fall), alpha);
+      ctx.beginPath();
+      ctx.arc(x, y, 1 + 1.1 * hash01(i + 17), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  /* 沉积：光尘落定后地面留下短横纹，只在沉积阶段存在。 */
+  function drawTimeBed(ctx, rt, local, ground) {
+    var W = rt.W;
+    var k = clamp01(local);
+    if (k <= 0.01) return;
+    ctx.lineWidth = 1;
+    for (var i = 0; i < 5; i++) {
+      var width = W * (0.05 + 0.11 * hash01(i + 21)) * (0.4 + 0.6 * k);
+      var cx = W * (0.1 + 0.19 * i) + W * 0.02 * Math.sin(k * 4 + i);
+      ctx.strokeStyle = rgba(rt.line, 0.15 * k * (1 - 0.22 * i));
+      ctx.beginPath();
+      ctx.moveTo(cx - width / 2, ground + 4 + i * 2.2);
+      ctx.lineTo(cx + width / 2, ground + 4 + i * 2.2);
+      ctx.stroke();
+    }
+  }
+
+  /* 阶段衔接各有侧重：0→1 数据汇聚，1→2 刻痕与路径延伸，2→3 外部数据退去、核心落位。 */
+  function drawTimePassage(ctx, rt, envelope, progress, ground) {
+    var W = rt.W;
+    var H = rt.H;
+    var target = Number(rt.timeTo);
+    var cameraX = rt.frontier.x;
+    if (target === 1) {
+      var girlX = (1 - cameraX) * W + W - GIRL_X;
+      var sourceX = (0 - cameraX) * W + W * 0.26;
+      var chestY = ground - H * GIRL_H * CHEST;
+      ctx.lineWidth = 1;
+      for (var i = 0; i < 4; i++) {
+        var y0 = ground - H * (0.2 + i * 0.035);
+        ctx.beginPath();
+        ctx.moveTo(sourceX, y0);
+        ctx.quadraticCurveTo((sourceX + girlX) / 2, y0 - H * 0.12 * envelope, girlX, chestY + (i - 1.5) * H * 0.04);
+        ctx.strokeStyle = rgba(rt.line, (0.07 + 0.1 * envelope) * (1 - 0.15 * i));
+        ctx.stroke();
+      }
+      return;
+    }
+    if (target === 2) {
+      var shift = -cameraX * W * 0.58;
+      ctx.save();
+      ctx.setLineDash([4, 9]);
+      ctx.lineDashOffset = -progress * 140;
+      ctx.beginPath();
+      for (var px = 0; px <= W; px += 18) {
+        var py = pathY(W, px - shift) * H;
+        if (px === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = rgba(rt.line, 0.2 * envelope);
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+    if (target !== 3) return;
+    var veil = ctx.createLinearGradient(0, rt.horizon - H * 0.26, 0, ground + 8);
+    veil.addColorStop(0, rgba([10, 14, 20], 0.1 * envelope));
+    veil.addColorStop(1, rgba([10, 14, 20], 0));
+    ctx.fillStyle = veil;
+    ctx.fillRect(0, rt.horizon - H * 0.26, W, ground + 8 - (rt.horizon - H * 0.26));
+    if (!rt.heart) return;
+    var settleX = (3 - cameraX) * W + W - GIRL_X;
+    var drop = clamp01((progress - 0.1) / 0.9);
+    ctx.fillStyle = "rgba(" + CORE + "," + 0.5 * envelope * (1 - 0.3 * drop) + ")";
+    ctx.beginPath();
+    ctx.arc(settleX, ground - H * GIRL_H * CHEST - H * 0.24 * (1 - drop), 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawTimeLayer(ctx, rt) {
+    var time = rt.time || {};
+    var phase = String(time.phase || "idle");
+    if (phase === "idle") return;
+    var envelope = timeEnvelope(phase, clamp01(time.local));
+    if (envelope <= 0.004) return;
+    var ground = rt.H * GROUND_Y;
+    var progress = clamp01(time.progress);
+    drawTimeScars(ctx, rt, envelope, progress, ground);
+    drawTimeRings(ctx, rt, envelope, progress, ground);
+    drawTimeDust(ctx, rt, envelope, progress, ground);
+    if (phase === "settle") drawTimeBed(ctx, rt, clamp01(time.local), ground);
+    drawTimePassage(ctx, rt, envelope, progress, ground);
+  }
+
   function drawWorld(ctx, frame) {
     var W = frame.W;
     var H = frame.H;
@@ -637,6 +797,8 @@
       state: state,
       view: view,
       frontier: worldOf(frame),
+      time: frame.time || { phase: "idle", progress: 1, local: 1 },
+      timeTo: Number((frame.world || {}).to) || 0,
       horizon: horizon,
       level: level,
       human: human,
@@ -652,6 +814,7 @@
     drawFar(ctx, W, H, horizon, runtime.frontier, runtime.warm);
     drawMid(ctx, W, H, horizon, runtime.frontier, state, runtime.companion, runtime.warm, runtime.now);
     for (var slot = 0; slot < SLOT_COUNT; slot++) drawStage(ctx, runtime, slot);
+    drawTimeLayer(ctx, runtime);
   }
 
   function worldOf(frame) {
