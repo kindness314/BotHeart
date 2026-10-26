@@ -8,7 +8,8 @@
  * 画面上没有任何人物、手、头或躯干：世界只由机器、数据、年轮与红蓝光点轨道构成。
  *   01 机器 → 02 蓝点为主、暖点弱，轨道开始形成 → 03 红蓝两点沿椭圆轨道互相环绕、
  *   一条细线把它们连起来（陪伴）→ 04 轨道收束、红蓝汇成视觉带中央的稳定金核（心）。
- * 宽屏（≥1100px）抽象标记落在右侧视觉带，窄屏整层省略，正文不压缩。
+ * 宽屏（≥1100px）抽象标记落在右侧视觉带，并按宽高共同缩放（≥1400 明显更大）；
+ * 窄屏不省略，缩成新闻条与首屏正文之间顶部右侧留白里的一份同构缩略轨道，正文不压缩。
  */
 (function () {
   "use strict";
@@ -52,10 +53,28 @@
    * 15 秒一圈：方向看得清，又慢得不像加载动画；连线只是连接，不是光束。 */
   var LINK_Y = 0.60;
   var ORBIT_PERIOD = 15000;
-  var ORBIT_AX = 0.075;
-  var ORBIT_AY = 0.042;
-  var ORBIT_DOT = 0.012;
-  var ORBIT_HALO = 0.034;
+  /* 轨道尺度同时看宽与高：只按高度，1800 宽的大画布会显得局促；只按宽度，
+     矮宽窗口又会把轨道撑出画外。以 1266×803 设计稿为 1，两端都设上下限。 */
+  var REF_W = 1266;
+  var REF_H = 803;
+  var CANVAS_BLEED = 24;
+  var BIG_VIEW = 1400;
+  var ORBIT_AX_REF = 60;
+  var ORBIT_AX_MIN = 34;
+  var ORBIT_AX_MAX = 118;
+  var ORBIT_AY_RATIO = 0.56;
+  var ORBIT_DOT_REF = 9.6;
+  var ORBIT_DOT_MIN = 3.2;
+  var ORBIT_DOT_MAX = 15;
+  var ORBIT_HALO_RATIO = 2.8;
+  /* 窄屏缩略轨道：新闻条（--hdr 76 + --news 30）之下、首屏正文（面板上内边距 36px）
+     之上的一条留白；右缘对齐世界虚线框（22px 内缩）。坐标都含背景层 -24px 外扩。 */
+  var MINI_TOP = CANVAS_BLEED + 76 + 30 + 18;
+  var MINI_RIGHT = CANVAS_BLEED + 22;
+  var MINI_AX = 30;
+  var MINI_AY = 9;
+  var MINI_DOT = 3.2;
+  var MINI_HALO = 7;
   /* 04 稳定金核：轨道收束成一点，固定半径、固定墨量，不再旋转或脉动。 */
   var CORE_Y = 0.52;
   var CORE_RING = 0.03;
@@ -65,8 +84,12 @@
    * METRICS 冻结的只是顶层，这几个嵌套对象是活的单一来源。 */
   var LIVE = {
     band: { cx: 150, right: 150 },
-    response: { cx: 1, cy: 1, r: 1, out: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
-    link: { x0: 1, y0: 1, x1: 2, y1: 2, blueX: 1, blueY: 1, redX: 2, redY: 2, radius: 1, halo: 1 },
+    response: { cx: 1, cy: 1, r: 1, out: 1, dot: 1, halo: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
+    link: {
+      x0: 1, y0: 1, x1: 2, y1: 2, blueX: 1, blueY: 1, redX: 2, redY: 2,
+      radius: 1, halo: 1, ax: 1, ay: 1, width: 1,
+    },
+    mini: { cx: 1, cy: 1, ax: 1, ay: 1, dot: 1, halo: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
     core: { cx: 1, cy: 1, r: 1, dot: 1, glow: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
     server: { rightInset: SERVER_RIGHT, width: SERVER_W, height: 0 },
   };
@@ -76,14 +99,60 @@
   function bandCxOf(W, H) {
     return W - bandRightOf(H);
   }
+  function clamp(value, lo, hi) {
+    return value < lo ? lo : value > hi ? hi : value;
+  }
+  /* 宽屏尺度：宽高各占一半权重，以设计稿为 1；≥1400 视口再放大一档，
+     让大界面里的轨道、光点、光晕与连接线都有明显变化。 */
+  function viewScaleOf(rt) {
+    var s = clamp(0.5 * (rt.H / REF_H) + 0.5 * (rt.W / REF_W), 0.62, 1.55);
+    if (rt.viewW >= BIG_VIEW) s *= 1.12;
+    return s;
+  }
+  /* 窄屏缩略尺度：只随画布宽度温和变化，保证 900 下光点仍不小于 3px。 */
+  function miniScaleOf(rt) {
+    return clamp(rt.W / 900, 0.8, 1.15);
+  }
+  /* 窄屏缩略构图：落在新闻条与首屏正文之间的顶部留白，右对齐世界虚线框。
+     这是一份“同构缩略版”，不压缩正文，也不压到 pager。 */
+  function miniGeom(rt) {
+    var k = miniScaleOf(rt);
+    var ax = MINI_AX * k;
+    var ay = MINI_AY * k;
+    var cx = rt.W - MINI_RIGHT - ax - MINI_HALO;
+    var cy = Math.min(MINI_TOP, Math.max(48, rt.H - 60));
+    return {
+      cx: cx, cy: cy, ax: ax, ay: ay,
+      dot: MINI_DOT, halo: MINI_HALO,
+      x0: cx - ax - MINI_HALO, y0: cy - ay - MINI_HALO,
+      x1: cx + ax + MINI_HALO, y1: cy + ay + MINI_HALO,
+    };
+  }
   function responseGeom(rt) {
+    if (!rt.wide) {
+      var mini = miniGeom(rt);
+      var k = miniScaleOf(rt);
+      return {
+        cx: mini.cx, cy: mini.cy,
+        r: 13 * k,
+        out: 18 * k,
+        dot: 4 * k,
+        halo: 8 * k,
+        x0: mini.cx - mini.ax - mini.halo, y0: mini.cy - mini.ay - mini.halo,
+        x1: mini.cx + mini.ax + mini.halo, y1: mini.cy + mini.ay + mini.halo,
+      };
+    }
     var cx = bandCxOf(rt.W, rt.H);
     var cy = rt.H * RESP_Y;
     var half = rt.H * RESP_BOX;
+    var s = viewScaleOf(rt);
+    var boost = clamp(0.55 + 0.45 * s, 0.9, 1.3);
     return {
       cx: cx, cy: cy,
-      r: rt.H * RESP_R,
-      out: rt.H * RESP_OUT,
+      r: rt.H * RESP_R * boost,
+      out: rt.H * RESP_OUT * boost,
+      dot: clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX),
+      halo: clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX) * ORBIT_HALO_RATIO,
       x0: cx - half, y0: cy - half, x1: cx + half, y1: cy + half,
     };
   }
@@ -94,33 +163,61 @@
     return (t / ORBIT_PERIOD) * Math.PI * 2;
   }
   function orbitGeom(rt) {
-    var H = rt.H;
-    var cx = bandCxOf(rt.W, H);
-    var cy = H * LINK_Y;
-    var ax = H * ORBIT_AX;
-    var ay = H * ORBIT_AY;
     var a = orbitPhase(rt);
-    var halo = H * ORBIT_HALO;
+    if (!rt.wide) {
+      var mini = miniGeom(rt);
+      return {
+        cx: mini.cx, cy: mini.cy, ax: mini.ax, ay: mini.ay, phase: a,
+        blue: { x: mini.cx + Math.cos(a) * mini.ax, y: mini.cy + Math.sin(a) * mini.ay },
+        warm: { x: mini.cx - Math.cos(a) * mini.ax, y: mini.cy - Math.sin(a) * mini.ay },
+        dot: mini.dot,
+        halo: mini.halo,
+        width: 1,
+        x0: mini.x0, y0: mini.y0, x1: mini.x1, y1: mini.y1,
+      };
+    }
+    var s = viewScaleOf(rt);
+    var cx = bandCxOf(rt.W, rt.H);
+    var cy = rt.H * LINK_Y;
+    var ax = clamp(ORBIT_AX_REF * s, ORBIT_AX_MIN, ORBIT_AX_MAX);
+    var ay = ax * ORBIT_AY_RATIO;
+    var dot = clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX);
+    var halo = dot * ORBIT_HALO_RATIO;
     return {
       cx: cx, cy: cy, ax: ax, ay: ay, phase: a,
       /* 两点在同一个椭圆上相位相差 π：中点恒在视觉带中心，所以 04 收束时只需缩到零。 */
       blue: { x: cx + Math.cos(a) * ax, y: cy + Math.sin(a) * ay },
       warm: { x: cx - Math.cos(a) * ax, y: cy - Math.sin(a) * ay },
-      dot: H * ORBIT_DOT,
+      dot: dot,
       halo: halo,
-      x0: cx - ax - halo, y1: cy + ay + H * ORBIT_DOT + 2,
-      y0: cy - ay - H * ORBIT_DOT - 2, x1: cx + ax + halo,
+      width: clamp(1.2 * s, 1.2, 2),
+      x0: cx - ax - halo, y1: cy + ay + halo,
+      y0: cy - ay - halo, x1: cx + ax + halo,
     };
   }
   function coreGeom(rt) {
+    if (!rt.wide) {
+      var mini = miniGeom(rt);
+      var k = miniScaleOf(rt);
+      return {
+        cx: mini.cx, cy: mini.cy,
+        r: 8 * k,
+        dot: 3.4 * k,
+        glow: 11 * k,
+        x0: mini.cx - mini.ax - mini.halo, y0: mini.cy - mini.ay - mini.halo,
+        x1: mini.cx + mini.ax + mini.halo, y1: mini.cy + mini.ay + mini.halo,
+      };
+    }
     var H = rt.H;
     var cx = bandCxOf(rt.W, H);
     var cy = H * CORE_Y;
-    var glow = H * CORE_GLOW;
+    var s = viewScaleOf(rt);
+    var boost = clamp(0.55 + 0.45 * s, 0.9, 1.32);
+    var glow = H * CORE_GLOW * boost;
     return {
       cx: cx, cy: cy,
-      r: H * CORE_RING,
-      dot: H * CORE_DOT,
+      r: H * CORE_RING * boost,
+      dot: H * CORE_DOT * boost,
       glow: glow,
       x0: cx - glow, y0: cy - glow, x1: cx + glow, y1: cy + glow,
     };
@@ -391,10 +488,14 @@
     var ready = Boolean(rt.state.machineReady);
     var g = responseGeom(rt);
     drawServer(ctx, rt, 0.62, 0.45);
-    if (!ready || !rt.wide) return;
+    if (!ready) return;
+    if (!rt.wide) {
+      drawMiniResponse(ctx, rt, g);
+      return;
+    }
     var srcX = rt.W - SERVER_RIGHT - SERVER_W - 4;
 
-    if (rt.human && rt.wide) {
+    if (rt.human) {
       /* 柔和的数据空间：一整片很淡的横向空间，让 02 在世界尺度上就和机器段不同，
          而不是只在视觉带里多两笔。它是回应事实的一部分，无人时整片不出现。 */
       var space = ctx.createLinearGradient(rt.W * 0.3, 0, rt.W - SERVER_RIGHT, 0);
@@ -427,24 +528,24 @@
       ctx.stroke();
     }
 
-    if (rt.human && rt.wide) {
+    if (rt.human) {
       /* 轨道开始形成：一圈很淡的蓝弧。两点已经落位，但还不绕行——环绕属于 03。 */
       ctx.beginPath();
       ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
       ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
-      ctx.lineWidth = 1.2;
+      ctx.lineWidth = clamp(1.2 * viewScaleOf(rt), 1, 2);
       ctx.stroke();
 
       /* 蓝点为主：半径与墨量都明显强于暖点；暖点只是刚刚亮起的一点回应。 */
       drawGlowDot(
         ctx,
         g.cx - H * RESP_BLUE_X, g.cy + H * RESP_BLUE_Y,
-        H * ORBIT_DOT, BLUE, 0.9, H * ORBIT_HALO
+        g.dot, BLUE, 0.9, g.halo
       );
       drawGlowDot(
         ctx,
         g.cx + H * RESP_WARM_X, g.cy - H * RESP_WARM_Y,
-        H * ORBIT_DOT * 0.62, RED_WARM, 0.55, H * ORBIT_HALO * 0.72
+        g.dot * 0.62, RED_WARM, 0.55, g.halo * 0.72
       );
     } else {
       /* 还没有回应事实：只剩一圈尚未聚拢的点云，径小、墨淡。 */
@@ -455,6 +556,30 @@
         ctx.arc(g.cx + Math.cos(ang) * H * 0.05, g.cy + Math.sin(ang) * H * 0.05, 1.4, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+  }
+
+  /* 窄屏 02：同一套蓝主暖弱的回应，缩成顶部右侧留白里的一条小弧与两点。
+     正文不动，也不再有横跨画面的数据空间与汇聚弧。 */
+  function drawMiniResponse(ctx, rt, g) {
+    var k = miniScaleOf(rt);
+    if (rt.human) {
+      ctx.beginPath();
+      ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
+      ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      drawGlowDot(ctx, g.cx - 9 * k, g.cy + 1.5 * k, 4 * k, BLUE, 0.9, 8 * k);
+      drawGlowDot(ctx, g.cx + 10 * k, g.cy - 2 * k, 3.2 * k, RED_WARM, 0.55, 6 * k);
+      return;
+    }
+    /* 还没有回应事实：缩略图里只是一小圈尚未聚拢的点。 */
+    for (var d = 0; d < 7; d++) {
+      var ang = (d / 7) * Math.PI * 2 + 0.4;
+      ctx.fillStyle = rgba(rt.line, 0.3);
+      ctx.beginPath();
+      ctx.arc(g.cx + Math.cos(ang) * g.r * 0.7, g.cy + Math.sin(ang) * g.r * 0.7 * 0.7, 1.1, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
 
@@ -512,7 +637,7 @@
    * 相位 0，所以减少动态只剩一对静态双点。04 不再画轨道。 */
   function drawCompanionLink(ctx, rt, alpha) {
     var k = clamp01(alpha);
-    if (k <= 0.004 || !rt.wide || !rt.companion) return;
+    if (k <= 0.004 || !rt.companion) return;
     var g = orbitGeom(rt);
 
     /* 轨道只是一圈极淡的椭圆，给两点一个可读的路径，不是 loading 圆环。 */
@@ -531,7 +656,7 @@
     ctx.moveTo(g.blue.x, g.blue.y);
     ctx.lineTo(g.warm.x, g.warm.y);
     ctx.strokeStyle = wire;
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = g.width;
     ctx.stroke();
 
     drawGlowDot(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.92 * k, g.halo);
@@ -545,13 +670,16 @@
     var ground = H * GROUND_Y;
     var cx = bandCxOf(W, H);
     drawServer(ctx, rt, 0.45);
-    /* 一条低伏的线从机身连到视觉带中央：起源只剩这一根，不再跨画面。 */
-    ctx.beginPath();
-    ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
-    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, cx, ground - 4);
-    ctx.strokeStyle = rgba(rt.line, 0.12);
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    /* 一条低伏的线从机身连到视觉带中央：起源只剩这一根，不再跨画面。
+       窄屏没有视觉带，这条线也就不画，缩略轨道自己站在顶部留白里。 */
+    if (rt.wide) {
+      ctx.beginPath();
+      ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
+      ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, cx, ground - 4);
+      ctx.strokeStyle = rgba(rt.line, 0.12);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
     /* 成长空间：陪伴事实一旦成立，中景就铺开一层很淡的暖色沉积带，
        让 03 在世界尺度上就和 01 分开，而不是只靠视觉带里的一圈环。 */
     var grown = rt.view.companion || 0;
@@ -574,21 +702,26 @@
     var ground = H * GROUND_Y;
     var g = coreGeom(rt);
     drawServer(ctx, rt, 0.3);
-    ctx.beginPath();
-    ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
-    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, g.cx, ground - 4);
-    ctx.strokeStyle = rgba(rt.line, 0.08);
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    if (rt.wide) {
+      ctx.beginPath();
+      ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
+      ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, g.cx, ground - 4);
+      ctx.strokeStyle = rgba(rt.line, 0.08);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
     drawRings(ctx, rt);
-    if (!rt.heart || !rt.wide) return;
+    if (!rt.heart) return;
 
-    /* 地面暖光只属于 04：心亮起时，视觉带下方的地面跟着暖起来。 */
-    var glow = ctx.createRadialGradient(g.cx, ground + 6, 0, g.cx, ground + 6, W * 0.42);
-    glow.addColorStop(0, rgba(mix([200, 150, 90], WARM, 0.45), 0.16 + 0.05 * clamp01(rt.view.love)));
-    glow.addColorStop(1, rgba(WARM, 0));
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, ground - 8, W, H - ground + 8);
+    /* 地面暖光只属于 04：心亮起时，视觉带下方的地面跟着暖起来。
+       窄屏不铺这条横贯画面的大地暖光，金核缩在顶部留白里。 */
+    if (rt.wide) {
+      var glow = ctx.createRadialGradient(g.cx, ground + 6, 0, g.cx, ground + 6, W * 0.42);
+      glow.addColorStop(0, rgba(mix([200, 150, 90], WARM, 0.45), 0.16 + 0.05 * clamp01(rt.view.love)));
+      glow.addColorStop(1, rgba(WARM, 0));
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, ground - 8, W, H - ground + 8);
+    }
 
     /* 轨道收束：红蓝不再分开，汇成视觉带中央的一枚金核。固定半径、固定墨量，
        不随时间脉动，也不再有旋转——心是安静的。 */
@@ -1139,11 +1272,14 @@
       warm: clamp01((view.warm || 0) * 0.6 + (view.love || 0) * 0.4),
     };
     runtime.line = mix(MACHINE, WARM, Math.min(0.72, runtime.warm * 0.6 + (level >= 4 ? 0.12 : 0)));
-    runtime.wide = (Number(frame.viewW) || W) >= NARROW;
+    /* viewW 是真实视口宽度：画布比视口大 24px 外扩，界面档位不能按画布判断。 */
+    runtime.viewW = Number(frame.viewW) || W;
+    runtime.wide = runtime.viewW >= NARROW;
     /* 抽象标记与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
     var resp = responseGeom(runtime);
     var orbit = orbitGeom(runtime);
     var core = coreGeom(runtime);
+    var mini = miniGeom(runtime);
     var cx = bandCxOf(runtime.W, H);
     LIVE.band.cx = cx;
     LIVE.band.right = runtime.W - cx;
@@ -1151,10 +1287,22 @@
     LIVE.response.cy = resp.cy;
     LIVE.response.r = resp.r;
     LIVE.response.out = resp.out;
+    LIVE.response.dot = resp.dot;
+    LIVE.response.halo = resp.halo;
     LIVE.response.x0 = resp.x0;
     LIVE.response.y0 = resp.y0;
     LIVE.response.x1 = resp.x1;
     LIVE.response.y1 = resp.y1;
+    LIVE.mini.cx = mini.cx;
+    LIVE.mini.cy = mini.cy;
+    LIVE.mini.ax = mini.ax;
+    LIVE.mini.ay = mini.ay;
+    LIVE.mini.dot = mini.dot;
+    LIVE.mini.halo = mini.halo;
+    LIVE.mini.x0 = mini.x0;
+    LIVE.mini.y0 = mini.y0;
+    LIVE.mini.x1 = mini.x1;
+    LIVE.mini.y1 = mini.y1;
     LIVE.link.x0 = orbit.x0;
     LIVE.link.y0 = orbit.y0;
     LIVE.link.x1 = orbit.x1;
@@ -1165,6 +1313,9 @@
     LIVE.link.redY = orbit.warm.y;
     LIVE.link.radius = orbit.dot;
     LIVE.link.halo = orbit.halo;
+    LIVE.link.ax = orbit.ax;
+    LIVE.link.ay = orbit.ay;
+    LIVE.link.width = orbit.width;
     LIVE.core.cx = core.cx;
     LIVE.core.cy = core.cy;
     LIVE.core.r = core.r;
@@ -1189,6 +1340,7 @@
     band: LIVE.band,
     response: LIVE.response,
     link: LIVE.link,
+    mini: LIVE.mini,
     core: LIVE.core,
     server: LIVE.server,
     ringCx: RING_CX,

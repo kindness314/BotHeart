@@ -1181,7 +1181,7 @@ _JS_REGION_MEASURE = """(() => {
     const py = Math.max(0, Math.round(y0 * dpr));
     const w = Math.min(cv.width - px, Math.max(1, Math.round((x1 - x0) * dpr)));
     const h = Math.min(cv.height - py, Math.max(1, Math.round((y1 - y0) * dpr)));
-    let dim = 0, solid = 0, warm = 0, opaque = 0, hot90 = 0, hot110 = 0, hot130 = 0, peak = 0;
+    let dim = 0, solid = 0, warm = 0, cool = 0, opaque = 0, hot90 = 0, hot110 = 0, hot130 = 0, peak = 0;
     let data;
     try { data = g.getImageData(px, py, w, h).data; } catch (e) { return null; }
     const holeRect = hole
@@ -1205,10 +1205,11 @@ _JS_REGION_MEASURE = """(() => {
         if (a >= 130) hot130++;
         if (a > peak) peak = a;
         if (a >= 120 && data[i] > 170 && data[i + 1] > 120 && data[i + 2] < 190) warm++;
+        if (a >= 120 && data[i + 2] > 170 && data[i + 2] > data[i] + 60) cool++;
       }
     }
     return {
-      dim: dim, solid: solid, warm: warm, opaque: opaque, pixels: w * h,
+      dim: dim, solid: solid, warm: warm, cool: cool, opaque: opaque, pixels: w * h,
       hot90: hot90, hot110: hot110, hot130: hot130, peak: peak,
     };
   };
@@ -1243,7 +1244,7 @@ _JS_REGION_MEASURE = """(() => {
   const sRight = Number(srv.rightInset || 0) || 234;
   const sW = Number(srv.width || 0) || 58;
   const sH = Number(srv.height || 0) || H * 0.3;
-  const serverHole = { x0: W - sRight - sW, y0: feet - sH, x1: W - sRight, y1: H };
+  const serverHole = { x0: W - sRight - sW, y0: feet - sH - 2, x1: W - sRight + 2, y1: H };
   const response = rect(m.response, { x0: W - 240, y0: H * 0.28, x1: W - 20, y1: H * 0.5 });
   const link = rect(m.link, { x0: W - 340, y0: H * 0.53, x1: W - 40, y1: H * 0.66 });
   const core = rect(m.core, { x0: W - 200, y0: H * 0.46, x1: W - 100, y1: H * 0.58 });
@@ -1263,6 +1264,15 @@ _JS_REGION_MEASURE = """(() => {
     activity: box(W * 0.04, H * 0.58, W - 330, H * 0.71),
     /* 02 点云：回应中心四周，只留尚未成形的点。 */
     cloud: box(response.x0, response.y0, response.x1, response.y1),
+    /* 窄屏缩略轨道所在的顶部留白：抽掉世界层后应当干净，缩略构图只占右侧。 */
+    topLeft: box(0, H * 0.12, Math.max(1, W - 320), H * 0.28),
+    mini: {
+      cx: m.mini.cx, cy: m.mini.cy, ax: m.mini.ax, ay: m.mini.ay, dot: m.mini.dot,
+      x0: m.mini.x0, y0: m.mini.y0, x1: m.mini.x1, y1: m.mini.y1,
+    },
+    linkBox: link,
+    responseBox: response,
+    coreBox: core,
     ticks: strip(0, feet + 9, W, feet + 24),
   };
 })()"""
@@ -5490,7 +5500,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "段内真实事实可见性",
             "绘制指标由 BHStoryArt.METRICS 单一来源提供",
             "宽窄按视口而非画布判定（1052–1100 边界）",
-            "窄屏不绘制抽象构图",
+            "窄屏保留缩略轨道",
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
             "时间沉淀镜头分阶段且终态清理",
@@ -6256,9 +6266,9 @@ async def suite_narrative(env: CheckEnv) -> None:
                 "03 连接构图（红蓝轨道 + 连接线）": int(marker_stats(audit_03, "link").get("dim") or 0) >= 300,
                 "04 核心构图（视觉带中央暖金）": int(marker_stats(audit_04, "core").get("warm") or 0) >= 150,
                 "01 机器段没有标记": (
-                    int(marker_stats(audit_01, "response").get("dim") or 0) <= 20
-                    and int(marker_stats(audit_01, "link").get("dim") or 0) <= 120
-                    and int(marker_stats(audit_01, "core").get("dim") or 0) <= 20
+                    int(marker_stats(audit_01, "response").get("hot130") or 0) <= 20
+                    and int(marker_stats(audit_01, "link").get("hot130") or 0) <= 20
+                    and int(marker_stats(audit_01, "core").get("hot130") or 0) <= 20
                 ),
                 "02/03/04 三处构图互不相同": (
                     int(marker_stats(audit_02, "response").get("dim") or 0)
@@ -6272,8 +6282,8 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"判定={marker_parts}；回应(dim)={marker_stats(audit_02, 'response').get('dim')}"
                 f" 连接(dim)={marker_stats(audit_03, 'link').get('dim')}"
                 f" 核心(warm)={marker_stats(audit_04, 'core').get('warm')}"
-                f" 01 段响应/连接/核心(dim)={marker_stats(audit_01, 'response').get('dim')}"
-                f"/{marker_stats(audit_01, 'link').get('dim')}/{marker_stats(audit_01, 'core').get('dim')}",
+                f" 01 段响应/连接/核心(hot130)={marker_stats(audit_01, 'response').get('hot130')}"
+                f"/{marker_stats(audit_01, 'link').get('hot130')}/{marker_stats(audit_01, 'core').get('hot130')}",
             )
 
             ok_server, text_server, _ = server_band_verdict({"status": audit_01, "session": audit_02})
@@ -6380,7 +6390,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             await page.call(_JS_UPDATE_REGIONS, rich_facts, "status", 120)
 
 
-        # 窄屏：人物事实变化不生成任何抽象构图（回应/连接/核心），服务器与数据仍在画布上。
+        # 窄屏：抽象构图不再整体省略，而是缩成顶部右侧留白里的一份同构轨道。
         narrow_detail = ""
         narrow_ok = False
         try:
@@ -6392,30 +6402,58 @@ async def suite_narrative(env: CheckEnv) -> None:
             )
             narrow_full = await segment(rich_facts, "config", 320)
             narrow_empty = await segment(facts(), "config", 320)
+            # 03 陪伴：缩略轨道必须真的落下蓝暖两枚点，而不是只有一圈淡椭圆。
+            narrow_pair = await segment(rich_facts, "memory", 320)
+            pair_box = narrow_pair.get("link") or {}
+            pair_cool = int(pair_box.get("cool") or 0)
+            pair_warm = int(pair_box.get("warm") or 0)
+            nW = int(narrow_full.get("W") or 0)
+            nH = int(narrow_full.get("H") or 0)
+            mini = narrow_full.get("mini") or {}
             band_full = ((narrow_full.get("band") or {}).get("opaque") or 0)
             band_empty = ((narrow_empty.get("band") or {}).get("opaque") or 0)
-            band_response = ((narrow_full.get("response") or {}).get("hot130") or 0)
-            band_link = ((narrow_full.get("link") or {}).get("hot130") or 0)
+            band_warm = ((narrow_full.get("band") or {}).get("warm") or 0)
+            tight = ((narrow_full.get("topLeft") or {}).get("hot110") or 0)
+            loose = ((narrow_empty.get("topLeft") or {}).get("hot110") or 0)
+            # 窄屏下 response/link/core 三个盒子都指向同一块缩略构图，用 core 代表其落墨。
             band_core = ((narrow_full.get("core") or {}).get("hot130") or 0)
             server_full = ((narrow_full.get("server") or {}).get("solid") or 0)
-            # 半透明世界层叠加最多到 alpha≈120；抽象标记是 alpha≥130 的弧/节点/核心。
-            # 用 hot130 判“标记是否被误画”，世界层的数据路径（alpha≈56）不会混进来。
+            # 缩略构图必须落在新闻条底与首屏正文顶之间的顶部留白里，右对齐世界虚线框。
+            strip_top = nH * 0.12
+            strip_bottom = nH * 0.28
+            strip_ok = (
+                nH > 0
+                and float(mini.get("y0") or 0) >= strip_top
+                and float(mini.get("y1") or 0) <= strip_bottom
+                and float(mini.get("x0") or 0) >= nW - 320
+                and float(mini.get("x1") or 0) <= nW - 22
+            )
             narrow_ok = (
-                int(narrow_full.get("W") or 0) < (gate_narrow or 1100)
-                and int(narrow_full.get("H") or 0) >= 400
-                and band_full <= 20
-                and band_empty <= 20
-                and band_response <= 3
-                # 连接框与机身/地平线交叉，留 10px 抗锯齿余量；宽屏真画连接时是 3380。
-                and band_link <= 10
-                and band_core <= 3
+                nW < (gate_narrow or 1100)
+                and nH >= 400
+                and strip_ok
+                # 03 有陪伴事实：缩略轨道里蓝暖双点都在（跟宽屏同一套颜色语义）。
+                and pair_cool >= 6
+                and pair_warm >= 6
+                # 04 有事实：顶部留白真的落墨（金核），且带暖色。
+                and band_full >= 3
+                and band_warm >= 1
+                and band_core >= 3
+                # 没有事实时缩略构图不落墨。
+                and band_empty <= 3
+                # 缩略构图只占右侧，左侧正文顶端依旧干净。
+                and tight <= 2
+                and loose <= 2
                 and server_full >= 200
             )
             narrow_detail = (
-                f"900 宽 视觉带实心像素 有事实={band_full} 无事实={band_empty}"
-                f"；回应框 hot130={band_response} 连接框 hot130={band_link} 核心框 hot130={band_core}"
-                f"（回应/核心须≤3，连接≤10，宽屏真画连接时为数千）"
-                f"；服务器区域={server_full}（须仍可读）；画布={narrow_full.get('W')}×{narrow_full.get('H')}"
+                f"900 宽 缩略盒=({mini.get('x0')},{mini.get('y0')})-({mini.get('x1')},{mini.get('y1')})"
+                f"（须落在 x≥{nW - 320}、y∈[{strip_top:.0f},{strip_bottom:.0f}]）"
+                f"；视觉带实心像素 有事实={band_full}/暖={band_warm} 无事实={band_empty}"
+                f"；顶部左侧条带 hot110 有事实={tight}/无事实={loose}（须≤2）"
+                f"；缩略构图 hot130={band_core}（有事实须≥3，无事实须≤3）"
+                f"；03 双点 蓝={pair_cool} 暖={pair_warm}（须各≥6）"
+                f"；服务器区域={server_full}（须仍可读）；画布={nW}×{nH}"
             )
         except (FixtureError, UiCheckError) as exc:
             measured: Any = {}
@@ -6433,7 +6471,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                 await page.restore_viewport()
             except (FixtureError, UiCheckError) as exc:
                 narrow_detail = f"{narrow_detail}；还原视口失败：{exc}".strip("；")
-        env.reporter.add("narrative", "窄屏不绘制抽象构图", narrow_ok, narrow_detail)
+        env.reporter.add("narrative", "窄屏保留缩略轨道", narrow_ok, narrow_detail)
 
         # 断点边界：1052–1100 之间画布已过断点（比视口宽 48px），视口还没到。
         # 门禁 story_is_wide 与绘制实现（story.js 用 window.innerWidth）必须同时判窄。
@@ -6455,22 +6493,27 @@ async def suite_narrative(env: CheckEnv) -> None:
             edge_narrow = float(edge_gate.get("narrow") or 0)
             edge_gate_wide = await story_is_wide(page)
             edge_band = ((edge_row.get("band") or {}).get("opaque") or 0)
-            edge_response = ((edge_row.get("response") or {}).get("hot130") or 0)
-            edge_link = ((edge_row.get("link") or {}).get("hot130") or 0)
-            edge_core = ((edge_row.get("core") or {}).get("hot130") or 0)
+            edge_mini = edge_row.get("mini") or {}
+            edge_h = float(edge_row.get("H") or 0)
+            # 门禁判窄后，画布（1114 > 断点）仍按视口走缩略构图：盒子落在顶部留白，
+            # 而不是被画布宽误判成宽屏、把标记推进右侧视觉带中段。
+            edge_strip_ok = (
+                edge_h > 0
+                and float(edge_mini.get("y0") or 0) >= edge_h * 0.12
+                and float(edge_mini.get("y1") or 0) <= edge_h * 0.28
+            )
             boundary_ok = (
                 edge_narrow > 0
                 and edge_view < edge_narrow <= edge_canvas
                 and not edge_gate_wide
-                and edge_band <= 20
-                and edge_response <= 3
-                and edge_link <= 10
-                and edge_core <= 3
+                and edge_band >= 3
+                and edge_strip_ok
             )
             boundary_detail = (
                 f"1076 视口 视口宽={edge_view:.0f} 画布宽={edge_canvas:.0f}（{edge_canvas - edge_view:+.0f}px）"
                 f" 断点={edge_narrow:.0f}；门禁判宽屏={edge_gate_wide}（须 False）"
-                f"；视觉带实心={edge_band} 回应/连接/核心 hot130={edge_response}/{edge_link}/{edge_core}"
+                f"；视觉带实心={edge_band} 缩略盒=({edge_mini.get('x0')},{edge_mini.get('y0')})"
+                f"-({edge_mini.get('x1')},{edge_mini.get('y1')})（须落在顶部留白 y∈[{edge_h * 0.12:.0f},{edge_h * 0.28:.0f}]）"
             )
         except (FixtureError, UiCheckError) as exc:
             boundary_detail = f"断点边界采样失败：{exc}"
@@ -6673,7 +6716,7 @@ async def suite_narrative(env: CheckEnv) -> None:
 
         # ---- 边缘动作：同组切页只重播该页的一次性短动作（Task 4）----
         # 边缘动作是宽屏视觉带的专属契约：窄屏按设计省略，相关断言显式 skip，
-        # 窄屏契约由「窄屏省略边缘动作」「窄屏不绘制抽象构图」两条真实断言覆盖。
+        # 窄屏契约由「窄屏省略边缘动作」「窄屏保留缩略轨道」两条真实断言覆盖。
         edge_sample: dict[str, Any] = {}
         edge_wide = await story_is_wide(page)
         edge_narrow_reason = (
@@ -7036,7 +7079,7 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "段内真实事实可见性", False, str(exc))
         env.reporter.add("narrative", "绘制指标由 BHStoryArt.METRICS 单一来源提供", False, str(exc))
         env.reporter.add("narrative", "宽窄按视口而非画布判定（1052–1100 边界）", False, str(exc))
-        env.reporter.add("narrative", "窄屏不绘制抽象构图", False, str(exc))
+        env.reporter.add("narrative", "窄屏保留缩略轨道", False, str(exc))
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
         env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))

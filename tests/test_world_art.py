@@ -166,9 +166,22 @@ const out = (payload.scenarios || []).map((spec) => {
     name: spec.name,
     events: events,
     metrics: {
-      link: { x0: m.link.x0, y0: m.link.y0, x1: m.link.x1, y1: m.link.y1 },
-      core: { cx: m.core.cx, cy: m.core.cy, r: m.core.r, dot: m.core.dot, x0: m.core.x0, y0: m.core.y0, x1: m.core.x1, y1: m.core.y1 },
-      response: { cx: m.response.cx, cy: m.response.cy, r: m.response.r, out: m.response.out },
+      link: {
+        x0: m.link.x0, y0: m.link.y0, x1: m.link.x1, y1: m.link.y1,
+        ax: m.link.ax, ay: m.link.ay, radius: m.link.radius, halo: m.link.halo, width: m.link.width,
+      },
+      mini: {
+        cx: m.mini.cx, cy: m.mini.cy, ax: m.mini.ax, ay: m.mini.ay,
+        dot: m.mini.dot, halo: m.mini.halo, x0: m.mini.x0, y0: m.mini.y0, x1: m.mini.x1, y1: m.mini.y1,
+      },
+      core: {
+        cx: m.core.cx, cy: m.core.cy, r: m.core.r, dot: m.core.dot,
+        glow: m.core.glow, x0: m.core.x0, y0: m.core.y0, x1: m.core.x1, y1: m.core.y1,
+      },
+      response: {
+        cx: m.response.cx, cy: m.response.cy, r: m.response.r, out: m.response.out,
+        x0: m.response.x0, y0: m.response.y0, x1: m.response.x1, y1: m.response.y1,
+      },
     },
   };
 });
@@ -521,3 +534,142 @@ def test_reduced_motion_keeps_the_orbit_static(tmp_path: Path) -> None:
         dots = _solid_dots(scene["events"])
         _one(_blue_dots(dots), "静态蓝点")
         _one(_warm_dots(dots), "静态红暖点")
+
+
+# ---------------------------------------------------------------- 响应式轨道
+# 画布是固定背景层，比视口四周各大 24px（style.css `.bg-layers { inset: -24px }`）。
+# 因此 900×640 视口的画布是 948×688，新闻条底边在画布 y=130，首屏正文从 y≈166 起。
+CANVAS_BLEED = 24
+SMALL = {"W": 948, "H": 688, "viewW": 900}
+MID = {"W": 1314, "H": 851, "viewW": 1266}
+BIG = {"W": 1848, "H": 1173, "viewW": 1800}
+NEWS_BOTTOM = CANVAS_BLEED + 76 + 30  # 130：新闻条底边（画布坐标）
+CONTENT_TOP = NEWS_BOTTOM + 36        # 166：首屏正文上沿（画布坐标）
+
+
+def _orbit_at(tmp_path: Path, viewport: dict, now: int = 0, dt: int = 16, level: int = 4,
+              state: dict | None = None, view: dict | None = None, slot: int = 2) -> dict:
+    spec = {
+        "name": f"{viewport.get('viewW')}@{now}",
+        "x": slot,
+        "now": now,
+        "dt": dt,
+        "state": state or COMPANION,
+        "view": view or COMPANION_VIEW,
+        "level": level,
+    }
+    spec.update(viewport)
+    return _draw(tmp_path, [spec])[0]
+
+
+def _orbit_pair(scene: dict) -> tuple[dict, dict]:
+    dots = _solid_dots(scene["events"])
+    return _one(_blue_dots(dots), "轨道蓝点"), _one(_warm_dots(dots), "轨道红暖点")
+
+
+def test_orbit_scales_up_from_small_to_big_viewports(tmp_path: Path) -> None:
+    small = _orbit_at(tmp_path, SMALL)
+    mid = _orbit_at(tmp_path, MID)
+    big = _orbit_at(tmp_path, BIG)
+
+    s_blue, s_warm = _orbit_pair(small)
+    m_blue, m_warm = _orbit_pair(mid)
+    b_blue, b_warm = _orbit_pair(big)
+
+    spans = [scene["metrics"]["link"]["ax"] for scene in (small, mid, big)]
+    assert spans[0] < spans[1] < spans[2], f"轨道半径必须随界面变大：{spans}"
+
+    radii = [dot["r"] for dot in (s_blue, m_blue, b_blue)]
+    assert radii[0] < radii[1] < radii[2], f"光点必须随界面变大：{radii}"
+    assert s_warm["r"] < m_warm["r"] < b_warm["r"], "红暖光点同样随界面变大"
+
+    boxes = [scene["metrics"]["link"] for scene in (small, mid, big)]
+    heights = [(box["y1"] - box["y0"]) for box in boxes]
+    assert heights[0] < heights[1] < heights[2], f"轨道与光晕的整体尺度必须变大：{heights}"
+
+    widths = [box["width"] for box in boxes]
+    assert widths[0] < widths[1] < widths[2], f"连接线必须随界面加粗：{widths}"
+
+    halos = [box["halo"] for box in boxes]
+    assert halos[0] < halos[1] < halos[2], f"光晕必须随界面变大：{halos}"
+
+
+def test_narrow_orbit_is_a_visible_thumbnail_in_the_top_right(tmp_path: Path) -> None:
+    small = _orbit_at(tmp_path, SMALL)
+    link = small["metrics"]["link"]
+    assert link["y0"] >= NEWS_BOTTOM, f"缩略轨道不得压到新闻条：y0={link['y0']}"
+    assert link["y1"] <= CONTENT_TOP, f"缩略轨道必须停在首屏正文上方：y1={link['y1']}"
+    assert 0 <= link["x0"] < link["x1"] <= SMALL["W"] - 22, f"缩略轨道不得横向溢出：{link}"
+    assert link["x1"] >= SMALL["W"] - 140, f"缩略轨道必须落在顶部右侧：x1={link['x1']}"
+
+    blue, warm = _orbit_pair(small)
+    for dot in (blue, warm):
+        assert NEWS_BOTTOM <= dot["y"] <= CONTENT_TOP, f"光点必须留在顶部留白里：{dot}"
+        assert SMALL["W"] - 160 <= dot["x"] <= SMALL["W"] - 22, f"光点必须落在右侧缩略区：{dot}"
+    assert abs(blue["x"] - warm["x"]) >= 3.0, "缩略图里蓝暖两点必须各自可辨"
+
+
+def test_narrow_orbit_still_moves_and_reduced_motion_freezes_it(tmp_path: Path) -> None:
+    first = _orbit_at(tmp_path, SMALL, now=0)
+    later = _orbit_at(tmp_path, SMALL, now=1000)
+    a = _orbit_pair(first)[0]
+    b = _orbit_pair(later)[0]
+    moved = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
+    assert moved >= 2.0, f"900 宽缩略轨道必须真的在动：位移={moved:.2f}px"
+
+    snap_a = _orbit_at(tmp_path, SMALL, now=0, dt=0)
+    snap_b = _orbit_at(tmp_path, SMALL, now=7300, dt=0)
+    box = _link_box(snap_a)
+    assert _box_signature(snap_a["events"], box) == _box_signature(snap_b["events"], box), (
+        "减少动态时缩略轨道同样必须静止"
+    )
+    _orbit_pair(snap_a)
+
+
+def test_narrow_response_and_core_scale_down_into_the_strip(tmp_path: Path) -> None:
+    response = _orbit_at(
+        tmp_path, SMALL, level=2, state=HUMAN, view={"warm": 0.4, "companion": 0}, slot=1,
+    )
+    dots = _solid_dots(response["events"])
+    blue = _one(_blue_dots(dots), "02 缩略蓝点")
+    warm = _one(_warm_dots(dots), "02 缩略暖点")
+    assert blue["r"] > warm["r"], "缩略回应仍以蓝点为主"
+    for dot in (blue, warm):
+        assert NEWS_BOTTOM <= dot["y"] <= CONTENT_TOP, f"02 缩略光点必须留在顶部留白：{dot}"
+
+    heart_view = dict(COMPANION_VIEW, love=1.0, heart=1.0)
+    core_a = _orbit_at(tmp_path, SMALL, now=0, level=6, state=HEART, view=heart_view, slot=3)
+    core_b = _orbit_at(tmp_path, SMALL, now=7300, level=6, state=HEART, view=heart_view, slot=3)
+    beam = core_a["metrics"]["core"]
+    assert NEWS_BOTTOM <= beam["y0"] and beam["y1"] <= CONTENT_TOP, f"04 缩略金核必须留在顶部留白：{beam}"
+    assert _box_signature(core_a["events"], _core_box(core_a)) == _box_signature(core_b["events"], _core_box(core_b)), (
+        "04 缩略金核同样不旋转、不脉动"
+    )
+    gold = [
+        dot for dot in _solid_dots(core_a["events"])
+        if math.hypot(dot["x"] - beam["cx"], dot["y"] - beam["cy"]) <= 1.5
+    ]
+    assert len(gold) == 1, "缩略 04 仍须是一枚稳定金核"
+
+
+def test_orbit_sizes_are_clamped_on_extreme_viewports(tmp_path: Path) -> None:
+    tiny = {"W": 368, "H": 528, "viewW": 320}
+    huge = {"W": 2608, "H": 1488, "viewW": 2560}
+    for viewport, scene in ((tiny, _orbit_at(tmp_path, tiny)), (huge, _orbit_at(tmp_path, huge))):
+        link = scene["metrics"]["link"]
+        blue, warm = _orbit_pair(scene)
+        assert 3.0 <= blue["r"] <= 16.0, f"{viewport['viewW']} 光点半径必须落在上下限内：{blue['r']}"
+        assert 18.0 <= link["ax"] <= 130.0, f"{viewport['viewW']} 轨道半径必须落在上下限内：{link['ax']}"
+        assert 0 <= link["x0"] and link["x1"] <= viewport["W"], f"{viewport['viewW']} 轨道横向溢出：{link}"
+        assert 0 <= link["y0"] and link["y1"] <= viewport["H"], f"{viewport['viewW']} 轨道纵向溢出：{link}"
+        assert link["y0"] >= NEWS_BOTTOM, f"{viewport['viewW']} 的轨道必须避开新闻条"
+        assert warm["r"] >= 2.5, "红暖光点在任何界面都必须看得见"
+
+
+def test_docs_describe_the_narrow_thumbnail_orbit() -> None:
+    ui = _source(ROOT / "docs" / "BOTHEART_UI.md")
+    progress = _source(ROOT / "docs" / "PROGRESS.md")
+    assert "缩略" in ui, "BOTHEART_UI.md 必须说明窄屏保留缩略轨道"
+    assert "缩略" in progress, "PROGRESS.md 必须记录窄屏缩略轨道"
+    for stale in ("窄屏整层省略", "<1100px 整个省略", "整段省略"):
+        assert stale not in ui, f"BOTHEART_UI.md 仍写着窄屏整体省略：{stale}"
