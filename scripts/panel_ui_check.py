@@ -66,6 +66,7 @@ NAVIGATION_JS = STATIC_DIR / "navigation.js"
 STYLE_CSS = STATIC_DIR / "style.css"
 STORY_JS = STATIC_DIR / "story.js"
 STORY_ART_JS = STATIC_DIR / "story-art.js"
+KALTSIT_PATHS_JS = STATIC_DIR / "kaltsit-paths.js"
 
 # Task 5 四屏样本（运行状态 / 测试对话 / 会话 / 记忆库）的文案基线。
 FOUR_SCREENS = ("status", "chat", "history", "memories")
@@ -648,6 +649,49 @@ _JS_FIGURE_PROBE_INSTALL = """
     }
     return originalDrawImage.apply(this, arguments);
   };
+  /* 人物是矢量轮廓：一帧里把同一个 Path2D 在同一变换、同一线宽、同一画法下画两遍，
+     就是“一份人画了两遍”的叠影。Path2D 用 WeakMap 编号（弱引用，不阻碍回收）；
+     编号 + 变换 + 线宽 + 样式一起构成一次落笔的身份，所以同一条路径先描墨再描薄荷边
+     （线宽不同）不会被误判成叠影。 */
+  const pathIds = typeof WeakMap === 'function' ? new WeakMap() : null;
+  let nextPathId = 1;
+  const pathIdOf = (p) => {
+    if (!pathIds) return 0;
+    let id = pathIds.get(p);
+    if (!id) {
+      id = nextPathId++;
+      pathIds.set(p, id);
+    }
+    return id;
+  };
+  const recordPath = (ctx, arg, op) => {
+    const canvas = ctx.canvas;
+    if (!canvas || canvas.id !== 'story') return;
+    if (typeof Path2D === 'undefined' || !(arg instanceof Path2D)) return;
+    painted += 1;
+    const m = ctx.getTransform();
+    current.push({
+      a: +Number(ctx.globalAlpha).toFixed(3),
+      x: +m.e.toFixed(1),
+      y: +m.f.toFixed(1),
+      w: +Math.abs(m.a).toFixed(3),
+      lw: +Number(ctx.lineWidth).toFixed(2),
+      st: String(op === 'stroke' ? ctx.strokeStyle : ctx.fillStyle),
+      op: op,
+      id: pathIdOf(arg),
+      src: 'path',
+    });
+  };
+  const originalPathFill = proto.fill;
+  proto.fill = function (arg) {
+    recordPath(this, arg, 'fill');
+    return originalPathFill.apply(this, arguments);
+  };
+  const originalPathStroke = proto.stroke;
+  proto.stroke = function (arg) {
+    recordPath(this, arg, 'stroke');
+    return originalPathStroke.apply(this, arguments);
+  };
   const originalFillRect = proto.fillRect;
   proto.fillRect = function () {
     const canvas = this.canvas;
@@ -856,35 +900,42 @@ async (payload) => {
     };
   }
   let ghost = false;
+  const ghostRestore = [];
   const maybeGhost = () => {
     if (negative !== 'ghost' || ghost) return;
     ghost = true;
-    const tiny = document.createElement('canvas');
-    tiny.width = 2;
-    tiny.height = 2;
-    const tinyCtx = tiny.getContext('2d');
-    tinyCtx.fillStyle = 'rgba(150, 174, 196, 0.34)';
-    tinyCtx.fillRect(0, 0, 2, 2);
-    const cat = (window.BHStoryArt && window.BHStoryArt.METRICS && window.BHStoryArt.METRICS.catX) || 150;
-    ctx.save();
-    ctx.translate(Math.round(canvas.clientWidth) - cat, 0);
-    ctx.drawImage(tiny, 0, Math.round(canvas.clientHeight * 0.4), 18, 18);
-    ctx.drawImage(tiny, 0, Math.round(canvas.clientHeight * 0.52), 18, 18);
-    ctx.restore();
+    /* 叠影在矢量世界里等于“同一条轮廓在同一变换下被画了两遍”：把第一笔 Path2D 描边
+       原地补一次，别的一律不动。这样负控与人物绘制方式同源，不会因为换成轮廓就失去意义。 */
+    let doubled = false;
+    const wrap = (name) => {
+      const orig = proto[name];
+      proto[name] = function (arg) {
+        const hit = typeof Path2D !== 'undefined' && arg instanceof Path2D
+          && this.canvas && this.canvas.id === 'story';
+        const out = orig.apply(this, arguments);
+        if (hit && !doubled) {
+          doubled = true;
+          orig.apply(this, arguments);
+        }
+        return out;
+      };
+      ghostRestore.push(() => {
+        proto[name] = orig;
+      });
+    };
+    wrap('stroke');
+    wrap('fill');
   };
   const beforeSnap = sample();
   const before = { cam: cam(), pixels: beforeSnap.pixels, band: beforeSnap.band };
   window.BHStory.update({ scene: scene });
   maybeGhost();
   const rows = [];
-  const tail = [];
   const started = performance.now();
   while (performance.now() - started < 1460) {
     const state = cam();
     const time = state.time || {};
     const snap = sample();
-    tail.push(...snap.alphas);
-    while (tail.length > 6) tail.shift();
     rows.push({
       t: +(performance.now() - started).toFixed(1),
       phase: String(time.phase == null ? 'missing' : time.phase),
@@ -906,12 +957,12 @@ async (payload) => {
   const idleBSnap = sample();
   const idleB = { cam: cam(), pixels: idleBSnap.pixels, band: idleBSnap.band, arcs: idleBSnap.arcs };
   if (restore) restore();
+  while (ghostRestore.length) ghostRestore.pop()();
   return {
     before: before,
     rows: rows,
     idleA: idleA,
     idleB: idleB,
-    tail: tail,
     negative: negative,
     ghost: ghost,
     target: scene,
@@ -1300,11 +1351,22 @@ _JS_REGION_MEASURE = """(() => {
   const F = H * (m.catH || 0.48);
   const catCx = W - (m.catX || 150);
   const coreY = feet - F * m.chest;
-  const hand = m.hand || {};
-  const hRight = Number(hand.x || 0) || 62;
-  const hW = Number(hand.w || 0) || 96;
-  const hTop = Number(hand.y || 0) || F * 0.6;
-  const hH = Number(hand.h || 0) || F * 0.12;
+  /* 人物与连接符号都是路径：几何由 METRICS.figure / METRICS.link 回写，
+     缺失时退回到按契约常数算出的框，让判据读到“空”而不是崩溃。 */
+  const fig = m.figure || {};
+  const figBox = fig.box || {};
+  const figChar = fig.char || {};
+  const rect = (r, dflt) => {
+    const x0 = Number(r.x0), y0 = Number(r.y0), x1 = Number(r.x1), y1 = Number(r.y1);
+    if ([x0, y0, x1, y1].every((v) => Number.isFinite(v)) && x1 > x0 && y1 > y0) {
+      return { x0: x0, y0: y0, x1: x1, y1: y1 };
+    }
+    return dflt;
+  };
+  const imageBox = rect(figBox, { x0: catCx - 0.26 * F, y0: feet - 1.06 * F, x1: catCx + 0.26 * F, y1: feet + 0.02 * F });
+  const charBox = rect(figChar, imageBox);
+  const linkM = m.link || {};
+  const linkBox = rect(linkM, { x0: catCx - 0.6 * F, y0: feet - 1.0 * F, x1: catCx - 0.15 * F, y1: feet - 0.7 * F });
   const srv = m.server || {};
   const sRight = Number(srv.rightInset || 0) || 234;
   const sW = Number(srv.width || 0) || 58;
@@ -1313,8 +1375,11 @@ _JS_REGION_MEASURE = """(() => {
     W: W,
     H: H,
     band: box(W - 240, H * 0.12, W - 2, feet - 2),
-    cat: box(catCx - 40, feet - F * 1.08, catCx + 40, feet + 4),
-    hand: box(W - hRight - hW, feet - hTop, W - hRight, feet - hTop + hH),
+    /* 人物框 = 整条矢量轮廓的外接框；人物墨迹框 = 只包住她身体的轮廓框（不含连接符号）。 */
+    figure: box(imageBox.x0, imageBox.y0, imageBox.x1, imageBox.y1),
+    cat: box(charBox.x0, charBox.y0, charBox.x1, charBox.y1),
+    /* 连接符号：冷色节点 + 暖色节点 + 一段弧，是她与机器之间唯一的“手”。 */
+    link: box(linkBox.x0, linkBox.y0, linkBox.x1, linkBox.y1),
     core: box(catCx - 16, coreY - 16, catCx + 16, coreY + 16),
     ring: box(W * m.ringCx - 170, H * m.ringCy - 180, W * m.ringCx + 170, H * m.ringCy - 6),
     server: box(W - sRight - sW, feet - sH, W - sRight, feet + 2),
@@ -1617,16 +1682,36 @@ async (payload) => {
       ratio: total > 0 ? +(outside / total).toFixed(4) : 0,
     };
   }
-  /* 人物实图签名：只在 METRICS.figure 声明的贴图盒里按 16×16 网格取样。
-     02/03 同一张实图但朝向与透明度不同，03/04 是两张不同实图，签名据此区分。 */
+  /* 人物墨量：像素 alpha 会被天空、光晕、跨段叠加一起抬满（02 的淡影在像素上
+     和 03 的实心一样亮），所以“她画得多实”只能量绘制指令本身：钩住 Path2D 填充的
+     globalAlpha，两帧内取最大值。02 是 0.72 的淡影、03/04 是 0.96 的实心站姿。 */
+  let inkAlpha = null;
+  const proto2d = CanvasRenderingContext2D.prototype;
+  const origFill = proto2d.fill;
+  proto2d.fill = function (arg) {
+    if (arg && typeof arg === 'object' && this.canvas && this.canvas.id === 'story') {
+      const a = Number(this.globalAlpha);
+      if (Number.isFinite(a) && (inkAlpha === null || a > inkAlpha)) inkAlpha = a;
+    }
+    return origFill.apply(this, arguments);
+  };
+  /* 减少动态时画布只在状态变化时重绘，采样窗口里可能一笔都没有：先按一个空镜头事件
+     逼出一次真实重绘，量到的才是她此刻落的墨。 */
+  document.dispatchEvent(new CustomEvent('bh:shot', { detail: { active: false } }));
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  proto2d.fill = origFill;
+  /* 人物轮廓签名：在 METRICS.figure.char 声明的身体轮廓框里按 16×16 网格取样。
+     02 是同一套 E0 路径的淡影、03 是同一套路径的实心、04 换成 E2 路径，
+     签名读的是像素本身，因此“画的东西真的变了”才有差异。 */
   const fig = m.figure && typeof m.figure === 'object' ? m.figure : null;
   let sig = null;
   const COLS = 16, ROWS = 16;
-  if (fig && fig.image) {
-    const bx0 = Number(fig.image.x0) * dpr;
-    const by0 = Number(fig.image.y0) * dpr;
-    const bw = Math.max(1, (Number(fig.image.x1) - Number(fig.image.x0)) * dpr);
-    const bh = Math.max(1, (Number(fig.image.y1) - Number(fig.image.y0)) * dpr);
+  const sigBox = (fig && (fig.char || fig.box)) || null;
+  if (sigBox) {
+    const bx0 = Number(sigBox.x0) * dpr;
+    const by0 = Number(sigBox.y0) * dpr;
+    const bw = Math.max(1, (Number(sigBox.x1) - Number(sigBox.x0)) * dpr);
+    const bh = Math.max(1, (Number(sigBox.y1) - Number(sigBox.y0)) * dpr);
     const cells = [];
     for (let cy = 0; cy < ROWS; cy++) {
       for (let cx = 0; cx < COLS; cx++) {
@@ -1671,32 +1756,39 @@ async (payload) => {
       keys: Object.keys(m),
       catX: Number(m.catX), catH: Number(m.catH), chest: Number(m.chest),
       groundY: Number(m.groundY),
-      catHalfWidth: Number(m.catHalfWidth),
-      hand: m.hand || null, server: m.server || null, cat: m.cat || null,
+      server: m.server || null,
       figure: fig,
+      link: m.link || null,
     },
-    assets: Object.assign(
-      { ready: typeof art.assetsReady === 'function' ? Boolean(art.assetsReady()) : false },
-      { nat: await (async () => {
-        const nat = {};
-        if (typeof Image !== 'function') return nat;
-        for (const mode of ['e0', 'e2']) {
-          nat[mode] = await new Promise((resolve) => {
-            const im = new Image();
-            const settleImg = (v) => resolve(v);
-            im.onload = () => settleImg([im.naturalWidth, im.naturalHeight]);
-            im.onerror = () => settleImg(null);
-            im.src = '/static/assets/kaltsit-' + mode + '.webp';
-            setTimeout(() => settleImg(null), 3000);
-          });
-        }
-        return nat;
-      })() },
-    ),
+    /* 轮廓数据只以路径字符串形式存在：这里读的是 window.BHKaltsitPaths 的内容，
+       不是任何图片解码结果。Path2D 真的能用、点集真的够多，人物才算被画出来。 */
+    paths: (() => {
+      const data = window.BHKaltsitPaths;
+      if (!data || typeof data !== 'object') return null;
+      const out = {};
+      for (const mode of ['e0', 'e2']) {
+        const shape = data[mode];
+        if (!shape || typeof shape !== 'object') { out[mode] = null; continue; }
+        const outline = String(shape.outline || '');
+        out[mode] = {
+          outlineLen: outline.length,
+          outlinePoints: outline ? outline.split(/[MLZ]/).filter((t) => t.trim()).length : 0,
+          outlinePath2D: (() => {
+            try { return typeof Path2D === 'function' && new Path2D(outline) instanceof Path2D; } catch (e) { return false; }
+          })(),
+          tones: Array.isArray(shape.tones) ? shape.tones.length : 0,
+          details: Array.isArray(shape.details) ? shape.details.length : 0,
+          char: shape.char || null,
+          scene: shape.scene || null,
+        };
+      }
+      return out;
+    })(),
     requests: requests,
     boxes: out,
     band: bandStats,
     sig: sig,
+    inkAlpha: inkAlpha,
     scene: (window.BHStory.getState() || {}).scene,
     level: (window.BHStory.getState() || {}).level,
   };
@@ -4186,17 +4278,27 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         all(ink[name] >= 0.02 for name in ("accelerate", "elapse", "settle"))
         and max(ink.values()) <= 0.45
     )
-    # 收尾连续性：进入 idle 之前最后几笔必须淡到不可见，不能在清理时整层跳掉
-    tail = [float(a) for a in (sampled.get("tail") or []) if isinstance(a, (int, float))]
-    tail_ink = max(tail) if tail else None
-    settle_ink = float(ink.get("settle") or 0)
+    # 收尾连续性：沉积段每帧取该帧最浓的一笔，序列必须单调衰减、最后一帧肉眼不可见。
+    # 这里刻意按帧取，不按“最后 6 笔”的滚动窗口：窗口跨度随帧率变化，同一份代码在快机上
+    # 读到 0.008、慢机上读到 0.02——测到的是帧率而不是产品。帧内最大值才是真正的收尾墨量。
+    settle_series: list[float] = []
+    for row in rows:
+        if str(row.get("phase")) != "settle":
+            continue
+        alphas = [float(a) for a in (row.get("alphas") or []) if isinstance(a, (int, float))]
+        if alphas:
+            settle_series.append(max(alphas))
+    tail_ink = settle_series[-1] if settle_series else None
+    settle_ink = max(settle_series) if settle_series else float(ink.get("settle") or 0)
     tail_ratio = (tail_ink / settle_ink) if (tail_ink is not None and settle_ink > 0) else None
-    # 收尾既要肉眼不可见（≤0.02），也要相对沉积峰值已经衰减到极小（≤0.15），两条都满足才叫“淡出而非跳变”
+    fade_monotonic = all(b <= a + 0.006 for a, b in zip(settle_series, settle_series[1:]))
+    # 收尾既要肉眼不可见（≤0.02），也要相对本段峰值已经衰减过半（≤0.5），且整段没有回涨
     tail_ok = (
         tail_ink is not None
         and tail_ink <= 0.02
         and tail_ratio is not None
-        and tail_ratio <= 0.15
+        and tail_ratio <= 0.5
+        and fade_monotonic
     )
 
     progress = [float(row.get("p") or 0) for row in rows if str(row.get("phase")) != "missing"]
@@ -4234,17 +4336,32 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         if isinstance(frame, dict) and (frame.get("faces") or [])
     ]
     duplicate = 0
+    paints: list[int] = []
     face_alpha: list[float] = []
     for frame in frames:
         cam_x = float(frame.get("camX") or 0)
         width = float(frame.get("w") or 0)
-        xs = sorted(
-            round(float((face or {}).get("x") or 0) + cam_x * width, 1)
-            for face in (frame.get("faces") or [])
-        )
-        face_alpha.extend(float((face or {}).get("a") or 0) for face in (frame.get("faces") or []))
-        duplicate += sum(1 for a, b in zip(xs, xs[1:]) if abs(b - a) < 2.0)
-    ghost_free = bool(frames) and duplicate == 0
+        keys = []
+        for face in frame.get("faces") or []:
+            face = face or {}
+            alpha = float(face.get("a") or 0)
+            face_alpha.append(alpha)
+            x = round(float(face.get("x") or 0), 1)
+            y = round(float(face.get("y") or 0), 1)
+            if str(face.get("src") or "") == "path":
+                # 矢量人物：一次落笔的身份是「哪条路径 × 在哪个变换 × 哪种画法」。
+                keys.append((
+                    "path", face.get("id"), face.get("op"), x, y,
+                    round(float(face.get("lw") or 0), 3), str(face.get("st") or ""),
+                ))
+            else:
+                # 旧位图落笔（若有人偷偷贴图）：同一张图在同一世界位置出现两次即叠影。
+                keys.append(("img", str(face.get("src") or ""), round(x + cam_x * width, 1), y))
+        paints.append(len(keys))
+        duplicate += len(keys) - len(set(keys))
+    # 有鉴别力前提：记录器真的看见了人物那一层（每帧至少 8 笔轮廓落笔），
+    # 否则“没有重复”只是因为什么都没记到。
+    ghost_free = bool(frames) and duplicate == 0 and max(paints) >= 8
     text_draws = int(sampled.get("textDraws") or 0)
 
     ok = (
@@ -4274,6 +4391,8 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         "ghost_free": ghost_free,
         "tail_ink": None if tail_ink is None else round(tail_ink, 4),
         "tail_ratio": None if tail_ratio is None else round(tail_ratio, 3),
+        "fade_monotonic": fade_monotonic,
+        "settle_series": [round(v, 4) for v in settle_series],
         "monotonic": monotonic,
         "reached_one": reached_one,
         "idle_settled": idle_settled,
@@ -4282,19 +4401,22 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         "before_diff": None if before_diff is None else round(before_diff, 4),
         "figure_frames": len(frames),
         "duplicate_faces": duplicate,
+        "face_paints": (min(paints), max(paints)) if paints else None,
         "face_alpha_min": round(min(face_alpha), 3) if face_alpha else None,
         "text_draws": text_draws,
     }
     text = (
         f"阶段顺序={order_ok} 采样帧数={counts} 首现下标={first}"
         f"；时间层落笔 {arcs}（前三段每段须≥3，idle 须为 0）最大墨量 {detail['ink']}"
-        f"；收尾墨量={detail['tail_ink']}（须≤0.02）占沉积峰值={detail['tail_ratio']}（须≤0.15）"
+        f"；收尾墨量={detail['tail_ink']}（须≤0.02）占本段峰值={detail['tail_ratio']}（须≤0.5）"
+        f" 逐帧衰减={'是' if detail.get('fade_monotonic') else '否'}"
         f"；整幅差异 {detail['phase_diff']}（须≥0.03，仅作旁证）"
         f"；进度单调={monotonic} 终值=1 判定={reached_one}"
         f"；终态 {idle_time} x={idle_a.get('x')} active={idle_a.get('active')}"
         f"；静止差异={detail['idle_diff']}（须≤0.02）"
         f"；跨组前 x={before_x} 与终帧差异={detail['before_diff']}（须≥0.05）"
-        f"；人物帧 {len(frames)} 同世界位置重复={duplicate} 最低 alpha={detail['face_alpha_min']}"
+        f"；人物帧 {len(frames)} 每帧落笔={detail['face_paints']} 同位置重复={duplicate}"
+        f" 最低 alpha={detail['face_alpha_min']}（须重复 0 且每帧 ≥8 笔，记录器确实看见轮廓）"
         f"；时间层文字绘制={text_draws}（须为 0）"
     )
     return ok, text, detail
@@ -5564,87 +5686,86 @@ def _figure_of(audit: dict[str, Any]) -> dict[str, Any]:
     return fig if isinstance(fig, dict) else {}
 
 
-def _figure_image(audit: dict[str, Any]) -> tuple[float, float, float, float] | None:
-    """实图贴图盒（画布 CSS px）：由 METRICS.figure 回写，缺失时返回 None。"""
-    img = _figure_of(audit).get("image")
-    if not isinstance(img, dict):
+def _box_of(raw: Any) -> tuple[float, float, float, float] | None:
+    """把 {x0,y0,x1,y1} 读成四元组；缺字段或退化框返回 None。"""
+    if not isinstance(raw, dict):
         return None
     try:
-        box = (
-            float(img["x0"]), float(img["y0"]), float(img["x1"]), float(img["y1"])
-        )
+        box = (float(raw["x0"]), float(raw["y0"]), float(raw["x1"]), float(raw["y1"]))
     except (KeyError, TypeError, ValueError):
         return None
     return box if box[2] > box[0] and box[3] > box[1] else None
 
 
-def _cat_layout(audit: dict[str, Any]) -> dict[str, Any]:
-    """把契约里的几何算成画布坐标矩形：实图盒、她自己的剪影框、手框、机身框、视觉带。
+def _figure_box(audit: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    """人物轮廓的外接框（画布 CSS px）：由 METRICS.figure.box 回写，缺失时返回 None。"""
+    return _box_of(_figure_of(audit).get("box"))
 
-    人物不再是路径：`image` 是浏览器真的贴上去的实图盒，`cat` 是同一块盒子的墨迹框
-    （右缘停在手框之前，伸进来的手一个像素都不参与），`catAtHand` 取贴图盒中心线 ± 身体半宽，
-    读出来的 maxX 就是“她右袖在这条高度带上的最外缘”。
+
+def _figure_char_box(audit: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    """只包住她身体（不含场景装饰）的轮廓框：由 METRICS.figure.char 回写。"""
+    return _box_of(_figure_of(audit).get("char")) or _figure_box(audit)
+
+
+def _link_box(audit: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    """连接符号的外接框：由 METRICS.link 回写。"""
+    return _box_of((audit.get("metrics") or {}).get("link"))
+
+
+def _cat_layout(audit: dict[str, Any]) -> dict[str, Any]:
+    """把契约里的几何算成画布坐标矩形：人物轮廓框、她的身体框、连接符号框、机身框、视觉带。
+
+    人物不再是一张贴图：`figure` 是整条矢量轮廓的外接框，`cat` 只包住她自己的身体，
+    `link` 是替代“手”的连接符号（冷节点 + 暖节点 + 一段弧）。三者互不重叠，
+    视觉带的“未归属墨迹”才能证明右侧带里没有第二个东西。
     """
     fr = _cat_frame(audit)
     W, feet, cx = fr["W"], fr["feet"], fr["cx"]
     metrics = audit.get("metrics") or {}
     fig = _figure_of(audit)
     server = metrics.get("server") or {}
-    hand = metrics.get("hand") or {}
     s_right = float(server.get("rightInset") or 0) or 150.0
     s_w = float(server.get("width") or 0) or 76.0
     s_h = float(server.get("height") or 0) or 0.30 * fr["H"]
     server_box = (W - s_right - s_w, feet - s_h, W - s_right, feet + 2)
-    h_right = float(hand.get("x") or 0) or 42.0
-    h_w = float(hand.get("w") or 0) or 43.0
-    h_top = float(hand.get("y") or 0) or 0.29 * fr["f"]
-    h_h = float(hand.get("h") or 0) or 38.0
-    hand_box = (W - h_right - h_w, feet - h_top, W - h_right, feet - h_top + h_h)
-    image = _figure_image(audit)
-    if image is None:
-        half = 0.149 * fr["f"]
-        image = (cx - half, feet - fr["f"], cx + half, feet)
-    body_half = float(fig.get("bodyHalf") or 0.149) * fr["f"]
-    her_right = min(image[2], hand_box[0] - 1.0)
-    boxes = {
-        # 她的实图：一个盒子里就是整张凯尔希（含她右侧的敌方剪影），墨迹必须铺满它。
-        "image": image,
-        "cat": (image[0], image[1], her_right, image[3] + 2),
-        "catAtHand": (cx - body_half, hand_box[1], cx + body_half + 1, hand_box[3]),
-        "server": server_box,
-        "hand": hand_box,
-    }
+    figure = _figure_box(audit)
+    if figure is None:
+        half = 0.27 * fr["f"]
+        figure = (cx - half, feet - 1.06 * fr["f"], cx + half, feet)
+    char = _figure_char_box(audit)
+    if char is None:
+        half = 0.20 * fr["f"]
+        char = (cx - half, feet - fr["f"], cx + half, feet)
+    link = _link_box(audit)
+    if link is None:
+        link = (char[0] - 0.5 * fr["f"], char[1], char[0] - 0.1 * fr["f"], char[1] + 0.2 * fr["f"])
+    boxes = {"figure": figure, "cat": char, "link": link, "server": server_box}
     return {
         "frame": fr,
         "figure": fig,
-        "image": image,
+        "image": figure,
+        "char": char,
+        "link": link,
         "boxes": boxes,
         "server": server_box,
-        "hand": hand_box,
         "band": (W - 300, fr["H"] * 0.12, W - 2, feet + 2),
         "exclude": [
-            (image[0] - 3.0, image[1] - 3.0, image[2] + 3.0, image[3] + 3.0),
-            hand_box,
+            (figure[0] - 3.0, figure[1] - 3.0, figure[2] + 3.0, figure[3] + 3.0),
+            (char[0] - 3.0, char[1] - 3.0, char[2] + 3.0, char[3] + 3.0),
+            (link[0] - 3.0, link[1] - 3.0, link[2] + 3.0, link[3] + 3.0),
             server_box,
         ],
     }
 
 
-def local_image_requests(urls: Any) -> bool:
-    """页面上的图片请求只能来自两张本地凯尔希实图：data: 内联图不算，外链与旧私设一律否掉。"""
+def image_requests_problems(urls: Any) -> list[str]:
+    """画面上不允许有任何图片请求：凯尔希是矢量路径，她不是被“贴”上去的位图。"""
+    if urls is None:
+        return []
     if not isinstance(urls, (list, tuple)):
-        return False
-    allowed = 0
-    for raw in urls:
-        text = str(raw or "")
-        if not text or text.startswith("data:"):
-            continue
-        path = urllib.parse.urlparse(text).path
-        if any(path.endswith(suffix) for suffix in _FIG_SUFFIX.values()):
-            allowed += 1
-        else:
-            return False
-    return allowed > 0
+        return [f"图片请求清单不可读={urls!r}"]
+    bad = [str(u) for u in urls if str(u or "") and not str(u).startswith("data:")]
+    return [f"出现图片请求={bad[:3]}（人物必须是矢量轮廓，画面不加载任何位图）"] if bad else []
 
 
 def _sample_problems(samples: dict[str, dict[str, Any]], required: tuple[str, ...]) -> list[str]:
@@ -5670,14 +5791,18 @@ def viewport_required_labels(cur_w: float, big_label: str = "1800px") -> tuple[s
     return tuple(labels)
 
 
-_FIG_ASPECT = {"e0": 295.0 / 1000.0, "e2": 503.0 / 1024.0}
-_FIG_SUFFIX = {"e0": "/assets/kaltsit-e0.webp", "e2": "/assets/kaltsit-e2.webp"}
 _FIG_STAGE_MODE = {"02": "e0", "03": "e0", "04": "e2"}
-_FIG_STAGE_FLIP = {"02": False, "03": True, "04": False}
-# 阶段差异：02(正向/轻) 与 03(翻转/实心) 必须一眼不同；03 与 04 换的是整张实图。
-_FIG_DIFF_MIN = {"02|03": 0.10, "03|04": 0.30}
-# 02 是“数据正在成形”的轻影像：整盒平均墨量必须明显低于 03 的实心站姿。
-_FIG_SOFT_MAX = 0.88
+# 阶段差异：02 是同一套 E0 路径的淡影，03 是同一套路径的实心站姿，04 换成 E2 路径。
+_FIG_DIFF_MIN = {"02|03": 0.05, "03|04": 0.15}
+# 02 是“数据正在成形”的淡影：她本人的 Path2D 填充只用 0.72 的不透明度，
+# 03/04 是 0.96 的实心站姿。量的是绘制指令的 globalAlpha，不是像素 alpha：
+# 天空、光晕与跨段叠加会把像素 alpha 一起抬满，像素法分不出淡影与实心。
+_FIG_INK_SOLID = 0.9
+_FIG_INK_LIGHT_MAX = 0.8
+# 轮廓数据的最低规模：少于此就不可能是可辨认的人形。
+_FIG_OUTLINE_MIN = 2000
+_FIG_TONES_MIN = 4
+_FIG_DETAILS_MIN = 1
 
 
 def _sig_diff(a: dict[str, Any] | None, b: dict[str, Any] | None) -> float | None:
@@ -5697,18 +5822,20 @@ def _sig_diff(a: dict[str, Any] | None, b: dict[str, Any] | None) -> float | Non
     return round(diff / float(len(ca)), 4)
 
 
-def figure_image_verdict(
+def figure_outline_verdict(
     stages: dict[str, dict[str, Any]],
     required: tuple[str, ...] = ("02", "03", "04"),
 ) -> tuple[bool, str, dict[str, Any]]:
-    """人物是凯尔希实图：本地 WebP、按阶段换图/变向、逐段真实可见、手够大够长。
+    """人物是凯尔希的矢量轮廓：路径数据、按阶段换轮廓、逐段真实可见，且不加载任何位图。
 
-    所有读数都来自浏览器：`assetsReady()`、贴图请求清单与自然尺寸（≤1024px）、
-    `METRICS.figure` 回写的贴图盒、盒内实心墨迹，以及 16×16 实图签名。
+    所有读数都来自浏览器：`window.BHKaltsitPaths` 的路径字符串与 Path2D 是否真的可用、
+    `METRICS.figure` 回写的轮廓框与身体框、框内实心墨迹，以及 16×16 轮廓签名。
+    02/03 共用 E0 路径（02 是淡影），04 换成 E2 路径——三段的签名必须各不相同。
     """
-    problems = _sample_problems(stages, required)
+    problems: list[str] = _sample_problems(stages, required)
     rows: dict[str, Any] = {}
     diffs: dict[str, Any] = {}
+    paths_seen: dict[str, Any] = {}
     for label in required:
         audit = stages.get(label) or {}
         if not audit or audit.get("error"):
@@ -5716,244 +5843,261 @@ def figure_image_verdict(
         layout = _cat_layout(audit)
         fr = layout["frame"]
         fig = layout["figure"]
-        image = layout["image"]
+        figure = layout["image"]
+        char = layout["char"]
         view_w = float((audit.get("view") or {}).get("w") or 0)
         view_h = float((audit.get("view") or {}).get("h") or 0)
-        stats = (audit.get("boxes") or {}).get("cat") or {}
+        stats = (audit.get("boxes") or {}).get("figure") or {}
+        char_stats = (audit.get("boxes") or {}).get("cat") or {}
         row: dict[str, Any] = {
             "mode": fig.get("mode"),
-            "flipped": bool(fig.get("flipped")),
-            "image": [round(v, 1) for v in image],
-            "meanA": stats.get("meanA"),
-            "opaque": stats.get("opaque"),
-            "opaque_ratio": None if not stats.get("pixels") else round(
-                int(stats.get("opaque") or 0) / float(stats["pixels"]), 3),
+            "figure": [round(v, 1) for v in figure],
+            "char": [round(v, 1) for v in char],
+            "charH": fig.get("charH"),
+            "meanA": char_stats.get("meanA"),
+            "opaque": char_stats.get("opaque"),
+            "inkAlpha": audit.get("inkAlpha"),
+            "opaque_ratio": None if not char_stats.get("pixels") else round(
+                int(char_stats.get("opaque") or 0) / float(char_stats["pixels"]), 3),
         }
         rows[label] = row
         if not fig:
-            problems.append(f"{label} 缺少 METRICS.figure（实图没有回写几何）")
+            problems.append(f"{label} 缺少 METRICS.figure（矢量轮廓没有回写几何）")
             continue
         mode = str(fig.get("mode") or "")
         if mode != _FIG_STAGE_MODE[label]:
-            problems.append(f"{label} 实图模式={mode or '空'}（须为 {_FIG_STAGE_MODE[label]}）")
-        if bool(fig.get("flipped")) != _FIG_STAGE_FLIP[label]:
-            problems.append(
-                f"{label} 朝向 flipped={bool(fig.get('flipped'))}"
-                f"（须为 {_FIG_STAGE_FLIP[label]}，03 是转过身来的同一张实图）"
-            )
+            problems.append(f"{label} 轮廓模式={mode or '空'}（须为 {_FIG_STAGE_MODE[label]}）")
         char_h = float(fig.get("charH") or 0)
         char_feet = float(fig.get("charFeet") or 0)
+        char_top = float(fig.get("charTop") or 0)
         if not (0.30 * fr["H"] <= char_h <= 0.56 * fr["H"]):
-            problems.append(f"{label} 人物身高={char_h:.0f}（须在画布高的 30%~56%）")
+            problems.append(
+                f"{label} 人物身高={char_h:.0f}（须在画布高的 30%~56%，不能被缩成装饰小品）"
+            )
         if abs(char_feet - fr["feet"]) > 3:
             problems.append(f"{label} 脚底={char_feet:.1f}（须站在地平线 {fr['feet']:.1f} 上）")
-        left, top = fr["left"], float((audit.get("canvas") or {}).get("top") or 0)
+        if abs((char_feet - char_top) - char_h) > 3:
+            problems.append(
+                f"{label} 身体框高={char_feet - char_top:.1f} 与身高 {char_h:.1f} 不符"
+                "（须±3px，轮廓框必须真的包住她）"
+            )
+        left = fr["left"]
+        top = float((audit.get("canvas") or {}).get("top") or 0)
         spans = {
-            "左": left + image[0],
-            "右": view_w - (left + image[2]),
-            "上": top + image[1],
-            "下": view_h - (top + image[3]),
+            "左": left + figure[0],
+            "右": view_w - (left + figure[2]),
+            "上": top + figure[1],
+            "下": view_h - (top + figure[3]),
         }
         row["view_gaps"] = {k: round(v, 1) for k, v in spans.items()}
         for side, value in spans.items():
             if value < _CAT_VIEW_MARGIN:
                 problems.append(
-                    f"{label} 实图{side}侧距视口={value:.1f}px（须≥{_CAT_VIEW_MARGIN:.0f}，整个人要被看见）"
+                    f"{label} 轮廓{side}侧距视口={value:.1f}px（须≥{_CAT_VIEW_MARGIN:.0f}，整个人要被看见）"
                 )
-        opaque = int(stats.get("opaque") or 0)
+        # 轮廓框：墨迹必须落在声明框内，并且填得够满（空框说明人没画出来）。
+        opaque = int(char_stats.get("opaque") or 0)
+        pixels = int(char_stats.get("pixels") or 0)
         if opaque < 4000:
-            problems.append(f"{label} 贴图盒内实心像素={opaque}（须≥4000）")
-        if stats.get("minX") is None:
-            problems.append(f"{label} 贴图盒内没有任何实心墨迹（实图没画出来）")
-        else:
-            ink = (
-                float(stats["minX"]), float(stats["minY"] or 0),
-                float(stats["maxX"]), float(stats["maxY"] or 0),
+            problems.append(f"{label} 身体框内实心像素={opaque}（须≥4000，人物真的画出来了）")
+        if pixels and opaque < 0.15 * pixels:
+            problems.append(
+                f"{label} 身体框实心占比={opaque / pixels:.3f}（须≥0.15，轮廓没有被裁成一条）"
             )
+        for name, box, bucket in (
+            ("身体框", char, char_stats),
+            ("轮廓框", figure, stats),
+        ):
+            if bucket.get("minX") is None:
+                problems.append(f"{label} {name}内没有任何实心墨迹（人没画出来）")
+                continue
+            ink = (
+                float(bucket["minX"]), float(bucket["minY"] or 0),
+                float(bucket["maxX"]), float(bucket["maxY"] or 0),
+            )
+            row[f"{name}_ink"] = [round(v, 1) for v in ink]
             if (
-                abs(ink[0] - image[0]) > 4 or abs(ink[1] - image[1]) > 4
-                or abs(ink[2] - image[2]) > 4 or abs(ink[3] - image[3]) > 4
+                ink[0] < box[0] - 4 or ink[1] < box[1] - 4
+                or ink[2] > box[2] + 4 or ink[3] > box[3] + 4
             ):
                 problems.append(
-                    f"{label} 墨迹框={[round(v, 1) for v in ink]} 与贴图盒={[round(v, 1) for v in image]} 不符"
-                    "（须±4px 内，说明画的确实是这块实图，不是别的形状）"
+                    f"{label} {name}={[round(v, 1) for v in box]} 装不下墨迹={[round(v, 1) for v in ink]}"
+                    "（须±4px，回写的几何必须就是画出来的东西）"
                 )
-            if ink[3] - ink[1] < 0.85 * (image[3] - image[1]):
+            # 描线有笔宽（1.1/f）与发梢的细尖，墨迹外接框会比路径外接框内收几个像素：
+            # 容差按身高取 3%，仍然远小于“旧实图框/场景装饰框”的偏差。
+            slack = max(6.0, 0.03 * char_h)
+            if name == "身体框" and (
+                abs(ink[0] - box[0]) > slack or abs(ink[2] - box[2]) > slack
+                or abs(ink[1] - box[1]) > slack or abs(ink[3] - box[3]) > slack
+            ):
                 problems.append(
-                    f"{label} 墨迹高度={ink[3] - ink[1]:.0f}（须≥贴图盒高的 85%，人物不能被裁脚/裁头）"
+                    f"{label} 身体框={[round(v, 1) for v in box]} 与墨迹={[round(v, 1) for v in ink]} 不符"
+                    f"（须±{slack:.0f}px，身体框只包住她本人，不含场景装饰）"
                 )
-    # 自然尺寸与请求清单：只允许两张本地 WebP，最长边 ≤1024。
-    ready = all(
-        bool(((stages.get(label) or {}).get("assets") or {}).get("ready")) for label in required
-    )
-    if not ready:
-        problems.append("assetsReady()=false（实图还没加载完，画面上没有人物）")
-    nat: dict[str, Any] = {}
-    requests: list[str] = []
-    origin = ""
+            if name == "轮廓框":
+                fill_w = (ink[2] - ink[0]) / max(1.0, box[2] - box[0])
+                fill_h = (ink[3] - ink[1]) / max(1.0, box[3] - box[1])
+                row["ink_fill"] = (round(fill_w, 3), round(fill_h, 3))
+                if fill_w < 0.55 or fill_h < 0.75:
+                    problems.append(
+                        f"{label} 轮廓框内墨迹填充={row['ink_fill']}（须宽≥0.55 且高≥0.75，"
+                        "框里不能只有一个角"
+                    )
+    # 路径数据：没有位图，只有 window.BHKaltsitPaths 里的轮廓字符串与 Path2D。
     for label in required:
         audit = stages.get(label) or {}
         if not audit or audit.get("error"):
             continue
-        origin = origin or str(audit.get("origin") or "")
-        nat.update(((audit.get("assets") or {}).get("nat") or {}))
-        requests.extend(str(u) for u in (audit.get("requests") or []))
-        if not audit.get("requests"):
-            problems.append(f"{label} 没有任何人物图片请求（实图没有被加载）")
-    for mode, suffix in _FIG_SUFFIX.items():
-        if not any(u.endswith(suffix) for u in requests):
-            problems.append(f"运行期没有请求 {suffix}（{mode} 实图必须真的加载）")
-    bad_requests = [u for u in requests if not any(u.endswith(s) for s in _FIG_SUFFIX.values())]
-    if bad_requests:
-        problems.append(f"出现非凯尔希实图的图片请求={bad_requests[:3]}（不允许外链或旧私设）")
-    origin_host = ""
-    with contextlib.suppress(ValueError):
-        origin_host = urllib.parse.urlparse(origin).netloc
-    foreign = [
-        u for u in requests
-        if origin_host and urllib.parse.urlparse(u).netloc not in ("", origin_host)
-    ]
-    if foreign:
-        problems.append(f"图片请求不是本站资源={foreign[:3]}")
-    for mode, box in nat.items():
-        if not isinstance(box, (list, tuple)) or len(box) != 2:
-            problems.append(f"{mode} 自然尺寸不可读={box}")
+        mode = _FIG_STAGE_MODE[label]
+        block = (audit.get("paths") or {}).get(mode) if isinstance(audit.get("paths"), dict) else None
+        paths_seen[label] = block
+        if not block:
+            problems.append(f"{label} 缺少 {mode} 轮廓路径数据（window.BHKaltsitPaths.{mode}）")
             continue
-        w, h = float(box[0]), float(box[1])
-        if w <= 0 or h <= 0:
-            problems.append(f"{mode} 自然尺寸={box}（须 >0，图片真的解码了）")
-            continue
-        if max(w, h) > 1024:
-            problems.append(f"{mode} 实图最长边={max(w, h):.0f}（须≤1024，规格上限）")
-        ratio = w / h
-        expect = _FIG_ASPECT[mode]
-        if abs(ratio - expect) > 0.05 * expect:
+        if int(block.get("outlineLen") or 0) < _FIG_OUTLINE_MIN:
             problems.append(
-                f"{mode} 实图宽高比={ratio:.3f}（须≈{expect:.3f}，裁切后人物比例不能变形）"
+                f"{label} {mode} 轮廓字符串长度={block.get('outlineLen')}（须≥{_FIG_OUTLINE_MIN}）"
             )
-    # 逐段签名差异：02/03 是同一张实图的轻影与转身，03/04 换图。
+        if int(block.get("outlinePoints") or 0) < 100:
+            problems.append(
+                f"{label} {mode} 轮廓点数={block.get('outlinePoints')}（须≥100，太粗就不是轮廓）"
+            )
+        if not block.get("outlinePath2D"):
+            problems.append(f"{label} {mode} 轮廓无法被 Path2D 解析（浏览器画不出来）")
+        if int(block.get("tones") or 0) < _FIG_TONES_MIN:
+            problems.append(
+                f"{label} {mode} 色阶层={block.get('tones')}（须≥{_FIG_TONES_MIN}，只有外框没有明暗）"
+            )
+        if int(block.get("details") or 0) < _FIG_DETAILS_MIN:
+            problems.append(
+                f"{label} {mode} 细节线={block.get('details')}（须≥{_FIG_DETAILS_MIN}，五官/折线不能全靠猜）"
+            )
+        if not isinstance(block.get("char"), dict) or not isinstance(block.get("scene"), dict):
+            problems.append(f"{label} {mode} 缺少 char/scene 比例框（无法换算身高与站位）")
+    # 请求清单：一个人物位图都不许有。
+    requests: list[str] = []
+    for label in required:
+        audit = stages.get(label) or {}
+        if not audit or audit.get("error"):
+            continue
+        requests.extend(str(u) for u in (audit.get("requests") or []))
+    problems.extend(image_requests_problems(requests))
+    # 逐段签名差异：02/03 同一套 E0 路径的淡影与实心，03/04 换成 E2 路径。
     for pair, minimum in _FIG_DIFF_MIN.items():
         left_label, right_label = pair.split("|")
         value = _sig_diff((stages.get(left_label) or {}).get("sig"),
                           (stages.get(right_label) or {}).get("sig"))
         diffs[pair] = value
         if value is None:
-            problems.append(f"{left_label}/{right_label} 实图签名不可比（缺采样）")
+            problems.append(f"{left_label}/{right_label} 轮廓签名不可比（缺采样）")
         elif value < minimum:
             problems.append(
-                f"{left_label}/{right_label} 实图签名差异={value}（须≥{minimum}，两个阶段必须看得出变化）"
+                f"{left_label}/{right_label} 轮廓签名差异={value}（须≥{minimum}，两个阶段必须看得出不同）"
             )
-    soft_02 = rows.get("02", {}).get("meanA")
-    soft_03 = rows.get("03", {}).get("meanA")
-    if soft_02 is None or soft_03 is None:
-        problems.append("02/03 平均墨量不可读（无法证明 02 更轻）")
-    elif float(soft_02) > _FIG_SOFT_MAX * float(soft_03):
-        problems.append(
-            f"02 平均墨量={soft_02} 未明显低于 03 的 {soft_03}"
-            f"（须≤{_FIG_SOFT_MAX:.2f}×，02 是还没成形的人）"
-        )
-    # 手：掌心/手指/前臂都要比旧矢量手大一档以上，且盒子装得下。
-    hand = (((stages.get("04") or {}).get("metrics") or {}).get("hand") or {})
-    if not hand:
-        problems.append("缺少 hand 指标（手没有被画出来）")
+    # 02 是“数据正在成形”的淡影：她本人的填充不透明度必须明显低于 03/04 的实心站姿。
+    ink_02 = rows.get("02", {}).get("inkAlpha")
+    ink_03 = rows.get("03", {}).get("inkAlpha")
+    ink_04 = rows.get("04", {}).get("inkAlpha")
+    ink_ratio = None
+    if ink_02 is None or ink_03 is None or ink_04 is None:
+        problems.append("02/03/04 轮廓绘制不透明度不可读（无法证明 02 更轻）")
     else:
-        palm = float(hand.get("palm") or 0)
-        finger = float(hand.get("finger") or 0)
-        reach = float(hand.get("reach") or 0)
-        forearm = float(hand.get("forearm") or 0)
-        box_w = float(hand.get("w") or 0)
-        box_h = float(hand.get("h") or 0)
-        limits = {
-            "掌宽 palm": (palm, 24.0),
-            "指长 finger": (finger, 18.0),
-            "手长 reach": (reach, 26.0),
-            "前臂 forearm": (forearm, 90.0),
-            "手框宽 w": (box_w, 40.0),
-            "手框高 h": (box_h, 34.0),
-        }
-        for name, (value, minimum) in limits.items():
-            if value < minimum:
-                problems.append(f"{name}={value:.0f}（须≥{minimum:.0f}，手要更大更长）")
+        for label, value in (("03", ink_03), ("04", ink_04)):
+            if float(value) < _FIG_INK_SOLID:
+                problems.append(
+                    f"{label} 轮廓绘制不透明度={value}（须≥{_FIG_INK_SOLID}，成形的人必须是实心墨）"
+                )
+        if float(ink_03) < _FIG_INK_SOLID:
+            pass
+        elif float(ink_02) / float(ink_03) > _FIG_INK_LIGHT_MAX:
+            ink_ratio = round(float(ink_02) / float(ink_03), 3)
+            problems.append(
+                f"02 轮廓绘制不透明度={ink_02} 占 03 的 {ink_03} 的 {ink_ratio}"
+                f"（须≤{_FIG_INK_LIGHT_MAX:.2f}×，02 是还没成形的人）"
+            )
+        else:
+            ink_ratio = round(float(ink_02) / float(ink_03), 3)
     ok = not problems
     text = (
-        f"阶段实图={rows}；签名差异={diffs}（{_FIG_DIFF_MIN}）；02/03 平均墨量={soft_02}/{soft_03}"
-        f"（须≤{_FIG_SOFT_MAX:.2f}×）；自然尺寸={nat} 请求={len(requests)} 条"
-        f"；assetsReady={ready}；问题={problems or '无'}"
+        f"阶段轮廓={rows}；签名差异={diffs}（{_FIG_DIFF_MIN}）；轮廓不透明度={ink_02}/{ink_03}/{ink_04}"
+        f"（02 须≤{_FIG_INK_LIGHT_MAX:.2f}×03 且 03/04 ≥{_FIG_INK_SOLID}，比值={ink_ratio}）"
+        f"；路径={ {k: (v or {}).get('outlinePoints') for k, v in paths_seen.items()} } 点"
+        f"；图片请求={len(requests)} 条（须为 0）；问题={problems or '无'}"
     )
-    return ok, text, {"rows": rows, "diffs": diffs, "nat": nat, "problems": problems}
+    return ok, text, {"rows": rows, "diffs": diffs, "paths": paths_seen, "problems": problems}
 
 
-def hand_clearance_verdict(
+def link_clearance_verdict(
     samples: dict[str, dict[str, Any]],
     required: tuple[str, ...],
-    min_gap: float = 12.0,
-    max_gap: float = 64.0,
+    min_gap: float = 6.0,
+    max_gap: float = 140.0,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """陪伴的手与凯尔希右袖之间的水平净距：两个视口都必须真的分开，且手整只在实图之外。
+    """连接符号独立成件：整段弧落在视口内、不压在她身上、不从机器身上穿过。
 
-    三个读数全部来自像素与回写的几何：手的左缘 = 手框里的实心墨迹最小 x；
-    她右袖的外缘 = “手部高度带”上贴图盒中心线 ± 身体半宽的墨迹最大 x；
-    手框左缘还必须落在贴图盒右缘之外，保证伸进来的手不会污染人物墨迹框。
+    读数全部来自像素与回写的几何：符号框四边距视口 ≥16px；符号墨迹最右缘与她身体墨迹
+    最左缘之间必须留出净距；符号下沿必须高过机身上沿（弧不穿过机器）。
     """
-    problems = _sample_problems(samples, required)
+    problems: list[str] = _sample_problems(samples, required)
     rows: dict[str, Any] = {}
     for label, audit in samples.items():
         if not audit or audit.get("error"):
             continue
         layout = _cat_layout(audit)
-        W = layout["frame"]["W"]
-        image = layout["image"]
-        hand = (audit.get("boxes") or {}).get("hand") or {}
-        side = (audit.get("boxes") or {}).get("catAtHand") or {}
-        hand_min = hand.get("minX")
-        hand_max = hand.get("maxX")
-        arm_max = side.get("maxX")
-        opaque = int(hand.get("opaque") or 0)
-        gap = None
-        if hand_min is not None and arm_max is not None:
-            gap = round(float(hand_min) - float(arm_max), 1)
-        hand_right_gap = None if hand_max is None else round(W - float(hand_max), 1)
-        metrics = ((audit.get("metrics") or {}).get("hand") or {})
-        rows[label] = {
-            "hand_opaque": opaque,
-            "hand_minX": hand_min,
-            "arm_maxX": arm_max,
-            "gap": gap,
-            "canvas_right_gap": hand_right_gap,
-            "image_right": round(image[2], 1),
+        fr = layout["frame"]
+        link = layout["link"]
+        char = layout["char"]
+        boxes = audit.get("boxes") or {}
+        stats = boxes.get("link") or {}
+        char_stats = boxes.get("cat") or {}
+        view_w = float((audit.get("view") or {}).get("w") or 0)
+        view_h = float((audit.get("view") or {}).get("h") or 0)
+        canvas_top = float((audit.get("canvas") or {}).get("top") or 0)
+        gaps = {
+            "左": fr["left"] + link[0],
+            "右": view_w - (fr["left"] + link[2]),
+            "上": canvas_top + link[1],
+            "下": view_h - (canvas_top + link[3]),
         }
-        if opaque < 150:
-            problems.append(f"{label} 手部实心像素={opaque}（须≥150，陪伴要有手）")
-        if layout["hand"][0] < image[2] + 2:
-            problems.append(
-                f"{label} 手框左缘={layout['hand'][0]:.1f} 压在实图右缘={image[2]:.1f} 上"
-                "（手必须整只在人物实图之外）"
-            )
+        dim = int(stats.get("dim") or 0)
+        opaque = int(stats.get("opaque") or 0)
+        link_max = stats.get("maxX")
+        char_min = char_stats.get("minX")
+        gap = None
+        if link_max is not None and char_min is not None:
+            gap = round(float(char_min) - float(link_max), 1)
+        machine_top = layout["server"][1]
+        link_bottom = stats.get("maxY")
+        rows[label] = {
+            "link": [round(v, 1) for v in link],
+            "gaps": {k: round(v, 1) for k, v in gaps.items()},
+            "dim": dim, "opaque": opaque, "gap_to_body": gap,
+            "link_bottom": link_bottom, "machine_top": round(machine_top, 1),
+        }
+        for side, value in gaps.items():
+            if value < _CAT_VIEW_MARGIN:
+                problems.append(
+                    f"{label} 连接符号{side}侧距视口={value:.1f}px（须≥{_CAT_VIEW_MARGIN:.0f}，符号要整段可见）"
+                )
+        if dim < 300:
+            problems.append(f"{label} 连接符号墨迹={dim}（须≥300，弧必须真的画出来）")
         if gap is None:
-            problems.append(f"{label} 净距无法测量（手或袖口没有实心墨迹）")
+            problems.append(f"{label} 净距无法测量（符号或身体没有实心墨迹）")
         elif gap < min_gap:
             problems.append(
-                f"{label} 手左缘 canvas x={hand_min} 与她右袖 x={arm_max} 的净距={gap}px"
-                f"（须≥{min_gap:.0f}px，否则手指压在袖口上）"
+                f"{label} 符号右缘 canvas x={link_max} 与她身体左缘 x={char_min} 的净距={gap}px"
+                f"（须≥{min_gap:.0f}px，符号不能压在她身上）"
             )
         elif gap > max_gap:
+            problems.append(f"{label} 净距={gap}px（须≤{max_gap:.0f}px，符号不能离她太远）")
+        if link_bottom is not None and float(link_bottom) > machine_top - 4:
             problems.append(
-                f"{label} 净距={gap}px（须≤{max_gap:.0f}px，手不能离她太远）"
+                f"{label} 符号下沿 canvas y={link_bottom}（须高过机身上沿 {machine_top:.0f}，弧不能穿过机器）"
             )
-        if hand_right_gap is not None and hand_right_gap < _CAT_HAND_MARGIN:
-            problems.append(
-                f"{label} 手掌右缘 canvas x={hand_max}（须≤{W - _CAT_HAND_MARGIN:.0f}，"
-                f"离画布右缘 {hand_right_gap}px，否则掌被切掉）"
-            )
-        expect = {"rx": 13.0, "ry": 16.0, "finger": 20.0, "reach": 28.0}
-        for key, value in expect.items():
-            got = float(metrics.get(key) or 0)
-            if got < value:
-                problems.append(f"{label} 手指标 {key}={got:.0f}（须≥{value:.0f}）")
     return (not problems), (
-        f"净距（手左缘-她右袖右缘/画布右缘净开）="
-        f"{ {k: (v['gap'], v['canvas_right_gap']) for k, v in rows.items()} }"
-        f"（须 {min_gap:.0f}~{max_gap:.0f}px）；问题={problems or '无'}"
+        f"连接符号= { {k: (v['gap_to_body'], v['dim'], v['gaps']) for k, v in rows.items()} }"
+        f"（净距(dim, 视口四边)；须 {min_gap:.0f}~{max_gap:.0f}px）；问题={problems or '无'}"
     ), {"rows": rows, "problems": problems}
 
 
@@ -5961,7 +6105,7 @@ def cat_viewport_verdict(
     samples: dict[str, dict[str, Any]],
     required: tuple[str, ...],
 ) -> tuple[bool, str, dict[str, Any]]:
-    """凯尔希整个人完整落在真实视口内：实图盒四边都留 ≥16px，盒内墨迹铺满整张图。
+    """凯尔希整个人完整落在真实视口内：轮廓盒四边都留 ≥16px，盒内墨迹铺满整条轮廓。
 
     画布比视口宽 48px 且左上角偏移 -24px：净距必须按 `canvas.left + 盒边` 换算回视口，
     直接用画布宽度会凭空多算 24px（这正是旧构图被裁却仍能“通过”的原因）。
@@ -5978,16 +6122,10 @@ def cat_viewport_verdict(
         view_w = float((audit.get("view") or {}).get("w") or 0)
         view_h = float((audit.get("view") or {}).get("h") or 0)
         canvas_top = float((audit.get("canvas") or {}).get("top") or 0)
-        stats = (audit.get("boxes") or {}).get("cat") or {}
+        stats = (audit.get("boxes") or {}).get("figure") or {}
         mode = str(fig.get("mode") or "")
-        if mode not in _FIG_ASPECT:
-            problems.append(f"{label} 人物实图模式={mode or '空'}（须为 e0/e2）")
-        else:
-            ratio = (image[2] - image[0]) / max(1.0, image[3] - image[1])
-            if abs(ratio - _FIG_ASPECT[mode]) > 0.05 * _FIG_ASPECT[mode]:
-                problems.append(
-                    f"{label} 贴图盒宽高比={ratio:.3f}（须≈{_FIG_ASPECT[mode]:.3f}，实图不能被拉伸）"
-                )
+        if mode not in ("e0", "e2"):
+            problems.append(f"{label} 轮廓模式={mode or '空'}（须为 e0/e2）")
         gaps = {
             "左": fr["left"] + image[0],
             "右": view_w - (fr["left"] + image[2]),
@@ -5997,27 +6135,38 @@ def cat_viewport_verdict(
         for side, value in gaps.items():
             if value < _CAT_VIEW_MARGIN:
                 problems.append(
-                    f"{label} 实图{side}侧距视口={value:.1f}px（须≥{_CAT_VIEW_MARGIN:.0f}，整个人要被看见）"
+                    f"{label} 轮廓{side}侧距视口={value:.1f}px（须≥{_CAT_VIEW_MARGIN:.0f}，整个人要被看见）"
                 )
         opaque = int(stats.get("opaque") or 0)
         pixels = int(stats.get("pixels") or 0)
         if opaque < 4000:
-            problems.append(f"{label} 实图盒内实心像素={opaque}（须≥4000，人物真的画出来了）")
+            problems.append(f"{label} 轮廓盒内实心像素={opaque}（须≥4000，人物真的画出来了）")
         if pixels and opaque < 0.15 * pixels:
             problems.append(
-                f"{label} 实图盒实心占比={opaque / pixels:.3f}（须≥0.15，实图没有被裁成一条）"
+                f"{label} 轮廓盒实心占比={opaque / pixels:.3f}（须≥0.15，轮廓没有被裁成一条）"
             )
         if stats.get("minX") is None:
-            problems.append(f"{label} 实图盒内没有任何实心墨迹")
+            problems.append(f"{label} 轮廓盒内没有任何实心墨迹")
         else:
+            ink = (
+                float(stats["minX"]), float(stats["minY"] or 0),
+                float(stats["maxX"]), float(stats["maxY"] or 0),
+            )
             if (
-                abs(float(stats["minX"]) - image[0]) > 4
-                or abs(float(stats["minY"] or 0) - image[1]) > 4
-                or abs(float(stats["maxX"]) - image[2]) > 4
-                or abs(float(stats["maxY"] or 0) - image[3]) > 4
+                ink[0] < image[0] - 4 or ink[1] < image[1] - 4
+                or ink[2] > image[2] + 4 or ink[3] > image[3] + 4
             ):
                 problems.append(
-                    f"{label} 墨迹框与实图盒不符（须±4px，实图四边都要有墨）"
+                    f"{label} 轮廓盒={[round(v, 1) for v in image]} 装不下墨迹={[round(v, 1) for v in ink]}"
+                    "（须±4px，回写的框必须真的包住画出来的轮廓）"
+                )
+            fill_w = (ink[2] - ink[0]) / max(1.0, image[2] - image[0])
+            fill_h = (ink[3] - ink[1]) / max(1.0, image[3] - image[1])
+            parts.setdefault(label, {})["ink_fill"] = (round(fill_w, 3), round(fill_h, 3))
+            if fill_w < 0.55 or fill_h < 0.75:
+                problems.append(
+                    f"{label} 轮廓框内墨迹填充={(round(fill_w, 3), round(fill_h, 3))}"
+                    "（须宽≥0.55 且高≥0.75，框里不能只有一个角）"
                 )
         if fr["left"] > -12 or fr["W"] - view_w < 12:
             problems.append(
@@ -6028,7 +6177,7 @@ def cat_viewport_verdict(
                         "opaque": opaque, "pixels": pixels, "mode": mode}
     ok = not problems and all(label in parts for label in required)
     text = (
-        f"视口样本={list(samples)}（须含 {list(required)}）；实图盒到视口四边净距={ {k: v['gaps'] for k, v in parts.items()} }"
+        f"视口样本={list(samples)}（须含 {list(required)}）；轮廓盒到视口四边净距={ {k: v['gaps'] for k, v in parts.items()} }"
         f"；实心像素={ {k: v['opaque'] for k, v in parts.items()} }"
         f"；问题={problems or '无'}"
     )
@@ -6088,53 +6237,79 @@ def server_band_verdict(samples: dict[str, dict[str, Any]]) -> tuple[bool, str, 
     ), {"rows": rows, "problems": problems}
 
 
-def companion_hand_verdict(
+def companion_link_verdict(
     samples: dict[str, dict[str, Any]],
     required: tuple[str, ...] = ("on03", "off03", "on04", "off04", "band02"),
 ) -> tuple[bool, str, dict[str, Any]]:
-    """陪伴只剩“猫娘 + 一只手”：手随陪伴事实出现，且视觉带里没有第二个人的墨迹。"""
+    """陪伴只剩“凯尔希 + 一个连接符号”：符号随陪伴事实出现，02 段绝不出现。
+
+    符号是冷节点 + 暖节点 + 一段弧，像素上表现为框内一批半透明墨迹（dim）与两点全实墨（opaque）。
+    没有陪伴事实时框内 opaque 必须归零；02 段人物还没成形，同样不许有符号。
+    """
     problems: list[str] = _sample_problems(samples, required)
-    hand_pixels: dict[str, int] = {}
+    ink: dict[str, Any] = {}
     residual: dict[str, Any] = {}
     for label, audit in samples.items():
         if not audit or audit.get("error"):
             continue
-        stats = (audit.get("boxes") or {}).get("hand") or {}
+        stats = (audit.get("boxes") or {}).get("link") or {}
         opaque = int(stats.get("opaque") or 0)
-        hand_pixels[label] = opaque
+        dim = int(stats.get("dim") or 0)
+        ink[label] = (opaque, dim)
         band = audit.get("band") or {}
         residual[label] = (band.get("outside"), band.get("ratio"))
-        if label.startswith("on") and opaque < 400:
-            problems.append(f"{label} 手部实心像素={opaque}（须≥400，陪伴要一只够大的手真的伸向凯尔希）")
-        if label.startswith("on") and opaque > 2200:
-            problems.append(f"{label} 手部实心像素={opaque}（须≤2200，只有一只手，多出来的就是第二条手臂）")
+        if label.startswith("on"):
+            if opaque < 60:
+                problems.append(
+                    f"{label} 连接符号全实墨={opaque}（须≥60，两个节点要真的点亮）"
+                )
+            if opaque > 2200:
+                problems.append(
+                    f"{label} 连接符号全实墨={opaque}（须≤2200，符号只是两点一弧，不能糊成第二个人）"
+                )
+            if dim < 800:
+                problems.append(f"{label} 连接符号墨迹={dim}（须≥800，弧要连起来）")
         if label.startswith("off") and opaque > 20:
-            problems.append(f"{label} 手部实心像素={opaque}（须≤20，无陪伴事实时不画手）")
+            problems.append(f"{label} 连接符号全实墨={opaque}（须≤20，无陪伴事实时不画符号）")
         if label.startswith("band") and opaque > 20:
             problems.append(
-                f"{label} 手部实心像素={opaque}（须≤20，02 段人物还没成形，手不该出现）"
+                f"{label} 连接符号全实墨={opaque}（须≤20，02 段人物还没成形，符号不该出现）"
             )
         if int(band.get("opaque") or 0) < 800:
-            problems.append(f"{label} 视觉带实心墨迹={band.get('opaque')}（须≥800，猫娘真的在带内）")
+            problems.append(f"{label} 视觉带实心墨迹={band.get('opaque')}（须≥800，凯尔希真的在带内）")
         if float(band.get("ratio") or 0) > 0.02:
             problems.append(
                 f"{label} 视觉带未归属墨迹={band.get('outside')} 占比={band.get('ratio')}"
-                "（须≤2%，多出来的墨迹就是第二个人）"
+                "（须≤2%，多出来的墨迹就是第二个东西）"
             )
-    ok = not problems and any(label.startswith("on") for label in hand_pixels)
+    ok = not problems and any(label.startswith("on") for label in ink)
     return ok, (
-        f"手部实心像素={hand_pixels}（on 段须 400~2200，off/band 段须≤20）"
+        f"连接符号（全实墨, 墨迹）={ink}（on 段须 60~2200 且墨迹≥800，off/band 段全实墨须≤20）"
         f"；视觉带未归属=（像素, 占比）{residual}（须≤2%）；问题={problems or '无'}"
-    ), {"hand": hand_pixels, "residual": residual, "problems": problems}
+    ), {"ink": ink, "residual": residual, "problems": problems}
+
+
+_SHAPE_FRACTIONS = {
+    # 与 scripts/trace_kaltsit.py 的元数据一致：char 只包住她本人，scene 是整条轮廓的外接框。
+    "e0": {
+        "char": (-0.148, -1.0, 0.148, 0.0),
+        "scene": (-0.2116, -1.0085, 0.2001, 0.0838),
+    },
+    "e2": {
+        "char": (-0.2517, -1.0, 0.2517, 0.0),
+        "scene": (-0.2622, -1.0374, 0.2622, 0.0208),
+    },
+}
+_FAKE_PATH_POINTS = {"e0": 152, "e2": 244}
 
 
 def _fake_stage_audit(
     stage: str,
     *,
     view: tuple[float, float] = (1266.0, 803.0),
-    with_hand: bool = True,
+    with_link: bool = True,
 ) -> dict[str, Any]:
-    """造一份几何/签名都合法的审计读数（1266×803 或 1800×1125），只用来给判据做负控。"""
+    """造一份几何/签名/路径都合法的审计读数（1266×803 或 1800×1125），只用来给判据做负控。"""
     view_w, view_h = view
     W = view_w + 48.0
     H = view_h + 48.0
@@ -6142,153 +6317,201 @@ def _fake_stage_audit(
     f = H * 0.44
     cat_x = max(150.0, 0.125 * H + 40.0)
     cx = W - cat_x
-    reach, rx, ry = 28.0, 13.0, 16.0
-    if stage == "04":
-        char_h = 0.44 * H
-        panel_w = 0.5786 * char_h
-        panel_h = 1.1655 * char_h
-        x1 = cx + 0.1700 * char_h
-        x0 = x1 - panel_w
-        y0 = feet - char_h - 0.0349 * char_h
-        y1 = feet + 0.1307 * char_h
-        body_half = 0.1609 * char_h
-        mode, flipped = "e2", False
-    else:
-        scale = 0.955 if stage == "02" else 1.045
-        char_h = 0.44 * H * scale
-        half = 0.1490 * char_h
-        x0, x1 = cx - half, cx + half
-        y0, y1 = feet - char_h, feet
-        body_half = (0.1253 if stage == "03" else 0.1292) * char_h
-        mode, flipped = "e0", stage == "03"
-    edge = cx + body_half
-    px = min(edge + 16.0 + reach, W - 24.0 - rx - 2.0)
-    hand = {
-        "x": round(W - (px + rx + 2.0), 1),
-        "w": round(reach + rx + 2.0, 1),
-        "y": round(0.62 * f + ry + 3.0, 1),
-        "h": round(2.0 * (ry + 3.0), 1),
-        "rx": rx, "ry": ry, "finger": 20.0, "reach": reach,
-        "palm": 26.0, "forearm": 115.0,
+    scale = {"02": 0.955, "03": 1.0, "04": 1.0}[stage]
+    mode = _FIG_STAGE_MODE[stage]
+    shape = _SHAPE_FRACTIONS[mode]
+    char_h = f * scale
+    ch = shape["char"]
+    sc = shape["scene"]
+    char_box = {
+        "x0": round(cx + ch[0] * char_h, 1),
+        "y0": round(feet + ch[1] * char_h, 1),
+        "x1": round(cx + ch[2] * char_h, 1),
+        "y1": round(feet + ch[3] * char_h, 1),
     }
-    hand_left = W - hand["x"] - hand["w"]
-    hand_right = W - hand["x"]
-    hand_top = feet - hand["y"]
-    mean_a = {"02": 0.62, "03": 0.93, "04": 0.88}[stage]
+    figure_box = {
+        "x0": round(cx + sc[0] * char_h, 1),
+        "y0": round(feet + sc[1] * char_h, 1),
+        "x1": round(cx + sc[2] * char_h, 1),
+        "y1": round(feet + sc[3] * char_h, 1),
+    }
+    cool = (char_box["x0"] - 0.42 * char_h, feet - 1.0 * char_h)
+    warm = (char_box["x0"] - 0.06 * char_h, feet - 0.86 * char_h)
+    link_box = {
+        "x0": round(cool[0] - 0.055 * char_h, 1),
+        "y0": round(min(cool[1], warm[1]) - 0.12 * char_h, 1),
+        "x1": round(warm[0] + 0.045 * char_h, 1),
+        "y1": round(max(cool[1], warm[1]) + 0.06 * char_h, 1),
+        "w": round(warm[0] + 0.045 * char_h - (cool[0] - 0.055 * char_h), 2),
+        "h": round(max(cool[1], warm[1]) + 0.06 * char_h - (min(cool[1], warm[1]) - 0.12 * char_h), 2),
+        "coolX": round(cool[0], 2), "coolY": round(cool[1], 2),
+        "warmX": round(warm[0], 2), "warmY": round(warm[1], 2),
+    }
+    char_stats = {
+        "pixels": int((char_box["x1"] - char_box["x0"]) * (char_box["y1"] - char_box["y0"])),
+        "dim": 22000, "solid": 20000, "opaque": 19000,
+        "meanA": {"02": 0.45, "03": 0.61, "04": 0.71}[stage],
+        "minX": round(char_box["x0"] + 1.0, 1), "maxX": round(char_box["x1"] - 1.0, 1),
+        "minY": round(char_box["y0"] + 1.0, 1), "maxY": round(char_box["y1"] - 1.0, 1),
+    }
+    figure_stats = {
+        "pixels": int((figure_box["x1"] - figure_box["x0"]) * (figure_box["y1"] - figure_box["y0"])),
+        "dim": 30000, "solid": 26000, "opaque": 24000,
+        "meanA": char_stats["meanA"],
+        "minX": round(figure_box["x0"] + 0.01 * char_h, 1),
+        "maxX": round(figure_box["x1"] - 0.01 * char_h, 1),
+        "minY": round(figure_box["y0"] + 0.05 * char_h, 1),
+        "maxY": round(figure_box["y1"] - 0.09 * char_h, 1),
+    }
+    on = bool(with_link) and stage in ("03", "04")
+    link_stats = (
+        {
+            "pixels": int((link_box["x1"] - link_box["x0"]) * (link_box["y1"] - link_box["y0"])),
+            "dim": 2558, "solid": 900, "opaque": 380, "meanA": 0.24,
+            "minX": round(link_box["x0"] + 0.03 * char_h, 1), "maxX": round(warm[0], 1),
+            "minY": round(cool[1], 1), "maxY": round(warm[1], 1),
+        }
+        if on
+        else {
+            "pixels": int((link_box["x1"] - link_box["x0"]) * (link_box["y1"] - link_box["y0"])),
+            "dim": 0, "solid": 0, "opaque": 0, "meanA": 0.0,
+            "minX": None, "maxX": None, "minY": None, "maxY": None,
+        }
+    )
+    masks = {
+        # 02 是同一套 E0 路径的淡影：比 03 更窄更浅；04 换成 E2 的整条轮廓。
+        "02": lambda r, c: 3 <= r <= 12 and 6 <= c <= 9,
+        "03": lambda r, c: 2 <= r <= 13 and 5 <= c <= 10,
+        "04": lambda r, c: 1 <= r <= 14 and 3 <= c <= 12,
+    }
     cells = []
+    mask = masks[stage]
     for row in range(16):
         for col in range(16):
-            base = row < 10 and 4 <= col <= 11
-            mark = (stage == "02" and 1 <= col <= 3 and 10 <= row <= 14) or (
-                stage == "03" and 12 <= col <= 14 and 10 <= row <= 14
-            )
-            if stage == "04":
-                on = row >= 2 and 8 <= col <= 13
-            else:
-                on = base or mark
-            cells.append([30, 40, 50, 255] if on else [0, 0, 0, 0])
+            on_cell = mask(row, col)
+            cells.append([30, 40, 50, 255] if on_cell else [0, 0, 0, 0])
     server = {"rightInset": 234.0, "width": 58.0, "height": H * 0.3}
     return {
         "origin": "http://127.0.0.1:8300",
-        "canvas": {"w": W, "h": H, "left": -24.0, "top": 0.0},
+        "canvas": {"w": W, "h": H, "left": -24.0, "top": -24.0},
         "view": {"w": view_w, "h": view_h},
         "cardRight": 984.0,
         "metrics": {
-            "groundY": 0.72, "catX": round(cat_x, 1), "catH": 0.44,
-            "chest": 0.62, "catHalfWidth": 0.2,
-            "hand": hand, "server": server,
+            "groundY": 0.72, "catX": round(cat_x, 1), "catH": 0.44, "chest": 0.62,
+            "server": server,
             "figure": {
-                "mode": mode, "flipped": flipped,
+                "mode": mode, "scale": scale,
                 "charH": round(char_h, 1),
-                "charTop": round(y0, 1),
+                "charTop": char_box["y0"],
                 "charFeet": round(feet, 1),
-                "bodyHalf": round(body_half, 1),
-                "image": {"x0": round(x0, 1), "y0": round(y0, 1), "x1": round(x1, 1), "y1": round(y1, 1)},
+                "bodyHalf": round(0.148 * char_h, 1),
+                "box": figure_box,
+                "char": char_box,
             },
+            "link": link_box,
         },
-        "assets": {"ready": True, "nat": {"e0": [298, 1000], "e2": [508, 1024]}},
-        "requests": [
-            "http://127.0.0.1:8300/static/assets/kaltsit-e0.webp",
-            "http://127.0.0.1:8300/static/assets/kaltsit-e2.webp",
-        ],
+        "paths": {
+            mode: {
+                "outlineLen": 19521 if mode == "e0" else 37730,
+                "outlinePoints": _FAKE_PATH_POINTS[mode],
+                "outlinePath2D": True,
+                "tones": 6,
+                "details": 12,
+                "char": dict(zip(("left", "top", "right", "bottom"), ch)),
+                "scene": dict(zip(("left", "top", "right", "bottom"), sc)),
+            }
+        },
+        "requests": [],
         "boxes": {
-            "image": {"opaque": 9000, "pixels": 41600, "meanA": mean_a,
-                      "minX": round(x0, 1), "minY": round(y0, 1),
-                      "maxX": round(x1, 1), "maxY": round(y1, 1)},
-            "cat": {"opaque": 9000, "pixels": 41600, "meanA": mean_a,
-                    "minX": round(x0, 1), "minY": round(y0, 1),
-                    "maxX": round(x1, 1), "maxY": round(y1, 1)},
-            "catAtHand": {"opaque": 900, "maxX": round(edge, 1)},
-            "hand": (
-                {"opaque": 650, "minX": round(hand_left, 1), "maxX": round(hand_right, 1)}
-                if with_hand
-                else {"opaque": 0, "minX": None, "maxX": None}
-            ),
+            "figure": figure_stats,
+            "cat": char_stats,
+            "link": link_stats,
             "server": {"opaque": 3000, "solid": 3200, "minX": round(W - 292.0, 1), "maxX": round(W - 234.0, 1)},
         },
         "band": {"opaque": 5000, "outside": 0, "ratio": 0.0},
         "sig": {"cols": 16, "rows": 16, "cells": cells},
-        "scene": "config" if stage == "04" else ("session" if stage == "02" else "memory"),
+        # 02 是 0.72 的淡影、03/04 是 0.96 的实心站姿（drawFigure 的 globalAlpha）
+        "inkAlpha": {"02": 0.69, "03": 0.96, "04": 0.96}[stage],
+        "scene": "config" if stage == "04" else ("memory" if stage == "03" else "session"),
         "level": 7,
     }
 
 
 def _fake_stages(
-    view: tuple[float, float] = (1266.0, 803.0), *, with_hand: bool = True
+    view: tuple[float, float] = (1266.0, 803.0), *, with_link: bool = True
 ) -> dict[str, dict[str, Any]]:
-    return {stage: _fake_stage_audit(stage, view=view, with_hand=with_hand)
+    return {stage: _fake_stage_audit(stage, view=view, with_link=with_link)
             for stage in ("02", "03", "04")}
 
 
 def t4a_rule_controls() -> tuple[bool, str, dict[str, Any]]:
-    """Task 4A 各条判据的负控：用合成输入证明它们真的会否掉坏的实图/几何（不是永远为真的伪测试）。
+    """Task 4A 各条判据的负控：用合成输入证明它们真的会否掉坏的轮廓/几何（不是永远为真的伪测试）。
 
-    只测判据本身，不碰画布：缺实图、外链、两段同一张签名、手太小、净距过紧、
-    缺 1800 样本、02 段出现手、实图越出视口、02 不够轻。
+    只测判据本身，不碰画布：缺路径数据、外链图片、两段同一签名、02 不够轻、人物过小、
+    身体框装不下墨迹、符号压身、符号穿机、视口裁剪、缺 1800 样本、02 段出现符号。
     """
     checks: dict[str, bool] = {}
     notes: list[str] = []
 
     good = _fake_stages()
-    ok_fig, text_fig, _ = figure_image_verdict(good)
-    checks["合法实图读数通过"] = ok_fig
+    ok_fig, text_fig, _ = figure_outline_verdict(good)
+    checks["合法轮廓读数通过"] = ok_fig
     notes.append(f"正样本={text_fig}")
 
-    no_asset = _fake_stages()
-    no_asset["03"]["assets"] = {"ready": False, "nat": {}}
-    checks["缺实图（assetsReady=false）被否掉"] = not figure_image_verdict(no_asset)[0]
+    no_paths = _fake_stages()
+    no_paths["03"]["paths"] = {}
+    checks["缺轮廓路径数据被否掉"] = not figure_outline_verdict(no_paths)[0]
+
+    weak_paths = _fake_stages()
+    weak_paths["04"]["paths"]["e2"]["tones"] = 2
+    checks["色阶不足被否掉"] = not figure_outline_verdict(weak_paths)[0]
+
+    bad_p2d = _fake_stages()
+    bad_p2d["03"]["paths"]["e0"]["outlinePath2D"] = False
+    checks["Path2D 不可解析被否掉"] = not figure_outline_verdict(bad_p2d)[0]
 
     foreign = _fake_stages()
-    foreign["04"]["requests"] = foreign["04"]["requests"] + ["https://example.com/kaltsit-e2.webp"]
-    checks["外链图片被否掉"] = not figure_image_verdict(foreign)[0]
+    foreign["04"]["requests"] = ["https://example.com/kaltsit-e2.webp"]
+    checks["外链图片被否掉"] = not figure_outline_verdict(foreign)[0]
 
     same_sig = _fake_stages()
     same_sig["04"]["sig"] = same_sig["03"]["sig"]
-    checks["03/04 同一签名被否掉"] = not figure_image_verdict(same_sig)[0]
-
-    small_hand = _fake_stages()
-    for stage in small_hand.values():
-        stage["metrics"]["hand"].update({"palm": 16.0, "finger": 12.0, "reach": 20.0, "forearm": 43.0})
-    checks["手太小被否掉"] = not figure_image_verdict(small_hand)[0]
+    checks["03/04 同一签名被否掉"] = not figure_outline_verdict(same_sig)[0]
 
     heavy_02 = _fake_stages()
-    heavy_02["02"]["boxes"]["cat"]["meanA"] = heavy_02["03"]["boxes"]["cat"]["meanA"]
-    checks["02 不够轻被否掉"] = not figure_image_verdict(heavy_02)[0]
+    heavy_02["02"]["inkAlpha"] = heavy_02["03"]["inkAlpha"]
+    checks["02 不够轻被否掉"] = not figure_outline_verdict(heavy_02)[0]
 
-    dirty_02 = _fake_stages()
-    dirty_02["02"]["boxes"]["hand"] = {"opaque": 40, "minX": 1230.0, "maxX": 1260.0}
-    ok_02_clean, text_02_clean, _ = companion_hand_verdict({
-        "on03": good["03"], "off03": _fake_stages(with_hand=False)["03"], "on04": good["04"],
-        "off04": _fake_stages(with_hand=False)["04"], "band02": _fake_stages(with_hand=False)["02"],
-    })
-    ok_02_dirty, text_02_dirty, _ = companion_hand_verdict({
-        "on03": good["03"], "off03": _fake_stages(with_hand=False)["03"], "on04": good["04"],
-        "off04": _fake_stages(with_hand=False)["04"], "band02": dirty_02["02"],
-    })
-    checks["02 段手部 0 像素通过"] = ok_02_clean
-    checks["02 段手部 40 像素被否掉"] = not ok_02_dirty
-    notes.append(f"02 干净={text_02_clean}")
-    notes.append(f"02 脏={text_02_dirty}")
+    faint_03 = _fake_stages()
+    faint_03["03"]["inkAlpha"] = 0.6
+    checks["03 站姿不够实被否掉"] = not figure_outline_verdict(faint_03)[0]
+
+    tiny = _fake_stages()
+    for stage in tiny.values():
+        fig = stage["metrics"]["figure"]
+        fig["charH"] = stage["canvas"]["h"] * 0.2
+    checks["人物过小被否掉"] = not figure_outline_verdict(tiny)[0]
+
+    spill = _fake_stages()
+    spill["04"]["boxes"]["cat"]["minX"] = spill["04"]["metrics"]["figure"]["char"]["x0"] - 40.0
+    checks["身体框装不下墨迹被否掉"] = not figure_outline_verdict(spill)[0]
+
+    on_link = {"1266px": good["04"], "1800px": _fake_stage_audit("04", view=(1800.0, 1125.0))}
+    ok_clear, text_clear, _ = link_clearance_verdict(on_link, required=())
+    checks["连接符号净距合格即被接受"] = ok_clear
+    notes.append(f"净距={text_clear}")
+
+    pressed = {"1266px": _fake_stage_audit("04")}
+    pressed["1266px"]["boxes"]["link"]["maxX"] = pressed["1266px"]["boxes"]["cat"]["minX"]
+    checks["符号压在她身上被否掉"] = not link_clearance_verdict(pressed, required=())[0]
+
+    through = {"1266px": _fake_stage_audit("04")}
+    through["1266px"]["boxes"]["link"]["maxY"] = through["1266px"]["boxes"]["link"]["maxY"] + 400.0
+    checks["符号穿过机器被否掉"] = not link_clearance_verdict(through, required=())[0]
+
+    offscreen = {"1266px": _fake_stage_audit("04")}
+    offscreen["1266px"]["boxes"]["link"]["maxX"] = offscreen["1266px"]["view"]["w"] + 60.0
+    checks["符号越出视口被否掉"] = not link_clearance_verdict(offscreen, required=())[0]
 
     missing_problems = _sample_problems({"1266px": good["04"]}, ("1266px", "1800px"))
     error_problems = _sample_problems({"1266px": good["04"], "1800px": {"error": "采不到"}},
@@ -6300,34 +6523,39 @@ def t4a_rule_controls() -> tuple[bool, str, dict[str, Any]]:
 
     clipped = _fake_stages()
     for stage in clipped.values():
-        image = stage["metrics"]["figure"]["image"]
-        image["x1"] = stage["view"]["w"] + 40.0
-    checks["实图越出视口被否掉"] = not cat_viewport_verdict(
+        stage["metrics"]["figure"]["box"]["x1"] = stage["view"]["w"] + 40.0
+    checks["轮廓越出视口被否掉"] = not cat_viewport_verdict(
         {"1266px": clipped["04"]}, required=("1266px",))[0]
 
-    tight = hand_clearance_verdict({"1266px": _fake_stage_audit("03", view=(1266.0, 803.0))},
-                                   required=())
-    fake_tight = _fake_stage_audit("03")
-    fake_tight["boxes"]["catAtHand"]["maxX"] = fake_tight["boxes"]["hand"]["minX"] - 5.0
-    tight = hand_clearance_verdict({"1266px": fake_tight}, required=())
-    loose = hand_clearance_verdict({"1266px": _fake_stage_audit("03")}, required=())
-    ok_1440 = hand_clearance_verdict(
+    ok_1440 = link_clearance_verdict(
         {"1440px": _fake_stage_audit("03", view=(1440.0, 900.0)),
          "1800px": _fake_stage_audit("03", view=(1800.0, 1125.0))},
         required=viewport_required_labels(1440))
-    bad_1440 = hand_clearance_verdict(
+    bad_1440 = link_clearance_verdict(
         {"1440px": _fake_stage_audit("03", view=(1440.0, 900.0))},
         required=viewport_required_labels(1440))
     merged = viewport_required_labels(1800)
     checks["1440 宽屏样本齐全即通过"] = ok_1440[0]
     checks["1440 缺 1800 补充样本被否掉"] = not bad_1440[0]
     checks["当前视口就是 1800 时标签合一"] = merged == ("1800px",)
-    notes.append(f"1440 齐全={ok_1440[1]}；1440 缺样本={bad_1440[1]}")
 
-    checks["-5px 净距被否掉"] = not tight[0]
-    checks["净距合格即被接受"] = loose[0]
-    notes.append(f"紧={tight[1]}")
-    notes.append(f"松={loose[1]}")
+    companion_clean, text_clean, _ = companion_link_verdict({
+        "on03": good["03"], "off03": _fake_stages(with_link=False)["03"],
+        "on04": good["04"], "off04": _fake_stages(with_link=False)["04"],
+        "band02": _fake_stages(with_link=False)["02"],
+    })
+    dirty_02 = _fake_stages(with_link=False)["02"]
+    dirty_02["boxes"]["link"] = {"opaque": 40, "dim": 300, "minX": 1230.0, "maxX": 1260.0,
+                                 "minY": 400.0, "maxY": 430.0}
+    ok_02_dirty, text_02_dirty, _ = companion_link_verdict({
+        "on03": good["03"], "off03": _fake_stages(with_link=False)["03"],
+        "on04": good["04"], "off04": _fake_stages(with_link=False)["04"],
+        "band02": dirty_02,
+    })
+    checks["02 段符号 0 墨迹通过"] = companion_clean
+    checks["02 段符号 40 墨迹被否掉"] = not ok_02_dirty
+    notes.append(f"02 干净={text_clean}")
+    notes.append(f"02 脏={text_02_dirty}")
 
     ok = all(checks.values())
     return ok, f"负控={checks}；" + "；".join(notes), {"checks": checks}
@@ -6903,10 +7131,10 @@ async def suite_narrative(env: CheckEnv) -> None:
             not slot_copy.get("slot")
             and int(slot_copy.get("nodes") or 0) == 0
             and not slot_copy.get("copy")
-            and local_image_requests(slot_copy.get("images")),
+            and not slot_copy.get("images"),
             f"#characterSlot={slot_copy.get('slot')} 预留框节点={slot_copy.get('nodes')}"
             f" 文案残留={slot_copy.get('copy')} 图片资源={slot_copy.get('images')}"
-            "（只允许本站 assets/kaltsit-e0.webp 与 kaltsit-e2.webp）",
+            "（人物是矢量轮廓，画面不加载任何图片）",
         )
         rich_facts = {
             "machineReady": True,
@@ -6946,7 +7174,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             " values: Object.values(m) } : null; })()"
         )
         metrics_required = (
-            "groundY", "catX", "catH", "chest", "ringCx", "ringCy", "slots", "narrow", "hand", "server",
+            "groundY", "catX", "catH", "chest", "ringCx", "ringCy", "slots", "narrow", "link", "figure",
+            "server",
         )
         metrics_keys = (metrics_probe or {}).get("keys") or []
         env.reporter.add(
@@ -7025,12 +7254,12 @@ async def suite_narrative(env: CheckEnv) -> None:
             ring4 = await region(facts(humanPresent=True, sessionCount=1, memoryCount=4), "memory", "ring", 1100)
             companion_off = facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=1)
             companion_on = facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=3)
-            hand_off = {
-                scene: ((await region(companion_off, scene, "hand")).get("opaque") or 0)
+            link_off = {
+                scene: ((await region(companion_off, scene, "link")).get("opaque") or 0)
                 for scene in ("memory", "config")
             }
-            hand_on = {
-                scene: ((await region(companion_on, scene, "hand")).get("opaque") or 0)
+            link_on = {
+                scene: ((await region(companion_on, scene, "link")).get("opaque") or 0)
                 for scene in ("memory", "config")
             }
             heart_off = facts(humanPresent=True, sessionCount=3, memoryCount=4, activeDays=5, preferenceCount=2)
@@ -7069,9 +7298,9 @@ async def suite_narrative(env: CheckEnv) -> None:
                 "03 年轮随有效记忆增长": (
                     ring0.get("dim") or 0
                 ) <= 5 and (ring1.get("dim") or 0) >= 50 and (ring4.get("dim") or 0) >= (ring1.get("dim") or 0) * 1.8,
-                "03/04 陪伴事实后才有那只手": (
-                    all(hand_off[scene] <= 20 for scene in hand_off)
-                    and all(400 <= hand_on[scene] <= 2200 for scene in hand_on)
+                "03/04 陪伴事实后才有连接符号": (
+                    all(link_off[scene] <= 20 for scene in link_off)
+                    and all(60 <= link_on[scene] <= 2200 for scene in link_on)
                 ),
                 # 凯尔希立绘在她的胸口本身就有暖色衣料，绝对值阈值不再有鉴别力；
                 # 改成同一张 04 立绘上“心层齐备 vs 无心意”的差分：金核只在有事实时点亮。
@@ -7087,20 +7316,20 @@ async def suite_narrative(env: CheckEnv) -> None:
                 "narrative",
                 "段内真实事实可见性",
                 all(visibility_parts.values()),
-                f"判定={visibility_parts}；人物实图像素 有人物={cat_full} 无人物={cat_empty}"
+                f"判定={visibility_parts}；人物轮廓像素 有人物={cat_full} 无人物={cat_empty}"
                 f"；01 视觉带={stat_01.get('opaque')}"
                 f"；年轮 dim 0/1/4 条={ring0.get('dim')}/{ring1.get('dim')}/{ring4.get('dim')}"
-                f"；手像素 无陪伴={hand_off} 有陪伴={hand_on}（opaque≥180，400~2200 证明只有一只够大的手）"
+                f"；连接符号全实墨 无陪伴={link_off} 有陪伴={link_on}（opaque≥180，60~2200 证明只有两点一弧）"
                 f"；核心暖像素 无心意={core_off.get('warm')} 03段={core_memory.get('warm')} 04段={core_on.get('warm')}"
                 f"；03 刻度带差异 1天={tick_one_diff:.4f} 3天={tick_three_diff:.4f}（1 天须为 0，3 天须 >0）",
             )
 
-            # ---- Task 4A：凯尔希实图、单手陪伴与右侧视觉带 ----
+            # ---- Task 4A：凯尔希矢量轮廓、连接符号与右侧视觉带 ----
             # 每条断言都落在真实画布像素 + 真实视口几何上：先读一次几何拿 METRICS 与卡片右缘，
-            # 再逐段采样贴图盒内的墨迹、运行期图片请求与实图签名。
+            # 再逐段采样轮廓框内的墨迹、运行期图片请求与 16×16 轮廓签名。
             async def cat_audit(patched: dict[str, Any], scene: str, layout: dict[str, Any],
                                 settle: int = 320) -> dict[str, Any]:
-                """按该样本自己的几何取框：02/03 是 E0 小盒、04 是 E2 大盒，不能共用一份 layout。"""
+                """按该样本自己的几何取框：02 是 E0 淡影、03 是 E0 实心、04 是 E2，不能共用一份 layout。"""
                 probe = await page.call(
                     _JS_CAT_AUDIT,
                     {"facts": patched, "scene": scene, "boxes": [], "settle": 160},
@@ -7174,21 +7403,23 @@ async def suite_narrative(env: CheckEnv) -> None:
                     big_detail = f"{big_detail}；还原视口失败：{exc}".strip("；")
 
             ok_parts, text_parts, _ = cat_viewport_verdict(viewport_samples, required=view_required)
-            env.reporter.add("narrative", "凯尔希实图完整落在实际视口内", ok_parts, text_parts + big_detail)
+            env.reporter.add("narrative", "凯尔希轮廓完整落在实际视口内", ok_parts, text_parts + big_detail)
             ok_server, text_server, _ = server_band_verdict({"status": audit_01, "session": audit_02})
             env.reporter.add("narrative", "机器退入右侧视觉带且不被卡片遮挡", ok_server, text_server)
-            ok_hand, text_hand, _ = companion_hand_verdict({
+            ok_link, text_link, _ = companion_link_verdict({
                 "on03": audit_03, "off03": audit_03_off,
                 "on04": audit_04, "off04": audit_04_off, "band02": audit_02,
             })
-            env.reporter.add("narrative", "陪伴只有凯尔希与一只伸出的手", ok_hand, text_hand)
-            ok_clear, text_clear, _ = hand_clearance_verdict(viewport_samples, required=view_required)
-            env.reporter.add("narrative", "陪伴的手与凯尔希右袖保持净距（当前视口/1800）", ok_clear, text_clear)
-            ok_fig, text_fig, _ = figure_image_verdict({
+            env.reporter.add("narrative", "陪伴只有凯尔希与一个连接符号（没有手）", ok_link, text_link)
+            ok_clear, text_clear, _ = link_clearance_verdict(viewport_samples, required=view_required)
+            env.reporter.add(
+                "narrative", "连接符号不压在她身上也不穿过机器（当前视口/1800）", ok_clear, text_clear
+            )
+            ok_fig, text_fig, _ = figure_outline_verdict({
                 "02": audit_02, "03": audit_03, "04": audit_04,
             })
             env.reporter.add(
-                "narrative", "四段人物用本地凯尔希实图并逐段变化（更大更长的手）", ok_fig, text_fig
+                "narrative", "四段人物用凯尔希矢量轮廓并逐段变化（02 成形中/03 E0/04 E2）", ok_fig, text_fig
             )
             ok_ctrl, text_ctrl, _ = t4a_rule_controls()
             env.reporter.add("narrative", "4A 判据具备鉴别力（负控）", ok_ctrl, text_ctrl)
@@ -7315,7 +7546,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             band_full = ((narrow_full.get("band") or {}).get("opaque") or 0)
             band_empty = ((narrow_empty.get("band") or {}).get("opaque") or 0)
             band_cat = ((narrow_full.get("cat") or {}).get("opaque") or 0)
-            band_hand = ((narrow_full.get("hand") or {}).get("opaque") or 0)
+            band_link = ((narrow_full.get("link") or {}).get("opaque") or 0)
             server_full = ((narrow_full.get("server") or {}).get("solid") or 0)
             # 半透明世界层叠加最多到 alpha≈120；alpha≥180 的实心像素只可能来自人物或机身。
             narrow_ok = (
@@ -7324,12 +7555,12 @@ async def suite_narrative(env: CheckEnv) -> None:
                 and band_full <= 20
                 and band_empty <= 20
                 and band_cat <= 20
-                and band_hand <= 20
+                and band_link <= 20
                 and server_full >= 200
             )
             narrow_detail = (
                 f"900 宽 视觉带实心像素 有事实={band_full} 无事实={band_empty}"
-                f"；猫娘框={band_cat} 手框={band_hand}（opaque 实心像素须为 0 级）"
+                f"；人物框={band_cat} 连接符号框={band_link}（opaque 实心像素须为 0 级）"
                 f"；服务器区域={server_full}（须仍可读）；画布={narrow_full.get('W')}×{narrow_full.get('H')}"
             )
         except (FixtureError, UiCheckError) as exc:
@@ -7371,17 +7602,17 @@ async def suite_narrative(env: CheckEnv) -> None:
             edge_gate_wide = await story_is_wide(page)
             edge_band = ((edge_row.get("band") or {}).get("opaque") or 0)
             edge_cat = ((edge_row.get("cat") or {}).get("opaque") or 0)
-            edge_hand = ((edge_row.get("hand") or {}).get("opaque") or 0)
+            edge_link = ((edge_row.get("link") or {}).get("opaque") or 0)
             boundary_ok = (
                 edge_narrow > 0
                 and edge_view < edge_narrow <= edge_canvas
                 and not edge_gate_wide
-                and max(edge_band, edge_cat, edge_hand) <= 20
+                and max(edge_band, edge_cat, edge_link) <= 20
             )
             boundary_detail = (
                 f"1076 视口 视口宽={edge_view:.0f} 画布宽={edge_canvas:.0f}（{edge_canvas - edge_view:+.0f}px）"
                 f" 断点={edge_narrow:.0f}；门禁判宽屏={edge_gate_wide}（须 False）"
-                f"；视觉带/猫娘框/手框 实心像素={edge_band}/{edge_cat}/{edge_hand}（须为 0 级）"
+                f"；视觉带/人物框/连接符号框 实心像素={edge_band}/{edge_cat}/{edge_link}（须为 0 级）"
             )
         except (FixtureError, UiCheckError) as exc:
             boundary_detail = f"断点边界采样失败：{exc}"
@@ -8097,22 +8328,34 @@ def static_site_contract(reporter: Reporter) -> None:
             f"仍在 {len(hits)} 处出现：{hits[:6]}",
         )
 
-    # 5) 脚本必须以 defer 按 navigation → story-art → story → app 顺序加载（双界面先于业务接线）
+    # 5) 脚本必须以 defer 按 navigation → kaltsit-paths → story-art → story → app 顺序加载
+    #    （路径数据必须先于 story-art：它一进 IIFE 就把 window.BHKaltsitPaths 抓成 SHAPES）
     scripts: list[tuple[str, str]] = []
     for tag in _SCRIPT_TAG_RE.findall(html):
         src_match = _SCRIPT_SRC_RE.search(tag)
         if src_match:
             scripts.append((src_match.group(1), tag))
     names = [src.rsplit("/", 1)[-1] for src, _ in scripts]
-    expected = ["navigation.js", "story-art.js", "story.js", "app.js"]
+    expected = ["navigation.js", "kaltsit-paths.js", "story-art.js", "story.js", "app.js"]
     order_ok = [name for name in names if name in expected] == expected
     defer_ok = all(" defer" in tag.lower() or "defer=" in tag.lower() for src, tag in scripts
                    if src.rsplit("/", 1)[-1] in expected)
     reporter.add(
         "site",
-        "脚本按 navigation → story-art → story → app 顺序 defer 加载",
+        "脚本按 navigation → kaltsit-paths → story-art → story → app 顺序 defer 加载",
         order_ok and defer_ok,
         f"实际顺序 {names}，defer={defer_ok}",
+    )
+
+    # 6) 人物必须是矢量轮廓：静态资源里不再有任何人物图片，路径文件真的带 BHKaltsitPaths
+    webp_left = sorted(path.name for path in STATIC_DIR.rglob("*.webp"))
+    paths_text = _static_source(KALTSIT_PATHS_JS) if KALTSIT_PATHS_JS.exists() else ""
+    reporter.add(
+        "site",
+        "人物只用矢量轮廓，静态资源无人物图片",
+        not webp_left and "BHKaltsitPaths" in paths_text,
+        f"残留图片={webp_left}；kaltsit-paths.js={len(paths_text)} 字节"
+        f"，含 BHKaltsitPaths={'BHKaltsitPaths' in paths_text}",
     )
 
     note_pos = html.find('id="storyNote"')

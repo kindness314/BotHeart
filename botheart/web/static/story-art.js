@@ -25,93 +25,76 @@
   var RING_BASE = 30;
   var RING_STEP = 36;
   var NARROW = 1100;
-  /* 唯一的完整人物：凯尔希（凯尔希 © Hypergryph，素材来自 PRTS 的官方立绘，仅本地非商业使用）。
-   * 人物不再用路径描摹：02/03 贴 E0 立绘（03 是同一张立绘的镜像转身），04 贴 E2 立绘。
-   * 人物中心距画布右缘 catXOf(H)，身高 = H * CAT_H（E0 立绘人物即整张图，E2 立绘含少量场景）。 */
+  /* 唯一的完整人物：凯尔希（凯尔希 © Hypergryph / 明日方舟）。
+   * 画面上没有一张位图：轮廓、明暗层次与内部线都是 scripts/trace_kaltsit.py 从官方立绘
+   * 离线描出的矢量路径（/static/kaltsit-paths.js），运行时只 new Path2D 并缩放。
+   * 02 是 E0 轮廓的半成形，03 是同一轮廓成形，04 换成 E2 轮廓。
+   * 人物身体轴距画布右缘 catXOf(H)，身高 = H * CAT_H，脚底落在地平线上。 */
   var CAT_H = 0.44;
-  var CAT_HALF = 0.2;
-  /* 人物贴图：两张本地 WebP。e0 已按不透明像素裁到人物轮廓（宽高比 295/1000），
-   * e2 保留人物周围的场景（503/1024），人物在其中占 85.8% 高、中心在 71.3% 宽处。 */
+  var SHAPES = typeof window !== "undefined" ? window.BHKaltsitPaths || null : null;
   var FIG_SPEC = {
-    1: { mode: "e0", scale: 0.955, flip: false, alpha: 0.68 },
-    2: { mode: "e0", scale: 1.045, flip: true, alpha: 1 },
-    3: { mode: "e2", scale: 1, flip: false, alpha: 1 },
+    1: { mode: "e0", scale: 0.955, alpha: 0.72, ink: 0.3 },
+    2: { mode: "e0", scale: 1, alpha: 1, ink: 1 },
+    3: { mode: "e2", scale: 1, alpha: 1, ink: 1 },
   };
-  var FIG_SRC = { e0: "/static/assets/kaltsit-e0.webp", e2: "/static/assets/kaltsit-e2.webp" };
-  var FIG_ASPECT = { e0: 295 / 1000, e2: 503 / 1024 };
-  /* 贴图框相对人物身高 f 的几何：E2 立绘头顶上方还有 3.49% 的场景、脚下 13.07%。 */
-  var FIG_GEOM = {
-    e0: { cx: 0.5, top: 0, bottom: 0, right: 0.1305, left: 0.1295, flipRight: 0.1295 },
-    e2: { cx: 0.7129, top: 0.0349, bottom: 0.1307, right: 0.1645, left: 0.4084, flipRight: 0.4084 },
-  };
-  /* “我”只剩从画面右侧伸过来的一只手：一截更长更沉的前臂 + 更大的掌与指。
-   * 前景元素按屏幕像素定大小，不随她身高缩放——1800 视口下她更靠右，手若跟着 f 缩放
-   * 必然压到她的袖口上。左缘由她的右袖外缘（人物贴图右缘）加 HAND_GAP 推出来。 */
-  var HAND_GAP = 15;
-  var HAND_RX = 13;
-  var HAND_RY = 16;
-  var FINGER = 20;
-  var FINGER_BASE = 9;
-  var HAND_TOP = 0.62;
   /* 机器是起源，退到右侧视觉带里：卡片右缘之外、凯尔希左侧。 */
   var SERVER_RIGHT = 234;
   var SERVER_W = 58;
   var SERVER_H = 0.3;
   var CHEST = 0.62;
   var MINT = [150, 234, 202];
-  var SKIN = [214, 190, 168];
-  /* 手、人物与机器的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
+  var COOL = [126, 196, 224];
+  /* “我”不再是一只手：一个冷色节点停在画面左缘外，一个暖色节点落在她身侧，
+   * 两者之间只有一条弧。陪伴是“连起来了”，不是“伸过来一只手”。 */
+  /* 连接符号：暖节点离她轮廓左缘 0.06f、冷节点再往左 0.36f。锚在轮廓左缘而不是身体中轴——
+     E2 的外套与前景比她本人宽一倍，按中轴摆会把暖节点压在她的衣摆上。 */
+  var LINK_GAP = 0.06;
+  var LINK_SPAN = 0.36;
+  var LINK_HEIGHT = 0.86;
+  var LINK_LIFT = 0.09;
+  /* 人物与机器的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
    * METRICS 冻结的只是顶层，这几个嵌套对象是活的单一来源。 */
   var LIVE = {
     catX: 150,
     figure: {
       mode: "",
+      scale: 1,
       charH: 1,
       charTop: 1,
       charFeet: 2,
       bodyHalf: 0.13,
-      flipped: false,
-      image: { x0: 1, y0: 1, x1: 2, y1: 2 },
+      box: { x0: 1, y0: 1, x1: 2, y1: 2 },
+      char: { x0: 1, y0: 1, x1: 2, y1: 2 },
     },
-    hand: { x: 2, w: 80, y: 100, h: 38, rx: 13, ry: 16, finger: 20, reach: 30, palm: 26, forearm: 110 },
+    link: { x0: 1, y0: 1, x1: 2, y1: 2, w: 1, h: 1, coolX: 1, coolY: 1, warmX: 2, warmY: 2 },
     server: { rightInset: SERVER_RIGHT, width: SERVER_W, height: 0 },
   };
   /* 人物中心距画布右缘：小视口停在 150，高视口随高度外推，1800 视口下让出更宽的右侧视觉带。 */
   function catXOf(H) {
     return Math.max(150, 0.125 * H + 40);
   }
-  /* 两张立绘在脚本加载时就预取；两张都解码完成后广播一次事件，让静态首帧补一次重绘。 */
-  var FIG_IMAGES = {};
-  var assetsAnnounced = false;
+  /* 矢量路径只解析一次：Path2D 在首次绘制时按模式建好并缓存，之后每帧只 fill/stroke。
+   * 路径数据缺失或环境没有 Path2D 时返回 null，人物整层不画（不退回任何位图）。 */
+  var PATH_CACHE = {};
 
-  function figureReady(mode) {
-    var img = FIG_IMAGES[mode];
-    return Boolean(img && img.complete && img.naturalWidth > 0);
-  }
-
-  function assetsReady() {
-    return figureReady("e0") && figureReady("e2");
-  }
-
-  function announceAssets() {
-    if (assetsAnnounced || !assetsReady()) return;
-    assetsAnnounced = true;
-    if (typeof document !== "undefined" && document.dispatchEvent) {
-      document.dispatchEvent(new CustomEvent("bh:assets"));
+  function pathsFor(mode) {
+    if (!SHAPES || !SHAPES[mode]) return null;
+    var cached = PATH_CACHE[mode];
+    if (cached) return cached;
+    if (typeof Path2D !== "function") return null;
+    var shape = SHAPES[mode];
+    var built = { outline: new Path2D(shape.outline), tones: [], details: [] };
+    var tones = shape.tones || [];
+    var i;
+    for (i = 0; i < tones.length; i++) {
+      built.tones.push({ path: new Path2D(tones[i].d), color: tones[i].color });
     }
-  }
-
-  function preloadFigure(mode) {
-    var img = new Image();
-    img.onload = announceAssets;
-    img.onerror = function () {};
-    img.src = FIG_SRC[mode];
-    FIG_IMAGES[mode] = img;
-  }
-
-  if (typeof Image === "function") {
-    preloadFigure("e0");
-    preloadFigure("e2");
+    var details = shape.details || [];
+    for (i = 0; i < details.length; i++) {
+      built.details.push(new Path2D(details[i]));
+    }
+    PATH_CACHE[mode] = built;
+    return built;
   }
 
   function rgba(c, a) {
@@ -354,55 +337,87 @@
     }
   }
 
-  /* 人物贴图：凯尔希的官方立绘按阶段贴进右侧视觉带。
-   * 几何全部由 METRICS.figure 回写：实图盒、人物身高、脚底、右袖外缘与朝向。
-   * E0 已按不透明像素裁到她的轮廓，人物即整张图；E2 保留她周围的一小片场景。 */
+  /* 人物几何：路径坐标以“身高 = 1、脚底 y = 0、身体轴 x = 0”为单位，
+   * 这里把单位换成像素。`box` 是这条轮廓真正落到的画布范围（含 E2 轮廓带出的一点点背景），
+   * `char` 是她本人的包围盒——探针用 `box` 检查“整个人在视口里”，用 `char` 判断她够不够大。 */
   function figureOf(rt, slot) {
     var spec = FIG_SPEC[slot];
     if (!spec) return null;
-    var f = rt.H * CAT_H;
-    var g = FIG_GEOM[spec.mode];
-    var charH = f * spec.scale;
-    var imgH = spec.mode === "e2" ? charH * (1 + g.top + g.bottom) : charH;
-    var imgW = imgH * FIG_ASPECT[spec.mode];
+    var shape = SHAPES && SHAPES[spec.mode];
+    if (!shape) return null;
+    var f = rt.H * CAT_H * spec.scale;
     var cx = rt.W - catXOf(rt.H);
     var feet = rt.H * GROUND_Y;
-    var x0 = cx - g.cx * imgW;
-    var y0 = feet - charH - g.top * charH;
+    var sc = shape.scene || { left: -0.16, right: 0.16, top: -1, bottom: 0 };
+    var ch = shape.char || sc;
     return {
       mode: spec.mode,
-      flipped: spec.flip,
+      scale: spec.scale,
       alpha: spec.alpha,
+      ink: spec.ink,
       cx: cx,
       feet: feet,
       f: f,
-      charH: charH,
-      bodyHalf: (spec.flip ? g.flipRight : g.right) * spec.scale,
-      image: { x0: x0, y0: y0, x1: x0 + imgW, y1: y0 + imgH },
+      charH: f,
+      bodyHalf: Math.max(Math.abs(ch.left), Math.abs(ch.right)) * f,
+      box: {
+        x0: cx + sc.left * f, y0: feet + sc.top * f,
+        x1: cx + sc.right * f, y1: feet + sc.bottom * f,
+      },
+      char: {
+        x0: cx + ch.left * f, y0: feet + ch.top * f,
+        x1: cx + ch.right * f, y1: feet + ch.bottom * f,
+      },
     };
   }
 
-  /* 把当下阶段的立绘贴进右侧视觉带：先一层人物背后的光晕，再贴实图，
-   * 04 心层齐备时把心核压在她胸口。镜像转身只翻实图，光晕与心核仍在她的身体轴上。 */
+  /* 把当下阶段的矢量轮廓画进右侧视觉带：先一层人物背后的光晕，再按轮廓裁出人物，
+   * 依次落剪影底色 → 六级明暗 → 内部线 → 薄荷轮廓光；04 心层齐备时把心核压在她胸口。
+   * 02 只画到六成墨量与三成明暗，像是刚被数据拼出来的人。 */
   function drawFigure(ctx, rt, slot, alpha, withCore) {
     var g = figureOf(rt, slot);
-    if (!g || !rt.wide || !figureReady(g.mode)) return;
+    if (!g || !rt.wide) return;
+    var paths = pathsFor(g.mode);
+    if (!paths) return;
     var a = clamp01(alpha == null ? 1 : alpha) * g.alpha;
     if (a <= 0.004) return;
-    var img = g.image;
+    var f = g.f;
     var rim = mix(MINT, WARM, 0.2 + rt.warm * 0.5);
 
-    var halo = ctx.createRadialGradient(g.cx, g.feet - 0.55 * g.f, 0, g.cx, g.feet - 0.55 * g.f, 0.46 * g.f);
-    halo.addColorStop(0, rgba(rim, 0.12 * a));
+    var halo = ctx.createRadialGradient(g.cx, g.feet - 0.55 * f, 0, g.cx, g.feet - 0.55 * f, 0.46 * f);
+    halo.addColorStop(0, rgba(rim, 0.1 * a));
     halo.addColorStop(1, rgba(rim, 0));
     ctx.fillStyle = halo;
-    ctx.fillRect(g.cx - 0.52 * g.f, g.feet - 1.14 * g.f, 1.04 * g.f, 1.2 * g.f);
+    ctx.fillRect(g.cx - 0.52 * f, g.feet - 1.14 * f, 1.04 * f, 1.2 * f);
 
     ctx.save();
-    ctx.globalAlpha = a;
-    ctx.translate(g.cx, 0);
-    if (g.flipped) ctx.scale(-1, 1);
-    ctx.drawImage(FIG_IMAGES[g.mode], img.x0 - g.cx, img.y0, img.x1 - img.x0, img.y1 - img.y0);
+    ctx.translate(g.cx, g.feet);
+    ctx.scale(f, f);
+    /* 剪影先铺一层实心底色：世界线绝不能从人物中间穿过去。 */
+    ctx.globalAlpha = 0.96 * a;
+    ctx.fillStyle = "rgba(" + BODY + ",1)";
+    ctx.fill(paths.outline);
+    var ink = g.ink;
+    var i;
+    for (i = 0; i < paths.tones.length; i++) {
+      ctx.globalAlpha = Math.min(1, 0.98 * a * ink);
+      ctx.fillStyle = paths.tones[i].color;
+      ctx.fill(paths.tones[i].path);
+      ctx.strokeStyle = "rgba(12,17,22,0.55)";
+      ctx.lineWidth = 1.1 / f;
+      ctx.stroke(paths.tones[i].path);
+    }
+    if (ink > 0.5) {
+      ctx.globalAlpha = 0.5 * a;
+      ctx.strokeStyle = "rgba(10,14,18,0.85)";
+      ctx.lineWidth = 1 / f;
+      for (i = 0; i < paths.details.length; i++) ctx.stroke(paths.details[i]);
+    }
+    /* 轮廓光：她始终是“被画出来的那条线”，不是一块贴上去的图。 */
+    ctx.globalAlpha = (0.42 + 0.3 * a) * Math.min(1, 0.6 + ink * 0.4);
+    ctx.strokeStyle = rgba(rim, 1);
+    ctx.lineWidth = 1.7 / f;
+    ctx.stroke(paths.outline);
     ctx.restore();
 
     if (!withCore || !rt.heart) return;
@@ -481,108 +496,83 @@
     ctx.fill();
   }
 
-  /* “我”只剩一只手：从画面右侧伸进来，掌心与四指停在她右袖之外 HAND_GAP 处。
-   * 盒子由 handGeom 按她右袖外缘推出来（左缘 = 袖外缘 + 净距），指尖、掌、袖全部落在盒里，
-   * 因此两个视口都读得到同一段净距，掌右缘也不会越过 W-24。 */
-  function handGeom(rt, slot) {
+  /* “我”不再是一只手：陪伴由一条连线表示——画面左缘外的冷色节点（机器那头来的、看不见的“我”）、
+   * 她身侧的暖色节点，两节点之间只有一条微微抬起的弧。两个节点都落在一个紧凑的盒子里，
+   * 盒子由 METRICS.link 回写，探针只认“有陪伴事实时这条连线存在、没事实时一个像素都没有”。 */
+  function linkGeom(rt, slot) {
     var W = rt.W;
     var f = rt.H * CAT_H;
-    var fig = figureOf(rt, slot || Math.round(clamp01(rt.frontier.x / 3) * 3));
-    var edge = fig ? fig.cx + fig.bodyHalf * f : W - catXOf(rt.H) + 0.1305 * f;
-    var wy = rt.H * GROUND_Y - HAND_TOP * f;
-    /* 指根 → 指尖墨迹最外缘：指根偏移 + 指长 + 圆头笔的半线宽与余量。 */
-    var reach = FINGER_BASE + FINGER + 2.5;
-    var px = Math.min(edge + HAND_GAP + reach + 1, W - 24 - HAND_RX - 2);
+    var feet = rt.H * GROUND_Y;
+    var cx = W - catXOf(rt.H);
+    var spec = FIG_SPEC[Number(slot)] || FIG_SPEC[1];
+    var shape = SHAPES && SHAPES[spec.mode];
+    var ch = (shape && shape.char) || { left: -0.26 };
+    var edge = cx + ch.left * f * spec.scale;
+    var warm = { x: edge - LINK_GAP * f, y: feet - LINK_HEIGHT * f };
+    var cool = { x: warm.x - LINK_SPAN * f, y: feet - (LINK_HEIGHT + 0.14) * f };
     return {
-      px: px,
-      wy: wy,
-      edge: edge,
-      reach: reach,
-      left: px - reach - 2,
-      right: W - 2,
-      top: wy - HAND_RY - 3,
-      bottom: wy + HAND_RY + 3,
+      f: f,
+      cool: cool,
+      warm: warm,
+      left: cool.x - 0.055 * f,
+      right: warm.x + 0.045 * f,
+      top: Math.min(cool.y, warm.y) - 0.12 * f,
+      bottom: Math.max(cool.y, warm.y) + 0.06 * f,
     };
   }
 
-  function drawCompanionHand(ctx, rt, alpha, slot) {
+  function drawCompanionLink(ctx, rt, alpha, slot) {
     var k = clamp01(alpha);
-    if (k <= 0.004 || !rt.wide) return;
-    var W = rt.W;
-    var g = handGeom(rt, slot);
-    var px = g.px;
-    var wy = g.wy;
-    var skin = mix(SKIN, WARM, 0.22 + rt.warm * 0.4);
+    if (k <= 0.004 || !rt.wide || !rt.companion) return;
+    var g = linkGeom(rt, slot);
+    var f = g.f;
+    var warmCol = mix(CORE ? [255, 215, 135] : WARM, WARM, 0.35 + rt.warm * 0.4);
+    var coolCol = mix(COOL, MINT, 0.35);
+    var mid = {
+      x: (g.cool.x + g.warm.x) / 2,
+      y: Math.min(g.cool.y, g.warm.y) - LINK_LIFT * f * 1.9,
+    };
 
-    /* 画布比视口宽，右缘多出来的一条永远看不见：把袖子收在视口右缘以内，
-     * 免得墨迹跑到看不见的地方还算进手框。 */
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, wy - 46, Math.max(1, W - 24), 92);
-    ctx.clip();
-
-    /* 前臂：从右缘斜插进来，比旧手长出一截；越往画面外越暗，越过 W-2 之前淡到不可见。 */
-    var sleeve = ctx.createLinearGradient(px - 2, 0, W - 2, 0);
-    sleeve.addColorStop(0, "rgba(" + BODY + "," + 0.8 * k + ")");
-    sleeve.addColorStop(0.62, "rgba(" + BODY + "," + 0.62 * k + ")");
-    sleeve.addColorStop(1, "rgba(" + BODY + ",0)");
-    ctx.fillStyle = sleeve;
-    ctx.beginPath();
-    ctx.moveTo(px - 2, wy - 18);
-    ctx.quadraticCurveTo((px + W) * 0.5, wy - 22, W - 2, wy - 24);
-    ctx.lineTo(W - 2, wy + 24);
-    ctx.quadraticCurveTo((px + W) * 0.5, wy + 22, px - 2, wy + 18);
-    ctx.closePath();
-    ctx.fill();
-    /* 前臂上缘一道薄荷侧光，说明这是一条手臂而不是一块暗色。 */
-    ctx.strokeStyle = rgba(mix(MINT, [120, 170, 170], 0.45), 0.34 * k);
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.moveTo(px + 2, wy - 15);
-    ctx.quadraticCurveTo((px + W) * 0.5, wy - 19, W - 4, wy - 21);
-    ctx.stroke();
-
-    /* 袖口一道薄荷细边，读得出手腕的方向。 */
-    ctx.strokeStyle = rgba(mix(MINT, [120, 170, 170], 0.4), 0.5 * k);
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(px - 1, wy - 12);
-    ctx.lineTo(px - 1, wy + 12);
-    ctx.stroke();
-
-    /* 掌与指的淡入比袖子快一档：手一出现就是实心的一只手，袖口边缘还留着过渡。 */
-    var solid = Math.min(1, 1.25 * k);
-    var shade = mix(skin, [148, 120, 104], 0.45);
-    ctx.fillStyle = rgba(skin, 0.96 * solid);
-    ctx.beginPath();
-    ctx.ellipse(px, wy, HAND_RX, HAND_RY, 0, 0, Math.PI * 2);
-    ctx.fill();
-    /* 腕根一小片暗面：把手掌从袖口里“拔”出来，指根与掌心因此有分界。 */
-    ctx.fillStyle = rgba(shade, 0.35 * solid);
-    ctx.beginPath();
-    ctx.ellipse(px + 4, wy + 1, HAND_RX * 0.62, HAND_RY * 0.72, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    /* 四指朝她的方向微曲、长短不一，拇指压在下缘：一眼是手，不是一块色块。 */
-    ctx.strokeStyle = rgba(skin, 0.95 * solid);
-    ctx.lineWidth = 5;
+    /* 弧：冷到暖的一次渐变，细到像一根神经，而不是一根管子。
+     * 先垫一层散光，再压一条实线——面板玻璃前也读得出一条连续的线。 */
+    var arc = ctx.createLinearGradient(g.cool.x, g.cool.y, g.warm.x, g.warm.y);
+    arc.addColorStop(0, rgba(coolCol, 0.62 * k));
+    arc.addColorStop(0.55, rgba(mix(coolCol, warmCol, 0.5), 0.56 * k));
+    arc.addColorStop(1, rgba(warmCol, 0.72 * k));
     ctx.lineCap = "round";
-    for (var i = 0; i < 4; i++) {
-      var fy = wy - 11 + i * 7;
-      var len = FINGER - Math.abs(i - 1.4) * 1.8;
-      ctx.beginPath();
-      ctx.moveTo(px - FINGER_BASE, fy);
-      ctx.quadraticCurveTo(px - FINGER_BASE - len * 0.6, fy - 2, px - FINGER_BASE - len, fy - 4 + i);
-      ctx.stroke();
-    }
-    /* 拇指比四指暗半档，压在下缘，指根不会和四指糊成一块。 */
-    ctx.strokeStyle = rgba(shade, 0.9 * solid);
-    ctx.lineWidth = 5.2;
     ctx.beginPath();
-    ctx.moveTo(px - 3, wy + 10);
-    ctx.quadraticCurveTo(px - 13, wy + 13, px - 19, wy + 4);
+    ctx.moveTo(g.cool.x, g.cool.y);
+    ctx.quadraticCurveTo(mid.x, mid.y, g.warm.x, g.warm.y);
+    ctx.strokeStyle = rgba(mix(coolCol, warmCol, 0.5), 0.14 * k);
+    ctx.lineWidth = 6;
     ctx.stroke();
-    ctx.restore();
+    ctx.strokeStyle = arc;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    /* 冷节点：一枚空心环，像画面外的另一端还亮着；半个环落在左侧视觉带里。 */
+    ctx.strokeStyle = rgba(coolCol, 0.82 * k);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(g.cool.x, g.cool.y, 0.03 * f, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = rgba(coolCol, 0.6 * k);
+    ctx.beginPath();
+    ctx.arc(g.cool.x, g.cool.y, 0.009 * f, 0, Math.PI * 2);
+    ctx.fill();
+
+    /* 暖节点：紧挨她的身侧，实心一点——那头已经有人了。 */
+    var glow = ctx.createRadialGradient(g.warm.x, g.warm.y, 0, g.warm.x, g.warm.y, 0.075 * f);
+    glow.addColorStop(0, rgba(warmCol, 0.42 * k));
+    glow.addColorStop(1, rgba(warmCol, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(g.warm.x, g.warm.y, 0.075 * f, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = rgba(warmCol, 0.95 * k);
+    ctx.beginPath();
+    ctx.arc(g.warm.x, g.warm.y, 0.014 * f, 0, Math.PI * 2);
+    ctx.fill();
   }
 
   /* 02 数据诞生：机器的数据弧线汇聚成猫娘；没有人物事实时只是尚未成形的数据点云。 */
@@ -655,7 +645,7 @@
     ctx.stroke();
     drawRings(ctx, rt);
     if (rt.human && rt.wide) drawFigure(ctx, rt, 2, rt.view.figure || 0, false);
-    if (rt.companion && rt.wide) drawCompanionHand(ctx, rt, rt.view.companion || 0, 2);
+    if (rt.companion && rt.wide) drawCompanionLink(ctx, rt, rt.view.companion || 0, 2);
   }
 
   /* 04 成为人：外部数据只剩一条来路，猫娘站定，心层齐备时核心亮起。 */
@@ -680,7 +670,7 @@
       ctx.fillRect(0, ground - 8, W, H - ground + 8);
     }
     if (rt.human && rt.wide) drawFigure(ctx, rt, 3, rt.view.figure || 0, true);
-    if (rt.companion && rt.wide) drawCompanionHand(ctx, rt, rt.view.companion || 0, 3);
+    if (rt.companion && rt.wide) drawCompanionLink(ctx, rt, rt.view.companion || 0, 3);
   }
 
 
@@ -1230,29 +1220,37 @@
     };
     runtime.line = mix(MACHINE, WARM, Math.min(0.72, runtime.warm * 0.6 + (level >= 4 ? 0.12 : 0)));
     runtime.wide = (Number(frame.viewW) || W) >= NARROW;
-    /* 手、人物与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
+    /* 连线、人物与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
     var slot = Math.round(Math.max(0, Math.min(3, runtime.frontier.x)));
     LIVE.catX = catXOf(H);
     var fig = figureOf(runtime, slot || 1);
     if (fig) {
       LIVE.figure.mode = fig.mode;
+      LIVE.figure.scale = fig.scale;
       LIVE.figure.charH = fig.charH;
-      LIVE.figure.charTop = fig.feet - fig.charH;
+      LIVE.figure.charTop = fig.char.y0;
       LIVE.figure.charFeet = fig.feet;
       LIVE.figure.bodyHalf = fig.bodyHalf;
-      LIVE.figure.flipped = fig.flipped;
-      LIVE.figure.image.x0 = fig.image.x0;
-      LIVE.figure.image.y0 = fig.image.y0;
-      LIVE.figure.image.x1 = fig.image.x1;
-      LIVE.figure.image.y1 = fig.image.y1;
+      LIVE.figure.box.x0 = fig.box.x0;
+      LIVE.figure.box.y0 = fig.box.y0;
+      LIVE.figure.box.x1 = fig.box.x1;
+      LIVE.figure.box.y1 = fig.box.y1;
+      LIVE.figure.char.x0 = fig.char.x0;
+      LIVE.figure.char.y0 = fig.char.y0;
+      LIVE.figure.char.x1 = fig.char.x1;
+      LIVE.figure.char.y1 = fig.char.y1;
     }
-    var hg = handGeom(runtime, slot || 1);
-    LIVE.hand.x = W - hg.right;
-    LIVE.hand.w = hg.right - hg.left;
-    LIVE.hand.y = H * GROUND_Y - hg.top;
-    LIVE.hand.h = hg.bottom - hg.top;
-    LIVE.hand.reach = hg.reach;
-    LIVE.hand.forearm = Math.hypot(W - hg.px + 10, 0.09 * H);
+    var link = linkGeom(runtime, slot || 1);
+    LIVE.link.x0 = link.left;
+    LIVE.link.y0 = link.top;
+    LIVE.link.x1 = link.right;
+    LIVE.link.y1 = link.bottom;
+    LIVE.link.w = link.right - link.left;
+    LIVE.link.h = link.bottom - link.top;
+    LIVE.link.coolX = link.cool.x;
+    LIVE.link.coolY = link.cool.y;
+    LIVE.link.warmX = link.warm.x;
+    LIVE.link.warmY = link.warm.y;
     LIVE.server.height = SERVER_H * H;
     return runtime;
   }
@@ -1268,9 +1266,7 @@
     get catX() { return LIVE.catX; },
     figure: LIVE.figure,
     catH: CAT_H,
-    catHalfWidth: CAT_HALF,
-    cat: Object.freeze({ halfWidth: CAT_HALF, height: CAT_H }),
-    hand: LIVE.hand,
+    link: LIVE.link,
     server: LIVE.server,
     chest: CHEST,
     ringCx: RING_CX,
@@ -1292,6 +1288,5 @@
     drawWorld: drawWorld,
     drawPageEdge: drawPageEdge,
     METRICS: METRICS,
-    assetsReady: assetsReady,
   });
 })();
