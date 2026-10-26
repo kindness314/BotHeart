@@ -5,9 +5,9 @@
  *
  * 四段共享同一条地平线与同一条数据路径；摄影机在 world.x 上横移，
  * 近景只按 (slot - world.x) * W 平移，不做槽内裁剪，也不做半透明叠影。
- * 画面上没有任何人物、手、头或躯干：世界只由机器、数据、年轮与几个抽象标记构成。
- *   01 机器 → 02 第二个回应节律在柔和的数据空间里出现 → 03 两个节点由一条弧连接
- *   （陪伴）→ 04 外部数据退去、视觉带中央留下一枚稳定核心（心）。
+ * 画面上没有任何人物、手、头或躯干：世界只由机器、数据、年轮与红蓝光点轨道构成。
+ *   01 机器 → 02 蓝点为主、暖点弱，轨道开始形成 → 03 红蓝两点沿椭圆轨道互相环绕、
+ *   一条细线把它们连起来（陪伴）→ 04 轨道收束、红蓝汇成视觉带中央的稳定金核（心）。
  * 宽屏（≥1100px）抽象标记落在右侧视觉带，窄屏整层省略，正文不压缩。
  */
 (function () {
@@ -17,6 +17,10 @@
   var WARM = [255, 148, 51];
   var CORE = "255, 215, 135";
   var BODY = "14, 20, 28";
+  /* 两个光点：蓝＝她/机器/数据，红暖＝用户/真实回应。颜色本身就是角色，不靠形状。 */
+  var BLUE = [104, 190, 255];
+  var RED_WARM = [255, 150, 96];
+  var GOLD = [255, 215, 135];
 
   var GROUND_Y = 0.72;
   var SLOT_COUNT = 4;
@@ -31,22 +35,28 @@
   var SERVER_W = 58;
   var SERVER_H = 0.3;
   var MINT = [150, 234, 202];
-  var COOL = [126, 196, 224];
   /* 视觉带中心：小视口固定让出 150px，高视口随高度外推；视觉带本身仍宽 240px。 */
   var BAND_MIN = 150;
   var BAND_SLOPE = 0.125;
   var BAND_PAD = 40;
-  /* 02 第二个回应节律：两圈 300° 的弧，半径固定、相位错开；中心落点不锚在任何身体上。 */
+  /* 02 轨道开始形成：一圈淡蓝弧 + 一枚主蓝点、一枚弱暖点；中心落点不锚在任何身体上。 */
   var RESP_Y = 0.39;
   var RESP_R = 0.075;
   var RESP_OUT = 0.105;
   var RESP_BOX = 0.095;
-  /* 03 陪伴：冷、暖两个节点以视觉带中心对称，一条上拱弧把它们连起来（不锚身体）。 */
+  var RESP_BLUE_X = 0.045;
+  var RESP_BLUE_Y = 0.004;
+  var RESP_WARM_X = 0.052;
+  var RESP_WARM_Y = 0.012;
+  /* 03 陪伴：红蓝两点以视觉带中心为共同圆心、在同一个椭圆上互绕。
+   * 15 秒一圈：方向看得清，又慢得不像加载动画；连线只是连接，不是光束。 */
   var LINK_Y = 0.60;
-  var LINK_DX = 0.11;
-  var LINK_LIFT = 0.1;
-  var LINK_PEAK = 0.05;
-  /* 04 稳定核心：视觉带中央的一点暖金，外环固定半径、不随时间脉动。 */
+  var ORBIT_PERIOD = 15000;
+  var ORBIT_AX = 0.075;
+  var ORBIT_AY = 0.042;
+  var ORBIT_DOT = 0.012;
+  var ORBIT_HALO = 0.034;
+  /* 04 稳定金核：轨道收束成一点，固定半径、固定墨量，不再旋转或脉动。 */
   var CORE_Y = 0.52;
   var CORE_RING = 0.03;
   var CORE_DOT = 0.011;
@@ -56,8 +66,8 @@
   var LIVE = {
     band: { cx: 150, right: 150 },
     response: { cx: 1, cy: 1, r: 1, out: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
-    link: { x0: 1, y0: 1, x1: 2, y1: 2, coolX: 1, coolY: 1, warmX: 2, warmY: 2 },
-    core: { cx: 1, cy: 1, r: 1, glow: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
+    link: { x0: 1, y0: 1, x1: 2, y1: 2, blueX: 1, blueY: 1, redX: 2, redY: 2, radius: 1, halo: 1 },
+    core: { cx: 1, cy: 1, r: 1, dot: 1, glow: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
     server: { rightInset: SERVER_RIGHT, width: SERVER_W, height: 0 },
   };
   function bandRightOf(H) {
@@ -77,20 +87,29 @@
       x0: cx - half, y0: cy - half, x1: cx + half, y1: cy + half,
     };
   }
-  function linkGeom(rt) {
+  function orbitPhase(rt) {
+    /* 减少动态（snap 帧，dt=0）停在相位 0：静态双点，不播轨道运动。 */
+    if (!(rt.dt > 0)) return 0;
+    var t = rt.now % ORBIT_PERIOD;
+    return (t / ORBIT_PERIOD) * Math.PI * 2;
+  }
+  function orbitGeom(rt) {
     var H = rt.H;
     var cx = bandCxOf(rt.W, H);
-    var y = H * LINK_Y;
-    var dx = H * LINK_DX;
-    var reach = H * 0.05;
+    var cy = H * LINK_Y;
+    var ax = H * ORBIT_AX;
+    var ay = H * ORBIT_AY;
+    var a = orbitPhase(rt);
+    var halo = H * ORBIT_HALO;
     return {
-      cool: { x: cx - dx, y: y },
-      warm: { x: cx + dx, y: y },
-      mid: { x: cx, y: y - H * LINK_LIFT },
-      x0: cx - dx - reach,
-      y0: y - H * LINK_PEAK - 8,
-      x1: cx + dx + reach,
-      y1: y + reach,
+      cx: cx, cy: cy, ax: ax, ay: ay, phase: a,
+      /* 两点在同一个椭圆上相位相差 π：中点恒在视觉带中心，所以 04 收束时只需缩到零。 */
+      blue: { x: cx + Math.cos(a) * ax, y: cy + Math.sin(a) * ay },
+      warm: { x: cx - Math.cos(a) * ax, y: cy - Math.sin(a) * ay },
+      dot: H * ORBIT_DOT,
+      halo: halo,
+      x0: cx - ax - halo, y1: cy + ay + H * ORBIT_DOT + 2,
+      y0: cy - ay - H * ORBIT_DOT - 2, x1: cx + ax + halo,
     };
   }
   function coreGeom(rt) {
@@ -122,6 +141,23 @@
 
   function clamp01(v) {
     return Math.max(0, Math.min(1, Number(v) || 0));
+  }
+
+  /* 一枚克制的光点：很淡的小光晕 + 实心点。光晕半径只有点的 2.8 倍，
+     看上去是“一个亮点”，不是 loading 转圈。 */
+  function drawGlowDot(ctx, x, y, r, col, alpha, halo) {
+    var glow = ctx.createRadialGradient(x, y, 0, x, y, halo);
+    glow.addColorStop(0, rgba(col, 0.26 * alpha));
+    glow.addColorStop(0.55, rgba(col, 0.09 * alpha));
+    glow.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, y, halo, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = rgba(col, alpha);
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
   }
 
   /* 数据路径：一条贯穿四段的世界坐标曲线，位置连续、段与段之间不断裂。 */
@@ -347,14 +383,14 @@
     }
   }
 
-  /* 02 第二个回应节律：机器的数据在右侧视觉带中央汇聚成一片柔和的数据空间，
-   * 人事实成立后浮出两圈 300° 的回应弧（外圈相位错开）。这里没有任何人形：
-   * 回应只以节律与落点出现，画布上不存在手、头或躯干。 */
+  /* 02 轨道开始形成：机器的数据在右侧视觉带中央汇聚成一片柔和的数据空间，
+   * 人事实成立后浮出一圈淡蓝轨道弧、一枚主蓝点与一枚弱暖点。这里没有任何人形：
+   * 回应只以光点与刚刚开始的轨道出现，画布上不存在手、头或躯干。 */
   function drawResponseSlot(ctx, rt) {
     var H = rt.H;
     var ready = Boolean(rt.state.machineReady);
     var g = responseGeom(rt);
-    drawServer(ctx, rt, 0.62, 0.68);
+    drawServer(ctx, rt, 0.62, 0.45);
     if (!ready || !rt.wide) return;
     var srcX = rt.W - SERVER_RIGHT - SERVER_W - 4;
 
@@ -392,19 +428,24 @@
     }
 
     if (rt.human && rt.wide) {
-      /* 第二回应节律：两圈 300° 弧，半径固定，外圈相位错开半拍。 */
-      var sweep = Math.PI * 5 / 3;
-      var arcs = [
-        { r: g.r, a0: -Math.PI * 0.62, alpha: 0.52 },
-        { r: g.out, a0: -Math.PI * 0.62 + 1.15, alpha: 0.4 },
-      ];
-      for (var a = 0; a < arcs.length; a++) {
-        ctx.beginPath();
-        ctx.arc(g.cx, g.cy, arcs[a].r, arcs[a].a0, arcs[a].a0 + sweep);
-        ctx.strokeStyle = rgba(mix(MINT, [255, 215, 135], 0.25), arcs[a].alpha);
-        ctx.lineWidth = a === 0 ? 1.6 : 1.2;
-        ctx.stroke();
-      }
+      /* 轨道开始形成：一圈很淡的蓝弧。两点已经落位，但还不绕行——环绕属于 03。 */
+      ctx.beginPath();
+      ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
+      ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      /* 蓝点为主：半径与墨量都明显强于暖点；暖点只是刚刚亮起的一点回应。 */
+      drawGlowDot(
+        ctx,
+        g.cx - H * RESP_BLUE_X, g.cy + H * RESP_BLUE_Y,
+        H * ORBIT_DOT, BLUE, 0.9, H * ORBIT_HALO
+      );
+      drawGlowDot(
+        ctx,
+        g.cx + H * RESP_WARM_X, g.cy - H * RESP_WARM_Y,
+        H * ORBIT_DOT * 0.62, RED_WARM, 0.55, H * ORBIT_HALO * 0.72
+      );
     } else {
       /* 还没有回应事实：只剩一圈尚未聚拢的点云，径小、墨淡。 */
       for (var d = 0; d < 9; d++) {
@@ -415,12 +456,6 @@
         ctx.fill();
       }
     }
-
-    if (!rt.human) return;
-    ctx.fillStyle = rgba(mix(MINT, [255, 255, 255], 0.35), 0.78);
-    ctx.beginPath();
-    ctx.arc(g.cx, g.cy, H * 0.008, 0, Math.PI * 2);
-    ctx.fill();
   }
 
   /* 年轮：只在有有效记忆的段出现；每条记忆一环，首次生成 900ms 由内向外长出。 */
@@ -472,57 +507,38 @@
     ctx.fill();
   }
 
-  /* 03 陪伴：两个抽象节点（冷 / 暖）以视觉带中心对称，一条上拱弧把它们连起来。
-   * 节点不锚在任何身体上，视觉带中央就是它们唯一的坐标系；04 不画这条连接。 */
+  /* 03 陪伴：红蓝两点共用一个椭圆，以视觉带中心为共同圆心互相环绕（15 秒一圈），
+   * 一条细线把两点连起来。没有人物，也没有身体：位置只由 frame.now 决定，dt=0 时停在
+   * 相位 0，所以减少动态只剩一对静态双点。04 不再画轨道。 */
   function drawCompanionLink(ctx, rt, alpha) {
     var k = clamp01(alpha);
     if (k <= 0.004 || !rt.wide || !rt.companion) return;
-    var g = linkGeom(rt);
-    var H = rt.H;
-    var warmCol = mix([255, 215, 135], WARM, 0.35 + rt.warm * 0.4);
-    var coolCol = mix(COOL, MINT, 0.35);
+    var g = orbitGeom(rt);
 
-    /* 弧：冷到暖的一次渐变；先垫一层散光，再压一条实线。 */
-    var arc = ctx.createLinearGradient(g.cool.x, g.cool.y, g.warm.x, g.warm.y);
-    arc.addColorStop(0, rgba(coolCol, 0.62 * k));
-    arc.addColorStop(0.55, rgba(mix(coolCol, warmCol, 0.5), 0.56 * k));
-    arc.addColorStop(1, rgba(warmCol, 0.72 * k));
+    /* 轨道只是一圈极淡的椭圆，给两点一个可读的路径，不是 loading 圆环。 */
+    ctx.beginPath();
+    ctx.ellipse(g.cx, g.cy, g.ax, g.ay, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), 0.12 * k);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    /* 连接：两点之间一条细线，蓝到红暖的渐变；它只是“连在一起”，不是光束。 */
+    var wire = ctx.createLinearGradient(g.blue.x, g.blue.y, g.warm.x, g.warm.y);
+    wire.addColorStop(0, rgba(BLUE, 0.55 * k));
+    wire.addColorStop(1, rgba(RED_WARM, 0.62 * k));
     ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.moveTo(g.cool.x, g.cool.y);
-    ctx.quadraticCurveTo(g.mid.x, g.mid.y, g.warm.x, g.warm.y);
-    ctx.strokeStyle = rgba(mix(coolCol, warmCol, 0.5), 0.14 * k);
-    ctx.lineWidth = 6;
-    ctx.stroke();
-    ctx.strokeStyle = arc;
-    ctx.lineWidth = 1.8;
+    ctx.moveTo(g.blue.x, g.blue.y);
+    ctx.lineTo(g.warm.x, g.warm.y);
+    ctx.strokeStyle = wire;
+    ctx.lineWidth = 1.2;
     ctx.stroke();
 
-    /* 冷节点：一枚空心环；暖节点：实心一点，带一层暖光。 */
-    ctx.strokeStyle = rgba(coolCol, 0.82 * k);
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(g.cool.x, g.cool.y, H * 0.022, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.fillStyle = rgba(coolCol, 0.6 * k);
-    ctx.beginPath();
-    ctx.arc(g.cool.x, g.cool.y, H * 0.008, 0, Math.PI * 2);
-    ctx.fill();
-
-    var glow = ctx.createRadialGradient(g.warm.x, g.warm.y, 0, g.warm.x, g.warm.y, H * 0.05);
-    glow.addColorStop(0, rgba(warmCol, 0.42 * k));
-    glow.addColorStop(1, rgba(warmCol, 0));
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(g.warm.x, g.warm.y, H * 0.05, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = rgba(warmCol, 0.95 * k);
-    ctx.beginPath();
-    ctx.arc(g.warm.x, g.warm.y, H * 0.012, 0, Math.PI * 2);
-    ctx.fill();
+    drawGlowDot(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.92 * k, g.halo);
+    drawGlowDot(ctx, g.warm.x, g.warm.y, g.dot, RED_WARM, 0.9 * k, g.halo);
   }
 
-  /* 03 陪伴成长：机器退成背景，年轮沉积，陪伴事实成立后两个节点被一条弧连起来。 */
+  /* 03 陪伴成长：机器退成背景，年轮沉积，陪伴事实成立后红蓝两点被一条细线连起来。 */
   function drawCompanionSlot(ctx, rt) {
     var W = rt.W;
     var H = rt.H;
@@ -574,20 +590,12 @@
     ctx.fillStyle = glow;
     ctx.fillRect(0, ground - 8, W, H - ground + 8);
 
-    /* 稳定核心：固定半径、固定墨量，不随时间脉动；位置就在视觉带中央。 */
+    /* 轨道收束：红蓝不再分开，汇成视觉带中央的一枚金核。固定半径、固定墨量，
+       不随时间脉动，也不再有旋转——心是安静的。 */
     ctx.save();
     ctx.translate(g.cx, g.cy);
-    var halo = ctx.createRadialGradient(0, 0, 0, 0, 0, g.glow);
-    halo.addColorStop(0, rgba(mix([255, 238, 196], WARM, 0.3), 0.5));
-    halo.addColorStop(0.55, rgba(WARM, 0.16));
-    halo.addColorStop(1, rgba(WARM, 0));
-    ctx.fillStyle = halo;
-    ctx.fillRect(-g.glow, -g.glow, g.glow * 2, g.glow * 2);
-    ctx.fillStyle = "rgba(" + CORE + ",0.94)";
-    ctx.beginPath();
-    ctx.arc(0, 0, g.dot, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = rgba(mix(MINT, [255, 255, 255], 0.4), 0.62);
+    drawGlowDot(ctx, 0, 0, g.dot, GOLD, 0.94, g.glow);
+    ctx.strokeStyle = rgba(mix(GOLD, [255, 255, 255], 0.35), 0.6);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(0, 0, g.r, 0, Math.PI * 2);
@@ -975,7 +983,7 @@
       }
     },
 
-    /* 07 人物：一个轮廓节点与既有数据路径接通。 */
+    /* 07 人物页：一个节点与既有数据路径接通。 */
     persons: function (ctx, rt, p) {
       edgeCircle(ctx, rt, edgeGrow(p, 0, 0.25), 26, 15, 6);
       var k = edgeGrow(p, 0.15, 0.8);
@@ -1134,7 +1142,7 @@
     runtime.wide = (Number(frame.viewW) || W) >= NARROW;
     /* 抽象标记与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
     var resp = responseGeom(runtime);
-    var link = linkGeom(runtime);
+    var orbit = orbitGeom(runtime);
     var core = coreGeom(runtime);
     var cx = bandCxOf(runtime.W, H);
     LIVE.band.cx = cx;
@@ -1147,17 +1155,20 @@
     LIVE.response.y0 = resp.y0;
     LIVE.response.x1 = resp.x1;
     LIVE.response.y1 = resp.y1;
-    LIVE.link.x0 = link.x0;
-    LIVE.link.y0 = link.y0;
-    LIVE.link.x1 = link.x1;
-    LIVE.link.y1 = link.y1;
-    LIVE.link.coolX = link.cool.x;
-    LIVE.link.coolY = link.cool.y;
-    LIVE.link.warmX = link.warm.x;
-    LIVE.link.warmY = link.warm.y;
+    LIVE.link.x0 = orbit.x0;
+    LIVE.link.y0 = orbit.y0;
+    LIVE.link.x1 = orbit.x1;
+    LIVE.link.y1 = orbit.y1;
+    LIVE.link.blueX = orbit.blue.x;
+    LIVE.link.blueY = orbit.blue.y;
+    LIVE.link.redX = orbit.warm.x;
+    LIVE.link.redY = orbit.warm.y;
+    LIVE.link.radius = orbit.dot;
+    LIVE.link.halo = orbit.halo;
     LIVE.core.cx = core.cx;
     LIVE.core.cy = core.cy;
     LIVE.core.r = core.r;
+    LIVE.core.dot = core.dot;
     LIVE.core.glow = core.glow;
     LIVE.core.x0 = core.x0;
     LIVE.core.y0 = core.y0;

@@ -584,8 +584,8 @@ _JS_RING_PROBE_INSTALL = """
 
 _JS_RING_RADII = "(() => window.__ringRadii || [])()"
 
-# 人物残影探针：drawFigure 只在人脸处用 rgba(150,174,196,…) 填充，因此按帧统计这套填充
-# 就能判断“同一帧里出现过几份人物、每份是不是半透明副本”。帧边界取 draw() 的 clearRect。
+# 世界落笔探针：按帧统计时间层汇聚线的墨量，帧边界取 draw() 的 clearRect；
+# 画面里没有人物，探针只记录抽象构图与时间层，不认任何人物形状。
 # 同一探针顺便统计 fillText/strokeText：时间刻痕不得写出虚构年份、日期或计数。
 _JS_STORY_PROBE_INSTALL = """
 (() => {
@@ -4890,7 +4890,7 @@ async def sample_channel_failure_isolation(env: CheckEnv, person_name: str) -> N
 
 
 # ---------------------------------------------------------------- 边缘动作探针（Task 4）
-# 边缘动作只在宽屏视觉带的右上留白绘制：右缘 240px 视觉带内、人物头顶之上，
+# 边缘动作只在宽屏视觉带的右上留白绘制：右缘 240px 视觉带内、世界最高构图之上，
 # 与 0.65H 的连续数据流带完全分离，所以这里的像素比较不会被流动数据污染。
 def _metrics_flat(values: list[Any]) -> list[float]:
     """展开嵌套的只读指标组（如 METRICS.edge），所有数字仍逐项参与断言。"""
@@ -6036,7 +6036,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             and not slot_copy.get("images"),
             f"#characterSlot={slot_copy.get('slot')} 预留框节点={slot_copy.get('nodes')}"
             f" 文案残留={slot_copy.get('copy')} 图片资源={slot_copy.get('images')}"
-            "（人物是矢量轮廓，画面不加载任何图片）",
+            "（画面只有抽象世界与红蓝光点，不加载任何图片）",
         )
         rich_facts = {
             "machineReady": True,
@@ -6380,7 +6380,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             await page.call(_JS_UPDATE_REGIONS, rich_facts, "status", 120)
 
 
-        # 窄屏：人物事实变化不生成任何人物局部，服务器与数据仍在画布上。
+        # 窄屏：人物事实变化不生成任何抽象构图（回应/连接/核心），服务器与数据仍在画布上。
         narrow_detail = ""
         narrow_ok = False
         try:
@@ -6673,7 +6673,7 @@ async def suite_narrative(env: CheckEnv) -> None:
 
         # ---- 边缘动作：同组切页只重播该页的一次性短动作（Task 4）----
         # 边缘动作是宽屏视觉带的专属契约：窄屏按设计省略，相关断言显式 skip，
-        # 窄屏契约由「窄屏省略边缘动作」「窄屏不绘制人物局部」两条真实断言覆盖。
+        # 窄屏契约由「窄屏省略边缘动作」「窄屏不绘制抽象构图」两条真实断言覆盖。
         edge_sample: dict[str, Any] = {}
         edge_wide = await story_is_wide(page)
         edge_narrow_reason = (
@@ -7187,7 +7187,12 @@ def static_site_contract(reporter: Reporter) -> None:
     )
 
     # 6) 撤下人物：静态资源里没有任何人物图片，也没有任何人物路径数据文件
-    webp_left = sorted(path.name for path in STATIC_DIR.rglob("*.webp"))
+    image_suffixes = (".svg", ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif", ".bmp", ".ico", ".tif", ".tiff")
+    webp_left = sorted(
+        path.relative_to(STATIC_DIR).as_posix()
+        for path in STATIC_DIR.rglob("*")
+        if path.is_file() and path.suffix.lower() in image_suffixes
+    )
     figure_left = sorted(
         path.relative_to(ROOT).as_posix()
         for pattern in ("kaltsit-paths.js", "*kaltsit*", "*figure*", "*catgirl*")

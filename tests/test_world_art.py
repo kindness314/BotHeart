@@ -1,14 +1,24 @@
-"""世界长卷的静态契约：用户已彻底撤下人物，画面只剩抽象世界。
+"""世界长卷的静态契约：用户已彻底撤下人物，画面只剩抽象世界与红蓝光点。
 
-这些断言只读源码，先于浏览器套件给出最快的失败信号：
+这些断言先于浏览器套件给出最快的失败信号：
   * 人物路径数据、描摹脚本与人物贴图资源都不再存在；
-  * story-art.js 的重心是回应、连接、核心三个抽象层，不再有 figure/cat/chest；
+  * story-art.js 的重心是回应、轨道、核心三个抽象层，不再有 figure/cat/chest；
+  * 02 用蓝点为主、暖点弱地建立轨道，03 两点沿约 15 秒椭圆互相环绕并在陪伴事实后
+    连一条细线，04 收束成稳定金核、不继续旋转；
+  * 减少动态时轨道停在静态双点，静帧之间逐笔一致；
   * 四段世界、机器、年轮、时间层与 13 页边缘动作仍然保留。
 """
 
 from __future__ import annotations
 
+import json
+import math
+import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "botheart" / "web" / "static"
@@ -36,9 +46,247 @@ FIGURE_TOKENS = (
     "凯尔希",
 )
 
+# 位图后缀统一小写比对：`.JPEG`/`.Gif` 同样属于“人物图片”。
+IMAGE_SUFFIXES = (".svg", ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif", ".bmp", ".ico", ".tif", ".tiff")
+
+VIEW_W = 1266
+VIEW_H = 803
+HUMAN = {
+    "machineReady": True,
+    "humanPresent": True,
+    "sessionCount": 3,
+    "memoryCount": 0,
+    "activeDays": 1,
+    "preferenceCount": 0,
+    "correctionCount": 0,
+}
+COMPANION = dict(HUMAN, activeDays=5)
+HEART = dict(COMPANION, preferenceCount=2, correctionCount=1)
+COMPANION_VIEW = {"warm": 1.0, "rings": 0.0, "companion": 1.0, "love": 0.0, "heart": 0.0}
+
+_RGBA_RE = re.compile(r"rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)")
+_PERIOD_RE = re.compile(r"var\s+ORBIT_PERIOD\s*=\s*(\d+)\s*;")
+
+# 在 node 里加载生产 story-art.js：window 与 CanvasRenderingContext2D 用记录型替身，
+# 逐笔记下真实的 fill/stroke 与坐标。translate 会叠加到坐标上，所以断言用的是
+# 与 METRICS 同一套画布坐标，而不是某个槽内的局部坐标。
+_HARNESS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const artPath = process.argv[2];
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeCtx(clip) {
+  const events = [];
+  const state = { fillStyle: "#000", strokeStyle: "#000", lineWidth: 1, lineCap: "butt" };
+  const stack = [];
+  let tx = 0, ty = 0;
+  let path = [];
+  const inside = (x, y) => !clip || (x >= clip[0] && x <= clip[2] && y >= clip[1] && y <= clip[3]);
+  const gradient = () => ({ stops: [], addColorStop(o, c) { this.stops.push([o, c]); } });
+  const ctx = {
+    get fillStyle() { return state.fillStyle; }, set fillStyle(v) { state.fillStyle = v; },
+    get strokeStyle() { return state.strokeStyle; }, set strokeStyle(v) { state.strokeStyle = v; },
+    get lineWidth() { return state.lineWidth; }, set lineWidth(v) { state.lineWidth = v; },
+    get lineCap() { return state.lineCap; }, set lineCap(v) { state.lineCap = v; },
+    lineDashOffset: 0,
+    createLinearGradient: gradient,
+    createRadialGradient: gradient,
+    fillRect() {}, strokeRect() {},
+    beginPath() { path = []; },
+    closePath() { path.push(["Z"]); },
+    moveTo(x, y) { path.push(["M", x + tx, y + ty]); },
+    lineTo(x, y) { path.push(["L", x + tx, y + ty]); },
+    quadraticCurveTo(a, b, x, y) { path.push(["Q", a + tx, b + ty, x + tx, y + ty]); },
+    bezierCurveTo(a, b, c, d, x, y) { path.push(["B", a + tx, b + ty, c + tx, d + ty, x + tx, y + ty]); },
+    arc(x, y, r) { path.push(["A", x + tx, y + ty, r]); },
+    ellipse(x, y, rx, ry) { path.push(["E", x + tx, y + ty, rx, ry]); },
+    save() { stack.push([tx, ty]); },
+    restore() { const p = stack.pop(); if (p) { tx = p[0]; ty = p[1]; } },
+    translate(x, y) { tx += x; ty += y; },
+    rotate() {}, scale() {}, setTransform() {}, setLineDash() {},
+    fill() {
+      const arcs = path.filter((p) => p[0] === "A");
+      const raw = arcs.length ? arcs[arcs.length - 1] : null;
+      if (raw && !inside(raw[1], raw[2])) return;
+      events.push({ op: "fill", style: state.fillStyle, arc: raw ? { x: raw[1], y: raw[2], r: raw[3] } : null });
+    },
+    stroke() {
+      const pts = [];
+      let ok = true;
+      for (const seg of path) {
+        for (let i = 1; i + 1 < seg.length; i += 2) {
+          if (!inside(seg[i], seg[i + 1])) { ok = false; break; }
+          pts.push([seg[i], seg[i + 1]]);
+        }
+        if (!ok) break;
+      }
+      if (!ok) return;
+      events.push({ op: "stroke", style: state.strokeStyle, width: state.lineWidth, path: path.slice() });
+    },
+  };
+  return { ctx, events };
+}
+
+const sandbox = {
+  window: {},
+  Math, JSON, Number, Boolean, Array, Object, String, isFinite, console,
+  performance: { now: () => 0 },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(artPath, "utf8"), sandbox, { filename: artPath });
+const art = sandbox.window.BHStoryArt;
+if (!art || typeof art.drawWorld !== "function") {
+  console.log(JSON.stringify({ error: "BHStoryArt.drawWorld 缺失" }));
+  process.exit(0);
+}
+
+function frameOf(spec) {
+  const W = spec.W || 1266;
+  const H = spec.H || 803;
+  return {
+    W: W, H: H,
+    now: spec.now || 0,
+    dt: spec.dt == null ? 16 : spec.dt,
+    state: spec.state || {},
+    level: spec.level || 1,
+    viewW: spec.viewW == null ? W : spec.viewW,
+    view: Object.assign({ warm: 1, rings: 0, companion: 0, love: 0, heart: 0 }, spec.view || {}),
+    world: { x: spec.x || 0 },
+    time: { phase: "idle", progress: 1, local: 1 },
+  };
+}
+
+const out = (payload.scenarios || []).map((spec) => {
+  const { ctx, events } = makeCtx(spec.clip || null);
+  art.drawWorld(ctx, frameOf(spec));
+  const m = art.METRICS;
+  return {
+    name: spec.name,
+    events: events,
+    metrics: {
+      link: { x0: m.link.x0, y0: m.link.y0, x1: m.link.x1, y1: m.link.y1 },
+      core: { cx: m.core.cx, cy: m.core.cy, r: m.core.r, dot: m.core.dot, x0: m.core.x0, y0: m.core.y0, x1: m.core.x1, y1: m.core.y1 },
+      response: { cx: m.response.cx, cy: m.response.cy, r: m.response.r, out: m.response.out },
+    },
+  };
+});
+console.log(JSON.stringify({ scenarios: out }));
+"""
+
 
 def _source(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def _draw(tmp_path: Path, scenarios: list[dict]) -> list[dict]:
+    """在 node 里按生产绘制模块画一帧，返回逐笔记录与 METRICS 快照。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用，跳过轨道运行期断言")
+    harness = tmp_path / "orbit_probe.js"
+    harness.write_text(_HARNESS, encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(harness), str(STORY_ART)],
+        input=json.dumps({"scenarios": scenarios}, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    data = json.loads(proc.stdout)
+    assert "error" not in data, data.get("error")
+    return data["scenarios"]
+
+
+def _fills(events: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for event in events:
+        if event.get("op") != "fill" or not event.get("arc"):
+            continue
+        match = _RGBA_RE.match(str(event.get("style")))
+        if not match:
+            continue
+        out.append(
+            {
+                "x": float(event["arc"]["x"]),
+                "y": float(event["arc"]["y"]),
+                "r": float(event["arc"]["r"]),
+                "rgb": tuple(int(match.group(i)) for i in (1, 2, 3)),
+                "a": float(match.group(4) or 1),
+            }
+        )
+    return out
+
+
+def _solid_dots(events: list[dict]) -> list[dict]:
+    """实心光点：半透明光晕 alpha 低、半径大，光点本体 alpha 高。"""
+    return [dot for dot in _fills(events) if dot["a"] >= 0.5 and dot["r"] >= 3]
+
+
+def _blue_dots(dots: list[dict]) -> list[dict]:
+    return [dot for dot in dots if dot["rgb"][2] - dot["rgb"][0] >= 40]
+
+
+def _warm_dots(dots: list[dict]) -> list[dict]:
+    return [dot for dot in dots if dot["rgb"][0] - dot["rgb"][2] >= 40]
+
+
+def _one(dots: list[dict], what: str) -> dict:
+    assert len(dots) == 1, f"{what} 应恰好一枚，实测 {len(dots)}"
+    return dots[0]
+
+
+def _path_points(path: list) -> list[tuple[float, float]]:
+    """展开路径上的落点：A/E 只取圆心，线宽与半径不参与框内判定。"""
+    points: list[tuple[float, float]] = []
+    for seg in path or []:
+        tag = seg[0]
+        if tag in ("M", "L"):
+            points.append((float(seg[1]), float(seg[2])))
+        elif tag == "Q":
+            points.extend([(float(seg[1]), float(seg[2])), (float(seg[3]), float(seg[4]))])
+        elif tag == "B":
+            points.extend([
+                (float(seg[1]), float(seg[2])),
+                (float(seg[3]), float(seg[4])),
+                (float(seg[5]), float(seg[6])),
+            ])
+        elif tag in ("A", "E"):
+            points.append((float(seg[1]), float(seg[2])))
+    return points
+
+
+def _box_signature(events: list[dict], box: tuple[float, float, float, float]) -> tuple:
+    """只结算给定框内的落笔，逐笔（顺序 + 样式 + 坐标 + 线宽）完全一致才算静止。"""
+    x0, y0, x1, y1 = box
+    inside = lambda x, y: x0 <= x <= x1 and y0 <= y <= y1  # noqa: E731
+    ops: list[tuple] = []
+    for event in events:
+        if event.get("op") == "fill":
+            arc = event.get("arc")
+            if not arc or not inside(arc["x"], arc["y"]):
+                continue
+            ops.append(("fill", json.dumps(event.get("style"), sort_keys=True), round(arc["r"], 3),
+                        round(arc["x"], 2), round(arc["y"], 2)))
+        elif event.get("op") == "stroke":
+            points = _path_points(event.get("path") or [])
+            if not points or any(not inside(x, y) for x, y in points):
+                continue
+            ops.append(("stroke", json.dumps(event.get("style"), sort_keys=True), round(event.get("width") or 0, 3),
+                        tuple(round(value, 2) for point in points for value in point)))
+    return tuple(ops)
+
+
+def _link_box(scene: dict) -> tuple[float, float, float, float]:
+    link = scene["metrics"]["link"]
+    return (link["x0"], link["y0"], link["x1"], link["y1"])
+
+
+def _core_box(scene: dict) -> tuple[float, float, float, float]:
+    core = scene["metrics"]["core"]
+    return (core["x0"], core["y0"], core["x1"], core["y1"])
 
 
 def test_figure_assets_are_gone() -> None:
@@ -103,9 +351,156 @@ def test_story_art_keeps_world_and_drops_figure_view() -> None:
 
 def test_no_figure_images_in_static_tree() -> None:
     images = sorted(
-        str(path.relative_to(STATIC))
-        for pattern in ("*.svg", "*.webp", "*.png", "*.jpg")
-        for path in STATIC.rglob(pattern)
-        if "fonts" not in path.parts
+        path.relative_to(STATIC).as_posix()
+        for path in STATIC.rglob("*")
+        if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES and "fonts" not in path.parts
     )
     assert images == [], f"静态资源不得有人物图片：{images}"
+
+
+def test_response_slot_serves_the_band_at_045_scale() -> None:
+    art = _source(STORY_ART)
+    start = art.index("function drawResponseSlot(")
+    end = art.index("function drawRings(", start)
+    segment = art[start:end]
+    scales = [float(value) for value in re.findall(r"drawServer\(ctx, rt, [0-9.]+, ([0-9.]+)\)", segment)]
+    assert scales == [0.45], f"02 的机器必须缩到 0.45 把视觉带让给回应空间：{scales}"
+
+
+def test_orbit_period_stays_in_the_slow_band() -> None:
+    match = _PERIOD_RE.search(_source(STORY_ART))
+    assert match, "story-art.js 需要 ORBIT_PERIOD 常量"
+    period = int(match.group(1))
+    assert 12000 <= period <= 18000, f"轨道周期必须是 12–18s 的慢速环绕：{period}"
+
+
+def test_response_slot_has_blue_primary_and_weak_warm_dot(tmp_path: Path) -> None:
+    [scene] = _draw(
+        tmp_path,
+        [{"name": "02", "x": 1, "state": HUMAN, "view": {"warm": 0.4}, "level": 2}],
+    )
+    dots = _solid_dots(scene["events"])
+    blue = _one(_blue_dots(dots), "02 蓝点")
+    warm = _one(_warm_dots(dots), "02 暖点")
+    assert blue["r"] >= warm["r"] * 1.3, f"蓝点应为主：蓝 r={blue['r']} 暖 r={warm['r']}"
+    assert blue["a"] >= warm["a"] + 0.15, f"蓝点墨量应强于暖点：{blue['a']} / {warm['a']}"
+    assert math.hypot(blue["x"] - warm["x"], blue["y"] - warm["y"]) >= blue["r"] + warm["r"], (
+        "两个光点必须各自可辨，不能叠成一个 loading 点"
+    )
+
+
+def test_companion_orbit_moves_slowly_and_wraps_on_its_period(tmp_path: Path) -> None:
+    match = _PERIOD_RE.search(_source(STORY_ART))
+    assert match, "story-art.js 需要 ORBIT_PERIOD 常量"
+    period = int(match.group(1))
+    times = (0, 1000, period // 4, period)
+    scenes = _draw(
+        tmp_path,
+        [
+            {"name": f"t{now}", "x": 2, "now": now, "state": COMPANION, "view": COMPANION_VIEW, "level": 4}
+            for now in times
+        ],
+    )
+    points = []
+    for scene in scenes:
+        dots = _solid_dots(scene["events"])
+        points.append((_one(_blue_dots(dots), "03 蓝点"), _one(_warm_dots(dots), "03 红暖点")))
+
+    def gap(a: tuple[float, float], b: tuple[float, float]) -> float:
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    start_blue = (points[0][0]["x"], points[0][0]["y"])
+    one_second = (points[1][0]["x"], points[1][0]["y"])
+    quarter = (points[2][0]["x"], points[2][0]["y"])
+    wrapped = (points[3][0]["x"], points[3][0]["y"])
+
+    assert gap(start_blue, one_second) >= 1.0, "03 的位置必须随真实时间变化"
+    assert gap(start_blue, quarter) >= VIEW_H * 0.05, (
+        f"四分之一周期内应真实绕行：位移={gap(start_blue, quarter):.1f}px"
+    )
+    assert gap(start_blue, one_second) <= gap(start_blue, quarter) * 0.6, "环绕必须是慢速的"
+    assert gap(start_blue, wrapped) <= 0.6, f"周期回到原点：偏差={gap(start_blue, wrapped):.2f}px"
+
+    # 两个点始终以视觉带中心为共同圆心互绕：中点不漂移。
+    link = scenes[0]["metrics"]["link"]
+    cx = (link["x0"] + link["x1"]) / 2
+    cy = (link["y0"] + link["y1"]) / 2
+    for blue, warm in points:
+        assert gap(((blue["x"] + warm["x"]) / 2, (blue["y"] + warm["y"]) / 2), (cx, cy)) <= 1.0
+        assert gap((blue["x"], blue["y"]), (warm["x"], warm["y"])) >= VIEW_H * 0.04, "两点必须分开在轨道两侧"
+
+
+def test_orbit_and_link_appear_only_after_companion(tmp_path: Path) -> None:
+    scenes = _draw(
+        tmp_path,
+        [
+            {"name": "off", "x": 2, "state": HUMAN, "view": {"warm": 0.4, "companion": 0}, "level": 2},
+            {"name": "on", "x": 2, "state": COMPANION, "view": COMPANION_VIEW, "level": 4},
+        ],
+    )
+    off, on = scenes
+    assert _blue_dots(_solid_dots(off["events"])) == []
+    assert _warm_dots(_solid_dots(off["events"])) == []
+    on_dots = _solid_dots(on["events"])
+    blue = _one(_blue_dots(on_dots), "03 蓝点")
+    warm = _one(_warm_dots(on_dots), "03 红暖点")
+
+    expect = {(round(blue["x"], 1), round(blue["y"], 1)), (round(warm["x"], 1), round(warm["y"], 1))}
+    lines = [
+        event for event in on["events"]
+        if event.get("op") == "stroke"
+        and [seg[0] for seg in event["path"]] == ["M", "L"]
+        and float(event["width"]) <= 2.0
+        and {
+            (round(event["path"][0][1], 1), round(event["path"][0][2], 1)),
+            (round(event["path"][1][1], 1), round(event["path"][1][2], 1)),
+        } == expect
+    ]
+    assert len(lines) == 1, f"陪伴事实后两点之间应有且只有一条细线：{len(lines)}"
+    (start_x, start_y), (end_x, end_y) = lines[0]["path"][0][1:], lines[0]["path"][1][1:]
+    ends = {(round(start_x, 1), round(start_y, 1)), (round(end_x, 1), round(end_y, 1))}
+    assert ends == expect, f"连接线必须正好落在两个光点上：{ends} vs {expect}"
+
+
+def test_core_merges_into_stable_gold_without_rotation(tmp_path: Path) -> None:
+    heart_view = dict(COMPANION_VIEW, love=1.0, heart=1.0)
+    scenes = _draw(
+        tmp_path,
+        [
+            {"name": f"t{now}", "x": 3, "now": now, "state": HEART, "view": heart_view, "level": 6}
+            for now in (0, 5000, 7300)
+        ],
+    )
+    core = scenes[0]["metrics"]["core"]
+    box = _core_box(scenes[0])
+    signatures = [_box_signature(scene["events"], box) for scene in scenes]
+    assert signatures[0], "04 的核心区必须真的落笔"
+    assert signatures[0] == signatures[1] == signatures[2], "04 已收束：不同时刻核心必须逐笔一致，不再旋转"
+
+    dots = _solid_dots(scenes[0]["events"])
+    gold = [dot for dot in dots if math.hypot(dot["x"] - core["cx"], dot["y"] - core["cy"]) <= 1.0]
+    assert len(gold) == 1, f"核心必须是视觉带中央的一枚金核：{gold}"
+    dot = gold[0]
+    assert dot["r"] == pytest.approx(core["dot"], rel=0.05), f"金核半径应与 METRICS.core.dot 一致：{dot['r']}"
+    red, green, blue = dot["rgb"]
+    assert red >= 200 and green >= 150 and blue <= 190, f"金核必须是暖金：{dot['rgb']}"
+    assert red > blue + 40 and green > blue + 20, f"金核不得偏蓝：{dot['rgb']}"
+    assert _blue_dots(dots) == [], "红蓝已汇成金核，04 不再有单独的蓝点"
+
+
+def test_reduced_motion_keeps_the_orbit_static(tmp_path: Path) -> None:
+    scenes = _draw(
+        tmp_path,
+        [
+            {"name": f"snap{now}", "x": 2, "now": now, "dt": 0, "state": COMPANION, "view": COMPANION_VIEW, "level": 4}
+            for now in (0, 7300)
+        ],
+    )
+    box = _link_box(scenes[0])
+    assert _box_signature(scenes[0]["events"], box) == _box_signature(scenes[1]["events"], box), (
+        "减少动态时轨道不许运动：静帧必须逐笔一致"
+    )
+    for scene in scenes:
+        dots = _solid_dots(scene["events"])
+        _one(_blue_dots(dots), "静态蓝点")
+        _one(_warm_dots(dots), "静态红暖点")
