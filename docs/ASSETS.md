@@ -1,16 +1,26 @@
 # 美术参考与许可证
 
-## BotHeart 猫娘背景（2026-10-26）
+## BotHeart 凯尔希立绘（2026-10-26）
 
-运行时人物由 `botheart/web/static/story-art.js` 的 Canvas 2D 路径（即时路径，`beginPath`/`moveTo`/`ellipse` 等）绘制，不加载参考模型或图片。
+运行时人物不再是手绘路径：`botheart/web/static/story-art.js` 按成长阶段贴两张本地官方立绘
+（E0 / E2），人物、朝向与构图随阶段变化，画面上不出现任何外链资源。
 
-最终选择：[Original] Techno Cat Girl — Kanna-Nakajima。
+凯尔希（Kal'tsit）及其立绘版权归 Hypergryph（上海鹰角网络科技有限公司）所有，取自 PRTS 玩家 wiki
+的官方立绘文件。本项目只在本地、非商业地展示这两张裁切后的立绘，不主张任何再许可。
+素材不入 Git 历史之外的分发渠道；商业使用须另行取得授权。
 
-- 原始模型页：https://sketchfab.com/3d-models/original-techno-cat-girl-76eff296dc7745f894ca45988ddad843
-- 作者：https://sketchfab.com/Kanna-nakajima
-- 参考造型：薄荷短发、猫耳、黑色连帽衫、尾巴与现代便装气质。
-- 许可证：Creative Commons Attribution 4.0 International（CC BY 4.0）。
-- 许可证全文：https://creativecommons.org/licenses/by/4.0/
-- 官方 API 许可证据：https://api.sketchfab.com/v3/models/76eff296dc7745f894ca45988ddad843 （`license.label = CC Attribution`，`isDownloadable = true`，模型描述为 Original）。
+- E0 立绘来源：https://media.prts.wiki/7/72/立绘_凯尔希_1.png
+- E2 立绘来源：https://media.prts.wiki/6/65/立绘_凯尔希_2.png
+- 版权：© Hypergryph / 明日方舟（Arknights）。非官方同人作品用途。
 
-参考只用于手工描摹和造型，不在产品中分发原模型。Canvas 派生路径保留本页作者、来源与许可证署名。授权不明的人物图片不得用于本项目。
+### 本地资产
+
+| 文件 | 尺寸 | 字节 | 用途 |
+| --- | --- | --- | --- |
+| `botheart/web/static/assets/kaltsit-e0.webp` | 295×1000 | 263140 | 02 轻影、03 转身（同一张图镜像） |
+| `botheart/web/static/assets/kaltsit-e2.webp` | 503×1024 | 480188 | 04 站定（换图，带少量场景） |
+
+裁切规则：E0 按不透明像素（alpha≥180）裁到人物轮廓，人物即整张图；E2 按人物轮廓左右各留一点场景，
+右缘切在大怪物之前。两张图最长边都不超过 1024px，均为带 alpha 的 WebP（quality=100）。
+
+授权不明的人物图片不得用于本项目；任何新素材都要在这里登记来源、尺寸与许可证状态。

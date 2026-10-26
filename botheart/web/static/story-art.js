@@ -25,41 +25,94 @@
   var RING_BASE = 30;
   var RING_STEP = 36;
   var NARROW = 1100;
-  /* 唯一的完整人物：猫娘。中心距画布右缘 CAT_X，身高 = H * CAT_H，部件框半宽 = CAT_HALF * 身高。
-   * Cat Girl 参考 Kanna-Nakajima《[Original] Techno Cat Girl》(CC BY 4.0)：薄荷短发、黑连帽衫、
-   * 猫耳、尾巴、现代便装。全部用 Canvas 2D 路径（即时路径：beginPath/moveTo/ellipse 等）描摹，
-   * 不加载任何图片或模型。 */
-  var CAT_X = 150;
+  /* 唯一的完整人物：凯尔希（凯尔希 © Hypergryph，素材来自 PRTS 的官方立绘，仅本地非商业使用）。
+   * 人物不再用路径描摹：02/03 贴 E0 立绘（03 是同一张立绘的镜像转身），04 贴 E2 立绘。
+   * 人物中心距画布右缘 catXOf(H)，身高 = H * CAT_H（E0 立绘人物即整张图，E2 立绘含少量场景）。 */
   var CAT_H = 0.44;
   var CAT_HALF = 0.2;
-  /* “我”只剩从画面右侧伸过来的一只手：袖口、手掌、四指。
+  /* 人物贴图：两张本地 WebP。e0 已按不透明像素裁到人物轮廓（宽高比 295/1000），
+   * e2 保留人物周围的场景（503/1024），人物在其中占 85.8% 高、中心在 71.3% 宽处。 */
+  var FIG_SPEC = {
+    1: { mode: "e0", scale: 0.955, flip: false, alpha: 0.68 },
+    2: { mode: "e0", scale: 1.045, flip: true, alpha: 1 },
+    3: { mode: "e2", scale: 1, flip: false, alpha: 1 },
+  };
+  var FIG_SRC = { e0: "/static/assets/kaltsit-e0.webp", e2: "/static/assets/kaltsit-e2.webp" };
+  var FIG_ASPECT = { e0: 295 / 1000, e2: 503 / 1024 };
+  /* 贴图框相对人物身高 f 的几何：E2 立绘头顶上方还有 3.49% 的场景、脚下 13.07%。 */
+  var FIG_GEOM = {
+    e0: { cx: 0.5, top: 0, bottom: 0, right: 0.1305, left: 0.1295, flipRight: 0.1295 },
+    e2: { cx: 0.7129, top: 0.0349, bottom: 0.1307, right: 0.1645, left: 0.4084, flipRight: 0.4084 },
+  };
+  /* “我”只剩从画面右侧伸过来的一只手：一截更长更沉的前臂 + 更大的掌与指。
    * 前景元素按屏幕像素定大小，不随她身高缩放——1800 视口下她更靠右，手若跟着 f 缩放
-   * 必然压到她的袖口和头发上。左缘由她右袖外缘（CAT_ARM_EDGE）加 HAND_GAP 推出来。 */
-  var HAND_GAP = 18;
-  var HAND_RX = 8;
-  var HAND_RY = 11;
-  var FINGER = 12;
-  var FINGER_BASE = 2;
-  var HAND_TOP = 0.6;
-  var CAT_ARM_EDGE = 0.15;
-  /* 机器是起源，退到右侧视觉带里：卡片右缘之外、猫娘左侧。 */
+   * 必然压到她的袖口上。左缘由她的右袖外缘（人物贴图右缘）加 HAND_GAP 推出来。 */
+  var HAND_GAP = 15;
+  var HAND_RX = 13;
+  var HAND_RY = 16;
+  var FINGER = 20;
+  var FINGER_BASE = 9;
+  var HAND_TOP = 0.62;
+  /* 机器是起源，退到右侧视觉带里：卡片右缘之外、凯尔希左侧。 */
   var SERVER_RIGHT = 234;
   var SERVER_W = 58;
   var SERVER_H = 0.3;
   var CHEST = 0.62;
   var MINT = [150, 234, 202];
-  var SKIN = [232, 216, 200];
-  /* 衣物的明度阶梯：黑连帽衫不是一块黑，靠层次读结构（衫 < 袖 < 裤 < 短裤 < 鞋）。 */
-  var CLOTH = [21, 27, 38];
-  var SLEEVE = [52, 66, 90];
-  var TIGHTS = [32, 39, 53];
-  var SHORTS = [62, 78, 104];
-  /* 手与机器的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
-   * METRICS 冻结的只是顶层，这两个嵌套对象是活的单一来源。 */
+  var SKIN = [214, 190, 168];
+  /* 手、人物与机器的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
+   * METRICS 冻结的只是顶层，这几个嵌套对象是活的单一来源。 */
   var LIVE = {
-    hand: { x: 0, w: 0, y: 0, h: 0 },
+    catX: 150,
+    figure: {
+      mode: "",
+      charH: 1,
+      charTop: 1,
+      charFeet: 2,
+      bodyHalf: 0.13,
+      flipped: false,
+      image: { x0: 1, y0: 1, x1: 2, y1: 2 },
+    },
+    hand: { x: 2, w: 80, y: 100, h: 38, rx: 13, ry: 16, finger: 20, reach: 30, palm: 26, forearm: 110 },
     server: { rightInset: SERVER_RIGHT, width: SERVER_W, height: 0 },
   };
+  /* 人物中心距画布右缘：小视口停在 150，高视口随高度外推，1800 视口下让出更宽的右侧视觉带。 */
+  function catXOf(H) {
+    return Math.max(150, 0.125 * H + 40);
+  }
+  /* 两张立绘在脚本加载时就预取；两张都解码完成后广播一次事件，让静态首帧补一次重绘。 */
+  var FIG_IMAGES = {};
+  var assetsAnnounced = false;
+
+  function figureReady(mode) {
+    var img = FIG_IMAGES[mode];
+    return Boolean(img && img.complete && img.naturalWidth > 0);
+  }
+
+  function assetsReady() {
+    return figureReady("e0") && figureReady("e2");
+  }
+
+  function announceAssets() {
+    if (assetsAnnounced || !assetsReady()) return;
+    assetsAnnounced = true;
+    if (typeof document !== "undefined" && document.dispatchEvent) {
+      document.dispatchEvent(new CustomEvent("bh:assets"));
+    }
+  }
+
+  function preloadFigure(mode) {
+    var img = new Image();
+    img.onload = announceAssets;
+    img.onerror = function () {};
+    img.src = FIG_SRC[mode];
+    FIG_IMAGES[mode] = img;
+  }
+
+  if (typeof Image === "function") {
+    preloadFigure("e0");
+    preloadFigure("e2");
+  }
 
   function rgba(c, a) {
     return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
@@ -301,558 +354,81 @@
     }
   }
 
-  /* 原创人物：少女与中性的“我”。几何按身高 F 归一化，脚底为原点，只画正面站姿。 */
-  /* 尾巴：从髋部右侧探出、向斜上方卷起的一条薄荷弧线，末端再回勾一次。 */
-  /* 尾巴：从髋后甩出、向右下方掠过再向上挑起，尾尖更亮一层。
-   * 起点在身体列带之外（≥0.04f），纵向拉出 0.26f 的弧线。 */
-  function catTail(ctx, f, alpha) {
-    ctx.lineCap = "round";
-    ctx.strokeStyle = rgba(mix(MINT, [110, 190, 178], 0.3), 0.92 * alpha);
-    ctx.lineWidth = 0.034 * f;
-    ctx.beginPath();
-    ctx.moveTo(0.022 * f, -0.402 * f);
-    ctx.quadraticCurveTo(0.162 * f, -0.392 * f, 0.156 * f, -0.5 * f);
-    ctx.stroke();
-    ctx.lineWidth = 0.026 * f;
-    ctx.beginPath();
-    ctx.moveTo(0.156 * f, -0.5 * f);
-    ctx.quadraticCurveTo(0.152 * f, -0.592 * f, 0.122 * f, -0.626 * f);
-    ctx.stroke();
-    /* 尾尖：一段更亮的弧，末端收细。 */
-    ctx.strokeStyle = rgba(mix(MINT, [220, 250, 236], 0.45), 0.95 * alpha);
-    ctx.lineWidth = 0.017 * f;
-    ctx.beginPath();
-    ctx.moveTo(0.122 * f, -0.626 * f);
-    ctx.quadraticCurveTo(0.1 * f, -0.648 * f, 0.078 * f, -0.638 * f);
-    ctx.stroke();
-    /* 两道毛的分节：只是短线，不是色块。 */
-    ctx.strokeStyle = rgba(mix(MINT, [50, 96, 104], 0.5), 0.5 * alpha);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0.108 * f, -0.386 * f);
-    ctx.lineTo(0.114 * f, -0.404 * f);
-    ctx.moveTo(0.146 * f, -0.474 * f);
-    ctx.lineTo(0.132 * f, -0.484 * f);
-    ctx.stroke();
-  }
-
-  /* 短裤 + 双腿 + 球鞋：两条裤口各有下摆，腿间留 0.028f 的缝，鞋底压在地平线上。 */
-  function catLegs(ctx, f, alpha) {
-    /* 短裤：比裤腿亮一档的深色，底边平进裤口，避免在裆部切出一个硬缺口。 */
-    ctx.fillStyle = rgba(SHORTS, 0.96 * alpha);
-    ctx.strokeStyle = rgba(mix(MINT, [70, 120, 124], 0.45), 0.32 * alpha);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(-0.084 * f, -0.462 * f);
-    ctx.lineTo(0.084 * f, -0.478 * f);
-    ctx.lineTo(0.074 * f, -0.362 * f);
-    ctx.quadraticCurveTo(0.03 * f, -0.352 * f, 0.014 * f, -0.364 * f);
-    ctx.lineTo(-0.014 * f, -0.366 * f);
-    ctx.quadraticCurveTo(-0.03 * f, -0.342 * f, -0.078 * f, -0.348 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    /* 两条裤口：各自一道横边，短裤不是一整块围裙。 */
-    ctx.strokeStyle = rgba(mix(MINT, [110, 170, 168], 0.5), 0.45 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.076 * f, -0.351 * f);
-    ctx.lineTo(-0.016 * f, -0.361 * f);
-    ctx.moveTo(0.016 * f, -0.36 * f);
-    ctx.lineTo(0.072 * f, -0.364 * f);
-    ctx.stroke();
-
-    /* 双腿：大腿略宽、脚踝收窄，裤线两侧各一道极淡的轮廓光。 */
-    ctx.fillStyle = rgba(TIGHTS, 0.96 * alpha);
-    ctx.strokeStyle = rgba(mix(MINT, [70, 110, 120], 0.4), 0.34 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.072 * f, -0.356 * f);
-    ctx.lineTo(-0.016 * f, -0.36 * f);
-    ctx.quadraticCurveTo(-0.02 * f, -0.26 * f, -0.026 * f, -0.212 * f);
-    ctx.lineTo(-0.026 * f, -0.05 * f);
-    ctx.lineTo(-0.06 * f, -0.05 * f);
-    ctx.lineTo(-0.064 * f, -0.212 * f);
-    ctx.quadraticCurveTo(-0.072 * f, -0.27 * f, -0.072 * f, -0.356 * f);
-    ctx.closePath();
-    ctx.moveTo(0.016 * f, -0.372 * f);
-    ctx.lineTo(0.072 * f, -0.372 * f);
-    ctx.quadraticCurveTo(0.076 * f, -0.3 * f, 0.064 * f, -0.24 * f);
-    ctx.quadraticCurveTo(0.054 * f, -0.19 * f, 0.044 * f, -0.15 * f);
-    ctx.lineTo(0.036 * f, -0.05 * f);
-    ctx.lineTo(0.01 * f, -0.05 * f);
-    ctx.lineTo(0.014 * f, -0.15 * f);
-    ctx.quadraticCurveTo(0.022 * f, -0.21 * f, 0.024 * f, -0.27 * f);
-    ctx.quadraticCurveTo(0.02 * f, -0.33 * f, 0.016 * f, -0.372 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    /* 膝上折线：腿有一点关节，不是两根直棍。 */
-    ctx.strokeStyle = rgba(mix(TIGHTS, [90, 116, 140], 0.5), 0.5 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.062 * f, -0.222 * f);
-    ctx.lineTo(-0.028 * f, -0.228 * f);
-    ctx.moveTo(0.016 * f, -0.192 * f);
-    ctx.lineTo(0.05 * f, -0.186 * f);
-    ctx.stroke();
-
-    /* 外侧轮廓光：深色裤腿压进夜色，靠这两道薄荷细线把腿的走向说清楚。 */
-    ctx.strokeStyle = rgba(mix(MINT, [120, 178, 176], 0.45), 0.42 * alpha);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(-0.068 * f, -0.35 * f);
-    ctx.quadraticCurveTo(-0.074 * f, -0.24 * f, -0.062 * f, -0.052 * f);
-    ctx.moveTo(0.072 * f, -0.366 * f);
-    ctx.quadraticCurveTo(0.078 * f, -0.24 * f, 0.06 * f, -0.052 * f);
-    ctx.stroke();
-
-    /* 球鞋：白鞋面、鞋头外探、鞋底一道厚度——不是一块方片。 */
-    ctx.fillStyle = "rgba(246, 249, 252," + 0.94 * alpha + ")";
-    ctx.strokeStyle = rgba(mix([246, 249, 252], [60, 74, 92], 0.6), 0.6 * alpha);
-    ctx.beginPath();
-    /* 左脚：踝口 → 脚跟 → 鞋底 → 鞋头 → 回踝 */
-    ctx.moveTo(-0.03 * f, -0.06 * f);
-    ctx.lineTo(-0.064 * f, -0.056 * f);
-    ctx.quadraticCurveTo(-0.082 * f, -0.04 * f, -0.08 * f, -0.026 * f);
-    ctx.lineTo(-0.078 * f, -0.018 * f);
-    ctx.quadraticCurveTo(-0.05 * f, -0.01 * f, -0.014 * f, -0.014 * f);
-    ctx.lineTo(-0.014 * f, -0.06 * f);
-    ctx.closePath();
-    /* 右脚：镜像 */
-    ctx.moveTo(0.018 * f, -0.062 * f);
-    ctx.lineTo(0.052 * f, -0.058 * f);
-    ctx.quadraticCurveTo(0.07 * f, -0.042 * f, 0.068 * f, -0.026 * f);
-    ctx.lineTo(0.066 * f, -0.018 * f);
-    ctx.quadraticCurveTo(0.038 * f, -0.01 * f, 0.002 * f, -0.014 * f);
-    ctx.lineTo(0.002 * f, -0.062 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    /* 鞋底：一条有厚度的深色带 + 鞋头包边，鞋面与地面之间有明确的一层。 */
-    ctx.fillStyle = rgba(mix([200, 214, 222], [86, 104, 122], 0.55), 0.9 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.079 * f, -0.026 * f);
-    ctx.quadraticCurveTo(-0.05 * f, -0.014 * f, -0.014 * f, -0.016 * f);
-    ctx.lineTo(-0.014 * f, -0.01 * f);
-    ctx.quadraticCurveTo(-0.052 * f, -0.008 * f, -0.08 * f, -0.018 * f);
-    ctx.closePath();
-    ctx.moveTo(0.067 * f, -0.026 * f);
-    ctx.quadraticCurveTo(0.038 * f, -0.014 * f, 0.002 * f, -0.016 * f);
-    ctx.lineTo(0.002 * f, -0.01 * f);
-    ctx.quadraticCurveTo(0.04 * f, -0.008 * f, 0.068 * f, -0.018 * f);
-    ctx.closePath();
-    ctx.fill();
-    /* 袜口：脚踝处一道浅线，腿与鞋不再是硬接。 */
-    ctx.strokeStyle = rgba(mix([246, 249, 252], [120, 140, 158], 0.5), 0.7 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.058 * f, -0.062 * f);
-    ctx.lineTo(-0.026 * f, -0.062 * f);
-    ctx.moveTo(0.014 * f, -0.064 * f);
-    ctx.lineTo(0.046 * f, -0.064 * f);
-    ctx.stroke();
-    /* 鞋头包边：外侧一脚尖的深色收口。 */
-    ctx.strokeStyle = rgba(mix([246, 249, 252], [60, 74, 92], 0.5), 0.75 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.072 * f, -0.034 * f);
-    ctx.quadraticCurveTo(-0.082 * f, -0.03 * f, -0.078 * f, -0.02 * f);
-    ctx.moveTo(0.06 * f, -0.034 * f);
-    ctx.quadraticCurveTo(0.07 * f, -0.03 * f, 0.066 * f, -0.02 * f);
-    ctx.stroke();
-    /* 鞋带与鞋头：两笔细节，白块读成球鞋。 */
-    ctx.strokeStyle = rgba(mix([240, 244, 248], [70, 86, 104], 0.6), 0.75 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.05 * f, -0.04 * f);
-    ctx.lineTo(-0.028 * f, -0.042 * f);
-    ctx.moveTo(-0.048 * f, -0.03 * f);
-    ctx.lineTo(-0.03 * f, -0.032 * f);
-    ctx.moveTo(0.038 * f, -0.04 * f);
-    ctx.lineTo(0.016 * f, -0.042 * f);
-    ctx.moveTo(0.036 * f, -0.03 * f);
-    ctx.lineTo(0.018 * f, -0.032 * f);
-    ctx.stroke();
-    ctx.fillStyle = rgba(MINT, 0.7 * alpha);
-    ctx.beginPath();
-    ctx.arc(-0.044 * f, -0.02 * f, 0.0035 * f, 0, Math.PI * 2);
-    ctx.arc(0.032 * f, -0.02 * f, 0.0035 * f, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  /* 黑连帽衫：肩线宽、腰身收、下摆外翻；帽兜堆在颈后，前襟有拉链、抽绳与袋口。
-   * 衣身是一块深墨，靠薄荷轮廓光与肩缝把剪影从夜色里托出来。 */
-  function catHoodie(ctx, f, alpha) {
-    ctx.fillStyle = rgba(CLOTH, 0.97 * alpha);
-    ctx.strokeStyle = rgba(mix(MINT, [120, 190, 180], 0.4), 0.45 * alpha);
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.moveTo(-0.116 * f, -0.772 * f);
-    ctx.quadraticCurveTo(-0.128 * f, -0.7 * f, -0.104 * f, -0.6 * f);
-    ctx.quadraticCurveTo(-0.116 * f, -0.54 * f, -0.12 * f, -0.472 * f);
-    ctx.lineTo(0.12 * f, -0.472 * f);
-    ctx.quadraticCurveTo(0.116 * f, -0.54 * f, 0.104 * f, -0.6 * f);
-    ctx.quadraticCurveTo(0.128 * f, -0.7 * f, 0.116 * f, -0.772 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    /* 帽兜：颈后翻起的一圈，比衣身亮一档，一半被头挡住——从颈到帽沿读得出“连帽”。 */
-    ctx.fillStyle = rgba(mix(CLOTH, [70, 88, 114], 0.55), 0.97 * alpha);
-    ctx.strokeStyle = rgba(mix(MINT, [110, 180, 172], 0.45), 0.45 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.098 * f, -0.756 * f);
-    ctx.quadraticCurveTo(-0.106 * f, -0.826 * f, 0, -0.838 * f);
-    ctx.quadraticCurveTo(0.106 * f, -0.826 * f, 0.098 * f, -0.756 * f);
-    ctx.quadraticCurveTo(0, -0.79 * f, -0.098 * f, -0.756 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    /* 帽沿褶皱：两道短线。 */
-    ctx.beginPath();
-    ctx.moveTo(-0.062 * f, -0.812 * f);
-    ctx.quadraticCurveTo(-0.03 * f, -0.822 * f, 0, -0.824 * f);
-    ctx.moveTo(0.03 * f, -0.822 * f);
-    ctx.quadraticCurveTo(0.06 * f, -0.818 * f, 0.078 * f, -0.808 * f);
-    ctx.stroke();
-
-    /* 下摆：一条更亮的横带，衣身到短裤有明确的收口。 */
-    ctx.fillStyle = rgba(mix(CLOTH, [104, 128, 158], 0.62), 0.97 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.12 * f, -0.472 * f);
-    ctx.lineTo(0.12 * f, -0.472 * f);
-    ctx.lineTo(0.118 * f, -0.46 * f);
-    ctx.lineTo(-0.118 * f, -0.46 * f);
-    ctx.closePath();
-    ctx.fill();
-
-    /* 前襟拉链、两条抽绳、袋口：现代便装的三个记号。 */
-    ctx.strokeStyle = rgba(mix(MINT, [200, 220, 215], 0.6), 0.34 * alpha);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, -0.772 * f);
-    ctx.lineTo(0, -0.478 * f);
-    ctx.stroke();
-    ctx.strokeStyle = rgba(MINT, 0.5 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.028 * f, -0.8 * f);
-    ctx.lineTo(-0.036 * f, -0.706 * f);
-    ctx.moveTo(0.028 * f, -0.8 * f);
-    ctx.lineTo(0.036 * f, -0.706 * f);
-    ctx.stroke();
-    ctx.strokeStyle = rgba(mix(MINT, [80, 130, 136], 0.55), 0.36 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.084 * f, -0.566 * f);
-    ctx.quadraticCurveTo(0, -0.538 * f, 0.084 * f, -0.566 * f);
-    ctx.moveTo(-0.072 * f, -0.556 * f);
-    ctx.lineTo(-0.072 * f, -0.49 * f);
-    ctx.moveTo(0.072 * f, -0.556 * f);
-    ctx.lineTo(0.072 * f, -0.49 * f);
-    ctx.stroke();
-
-    /* 肩缝：从领口落到肩头，肩线因此不是一整块圆角。 */
-    ctx.strokeStyle = rgba(mix(MINT, [90, 150, 150], 0.5), 0.24 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.052 * f, -0.766 * f);
-    ctx.quadraticCurveTo(-0.09 * f, -0.768 * f, -0.114 * f, -0.762 * f);
-    ctx.moveTo(0.052 * f, -0.766 * f);
-    ctx.quadraticCurveTo(0.09 * f, -0.768 * f, 0.114 * f, -0.762 * f);
-    ctx.stroke();
-  }
-
-  /* 薄荷短发：头顶帽盖 + 参差刘海 + 两侧不对称发绺 + 一根翘起的呆毛。 */
-  function catHair(ctx, f, alpha) {
-    ctx.fillStyle = rgba(MINT, 0.95 * alpha);
-    ctx.strokeStyle = rgba(mix(MINT, [70, 130, 130], 0.5), 0.6 * alpha);
-    ctx.lineWidth = 1;
-    /* 帽盖：包住颅顶并盖过耳根。 */
-    ctx.beginPath();
-    ctx.moveTo(-0.088 * f, -0.864 * f);
-    ctx.quadraticCurveTo(-0.092 * f, -0.958 * f, 0, -0.984 * f);
-    ctx.quadraticCurveTo(0.092 * f, -0.958 * f, 0.088 * f, -0.864 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    /* 刘海：五片长短不一的尖发压在眉线上，发梢高低不齐；底边收到 -0.864f，
-     * 眼睛上方留出一条额头，人不显得被头发压住。 */
-    ctx.beginPath();
-    ctx.moveTo(-0.088 * f, -0.908 * f);
-    ctx.lineTo(-0.07 * f, -0.882 * f);
-    ctx.lineTo(-0.052 * f, -0.91 * f);
-    ctx.lineTo(-0.03 * f, -0.878 * f);
-    ctx.lineTo(-0.008 * f, -0.906 * f);
-    ctx.lineTo(0.016 * f, -0.88 * f);
-    ctx.lineTo(0.04 * f, -0.908 * f);
-    ctx.lineTo(0.062 * f, -0.884 * f);
-    ctx.lineTo(0.088 * f, -0.904 * f);
-    ctx.lineTo(0.088 * f, -0.864 * f);
-    ctx.lineTo(-0.088 * f, -0.864 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    /* 两侧发绺：左边长到锁骨，右边短一截，不对称也各有发梢。 */
-    ctx.beginPath();
-    ctx.moveTo(-0.09 * f, -0.902 * f);
-    ctx.quadraticCurveTo(-0.106 * f, -0.79 * f, -0.084 * f, -0.702 * f);
-    ctx.lineTo(-0.062 * f, -0.742 * f);
-    ctx.quadraticCurveTo(-0.07 * f, -0.82 * f, -0.066 * f, -0.9 * f);
-    ctx.closePath();
-    ctx.moveTo(0.09 * f, -0.902 * f);
-    ctx.quadraticCurveTo(0.108 * f, -0.808 * f, 0.09 * f, -0.744 * f);
-    ctx.lineTo(0.068 * f, -0.78 * f);
-    ctx.quadraticCurveTo(0.076 * f, -0.84 * f, 0.066 * f, -0.9 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    /* 呆毛：一根翘向右上的短发，比猫耳短，轮廓多一处手绘的毛边。 */
-    ctx.beginPath();
-    ctx.moveTo(0.014 * f, -0.978 * f);
-    ctx.quadraticCurveTo(0.05 * f, -1.014 * f, 0.07 * f, -0.986 * f);
-    ctx.quadraticCurveTo(0.048 * f, -0.99 * f, 0.03 * f, -0.968 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    /* 发丝高光：两道比发色更亮的细线，短发不是一块纯色。 */
-    ctx.strokeStyle = rgba(mix(MINT, [235, 255, 246], 0.6), 0.55 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.05 * f, -0.952 * f);
-    ctx.quadraticCurveTo(-0.02 * f, -0.972 * f, 0.012 * f, -0.968 * f);
-    ctx.moveTo(0.03 * f, -0.93 * f);
-    ctx.quadraticCurveTo(0.06 * f, -0.94 * f, 0.074 * f, -0.906 * f);
-    ctx.stroke();
-  }
-
-  /* 猫耳：两只三角耳立在发顶、微微外张，各自独立成簇；耳窝用暖粉，远看就是猫耳。 */
-  function catEars(ctx, f, alpha) {
-    ctx.fillStyle = rgba(mix(MINT, [110, 190, 178], 0.35), 0.96 * alpha);
-    ctx.strokeStyle = rgba(mix(MINT, [60, 110, 112], 0.55), 0.6 * alpha);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(-0.07 * f, -0.918 * f);
-    ctx.quadraticCurveTo(-0.076 * f, -0.99 * f, -0.058 * f, -1.044 * f);
-    ctx.quadraticCurveTo(-0.044 * f, -0.982 * f, -0.026 * f, -0.936 * f);
-    ctx.closePath();
-    ctx.moveTo(0.07 * f, -0.918 * f);
-    ctx.quadraticCurveTo(0.076 * f, -0.99 * f, 0.058 * f, -1.044 * f);
-    ctx.quadraticCurveTo(0.044 * f, -0.982 * f, 0.026 * f, -0.936 * f);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    /* 耳窝：内侧一层暖粉，和薄荷发色拉开。 */
-    ctx.fillStyle = rgba(mix(SKIN, [240, 160, 176], 0.55), 0.85 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.064 * f, -0.93 * f);
-    ctx.quadraticCurveTo(-0.066 * f, -0.982 * f, -0.057 * f, -1.016 * f);
-    ctx.quadraticCurveTo(-0.048 * f, -0.978 * f, -0.038 * f, -0.944 * f);
-    ctx.closePath();
-    ctx.moveTo(0.064 * f, -0.93 * f);
-    ctx.quadraticCurveTo(0.066 * f, -0.982 * f, 0.057 * f, -1.016 * f);
-    ctx.quadraticCurveTo(0.048 * f, -0.978 * f, 0.038 * f, -0.944 * f);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  /* 手臂：肩头起、肘部略外张、腕部收回——袖子比衣身亮一档，袖口一道薄荷边，
-   * 两只小手带拇指线，剪影仍收在 ±0.145f 内。 */
-  function catArms(ctx, f, alpha) {
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.strokeStyle = rgba(SLEEVE, 0.97 * alpha);
-    ctx.lineWidth = 0.042 * f;
-    ctx.beginPath();
-    ctx.moveTo(-0.104 * f, -0.754 * f);
-    ctx.quadraticCurveTo(-0.146 * f, -0.63 * f, -0.122 * f, -0.5 * f);
-    ctx.moveTo(0.104 * f, -0.758 * f);
-    ctx.quadraticCurveTo(0.128 * f, -0.66 * f, 0.104 * f, -0.516 * f);
-    ctx.stroke();
-    /* 内缘的暗缝：袖子与衣身同色系，靠这一道缝把手臂从躯干里分出来。 */
-    ctx.strokeStyle = rgba([9, 12, 18], 0.62 * alpha);
-    ctx.lineWidth = 0.012 * f;
-    ctx.beginPath();
-    ctx.moveTo(-0.09 * f, -0.746 * f);
-    ctx.quadraticCurveTo(-0.116 * f, -0.63 * f, -0.1 * f, -0.508 * f);
-    ctx.moveTo(0.09 * f, -0.75 * f);
-    ctx.quadraticCurveTo(0.104 * f, -0.66 * f, 0.086 * f, -0.52 * f);
-    ctx.stroke();
-    /* 外侧轮廓光：袖子与衣身同色系，靠这一道亮边分开。 */
-    ctx.strokeStyle = rgba(mix(MINT, [120, 180, 176], 0.5), 0.34 * alpha);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(-0.123 * f, -0.75 * f);
-    ctx.quadraticCurveTo(-0.154 * f, -0.632 * f, -0.138 * f, -0.504 * f);
-    ctx.moveTo(0.123 * f, -0.754 * f);
-    ctx.quadraticCurveTo(0.14 * f, -0.662 * f, 0.12 * f, -0.52 * f);
-    ctx.stroke();
-    /* 袖口：一截更亮的罗纹，袖子与手之间因此有一层厚度。 */
-    ctx.strokeStyle = rgba(mix(SLEEVE, [104, 128, 156], 0.62), 0.97 * alpha);
-    ctx.lineWidth = 0.014 * f;
-    ctx.beginPath();
-    ctx.moveTo(-0.136 * f, -0.514 * f);
-    ctx.lineTo(-0.104 * f, -0.504 * f);
-    ctx.moveTo(0.12 * f, -0.526 * f);
-    ctx.lineTo(0.09 * f, -0.514 * f);
-    ctx.stroke();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = rgba(MINT, 0.5 * alpha);
-    ctx.beginPath();
-    ctx.moveTo(-0.135 * f, -0.508 * f);
-    ctx.lineTo(-0.105 * f, -0.498 * f);
-    ctx.moveTo(0.119 * f, -0.52 * f);
-    ctx.lineTo(0.091 * f, -0.508 * f);
-    ctx.stroke();
-    /* 手：掌心 + 四根手指 + 拇指；描边是暗肤色，白手不会糊进衣摆。 */
-    ctx.fillStyle = rgba(SKIN, 0.95 * alpha);
-    ctx.strokeStyle = rgba(mix(SKIN, [150, 120, 118], 0.5), 0.6 * alpha);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.ellipse(-0.118 * f, -0.492 * f, 0.021 * f, 0.017 * f, -0.16, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(0.107 * f, -0.498 * f, 0.021 * f, 0.017 * f, 0.14, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.strokeStyle = rgba(SKIN, 0.95 * alpha);
-    ctx.lineWidth = 0.0075 * f;
-    ctx.beginPath();
-    /* 四根手指，长短略有差：并拢垂下的手。 */
-    ctx.moveTo(-0.13 * f, -0.494 * f);
-    ctx.lineTo(-0.129 * f, -0.45 * f);
-    ctx.moveTo(-0.121 * f, -0.492 * f);
-    ctx.lineTo(-0.12 * f, -0.442 * f);
-    ctx.moveTo(-0.112 * f, -0.492 * f);
-    ctx.lineTo(-0.111 * f, -0.446 * f);
-    ctx.moveTo(-0.104 * f, -0.494 * f);
-    ctx.lineTo(-0.102 * f, -0.456 * f);
-    ctx.moveTo(0.096 * f, -0.5 * f);
-    ctx.lineTo(0.094 * f, -0.462 * f);
-    ctx.moveTo(0.104 * f, -0.5 * f);
-    ctx.lineTo(0.103 * f, -0.452 * f);
-    ctx.moveTo(0.112 * f, -0.5 * f);
-    ctx.lineTo(0.112 * f, -0.448 * f);
-    ctx.moveTo(0.12 * f, -0.5 * f);
-    ctx.lineTo(0.121 * f, -0.454 * f);
-    ctx.stroke();
-    ctx.lineWidth = 0.006 * f;
-    ctx.beginPath();
-    /* 拇指：从掌心斜出去一根短指。 */
-    ctx.moveTo(-0.135 * f, -0.494 * f);
-    ctx.lineTo(-0.146 * f, -0.478 * f);
-    ctx.moveTo(0.124 * f, -0.5 * f);
-    ctx.lineTo(0.135 * f, -0.486 * f);
-    ctx.stroke();
-  }
-
-  /* 猫娘本体：脚底为原点、身高 f 归一化；先身后发、再耳与脸，最后心核。
-   * 全域墨迹收在 ±0.2f 内（部件框按 CAT_HALF 取），最右不得越过画布右缘 40px。 */
-  function drawCatGirl(ctx, rt, alpha, withCore) {
-    var a = clamp01(alpha == null ? 1 : alpha);
-    if (a <= 0.004) return;
+  /* 人物贴图：凯尔希的官方立绘按阶段贴进右侧视觉带。
+   * 几何全部由 METRICS.figure 回写：实图盒、人物身高、脚底、右袖外缘与朝向。
+   * E0 已按不透明像素裁到她的轮廓，人物即整张图；E2 保留她周围的一小片场景。 */
+  function figureOf(rt, slot) {
+    var spec = FIG_SPEC[slot];
+    if (!spec) return null;
     var f = rt.H * CAT_H;
-    var rim = mix(MINT, WARM, 0.2 + rt.warm * 0.5);
-    ctx.save();
-    ctx.translate(rt.W - CAT_X, rt.H * GROUND_Y);
+    var g = FIG_GEOM[spec.mode];
+    var charH = f * spec.scale;
+    var imgH = spec.mode === "e2" ? charH * (1 + g.top + g.bottom) : charH;
+    var imgW = imgH * FIG_ASPECT[spec.mode];
+    var cx = rt.W - catXOf(rt.H);
+    var feet = rt.H * GROUND_Y;
+    var x0 = cx - g.cx * imgW;
+    var y0 = feet - charH - g.top * charH;
+    return {
+      mode: spec.mode,
+      flipped: spec.flip,
+      alpha: spec.alpha,
+      cx: cx,
+      feet: feet,
+      f: f,
+      charH: charH,
+      bodyHalf: (spec.flip ? g.flipRight : g.right) * spec.scale,
+      image: { x0: x0, y0: y0, x1: x0 + imgW, y1: y0 + imgH },
+    };
+  }
 
-    var halo = ctx.createRadialGradient(0, -0.55 * f, 0, 0, -0.55 * f, 0.46 * f);
+  /* 把当下阶段的立绘贴进右侧视觉带：先一层人物背后的光晕，再贴实图，
+   * 04 心层齐备时把心核压在她胸口。镜像转身只翻实图，光晕与心核仍在她的身体轴上。 */
+  function drawFigure(ctx, rt, slot, alpha, withCore) {
+    var g = figureOf(rt, slot);
+    if (!g || !rt.wide || !figureReady(g.mode)) return;
+    var a = clamp01(alpha == null ? 1 : alpha) * g.alpha;
+    if (a <= 0.004) return;
+    var img = g.image;
+    var rim = mix(MINT, WARM, 0.2 + rt.warm * 0.5);
+
+    var halo = ctx.createRadialGradient(g.cx, g.feet - 0.55 * g.f, 0, g.cx, g.feet - 0.55 * g.f, 0.46 * g.f);
     halo.addColorStop(0, rgba(rim, 0.12 * a));
     halo.addColorStop(1, rgba(rim, 0));
     ctx.fillStyle = halo;
-    ctx.fillRect(-0.52 * f, -1.14 * f, 1.04 * f, 1.2 * f);
+    ctx.fillRect(g.cx - 0.52 * g.f, g.feet - 1.14 * g.f, 1.04 * g.f, 1.2 * g.f);
 
-    catTail(ctx, f, a);
-    catLegs(ctx, f, a);
-    catHoodie(ctx, f, a);
-    catArms(ctx, f, a);
-
-    /* 脖子：下巴与前襟之间露出一小截，头不是直接搭在肩上。 */
-    ctx.fillStyle = rgba(mix(SKIN, [200, 178, 168], 0.35), 0.92 * a);
-    ctx.beginPath();
-    ctx.moveTo(-0.022 * f, -0.81 * f);
-    ctx.lineTo(0.022 * f, -0.81 * f);
-    ctx.lineTo(0.026 * f, -0.772 * f);
-    ctx.lineTo(-0.026 * f, -0.772 * f);
-    ctx.closePath();
-    ctx.fill();
-
-    /* 头绕颈根侧一点，肩线是平的，靠这一下把人物从“立正”里救出来。 */
     ctx.save();
-    ctx.translate(0, -0.786 * f);
-    ctx.rotate(0.072);
-    ctx.translate(0, 0.786 * f);
-
-    /* 颅骨：椭圆 + 收窄的下巴，头区宽度必须上下有变化。 */
-    ctx.fillStyle = rgba(SKIN, 0.95 * a);
-    ctx.strokeStyle = rgba(mix(MINT, [120, 170, 170], 0.5), 0.32 * a);
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.ellipse(0, -0.868 * f, 0.062 * f, 0.074 * f, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(-0.038 * f, -0.806 * f);
-    ctx.quadraticCurveTo(0, -0.788 * f, 0.038 * f, -0.806 * f);
-    ctx.closePath();
-    ctx.fill();
-
-    /* 颧侧两片极淡的冷暖阴影先落笔（探针按这个颜色识别“画了一个人”），
-     * 再由刘海与五官盖在上面：脸色不会糊成一块灰。 */
-    ctx.fillStyle = "rgba(150, 174, 196," + 0.26 * a + ")";
-    ctx.beginPath();
-    ctx.ellipse(-0.049 * f, -0.843 * f, 0.01 * f, 0.013 * f, 0, 0, Math.PI * 2);
-    ctx.ellipse(0.05 * f, -0.843 * f, 0.01 * f, 0.013 * f, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    catHair(ctx, f, a);
-    catEars(ctx, f, a);
-
-    /* 眼睛：大一点的薄荷眼 + 一颗高光点，压在刘海下缘——这个尺寸下最抓人的地方。 */
-    ctx.fillStyle = rgba(mix(MINT, [24, 62, 76], 0.42), 0.92 * a);
-    ctx.beginPath();
-    ctx.ellipse(-0.024 * f, -0.836 * f, 0.0098 * f, 0.0128 * f, 0, 0, Math.PI * 2);
-    ctx.ellipse(0.028 * f, -0.836 * f, 0.0098 * f, 0.0128 * f, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "rgba(246, 252, 250," + 0.9 * a + ")";
-    ctx.beginPath();
-    ctx.ellipse(-0.027 * f, -0.841 * f, 0.0032 * f, 0.0042 * f, 0, 0, Math.PI * 2);
-    ctx.ellipse(0.025 * f, -0.841 * f, 0.0032 * f, 0.0042 * f, 0, 0, Math.PI * 2);
-    ctx.fill();
-    /* 鼻尖一个点、嘴是一道小小的弧，腮边两片淡暖色。 */
-    ctx.fillStyle = rgba(mix(SKIN, [190, 150, 140], 0.55), 0.5 * a);
-    ctx.beginPath();
-    ctx.arc(0.004 * f, -0.816 * f, 0.0022 * f, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = rgba(mix(SKIN, [150, 110, 106], 0.65), 0.8 * a);
-    ctx.beginPath();
-    ctx.moveTo(-0.01 * f, -0.806 * f);
-    ctx.quadraticCurveTo(0.002 * f, -0.8 * f, 0.014 * f, -0.806 * f);
-    ctx.stroke();
-    ctx.fillStyle = rgba([240, 158, 168], 0.22 * a);
-    ctx.beginPath();
-    ctx.ellipse(-0.038 * f, -0.812 * f, 0.012 * f, 0.0068 * f, 0, 0, Math.PI * 2);
-    ctx.ellipse(0.042 * f, -0.812 * f, 0.012 * f, 0.0068 * f, 0, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.globalAlpha = a;
+    ctx.translate(g.cx, 0);
+    if (g.flipped) ctx.scale(-1, 1);
+    ctx.drawImage(FIG_IMAGES[g.mode], img.x0 - g.cx, img.y0, img.x1 - img.x0, img.y1 - img.y0);
     ctx.restore();
 
-    if (withCore && rt.heart) {
-      var k = clamp01(rt.view.heart);
-      if (k > 0.004) {
-        var glow = ctx.createRadialGradient(0, -CHEST * f, 0, 0, -CHEST * f, 0.1 * f);
-        glow.addColorStop(0, "rgba(" + CORE + "," + 0.62 * k + ")");
-        glow.addColorStop(0.55, "rgba(" + CORE + "," + 0.24 * k + ")");
-        glow.addColorStop(1, "rgba(" + CORE + ",0)");
-        ctx.fillStyle = glow;
-        ctx.fillRect(-0.14 * f, -0.74 * f, 0.28 * f, 0.24 * f);
-        ctx.fillStyle = "rgba(" + CORE + "," + 0.94 * k + ")";
-        ctx.beginPath();
-        ctx.arc(0, -CHEST * f, 0.015 * f, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = "rgba(" + CORE + "," + 0.5 * k + ")";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        /* 核心是“已经稳定下来的心”：外环用固定半径，不随时间鼓动；
-           数据流动画只留在中景路径与 02 汇聚层，核心区逐帧像素必须完全一致。 */
-        ctx.arc(0, -CHEST * f, 0.034 * f, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
+    if (!withCore || !rt.heart) return;
+    var k = clamp01(rt.view.heart);
+    if (k <= 0.004) return;
+    ctx.save();
+    ctx.translate(g.cx, g.feet);
+    var f = g.f;
+    var coreGlow = ctx.createRadialGradient(0, -CHEST * f, 0, 0, -CHEST * f, 0.14 * f);
+    coreGlow.addColorStop(0, rgba(mix(WARM, [255, 238, 196], 0.62), 0.52 * k));
+    coreGlow.addColorStop(0.42, rgba(mix(MINT, WARM, 0.35), 0.2 * k));
+    coreGlow.addColorStop(1, rgba(WARM, 0));
+    ctx.fillStyle = coreGlow;
+    ctx.fillRect(-0.14 * f, -(CHEST + 0.14) * f, 0.28 * f, 0.28 * f);
+    /* 核心是一点暖金：胸口这颗心是“被养出来的”，不是一块冷白的机器灯。 */
+    ctx.fillStyle = "rgba(" + CORE + "," + 0.94 * k + ")";
+    ctx.beginPath();
+    ctx.arc(0, -CHEST * f, 0.015 * f, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = rgba(mix(MINT, [255, 255, 255], 0.4), 0.5 * k);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    /* 核心是“已经稳定下来的心”：外环用固定半径，不随时间鼓动；
+       数据流动画只留在中景路径与 02 汇聚层，核心区逐帧像素必须完全一致。 */
+    ctx.arc(0, -CHEST * f, 0.034 * f, 0, Math.PI * 2);
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -908,53 +484,70 @@
   /* “我”只剩一只手：从画面右侧伸进来，掌心与四指停在她右袖之外 HAND_GAP 处。
    * 盒子由 handGeom 按她右袖外缘推出来（左缘 = 袖外缘 + 净距），指尖、掌、袖全部落在盒里，
    * 因此两个视口都读得到同一段净距，掌右缘也不会越过 W-24。 */
-  function handGeom(rt) {
+  function handGeom(rt, slot) {
     var W = rt.W;
     var f = rt.H * CAT_H;
-    var cx = W - CAT_X;
+    var fig = figureOf(rt, slot || Math.round(clamp01(rt.frontier.x / 3) * 3));
+    var edge = fig ? fig.cx + fig.bodyHalf * f : W - catXOf(rt.H) + 0.1305 * f;
     var wy = rt.H * GROUND_Y - HAND_TOP * f;
-    /* 掌心 → 指墨迹最外缘：指根偏移 + 指长 + 圆头笔的半线宽与余量。 */
-    var reach = FINGER_BASE + FINGER + 6;
-    var px = Math.min(cx + CAT_ARM_EDGE * f + HAND_GAP + reach, W - 24 - HAND_RX - 2);
+    /* 指根 → 指尖墨迹最外缘：指根偏移 + 指长 + 圆头笔的半线宽与余量。 */
+    var reach = FINGER_BASE + FINGER + 2.5;
+    var px = Math.min(edge + HAND_GAP + reach + 1, W - 24 - HAND_RX - 2);
     return {
       px: px,
       wy: wy,
+      edge: edge,
+      reach: reach,
       left: px - reach - 2,
-      right: px + HAND_RX + 2,
-      top: wy - HAND_RY - 4,
-      bottom: wy + HAND_RY + 4,
+      right: W - 2,
+      top: wy - HAND_RY - 3,
+      bottom: wy + HAND_RY + 3,
     };
   }
 
-  function drawCompanionHand(ctx, rt, alpha) {
+  function drawCompanionHand(ctx, rt, alpha, slot) {
     var k = clamp01(alpha);
     if (k <= 0.004 || !rt.wide) return;
     var W = rt.W;
-    var g = handGeom(rt);
+    var g = handGeom(rt, slot);
     var px = g.px;
     var wy = g.wy;
     var skin = mix(SKIN, WARM, 0.22 + rt.warm * 0.4);
 
-    /* 袖子：从右缘伸进来，越过 W-2 之前淡到不可见。 */
-    var sleeve = ctx.createLinearGradient(px, 0, W - 2, 0);
-    sleeve.addColorStop(0, "rgba(" + BODY + "," + 0.95 * k + ")");
-    sleeve.addColorStop(0.6, "rgba(" + BODY + "," + 0.8 * k + ")");
+    /* 画布比视口宽，右缘多出来的一条永远看不见：把袖子收在视口右缘以内，
+     * 免得墨迹跑到看不见的地方还算进手框。 */
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, wy - 46, Math.max(1, W - 24), 92);
+    ctx.clip();
+
+    /* 前臂：从右缘斜插进来，比旧手长出一截；越往画面外越暗，越过 W-2 之前淡到不可见。 */
+    var sleeve = ctx.createLinearGradient(px - 2, 0, W - 2, 0);
+    sleeve.addColorStop(0, "rgba(" + BODY + "," + 0.8 * k + ")");
+    sleeve.addColorStop(0.62, "rgba(" + BODY + "," + 0.62 * k + ")");
     sleeve.addColorStop(1, "rgba(" + BODY + ",0)");
     ctx.fillStyle = sleeve;
     ctx.beginPath();
-    ctx.moveTo(px - 2, wy - 13);
-    ctx.quadraticCurveTo(W - 40, wy - 17, W - 6, wy - 20);
-    ctx.lineTo(W - 6, wy + 20);
-    ctx.quadraticCurveTo(W - 40, wy + 17, px - 2, wy + 13);
+    ctx.moveTo(px - 2, wy - 18);
+    ctx.quadraticCurveTo((px + W) * 0.5, wy - 22, W - 2, wy - 24);
+    ctx.lineTo(W - 2, wy + 24);
+    ctx.quadraticCurveTo((px + W) * 0.5, wy + 22, px - 2, wy + 18);
     ctx.closePath();
     ctx.fill();
+    /* 前臂上缘一道薄荷侧光，说明这是一条手臂而不是一块暗色。 */
+    ctx.strokeStyle = rgba(mix(MINT, [120, 170, 170], 0.45), 0.34 * k);
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(px + 2, wy - 15);
+    ctx.quadraticCurveTo((px + W) * 0.5, wy - 19, W - 4, wy - 21);
+    ctx.stroke();
 
     /* 袖口一道薄荷细边，读得出手腕的方向。 */
     ctx.strokeStyle = rgba(mix(MINT, [120, 170, 170], 0.4), 0.5 * k);
     ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.moveTo(px - 1, wy - 10);
-    ctx.lineTo(px - 1, wy + 10);
+    ctx.moveTo(px - 1, wy - 12);
+    ctx.lineTo(px - 1, wy + 12);
     ctx.stroke();
 
     /* 掌与指的淡入比袖子快一档：手一出现就是实心的一只手，袖口边缘还留着过渡。 */
@@ -967,28 +560,29 @@
     /* 腕根一小片暗面：把手掌从袖口里“拔”出来，指根与掌心因此有分界。 */
     ctx.fillStyle = rgba(shade, 0.35 * solid);
     ctx.beginPath();
-    ctx.ellipse(px + 3, wy + 1, HAND_RX * 0.62, HAND_RY * 0.7, 0, 0, Math.PI * 2);
+    ctx.ellipse(px + 4, wy + 1, HAND_RX * 0.62, HAND_RY * 0.72, 0, 0, Math.PI * 2);
     ctx.fill();
 
     /* 四指朝她的方向微曲、长短不一，拇指压在下缘：一眼是手，不是一块色块。 */
     ctx.strokeStyle = rgba(skin, 0.95 * solid);
-    ctx.lineWidth = 4;
+    ctx.lineWidth = 5;
     ctx.lineCap = "round";
     for (var i = 0; i < 4; i++) {
-      var fy = wy - 9 + i * 6;
-      var len = FINGER - Math.abs(i - 1.4) * 1.6;
+      var fy = wy - 11 + i * 7;
+      var len = FINGER - Math.abs(i - 1.4) * 1.8;
       ctx.beginPath();
-      ctx.moveTo(px - 6, fy);
-      ctx.quadraticCurveTo(px - 6 - len * 0.6, fy - 1.5, px - 6 - len, fy - 3 + i);
+      ctx.moveTo(px - FINGER_BASE, fy);
+      ctx.quadraticCurveTo(px - FINGER_BASE - len * 0.6, fy - 2, px - FINGER_BASE - len, fy - 4 + i);
       ctx.stroke();
     }
     /* 拇指比四指暗半档，压在下缘，指根不会和四指糊成一块。 */
     ctx.strokeStyle = rgba(shade, 0.9 * solid);
-    ctx.lineWidth = 4.2;
+    ctx.lineWidth = 5.2;
     ctx.beginPath();
-    ctx.moveTo(px - 2, wy + 9);
-    ctx.quadraticCurveTo(px - 10, wy + 12, px - 14, wy + 5);
+    ctx.moveTo(px - 3, wy + 10);
+    ctx.quadraticCurveTo(px - 13, wy + 13, px - 19, wy + 4);
     ctx.stroke();
+    ctx.restore();
   }
 
   /* 02 数据诞生：机器的数据弧线汇聚成猫娘；没有人物事实时只是尚未成形的数据点云。 */
@@ -999,7 +593,7 @@
     var f = H * CAT_H;
     drawServer(ctx, rt, 0.62, 0.68);
     var srcX = W - SERVER_RIGHT - SERVER_W - 4;
-    var targetX = W - CAT_X;
+    var targetX = W - catXOf(H);
     var targetY = ground - f * CHEST;
     var ready = Boolean(rt.state.machineReady);
     if (ready && rt.human && rt.wide) {
@@ -1031,7 +625,7 @@
       }
     }
     if (rt.human && rt.wide) {
-      drawCatGirl(ctx, rt, rt.view.figure || 0, false);
+      drawFigure(ctx, rt, 1, rt.view.figure || 0, false);
     } else if (ready) {
       for (var d = 0; d < 9; d++) {
         var a = (d / 9) * Math.PI * 2 + 0.4;
@@ -1055,13 +649,13 @@
     /* 一条低伏的线从机身连到她脚下：起源与人的关系只剩这一根，不再跨画面。 */
     ctx.beginPath();
     ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
-    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, W - CAT_X, ground - 4);
+    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, W - catXOf(H), ground - 4);
     ctx.strokeStyle = rgba(rt.line, 0.12);
     ctx.lineWidth = 1;
     ctx.stroke();
     drawRings(ctx, rt);
-    if (rt.human && rt.wide) drawCatGirl(ctx, rt, rt.view.figure || 0, false);
-    if (rt.companion && rt.wide) drawCompanionHand(ctx, rt, rt.view.companion || 0);
+    if (rt.human && rt.wide) drawFigure(ctx, rt, 2, rt.view.figure || 0, false);
+    if (rt.companion && rt.wide) drawCompanionHand(ctx, rt, rt.view.companion || 0, 2);
   }
 
   /* 04 成为人：外部数据只剩一条来路，猫娘站定，心层齐备时核心亮起。 */
@@ -1072,21 +666,21 @@
     drawServer(ctx, rt, 0.3);
     ctx.beginPath();
     ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
-    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, W - CAT_X, ground - 4);
+    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, W - catXOf(H), ground - 4);
     ctx.strokeStyle = rgba(rt.line, 0.08);
     ctx.lineWidth = 1;
     ctx.stroke();
     drawRings(ctx, rt);
     if (rt.heart) {
       /* 心亮起时地面也暖：04 段独有的近景光，不与 03 共用同一片地面。 */
-      var glow = ctx.createRadialGradient(W - CAT_X, ground + 6, 0, W - CAT_X, ground + 6, W * 0.42);
+      var glow = ctx.createRadialGradient(W - catXOf(H), ground + 6, 0, W - catXOf(H), ground + 6, W * 0.42);
       glow.addColorStop(0, rgba(mix([200, 150, 90], WARM, 0.45), (0.16 + 0.05 * clamp01(rt.view.love)) * clamp01(rt.view.heart)));
       glow.addColorStop(1, rgba(WARM, 0));
       ctx.fillStyle = glow;
       ctx.fillRect(0, ground - 8, W, H - ground + 8);
     }
-    if (rt.human && rt.wide) drawCatGirl(ctx, rt, rt.view.figure || 0, true);
-    if (rt.companion && rt.wide) drawCompanionHand(ctx, rt, rt.view.companion || 0);
+    if (rt.human && rt.wide) drawFigure(ctx, rt, 3, rt.view.figure || 0, true);
+    if (rt.companion && rt.wide) drawCompanionHand(ctx, rt, rt.view.companion || 0, 3);
   }
 
 
@@ -1107,7 +701,8 @@
   function timeEnvelope(phase, local) {
     if (phase === "accelerate") return 0.35 + 0.65 * local;
     if (phase === "elapse") return 1;
-    if (phase === "settle") return 1 - local;
+    /* 沉积段的淡出比线性更陡：进度到顶时墨迹已经先化开，收尾是渐隐而不是被切掉。 */
+    if (phase === "settle") return Math.pow(1 - local, 2);
     return 0;
   }
 
@@ -1191,7 +786,7 @@
     var cameraX = rt.frontier.x;
     if (target === 1) {
       /* 机器的落点已经在她身后：汇聚线从世界左端的长弧收进她胸口，跨度远超画面三分之一。 */
-      var catX = W - CAT_X;
+      var catX = W - catXOf(H);
       var sourceX = W * 0.1;
       var chestY = ground - H * CAT_H * CHEST;
       ctx.lineWidth = 1;
@@ -1230,7 +825,7 @@
     ctx.fillStyle = veil;
     ctx.fillRect(0, rt.horizon - H * 0.26, W, ground + 8 - (rt.horizon - H * 0.26));
     if (!rt.heart) return;
-    var settleX = W - CAT_X;
+    var settleX = W - catXOf(H);
     var drop = clamp01((progress - 0.1) / 0.9);
     ctx.fillStyle = "rgba(" + CORE + "," + 0.5 * envelope * (1 - 0.3 * drop) + ")";
     ctx.beginPath();
@@ -1635,12 +1230,29 @@
     };
     runtime.line = mix(MACHINE, WARM, Math.min(0.72, runtime.warm * 0.6 + (level >= 4 ? 0.12 : 0)));
     runtime.wide = (Number(frame.viewW) || W) >= NARROW;
-    /* 手与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
-    var hg = handGeom(runtime);
+    /* 手、人物与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
+    var slot = Math.round(Math.max(0, Math.min(3, runtime.frontier.x)));
+    LIVE.catX = catXOf(H);
+    var fig = figureOf(runtime, slot || 1);
+    if (fig) {
+      LIVE.figure.mode = fig.mode;
+      LIVE.figure.charH = fig.charH;
+      LIVE.figure.charTop = fig.feet - fig.charH;
+      LIVE.figure.charFeet = fig.feet;
+      LIVE.figure.bodyHalf = fig.bodyHalf;
+      LIVE.figure.flipped = fig.flipped;
+      LIVE.figure.image.x0 = fig.image.x0;
+      LIVE.figure.image.y0 = fig.image.y0;
+      LIVE.figure.image.x1 = fig.image.x1;
+      LIVE.figure.image.y1 = fig.image.y1;
+    }
+    var hg = handGeom(runtime, slot || 1);
     LIVE.hand.x = W - hg.right;
     LIVE.hand.w = hg.right - hg.left;
     LIVE.hand.y = H * GROUND_Y - hg.top;
     LIVE.hand.h = hg.bottom - hg.top;
+    LIVE.hand.reach = hg.reach;
+    LIVE.hand.forearm = Math.hypot(W - hg.px + 10, 0.09 * H);
     LIVE.server.height = SERVER_H * H;
     return runtime;
   }
@@ -1653,7 +1265,8 @@
   /* 只读绘制指标：探针从这里取锚点与断点，测试与绘制只有一个数字来源。 */
   var METRICS = Object.freeze({
     groundY: GROUND_Y,
-    catX: CAT_X,
+    get catX() { return LIVE.catX; },
+    figure: LIVE.figure,
     catH: CAT_H,
     catHalfWidth: CAT_HALF,
     cat: Object.freeze({ halfWidth: CAT_HALF, height: CAT_H }),
@@ -1675,5 +1288,10 @@
     }),
   });
 
-  window.BHStoryArt = Object.freeze({ drawWorld: drawWorld, drawPageEdge: drawPageEdge, METRICS: METRICS });
+  window.BHStoryArt = Object.freeze({
+    drawWorld: drawWorld,
+    drawPageEdge: drawPageEdge,
+    METRICS: METRICS,
+    assetsReady: assetsReady,
+  });
 })();

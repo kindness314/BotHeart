@@ -340,6 +340,11 @@
     raf = requestAnimationFrame(tick);
   }
   var last = performance.now();
+  /* 立绘还在解码时首帧可能先画在无图的画面上；两张图都就绪后补一次重绘，
+   * 减少动态（没有 rAF 循环）下才不会停在空白人物上。 */
+  document.addEventListener("bh:assets", function () {
+    if (!running) draw(performance.now(), 0);
+  });
   document.addEventListener("bh:shot", function (event) {
     var detail = event.detail || {};
     shot.active = Boolean(detail.active);
