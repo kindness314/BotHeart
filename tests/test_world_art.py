@@ -314,6 +314,7 @@ def _style_alpha(style) -> float:
 def _response_ink_circles(scene: dict) -> list[dict]:
     """02 回应层真正落笔的圆：一圈外弧 + 两枚光点本体 + 各自的光晕。
 
+    外弧是描边：中心线半径之外还有半个线宽，墨迹最外沿是 `radius + width/2`。
     汇聚弧是 alpha 0.14–0.2 的贝塞尔（`< 0.3` 不算可见墨迹），机器剪影的椭圆
     只记录圆心没有半径，两者都不会混进来。
     """
@@ -323,7 +324,16 @@ def _response_ink_circles(scene: dict) -> list[dict]:
             path = event.get("path") or []
             arcs = [seg for seg in path if seg[0] == "A"]
             if len(path) == 1 and len(arcs) == 1 and _style_alpha(event.get("style")) >= 0.3:
-                circles.append({"kind": "arc", "x": float(arcs[0][1]), "y": float(arcs[0][2]), "r": float(arcs[0][3])})
+                radius = float(arcs[0][3])
+                width = float(event.get("width") or 0)
+                circles.append({
+                    "kind": "arc",
+                    "x": float(arcs[0][1]),
+                    "y": float(arcs[0][2]),
+                    "radius": radius,
+                    "width": width,
+                    "r": radius + width / 2,
+                })
         elif event.get("op") == "fill" and event.get("arc"):
             radius = float(event["arc"]["r"])
             if radius >= 2:
@@ -743,6 +753,36 @@ def test_response_box_wraps_the_boosted_arc_and_glow_halos(tmp_path: Path) -> No
         reaches[name] = x1 - x0
 
     assert reaches["mid"] < reaches["big"], f"1800 的回应墨迹必须明显大于 1266：{reaches}"
+
+
+# 视口再大也画不出画布之外：这里取一档让弧线线宽撞到 2px 上限的视口，
+# 外弧最外沿＝中心线半径 + 1px，包络必须覆盖这 1px，而不是靠整体 padding 掩盖。
+STROKE_CAP = {"W": 1968, "H": 1248, "viewW": 1920}
+
+
+def test_response_arc_envelope_includes_the_stroke_width(tmp_path: Path) -> None:
+    spec = {
+        "name": "stroke-cap", "x": 1, "now": 0, "dt": 0, "level": 2,
+        "state": HUMAN, "view": {"warm": 1.0, "companion": 0.0},
+    }
+    spec.update(STROKE_CAP)
+    scene = _draw(tmp_path, [spec])[0]
+    box = scene["metrics"]["response"]
+    arcs = [circle for circle in _response_ink_circles(scene) if circle["kind"] == "arc"]
+    assert len(arcs) == 1, f"02 必须恰好画一圈外弧：{arcs}"
+    arc = arcs[0]
+    assert arc["width"] == pytest.approx(2.0), f"这一档外弧线宽必须撞到 2px 上限：{arc['width']}"
+    assert arc["r"] == pytest.approx(arc["radius"] + 1.0)
+
+    right_ink = arc["x"] + arc["r"]
+    assert box["x1"] >= right_ink - 0.01, (
+        f"指标盒右边界 {box['x1']} 漏掉含线宽的外弧墨迹 {right_ink}（半线宽 1px）"
+    )
+    assert abs(box["x1"] - right_ink) <= 0.5, (
+        f"指标盒右边界 {box['x1']} 与真实墨迹 {right_ink} 不符：不允许整体 padding"
+    )
+    for edge, ink in (("x0", arc["x"] - arc["r"]), ("y0", arc["y"] - arc["r"]), ("y1", arc["y"] + arc["r"])):
+        assert abs(box[edge] - ink) <= 0.5, f"指标盒 {edge}={box[edge]} 未贴合含线宽的外弧 {ink}"
 
 
 def test_docs_describe_the_narrow_thumbnail_orbit() -> None:

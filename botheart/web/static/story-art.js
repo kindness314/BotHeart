@@ -84,7 +84,7 @@
   var LIVE = {
     band: { cx: 150, right: 150 },
     response: {
-      cx: 1, cy: 1, r: 1, out: 1, dot: 1, halo: 1,
+      cx: 1, cy: 1, r: 1, width: 1, out: 1, dot: 1, halo: 1,
       blueX: 1, blueY: 1, warmX: 2, warmY: 1, warmHalo: 1,
       x0: 1, y0: 1, x1: 2, y1: 2,
     },
@@ -138,6 +138,7 @@
       return {
         cx: mini.cx, cy: mini.cy,
         r: 13 * k,
+        width: 1,
         out: 18 * k,
         dot: 4 * k,
         halo: 8 * k,
@@ -160,19 +161,24 @@
     var warmX = cx + H * RESP_WARM_X;
     var warmY = cy - H * RESP_WARM_Y;
     var warmHalo = halo * 0.72;
+    /* 外弧是描边：墨迹最外沿是中心线半径 + 半个线宽（1800 时约 1px），
+     * 半线宽必须进包络，否则最右/最上的那一条会被探针漏掉。 */
+    var width = clamp(1.2 * s, 1, 2);
+    var reach = r + width / 2;
     /* 盒子是绘制几何的包络：外弧按 boost 后的半径，两枚光点各自带上光晕；
      * 探针与净距都只读这里，所以不能再用与 boost 无关的常数兜底。 */
     return {
       cx: cx, cy: cy,
       r: r,
+      width: width,
       out: H * RESP_OUT * boost,
       dot: dot,
       halo: halo,
       blueX: blueX, blueY: blueY, warmX: warmX, warmY: warmY, warmHalo: warmHalo,
-      x0: Math.min(cx - r, blueX - halo, warmX - warmHalo),
-      y0: Math.min(cy - r, blueY - halo, warmY - warmHalo),
-      x1: Math.max(cx + r, blueX + halo, warmX + warmHalo),
-      y1: Math.max(cy + r, blueY + halo, warmY + warmHalo),
+      x0: Math.min(cx - reach, blueX - halo, warmX - warmHalo),
+      y0: Math.min(cy - reach, blueY - halo, warmY - warmHalo),
+      x1: Math.max(cx + reach, blueX + halo, warmX + warmHalo),
+      y1: Math.max(cy + reach, blueY + halo, warmY + warmHalo),
     };
   }
   function orbitPhase(rt) {
@@ -552,7 +558,7 @@
       ctx.beginPath();
       ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
       ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
-      ctx.lineWidth = clamp(1.2 * viewScaleOf(rt), 1, 2);
+      ctx.lineWidth = g.width;
       ctx.stroke();
 
       /* 蓝点为主：半径与墨量都明显强于暖点；暖点只是刚刚亮起的一点回应。 */
@@ -585,7 +591,7 @@
       ctx.beginPath();
       ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
       ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
-      ctx.lineWidth = 1;
+      ctx.lineWidth = g.width;
       ctx.stroke();
       drawGlowDot(ctx, g.blueX, g.blueY, g.dot, BLUE, 0.9, g.halo);
       drawGlowDot(ctx, g.warmX, g.warmY, g.dot * 0.8, RED_WARM, 0.55, g.warmHalo);
@@ -1304,6 +1310,7 @@
     LIVE.response.cx = resp.cx;
     LIVE.response.cy = resp.cy;
     LIVE.response.r = resp.r;
+    LIVE.response.width = resp.width;
     LIVE.response.out = resp.out;
     LIVE.response.dot = resp.dot;
     LIVE.response.halo = resp.halo;
