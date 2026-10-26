@@ -427,10 +427,14 @@ def build(path: Path, name: str) -> dict:
         thr = float(np.quantile(edge_field[inside], 0.90))
         edges = (edge_field > max(thr, 0.03)) & edge_in
         skeleton = thin(edges)
-        detail_paths = trace_paths(skeleton, 90.0)
+        # 细节线以“身高的 5%”为最短长度：固定 90px 对平涂的 E0 太严，
+        # 她身上只剩一条内部线，等于没有内部结构。
+        detail_paths = trace_paths(skeleton, 0.05 * char_h)
     else:
         detail_paths = []
-    details = [detail_d(to_local(path), False) for path in detail_paths[:20]]
+    # detail_d 内部已经把坐标归一化到她的身高/身体轴，这里只传原始像素点：
+    # 再套一层 to_local 会把每个点压回原点附近，细节线全长坍缩成一个点。
+    details = [detail_d(path, False) for path in detail_paths[:20]]
 
     outline_d, outline_pts = path_d(silhouette)
     tone_rows = []
