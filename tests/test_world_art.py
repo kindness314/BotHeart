@@ -303,6 +303,48 @@ def _core_box(scene: dict) -> tuple[float, float, float, float]:
     return (core["x0"], core["y0"], core["x1"], core["y1"])
 
 
+def _style_alpha(style) -> float:
+    """渐变（光晕）整圆都算墨迹，所以非 rgba 字串一律按不透明处理。"""
+    if not isinstance(style, str):
+        return 1.0
+    match = _RGBA_RE.match(style)
+    return float(match.group(4) or 1) if match else 1.0
+
+
+def _response_ink_circles(scene: dict) -> list[dict]:
+    """02 回应层真正落笔的圆：一圈外弧 + 两枚光点本体 + 各自的光晕。
+
+    汇聚弧是 alpha 0.14–0.2 的贝塞尔（`< 0.3` 不算可见墨迹），机器剪影的椭圆
+    只记录圆心没有半径，两者都不会混进来。
+    """
+    circles: list[dict] = []
+    for event in scene["events"]:
+        if event.get("op") == "stroke":
+            path = event.get("path") or []
+            arcs = [seg for seg in path if seg[0] == "A"]
+            if len(path) == 1 and len(arcs) == 1 and _style_alpha(event.get("style")) >= 0.3:
+                circles.append({"kind": "arc", "x": float(arcs[0][1]), "y": float(arcs[0][2]), "r": float(arcs[0][3])})
+        elif event.get("op") == "fill" and event.get("arc"):
+            radius = float(event["arc"]["r"])
+            if radius >= 2:
+                circles.append({
+                    "kind": "fill",
+                    "x": float(event["arc"]["x"]),
+                    "y": float(event["arc"]["y"]),
+                    "r": radius,
+                })
+    return circles
+
+
+def _response_envelope(circles: list[dict]) -> tuple[float, float, float, float]:
+    return (
+        min(circle["x"] - circle["r"] for circle in circles),
+        min(circle["y"] - circle["r"] for circle in circles),
+        max(circle["x"] + circle["r"] for circle in circles),
+        max(circle["y"] + circle["r"] for circle in circles),
+    )
+
+
 def test_figure_assets_are_gone() -> None:
     remaining = [str(path.relative_to(ROOT)) for path in FIGURE_FILES if path.exists()]
     assert remaining == [], f"人物资产必须全部删除：{remaining}"
@@ -666,10 +708,57 @@ def test_orbit_sizes_are_clamped_on_extreme_viewports(tmp_path: Path) -> None:
         assert warm["r"] >= 2.5, "红暖光点在任何界面都必须看得见"
 
 
+# “窄屏…省略”只在三种情况下成立：已否定、已标注被取代的历史条目，或指另一层
+# 契约（边缘动作、数据空间等）。任何新的“窄屏整层省略回应”都会立刻失败。
+_OMISSION_OK = ("不再", "删除", "取代", "当时", "旧口径", "历史", "边缘", "动作", "数据空间", "汇聚弧", "地面线")
+
+
+def test_response_box_wraps_the_boosted_arc_and_glow_halos(tmp_path: Path) -> None:
+    specs = []
+    for name, viewport in (("mid", MID), ("big", BIG)):
+        spec = {
+            "name": name, "x": 1, "now": 0, "dt": 0, "level": 2,
+            "state": HUMAN, "view": {"warm": 1.0, "companion": 0.0},
+        }
+        spec.update(viewport)
+        specs.append(spec)
+    scenes = {scene["name"]: scene for scene in _draw(tmp_path, specs)}
+
+    reaches: dict[str, float] = {}
+    for name in ("mid", "big"):
+        scene = scenes[name]
+        box = scene["metrics"]["response"]
+        circles = _response_ink_circles(scene)
+        assert circles, f"{name}: 02 必须真的画出外弧与两枚光点"
+        x0, y0, x1, y1 = _response_envelope(circles)
+        assert box["x0"] <= x0 + 0.01, f"{name}: 指标盒左边界 {box['x0']} 漏掉墨迹 {x0}"
+        assert box["y0"] <= y0 + 0.01, f"{name}: 指标盒上边界 {box['y0']} 漏掉墨迹 {y0}"
+        assert box["x1"] >= x1 - 0.01, f"{name}: 指标盒右边界 {box['x1']} 漏掉墨迹 {x1}"
+        assert box["y1"] >= y1 - 0.01, f"{name}: 指标盒下边界 {box['y1']} 漏掉墨迹 {y1}"
+        # 边界必须由绘制几何推出来，而不是一个跟 boost 无关的常数兜底。
+        for edge, ink in (("x0", x0), ("y0", y0), ("x1", x1), ("y1", y1)):
+            assert abs(box[edge] - ink) <= 0.75, (
+                f"{name}: 指标盒 {edge}={box[edge]} 未贴合真实墨迹 {ink}"
+            )
+        reaches[name] = x1 - x0
+
+    assert reaches["mid"] < reaches["big"], f"1800 的回应墨迹必须明显大于 1266：{reaches}"
+
+
 def test_docs_describe_the_narrow_thumbnail_orbit() -> None:
     ui = _source(ROOT / "docs" / "BOTHEART_UI.md")
     progress = _source(ROOT / "docs" / "PROGRESS.md")
     assert "缩略" in ui, "BOTHEART_UI.md 必须说明窄屏保留缩略轨道"
     assert "缩略" in progress, "PROGRESS.md 必须记录窄屏缩略轨道"
-    for stale in ("窄屏整层省略", "<1100px 整个省略", "整段省略"):
-        assert stale not in ui, f"BOTHEART_UI.md 仍写着窄屏整体省略：{stale}"
+    assert "红蓝轨道适配大小界面" in progress, "PROGRESS.md 必须记录响应式轨道这一版"
+    for name, text in (("BOTHEART_UI.md", ui), ("PROGRESS.md", progress)):
+        for stale in ("窄屏整层省略", "<1100px 整个省略", "整段省略"):
+            assert stale not in text, f"{name} 仍写着窄屏整体省略：{stale}"
+        # 同一份旧口径不得以别的措辞留在另一份文档里：任何“窄屏…省略”都必须是
+        # 否定（不再省略）、已标注被取代的历史条目，或另一层契约（边缘动作等）。
+        stale_lines = [
+            line for line in text.splitlines()
+            if "省略" in line and ("窄屏" in line or "1100" in line)
+            and not any(ok in line for ok in _OMISSION_OK)
+        ]
+        assert stale_lines == [], f"{name} 仍有未标注的窄屏省略口径：{stale_lines}"

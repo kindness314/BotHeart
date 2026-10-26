@@ -44,7 +44,6 @@
   var RESP_Y = 0.39;
   var RESP_R = 0.075;
   var RESP_OUT = 0.105;
-  var RESP_BOX = 0.095;
   var RESP_BLUE_X = 0.045;
   var RESP_BLUE_Y = 0.004;
   var RESP_WARM_X = 0.052;
@@ -84,7 +83,11 @@
    * METRICS 冻结的只是顶层，这几个嵌套对象是活的单一来源。 */
   var LIVE = {
     band: { cx: 150, right: 150 },
-    response: { cx: 1, cy: 1, r: 1, out: 1, dot: 1, halo: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
+    response: {
+      cx: 1, cy: 1, r: 1, out: 1, dot: 1, halo: 1,
+      blueX: 1, blueY: 1, warmX: 2, warmY: 1, warmHalo: 1,
+      x0: 1, y0: 1, x1: 2, y1: 2,
+    },
     link: {
       x0: 1, y0: 1, x1: 2, y1: 2, blueX: 1, blueY: 1, redX: 2, redY: 2,
       radius: 1, halo: 1, ax: 1, ay: 1, width: 1,
@@ -138,22 +141,38 @@
         out: 18 * k,
         dot: 4 * k,
         halo: 8 * k,
+        blueX: mini.cx - 9 * k, blueY: mini.cy + 1.5 * k,
+        warmX: mini.cx + 10 * k, warmY: mini.cy - 2 * k, warmHalo: 6 * k,
         x0: mini.cx - mini.ax - mini.halo, y0: mini.cy - mini.ay - mini.halo,
         x1: mini.cx + mini.ax + mini.halo, y1: mini.cy + mini.ay + mini.halo,
       };
     }
     var cx = bandCxOf(rt.W, rt.H);
-    var cy = rt.H * RESP_Y;
-    var half = rt.H * RESP_BOX;
+    var H = rt.H;
+    var cy = H * RESP_Y;
     var s = viewScaleOf(rt);
     var boost = clamp(0.55 + 0.45 * s, 0.9, 1.3);
+    var r = H * RESP_R * boost;
+    var dot = clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX);
+    var halo = dot * ORBIT_HALO_RATIO;
+    var blueX = cx - H * RESP_BLUE_X;
+    var blueY = cy + H * RESP_BLUE_Y;
+    var warmX = cx + H * RESP_WARM_X;
+    var warmY = cy - H * RESP_WARM_Y;
+    var warmHalo = halo * 0.72;
+    /* 盒子是绘制几何的包络：外弧按 boost 后的半径，两枚光点各自带上光晕；
+     * 探针与净距都只读这里，所以不能再用与 boost 无关的常数兜底。 */
     return {
       cx: cx, cy: cy,
-      r: rt.H * RESP_R * boost,
-      out: rt.H * RESP_OUT * boost,
-      dot: clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX),
-      halo: clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX) * ORBIT_HALO_RATIO,
-      x0: cx - half, y0: cy - half, x1: cx + half, y1: cy + half,
+      r: r,
+      out: H * RESP_OUT * boost,
+      dot: dot,
+      halo: halo,
+      blueX: blueX, blueY: blueY, warmX: warmX, warmY: warmY, warmHalo: warmHalo,
+      x0: Math.min(cx - r, blueX - halo, warmX - warmHalo),
+      y0: Math.min(cy - r, blueY - halo, warmY - warmHalo),
+      x1: Math.max(cx + r, blueX + halo, warmX + warmHalo),
+      y1: Math.max(cy + r, blueY + halo, warmY + warmHalo),
     };
   }
   function orbitPhase(rt) {
@@ -539,13 +558,13 @@
       /* 蓝点为主：半径与墨量都明显强于暖点；暖点只是刚刚亮起的一点回应。 */
       drawGlowDot(
         ctx,
-        g.cx - H * RESP_BLUE_X, g.cy + H * RESP_BLUE_Y,
+        g.blueX, g.blueY,
         g.dot, BLUE, 0.9, g.halo
       );
       drawGlowDot(
         ctx,
-        g.cx + H * RESP_WARM_X, g.cy - H * RESP_WARM_Y,
-        g.dot * 0.62, RED_WARM, 0.55, g.halo * 0.72
+        g.warmX, g.warmY,
+        g.dot * 0.62, RED_WARM, 0.55, g.warmHalo
       );
     } else {
       /* 还没有回应事实：只剩一圈尚未聚拢的点云，径小、墨淡。 */
@@ -562,15 +581,14 @@
   /* 窄屏 02：同一套蓝主暖弱的回应，缩成顶部右侧留白里的一条小弧与两点。
      正文不动，也不再有横跨画面的数据空间与汇聚弧。 */
   function drawMiniResponse(ctx, rt, g) {
-    var k = miniScaleOf(rt);
     if (rt.human) {
       ctx.beginPath();
       ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
       ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
       ctx.lineWidth = 1;
       ctx.stroke();
-      drawGlowDot(ctx, g.cx - 9 * k, g.cy + 1.5 * k, 4 * k, BLUE, 0.9, 8 * k);
-      drawGlowDot(ctx, g.cx + 10 * k, g.cy - 2 * k, 3.2 * k, RED_WARM, 0.55, 6 * k);
+      drawGlowDot(ctx, g.blueX, g.blueY, g.dot, BLUE, 0.9, g.halo);
+      drawGlowDot(ctx, g.warmX, g.warmY, g.dot * 0.8, RED_WARM, 0.55, g.warmHalo);
       return;
     }
     /* 还没有回应事实：缩略图里只是一小圈尚未聚拢的点。 */
@@ -1289,6 +1307,11 @@
     LIVE.response.out = resp.out;
     LIVE.response.dot = resp.dot;
     LIVE.response.halo = resp.halo;
+    LIVE.response.blueX = resp.blueX;
+    LIVE.response.blueY = resp.blueY;
+    LIVE.response.warmX = resp.warmX;
+    LIVE.response.warmY = resp.warmY;
+    LIVE.response.warmHalo = resp.warmHalo;
     LIVE.response.x0 = resp.x0;
     LIVE.response.y0 = resp.y0;
     LIVE.response.x1 = resp.x1;
