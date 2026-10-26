@@ -27,7 +27,7 @@
   var TIME_ACCELERATE_END = 0.15;
   var TIME_ELAPSE_END = 0.75;
   var state = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0, scene: "status", page: "status" };
-  var view = { figure: 0, warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
+  var view = { warm: 0, rings: 0, companion: 0, love: 0, heart: 0 };
   var shot = { active: false, progress: 1, direction: 1 };
   var world = { from: 0, to: 0, x: 0, start: 0, duration: WORLD_MOVE_MS, active: false, progress: 1 };
   var edge = { page: "status", start: 0, duration: EDGE_MS, active: false, progress: 1 };
@@ -275,21 +275,18 @@
     var snap = dt <= 0;
     var level = levelOf();
     var human = state.humanPresent || state.sessionCount > 0;
-    var targetFigure = human ? 1 : 0;
     var targetWarm = level >= 3 ? 1 : 0;
     var targetRings = state.memoryCount > 0 ? 1 : 0;
     var targetCompanion = human && state.activeDays >= 2 ? 1 : 0;
     var targetLove = level >= 5 ? 1 : 0;
     var targetHeart = level >= 6 ? 1 : 0;
     if (snap) {
-      view.figure = targetFigure;
       view.warm = targetWarm;
       view.rings = targetRings;
       view.companion = targetCompanion;
       view.love = targetLove;
       view.heart = targetHeart;
     } else {
-      view.figure += (targetFigure - view.figure) * clear(dt, 3.2);
       view.warm += (targetWarm - view.warm) * clear(dt, 1.1);
       view.rings += (targetRings - view.rings) * clear(dt, 2.4);
       view.companion += (targetCompanion - view.companion) * clear(dt, 1.8);

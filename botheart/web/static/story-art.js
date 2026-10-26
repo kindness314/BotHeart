@@ -5,9 +5,10 @@
  *
  * 四段共享同一条地平线与同一条数据路径；摄影机在 world.x 上横移，
  * 近景只按 (slot - world.x) * W 平移，不做槽内裁剪，也不做半透明叠影。
- * 段内元素严格按“段位 × 真实事实”出现：
- *   01 机器 → 02 数据汇聚成人 → 03 加入“我”、年轮与日期刻度 → 04 外部数据退去、
- *   心层齐备时核心落入少女胸中。宽屏（≥1100px）人物完整站在右侧视觉带，窄屏不画人物。
+ * 画面上没有任何人物、手、头或躯干：世界只由机器、数据、年轮与几个抽象标记构成。
+ *   01 机器 → 02 第二个回应节律在柔和的数据空间里出现 → 03 两个节点由一条弧连接
+ *   （陪伴）→ 04 外部数据退去、视觉带中央留下一枚稳定核心（心）。
+ * 宽屏（≥1100px）抽象标记落在右侧视觉带，窄屏整层省略，正文不压缩。
  */
 (function () {
   "use strict";
@@ -25,76 +26,85 @@
   var RING_BASE = 30;
   var RING_STEP = 36;
   var NARROW = 1100;
-  /* 唯一的完整人物：凯尔希（凯尔希 © Hypergryph / 明日方舟）。
-   * 画面上没有一张位图：轮廓、明暗层次与内部线都是 scripts/trace_kaltsit.py 从官方立绘
-   * 离线描出的矢量路径（/static/kaltsit-paths.js），运行时只 new Path2D 并缩放。
-   * 02 是 E0 轮廓的半成形，03 是同一轮廓成形，04 换成 E2 轮廓。
-   * 人物身体轴距画布右缘 catXOf(H)，身高 = H * CAT_H，脚底落在地平线上。 */
-  var CAT_H = 0.44;
-  var SHAPES = typeof window !== "undefined" ? window.BHKaltsitPaths || null : null;
-  var FIG_SPEC = {
-    1: { mode: "e0", scale: 0.955, alpha: 0.72, ink: 0.3 },
-    2: { mode: "e0", scale: 1, alpha: 1, ink: 1 },
-    3: { mode: "e2", scale: 1, alpha: 1, ink: 1 },
-  };
-  /* 机器是起源，退到右侧视觉带里：卡片右缘之外、凯尔希左侧。 */
+  /* 抽象标记全部落在右侧视觉带里：机器是起源，标记是这条世界长卷上“事实出现”的证据。 */
   var SERVER_RIGHT = 234;
   var SERVER_W = 58;
   var SERVER_H = 0.3;
-  var CHEST = 0.62;
   var MINT = [150, 234, 202];
   var COOL = [126, 196, 224];
-  /* “我”不再是一只手：一个冷色节点停在画面左缘外，一个暖色节点落在她身侧，
-   * 两者之间只有一条弧。陪伴是“连起来了”，不是“伸过来一只手”。 */
-  /* 连接符号：暖节点离她轮廓左缘 0.06f、冷节点再往左 0.36f。锚在轮廓左缘而不是身体中轴——
-     E2 的外套与前景比她本人宽一倍，按中轴摆会把暖节点压在她的衣摆上。 */
-  var LINK_GAP = 0.06;
-  var LINK_SPAN = 0.36;
-  var LINK_HEIGHT = 0.86;
-  var LINK_LIFT = 0.09;
-  /* 人物与机器的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
+  /* 视觉带中心：小视口固定让出 150px，高视口随高度外推；视觉带本身仍宽 240px。 */
+  var BAND_MIN = 150;
+  var BAND_SLOPE = 0.125;
+  var BAND_PAD = 40;
+  /* 02 第二个回应节律：两圈 300° 的弧，半径固定、相位错开；中心落点不锚在任何身体上。 */
+  var RESP_Y = 0.39;
+  var RESP_R = 0.075;
+  var RESP_OUT = 0.105;
+  var RESP_BOX = 0.095;
+  /* 03 陪伴：冷、暖两个节点以视觉带中心对称，一条上拱弧把它们连起来（不锚身体）。 */
+  var LINK_Y = 0.60;
+  var LINK_DX = 0.11;
+  var LINK_LIFT = 0.1;
+  var LINK_PEAK = 0.05;
+  /* 04 稳定核心：视觉带中央的一点暖金，外环固定半径、不随时间脉动。 */
+  var CORE_Y = 0.52;
+  var CORE_RING = 0.03;
+  var CORE_DOT = 0.011;
+  var CORE_GLOW = 0.05;
+  /* 抽象标记的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
    * METRICS 冻结的只是顶层，这几个嵌套对象是活的单一来源。 */
   var LIVE = {
-    catX: 150,
-    figure: {
-      mode: "",
-      scale: 1,
-      charH: 1,
-      charTop: 1,
-      charFeet: 2,
-      bodyHalf: 0.13,
-      box: { x0: 1, y0: 1, x1: 2, y1: 2 },
-      char: { x0: 1, y0: 1, x1: 2, y1: 2 },
-    },
-    link: { x0: 1, y0: 1, x1: 2, y1: 2, w: 1, h: 1, coolX: 1, coolY: 1, warmX: 2, warmY: 2 },
+    band: { cx: 150, right: 150 },
+    response: { cx: 1, cy: 1, r: 1, out: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
+    link: { x0: 1, y0: 1, x1: 2, y1: 2, coolX: 1, coolY: 1, warmX: 2, warmY: 2 },
+    core: { cx: 1, cy: 1, r: 1, glow: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
     server: { rightInset: SERVER_RIGHT, width: SERVER_W, height: 0 },
   };
-  /* 人物中心距画布右缘：小视口停在 150，高视口随高度外推，1800 视口下让出更宽的右侧视觉带。 */
-  function catXOf(H) {
-    return Math.max(150, 0.125 * H + 40);
+  function bandRightOf(H) {
+    return Math.max(BAND_MIN, BAND_SLOPE * H + BAND_PAD);
   }
-  /* 矢量路径只解析一次：Path2D 在首次绘制时按模式建好并缓存，之后每帧只 fill/stroke。
-   * 路径数据缺失或环境没有 Path2D 时返回 null，人物整层不画（不退回任何位图）。 */
-  var PATH_CACHE = {};
-
-  function pathsFor(mode) {
-    if (!SHAPES || !SHAPES[mode]) return null;
-    var cached = PATH_CACHE[mode];
-    if (cached) return cached;
-    if (typeof Path2D !== "function") return null;
-    var shape = SHAPES[mode];
-    var built = { outline: new Path2D(shape.outline), tones: [], details: [] };
-    var tones = shape.tones || [];
-    var i;
-    for (i = 0; i < tones.length; i++) {
-      built.tones.push({ path: new Path2D(tones[i].d), color: tones[i].color });
-    }
-    var details = shape.details || [];
-    for (i = 0; i < details.length; i++) {
-      built.details.push(new Path2D(details[i]));
-    }
-    PATH_CACHE[mode] = built;
-    return built;
+  function bandCxOf(W, H) {
+    return W - bandRightOf(H);
+  }
+  function responseGeom(rt) {
+    var cx = bandCxOf(rt.W, rt.H);
+    var cy = rt.H * RESP_Y;
+    var half = rt.H * RESP_BOX;
+    return {
+      cx: cx, cy: cy,
+      r: rt.H * RESP_R,
+      out: rt.H * RESP_OUT,
+      x0: cx - half, y0: cy - half, x1: cx + half, y1: cy + half,
+    };
+  }
+  function linkGeom(rt) {
+    var H = rt.H;
+    var cx = bandCxOf(rt.W, H);
+    var y = H * LINK_Y;
+    var dx = H * LINK_DX;
+    var reach = H * 0.05;
+    return {
+      cool: { x: cx - dx, y: y },
+      warm: { x: cx + dx, y: y },
+      mid: { x: cx, y: y - H * LINK_LIFT },
+      x0: cx - dx - reach,
+      y0: y - H * LINK_PEAK - 8,
+      x1: cx + dx + reach,
+      y1: y + reach,
+    };
+  }
+  function coreGeom(rt) {
+    var H = rt.H;
+    var cx = bandCxOf(rt.W, H);
+    var cy = H * CORE_Y;
+    var glow = H * CORE_GLOW;
+    return {
+      cx: cx, cy: cy,
+      r: H * CORE_RING,
+      dot: H * CORE_DOT,
+      glow: glow,
+      x0: cx - glow, y0: cy - glow, x1: cx + glow, y1: cy + glow,
+    };
   }
 
   function rgba(c, a) {
@@ -248,9 +258,9 @@
     ctx.save();
     ctx.translate(dx, 0);
     if (slot === 0) drawMachineSlot(ctx, rt, { dim: 1 });
-    else if (slot === 1) drawBirthSlot(ctx, rt);
+    else if (slot === 1) drawResponseSlot(ctx, rt);
     else if (slot === 2) drawCompanionSlot(ctx, rt);
-    else drawHumanSlot(ctx, rt);
+    else drawCoreSlot(ctx, rt);
     ctx.restore();
   }
 
@@ -337,114 +347,80 @@
     }
   }
 
-  /* 人物几何：路径坐标以“身高 = 1、脚底 y = 0、身体轴 x = 0”为单位，
-   * 这里把单位换成像素。`box` 是这条轮廓真正落到的画布范围（含 E2 轮廓带出的一点点背景），
-   * `char` 是她本人的包围盒——探针用 `box` 检查“整个人在视口里”，用 `char` 判断她够不够大。 */
-  function figureOf(rt, slot) {
-    var spec = FIG_SPEC[slot];
-    if (!spec) return null;
-    var shape = SHAPES && SHAPES[spec.mode];
-    if (!shape) return null;
-    var f = rt.H * CAT_H * spec.scale;
-    var cx = rt.W - catXOf(rt.H);
-    var feet = rt.H * GROUND_Y;
-    var sc = shape.scene || { left: -0.16, right: 0.16, top: -1, bottom: 0 };
-    var ch = shape.char || sc;
-    return {
-      mode: spec.mode,
-      scale: spec.scale,
-      alpha: spec.alpha,
-      ink: spec.ink,
-      cx: cx,
-      feet: feet,
-      f: f,
-      charH: f,
-      bodyHalf: Math.max(Math.abs(ch.left), Math.abs(ch.right)) * f,
-      box: {
-        x0: cx + sc.left * f, y0: feet + sc.top * f,
-        x1: cx + sc.right * f, y1: feet + sc.bottom * f,
-      },
-      char: {
-        x0: cx + ch.left * f, y0: feet + ch.top * f,
-        x1: cx + ch.right * f, y1: feet + ch.bottom * f,
-      },
-    };
-  }
+  /* 02 第二个回应节律：机器的数据在右侧视觉带中央汇聚成一片柔和的数据空间，
+   * 人事实成立后浮出两圈 300° 的回应弧（外圈相位错开）。这里没有任何人形：
+   * 回应只以节律与落点出现，画布上不存在手、头或躯干。 */
+  function drawResponseSlot(ctx, rt) {
+    var H = rt.H;
+    var ready = Boolean(rt.state.machineReady);
+    var g = responseGeom(rt);
+    drawServer(ctx, rt, 0.62, 0.68);
+    if (!ready || !rt.wide) return;
+    var srcX = rt.W - SERVER_RIGHT - SERVER_W - 4;
 
-  /* 把当下阶段的矢量轮廓画进右侧视觉带：先一层人物背后的光晕，再按轮廓裁出人物，
-   * 依次落剪影底色 → 六级明暗 → 内部线 → 薄荷轮廓光；04 心层齐备时把心核压在她胸口。
-   * 02 只画到六成墨量与三成明暗，像是刚被数据拼出来的人。 */
-  function drawFigure(ctx, rt, slot, alpha, withCore) {
-    var g = figureOf(rt, slot);
-    if (!g || !rt.wide) return;
-    var paths = pathsFor(g.mode);
-    if (!paths) return;
-    var a = clamp01(alpha == null ? 1 : alpha) * g.alpha;
-    if (a <= 0.004) return;
-    var f = g.f;
-    var rim = mix(MINT, WARM, 0.2 + rt.warm * 0.5);
+    if (rt.human && rt.wide) {
+      /* 柔和的数据空间：一整片很淡的横向空间，让 02 在世界尺度上就和机器段不同，
+         而不是只在视觉带里多两笔。它是回应事实的一部分，无人时整片不出现。 */
+      var space = ctx.createLinearGradient(rt.W * 0.3, 0, rt.W - SERVER_RIGHT, 0);
+      space.addColorStop(0, rgba(MINT, 0));
+      space.addColorStop(0.45, rgba(MINT, 0.12));
+      space.addColorStop(1, rgba(MINT, 0.06));
+      ctx.fillStyle = space;
+      ctx.fillRect(rt.W * 0.3, H * 0.16, rt.W * 0.7 - SERVER_RIGHT, H * 0.52);
 
-    var halo = ctx.createRadialGradient(g.cx, g.feet - 0.55 * f, 0, g.cx, g.feet - 0.55 * f, 0.46 * f);
-    halo.addColorStop(0, rgba(rim, 0.1 * a));
-    halo.addColorStop(1, rgba(rim, 0));
-    ctx.fillStyle = halo;
-    ctx.fillRect(g.cx - 0.52 * f, g.feet - 1.14 * f, 1.04 * f, 1.2 * f);
-
-    ctx.save();
-    ctx.translate(g.cx, g.feet);
-    ctx.scale(f, f);
-    /* 剪影先铺一层实心底色：世界线绝不能从人物中间穿过去。 */
-    ctx.globalAlpha = 0.96 * a;
-    ctx.fillStyle = "rgba(" + BODY + ",1)";
-    ctx.fill(paths.outline);
-    var ink = g.ink;
-    var i;
-    for (i = 0; i < paths.tones.length; i++) {
-      ctx.globalAlpha = Math.min(1, 0.98 * a * ink);
-      ctx.fillStyle = paths.tones[i].color;
-      ctx.fill(paths.tones[i].path);
-      ctx.strokeStyle = "rgba(12,17,22,0.55)";
-      ctx.lineWidth = 1.1 / f;
-      ctx.stroke(paths.tones[i].path);
+      /* 视觉带中央再叠一层薄荷色径向光，落点同样固定。 */
+      var veil = ctx.createRadialGradient(g.cx, g.cy, 0, g.cx, g.cy, g.out * 1.7);
+      veil.addColorStop(0, rgba(MINT, 0.14));
+      veil.addColorStop(0.55, rgba(MINT, 0.07));
+      veil.addColorStop(1, rgba(MINT, 0));
+      ctx.fillStyle = veil;
+      ctx.fillRect(g.cx - g.out * 1.7, g.cy - g.out * 1.7, g.out * 3.4, g.out * 3.4);
     }
-    if (ink > 0.5) {
-      ctx.globalAlpha = 0.5 * a;
-      ctx.strokeStyle = "rgba(10,14,18,0.85)";
-      ctx.lineWidth = 1 / f;
-      for (i = 0; i < paths.details.length; i++) ctx.stroke(paths.details[i]);
-    }
-    /* 轮廓光：她始终是“被画出来的那条线”，不是一块贴上去的图。 */
-    ctx.globalAlpha = (0.42 + 0.3 * a) * Math.min(1, 0.6 + ink * 0.4);
-    ctx.strokeStyle = rgba(rim, 1);
-    ctx.lineWidth = 1.7 / f;
-    ctx.stroke(paths.outline);
-    ctx.restore();
 
-    if (!withCore || !rt.heart) return;
-    var k = clamp01(rt.view.heart);
-    if (k <= 0.004) return;
-    ctx.save();
-    ctx.translate(g.cx, g.feet);
-    var f = g.f;
-    var coreGlow = ctx.createRadialGradient(0, -CHEST * f, 0, 0, -CHEST * f, 0.14 * f);
-    coreGlow.addColorStop(0, rgba(mix(WARM, [255, 238, 196], 0.62), 0.52 * k));
-    coreGlow.addColorStop(0.42, rgba(mix(MINT, WARM, 0.35), 0.2 * k));
-    coreGlow.addColorStop(1, rgba(WARM, 0));
-    ctx.fillStyle = coreGlow;
-    ctx.fillRect(-0.14 * f, -(CHEST + 0.14) * f, 0.28 * f, 0.28 * f);
-    /* 核心是一点暖金：胸口这颗心是“被养出来的”，不是一块冷白的机器灯。 */
-    ctx.fillStyle = "rgba(" + CORE + "," + 0.94 * k + ")";
+    /* 四条汇聚弧：机器的数据向右收进视觉带中央，跨度远小于半幅画面。 */
+    for (var i = 0; i < 4; i++) {
+      ctx.beginPath();
+      ctx.moveTo(srcX, rt.H * (0.30 + i * 0.035));
+      ctx.bezierCurveTo(
+        srcX - H * 0.06, H * (0.46 + i * 0.04),
+        g.cx + H * 0.16, g.cy - H * (0.12 - i * 0.03),
+        g.cx, g.cy - H * 0.03 + i * H * 0.02
+      );
+      ctx.strokeStyle = rgba(rt.line, 0.14 + i * 0.02);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    if (rt.human && rt.wide) {
+      /* 第二回应节律：两圈 300° 弧，半径固定，外圈相位错开半拍。 */
+      var sweep = Math.PI * 5 / 3;
+      var arcs = [
+        { r: g.r, a0: -Math.PI * 0.62, alpha: 0.52 },
+        { r: g.out, a0: -Math.PI * 0.62 + 1.15, alpha: 0.4 },
+      ];
+      for (var a = 0; a < arcs.length; a++) {
+        ctx.beginPath();
+        ctx.arc(g.cx, g.cy, arcs[a].r, arcs[a].a0, arcs[a].a0 + sweep);
+        ctx.strokeStyle = rgba(mix(MINT, [255, 215, 135], 0.25), arcs[a].alpha);
+        ctx.lineWidth = a === 0 ? 1.6 : 1.2;
+        ctx.stroke();
+      }
+    } else {
+      /* 还没有回应事实：只剩一圈尚未聚拢的点云，径小、墨淡。 */
+      for (var d = 0; d < 9; d++) {
+        var ang = (d / 9) * Math.PI * 2 + 0.4;
+        ctx.fillStyle = rgba(rt.line, 0.3);
+        ctx.beginPath();
+        ctx.arc(g.cx + Math.cos(ang) * H * 0.05, g.cy + Math.sin(ang) * H * 0.05, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    if (!rt.human) return;
+    ctx.fillStyle = rgba(mix(MINT, [255, 255, 255], 0.35), 0.78);
     ctx.beginPath();
-    ctx.arc(0, -CHEST * f, 0.015 * f, 0, Math.PI * 2);
+    ctx.arc(g.cx, g.cy, H * 0.008, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = rgba(mix(MINT, [255, 255, 255], 0.4), 0.5 * k);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    /* 核心是“已经稳定下来的心”：外环用固定半径，不随时间鼓动；
-       数据流动画只留在中景路径与 02 汇聚层，核心区逐帧像素必须完全一致。 */
-    ctx.arc(0, -CHEST * f, 0.034 * f, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
   }
 
   /* 年轮：只在有有效记忆的段出现；每条记忆一环，首次生成 900ms 由内向外长出。 */
@@ -496,45 +472,17 @@
     ctx.fill();
   }
 
-  /* “我”不再是一只手：陪伴由一条连线表示——画面左缘外的冷色节点（机器那头来的、看不见的“我”）、
-   * 她身侧的暖色节点，两节点之间只有一条微微抬起的弧。两个节点都落在一个紧凑的盒子里，
-   * 盒子由 METRICS.link 回写，探针只认“有陪伴事实时这条连线存在、没事实时一个像素都没有”。 */
-  function linkGeom(rt, slot) {
-    var W = rt.W;
-    var f = rt.H * CAT_H;
-    var feet = rt.H * GROUND_Y;
-    var cx = W - catXOf(rt.H);
-    var spec = FIG_SPEC[Number(slot)] || FIG_SPEC[1];
-    var shape = SHAPES && SHAPES[spec.mode];
-    var ch = (shape && shape.char) || { left: -0.26 };
-    var edge = cx + ch.left * f * spec.scale;
-    var warm = { x: edge - LINK_GAP * f, y: feet - LINK_HEIGHT * f };
-    var cool = { x: warm.x - LINK_SPAN * f, y: feet - (LINK_HEIGHT + 0.14) * f };
-    return {
-      f: f,
-      cool: cool,
-      warm: warm,
-      left: cool.x - 0.055 * f,
-      right: warm.x + 0.045 * f,
-      top: Math.min(cool.y, warm.y) - 0.12 * f,
-      bottom: Math.max(cool.y, warm.y) + 0.06 * f,
-    };
-  }
-
-  function drawCompanionLink(ctx, rt, alpha, slot) {
+  /* 03 陪伴：两个抽象节点（冷 / 暖）以视觉带中心对称，一条上拱弧把它们连起来。
+   * 节点不锚在任何身体上，视觉带中央就是它们唯一的坐标系；04 不画这条连接。 */
+  function drawCompanionLink(ctx, rt, alpha) {
     var k = clamp01(alpha);
     if (k <= 0.004 || !rt.wide || !rt.companion) return;
-    var g = linkGeom(rt, slot);
-    var f = g.f;
-    var warmCol = mix(CORE ? [255, 215, 135] : WARM, WARM, 0.35 + rt.warm * 0.4);
+    var g = linkGeom(rt);
+    var H = rt.H;
+    var warmCol = mix([255, 215, 135], WARM, 0.35 + rt.warm * 0.4);
     var coolCol = mix(COOL, MINT, 0.35);
-    var mid = {
-      x: (g.cool.x + g.warm.x) / 2,
-      y: Math.min(g.cool.y, g.warm.y) - LINK_LIFT * f * 1.9,
-    };
 
-    /* 弧：冷到暖的一次渐变，细到像一根神经，而不是一根管子。
-     * 先垫一层散光，再压一条实线——面板玻璃前也读得出一条连续的线。 */
+    /* 弧：冷到暖的一次渐变；先垫一层散光，再压一条实线。 */
     var arc = ctx.createLinearGradient(g.cool.x, g.cool.y, g.warm.x, g.warm.y);
     arc.addColorStop(0, rgba(coolCol, 0.62 * k));
     arc.addColorStop(0.55, rgba(mix(coolCol, warmCol, 0.5), 0.56 * k));
@@ -542,7 +490,7 @@
     ctx.lineCap = "round";
     ctx.beginPath();
     ctx.moveTo(g.cool.x, g.cool.y);
-    ctx.quadraticCurveTo(mid.x, mid.y, g.warm.x, g.warm.y);
+    ctx.quadraticCurveTo(g.mid.x, g.mid.y, g.warm.x, g.warm.y);
     ctx.strokeStyle = rgba(mix(coolCol, warmCol, 0.5), 0.14 * k);
     ctx.lineWidth = 6;
     ctx.stroke();
@@ -550,129 +498,102 @@
     ctx.lineWidth = 1.8;
     ctx.stroke();
 
-    /* 冷节点：一枚空心环，像画面外的另一端还亮着；半个环落在左侧视觉带里。 */
+    /* 冷节点：一枚空心环；暖节点：实心一点，带一层暖光。 */
     ctx.strokeStyle = rgba(coolCol, 0.82 * k);
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(g.cool.x, g.cool.y, 0.03 * f, 0, Math.PI * 2);
+    ctx.arc(g.cool.x, g.cool.y, H * 0.022, 0, Math.PI * 2);
     ctx.stroke();
     ctx.fillStyle = rgba(coolCol, 0.6 * k);
     ctx.beginPath();
-    ctx.arc(g.cool.x, g.cool.y, 0.009 * f, 0, Math.PI * 2);
+    ctx.arc(g.cool.x, g.cool.y, H * 0.008, 0, Math.PI * 2);
     ctx.fill();
 
-    /* 暖节点：紧挨她的身侧，实心一点——那头已经有人了。 */
-    var glow = ctx.createRadialGradient(g.warm.x, g.warm.y, 0, g.warm.x, g.warm.y, 0.075 * f);
+    var glow = ctx.createRadialGradient(g.warm.x, g.warm.y, 0, g.warm.x, g.warm.y, H * 0.05);
     glow.addColorStop(0, rgba(warmCol, 0.42 * k));
     glow.addColorStop(1, rgba(warmCol, 0));
     ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(g.warm.x, g.warm.y, 0.075 * f, 0, Math.PI * 2);
+    ctx.arc(g.warm.x, g.warm.y, H * 0.05, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = rgba(warmCol, 0.95 * k);
     ctx.beginPath();
-    ctx.arc(g.warm.x, g.warm.y, 0.014 * f, 0, Math.PI * 2);
+    ctx.arc(g.warm.x, g.warm.y, H * 0.012, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  /* 02 数据诞生：机器的数据弧线汇聚成猫娘；没有人物事实时只是尚未成形的数据点云。 */
-  function drawBirthSlot(ctx, rt) {
-    var W = rt.W;
-    var H = rt.H;
-    var ground = H * GROUND_Y;
-    var f = H * CAT_H;
-    drawServer(ctx, rt, 0.62, 0.68);
-    var srcX = W - SERVER_RIGHT - SERVER_W - 4;
-    var targetX = W - catXOf(H);
-    var targetY = ground - f * CHEST;
-    var ready = Boolean(rt.state.machineReady);
-    if (ready && rt.human && rt.wide) {
-      /* 数据正在成形的光柱只属于 02：03/04 是已经成形的人，没有这一层，
-       * 四段站位因此各有各的地面与轮廓。画在她之前，不压她的实心墨迹。 */
-      var veil = ctx.createRadialGradient(
-        targetX, ground - 0.62 * f, 0, targetX, ground - 0.62 * f, 0.64 * f
-      );
-      veil.addColorStop(0, rgba(MINT, 0.15));
-      veil.addColorStop(0.55, rgba(MINT, 0.08));
-      veil.addColorStop(1, rgba(MINT, 0));
-      ctx.fillStyle = veil;
-      ctx.fillRect(targetX - 0.7 * f, ground - 1.08 * f, 1.4 * f, 1.14 * f);
-    }
-    /* 汇聚弧与成形点云同属“数据抵达”这一层：机器未就绪时只有暗色服务器剪影，
-       不画弧线，也不画“正在长成的人”。 */
-    if (ready) {
-      for (var i = 0; i < 4; i++) {
-        ctx.beginPath();
-        ctx.moveTo(srcX, ground - H * (0.30 - i * 0.035));
-        ctx.bezierCurveTo(
-          srcX - W * 0.1, ground - H * (0.46 + i * 0.05),
-          targetX + f * 0.34, targetY - f * (0.34 - i * 0.06),
-          targetX, targetY + (i - 1.5) * f * 0.09
-        );
-        ctx.strokeStyle = rgba(rt.line, 0.14 + i * 0.02);
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      }
-    }
-    if (rt.human && rt.wide) {
-      drawFigure(ctx, rt, 1, rt.view.figure || 0, false);
-    } else if (ready) {
-      for (var d = 0; d < 9; d++) {
-        var a = (d / 9) * Math.PI * 2 + 0.4;
-        ctx.fillStyle = rgba(rt.line, 0.3);
-        ctx.beginPath();
-        ctx.arc(
-          targetX + Math.cos(a) * f * (0.14 + 0.03 * d),
-          targetY + Math.sin(a) * f * 0.16, 1.4, 0, Math.PI * 2
-        );
-        ctx.fill();
-      }
-    }
-  }
-
-  /* 03 陪伴成长：机器退成背景，猫娘站在带里，陪伴事实到了一只手从右侧伸向她。 */
+  /* 03 陪伴成长：机器退成背景，年轮沉积，陪伴事实成立后两个节点被一条弧连起来。 */
   function drawCompanionSlot(ctx, rt) {
     var W = rt.W;
     var H = rt.H;
     var ground = H * GROUND_Y;
+    var cx = bandCxOf(W, H);
     drawServer(ctx, rt, 0.45);
-    /* 一条低伏的线从机身连到她脚下：起源与人的关系只剩这一根，不再跨画面。 */
+    /* 一条低伏的线从机身连到视觉带中央：起源只剩这一根，不再跨画面。 */
     ctx.beginPath();
     ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
-    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, W - catXOf(H), ground - 4);
+    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, cx, ground - 4);
     ctx.strokeStyle = rgba(rt.line, 0.12);
     ctx.lineWidth = 1;
     ctx.stroke();
+    /* 成长空间：陪伴事实一旦成立，中景就铺开一层很淡的暖色沉积带，
+       让 03 在世界尺度上就和 01 分开，而不是只靠视觉带里的一圈环。 */
+    var grown = rt.view.companion || 0;
+    if (rt.wide && grown > 0.02) {
+      var space = ctx.createLinearGradient(W * 0.22, 0, W - SERVER_RIGHT, 0);
+      space.addColorStop(0, rgba(WARM, 0));
+      space.addColorStop(0.5, rgba(WARM, 0.1 * grown));
+      space.addColorStop(1, rgba(WARM, 0.05 * grown));
+      ctx.fillStyle = space;
+      ctx.fillRect(W * 0.22, H * 0.42, W * 0.78 - SERVER_RIGHT, H * 0.3);
+    }
     drawRings(ctx, rt);
-    if (rt.human && rt.wide) drawFigure(ctx, rt, 2, rt.view.figure || 0, false);
-    if (rt.companion && rt.wide) drawCompanionLink(ctx, rt, rt.view.companion || 0, 2);
+    drawCompanionLink(ctx, rt, rt.view.companion || 0);
   }
 
-  /* 04 成为人：外部数据只剩一条来路，猫娘站定，心层齐备时核心亮起。 */
-  function drawHumanSlot(ctx, rt) {
+  /* 04 成为人：外部数据只剩一条来路；心层齐备时，视觉带中央留下一枚稳定核心。 */
+  function drawCoreSlot(ctx, rt) {
     var W = rt.W;
     var H = rt.H;
     var ground = H * GROUND_Y;
+    var g = coreGeom(rt);
     drawServer(ctx, rt, 0.3);
     ctx.beginPath();
     ctx.moveTo(W - SERVER_RIGHT - SERVER_W, ground - 6);
-    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, W - catXOf(H), ground - 4);
+    ctx.quadraticCurveTo(W - SERVER_RIGHT - SERVER_W * 0.4, ground - 2, g.cx, ground - 4);
     ctx.strokeStyle = rgba(rt.line, 0.08);
     ctx.lineWidth = 1;
     ctx.stroke();
     drawRings(ctx, rt);
-    if (rt.heart) {
-      /* 心亮起时地面也暖：04 段独有的近景光，不与 03 共用同一片地面。 */
-      var glow = ctx.createRadialGradient(W - catXOf(H), ground + 6, 0, W - catXOf(H), ground + 6, W * 0.42);
-      glow.addColorStop(0, rgba(mix([200, 150, 90], WARM, 0.45), (0.16 + 0.05 * clamp01(rt.view.love)) * clamp01(rt.view.heart)));
-      glow.addColorStop(1, rgba(WARM, 0));
-      ctx.fillStyle = glow;
-      ctx.fillRect(0, ground - 8, W, H - ground + 8);
-    }
-    if (rt.human && rt.wide) drawFigure(ctx, rt, 3, rt.view.figure || 0, true);
-    if (rt.companion && rt.wide) drawCompanionLink(ctx, rt, rt.view.companion || 0, 3);
-  }
+    if (!rt.heart || !rt.wide) return;
 
+    /* 地面暖光只属于 04：心亮起时，视觉带下方的地面跟着暖起来。 */
+    var glow = ctx.createRadialGradient(g.cx, ground + 6, 0, g.cx, ground + 6, W * 0.42);
+    glow.addColorStop(0, rgba(mix([200, 150, 90], WARM, 0.45), 0.16 + 0.05 * clamp01(rt.view.love)));
+    glow.addColorStop(1, rgba(WARM, 0));
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, ground - 8, W, H - ground + 8);
+
+    /* 稳定核心：固定半径、固定墨量，不随时间脉动；位置就在视觉带中央。 */
+    ctx.save();
+    ctx.translate(g.cx, g.cy);
+    var halo = ctx.createRadialGradient(0, 0, 0, 0, 0, g.glow);
+    halo.addColorStop(0, rgba(mix([255, 238, 196], WARM, 0.3), 0.5));
+    halo.addColorStop(0.55, rgba(WARM, 0.16));
+    halo.addColorStop(1, rgba(WARM, 0));
+    ctx.fillStyle = halo;
+    ctx.fillRect(-g.glow, -g.glow, g.glow * 2, g.glow * 2);
+    ctx.fillStyle = "rgba(" + CORE + ",0.94)";
+    ctx.beginPath();
+    ctx.arc(0, 0, g.dot, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = rgba(mix(MINT, [255, 255, 255], 0.4), 0.62);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(0, 0, g.r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
 
   /* ---------------- 时间沉淀层（跨组 1200ms） ----------------
    * 只按 frame.time 的进度落笔：加速蓄势 → 流逝掠过 → 沉积落地。idle 一笔都不画，
@@ -775,16 +696,15 @@
     var target = Number(rt.timeTo);
     var cameraX = rt.frontier.x;
     if (target === 1) {
-      /* 机器的落点已经在她身后：汇聚线从世界左端的长弧收进她胸口，跨度远超画面三分之一。 */
-      var catX = W - catXOf(H);
+      /* 机器的落点已经越过视觉带：汇聚线从世界左端的长弧收进 02 的回应落点，跨度远超三分之一。 */
+      var resp = responseGeom(rt);
       var sourceX = W * 0.1;
-      var chestY = ground - H * CAT_H * CHEST;
       ctx.lineWidth = 1;
       for (var i = 0; i < 4; i++) {
         var y0 = ground - H * (0.2 + i * 0.035);
         ctx.beginPath();
         ctx.moveTo(sourceX, y0);
-        ctx.quadraticCurveTo((sourceX + catX) / 2, y0 - H * 0.12 * envelope, catX, chestY + (i - 1.5) * H * 0.04);
+        ctx.quadraticCurveTo((sourceX + resp.cx) / 2, y0 - H * 0.12 * envelope, resp.cx, resp.cy + (i - 1.5) * H * 0.025);
         /* 整条汇聚线的墨量都挂在包络上：收尾时和 accel/settle 一样归零，idle 前不留 0.07 的底墨。 */
         ctx.strokeStyle = rgba(rt.line, 0.17 * envelope * (1 - 0.15 * i));
         ctx.stroke();
@@ -815,11 +735,11 @@
     ctx.fillStyle = veil;
     ctx.fillRect(0, rt.horizon - H * 0.26, W, ground + 8 - (rt.horizon - H * 0.26));
     if (!rt.heart) return;
-    var settleX = W - catXOf(H);
+    var core = coreGeom(rt);
     var drop = clamp01((progress - 0.1) / 0.9);
     ctx.fillStyle = "rgba(" + CORE + "," + 0.5 * envelope * (1 - 0.3 * drop) + ")";
     ctx.beginPath();
-    ctx.arc(settleX, ground - H * CAT_H * CHEST - H * 0.24 * (1 - drop), 2.4, 0, Math.PI * 2);
+    ctx.arc(core.cx, core.cy - H * 0.24 * (1 - drop), 2.4, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -1141,22 +1061,14 @@
     }
   };
 
-  /* 边缘动作的落笔区：右侧视觉带上缘、人物头顶之上的留白。
-   * 1266×803 下画布 1314×851 → x 1062–1282、y 136–184（人物实心墨迹从 194 起）。 */
-  /* 猫娘头顶（含描边的猫耳尖）：边缘动作带必须停在这条线以上的留白里，放不下就省略。
-   * 耳尖 1.044f，加上 1px 描边按 1.052f 取。 */
-  var CAT_TOP = 1.052;
-
-  function edgeHeadTop(rt) {
-    var feet = rt.H * GROUND_Y;
-    return feet - CAT_TOP * CAT_H * rt.H;
-  }
-
+  /* 边缘动作的落笔区：右侧视觉带上缘、回应构图之上的留白。
+   * 1266×803 下画布 1314×851 → x 1062–1282、y 136–184（02 回应框从 221 起）；
+   * 放不下就整体省略，绝不压到回应弧或核心上。 */
   function edgeBoxOf(rt) {
     var y0 = Math.max(EDGE_TOP_MIN, rt.H * EDGE_TOP);
     var x0 = rt.W - EDGE_RIGHT - EDGE_W;
     if (x0 < 8) return null;
-    if (y0 + EDGE_H + EDGE_HEAD_GAP > edgeHeadTop(rt)) return null;
+    if (y0 + EDGE_H + EDGE_HEAD_GAP > responseGeom(rt).y0) return null;
     return { x: x0, y: y0, w: EDGE_W, h: EDGE_H };
   }
 
@@ -1220,37 +1132,37 @@
     };
     runtime.line = mix(MACHINE, WARM, Math.min(0.72, runtime.warm * 0.6 + (level >= 4 ? 0.12 : 0)));
     runtime.wide = (Number(frame.viewW) || W) >= NARROW;
-    /* 连线、人物与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
-    var slot = Math.round(Math.max(0, Math.min(3, runtime.frontier.x)));
-    LIVE.catX = catXOf(H);
-    var fig = figureOf(runtime, slot || 1);
-    if (fig) {
-      LIVE.figure.mode = fig.mode;
-      LIVE.figure.scale = fig.scale;
-      LIVE.figure.charH = fig.charH;
-      LIVE.figure.charTop = fig.char.y0;
-      LIVE.figure.charFeet = fig.feet;
-      LIVE.figure.bodyHalf = fig.bodyHalf;
-      LIVE.figure.box.x0 = fig.box.x0;
-      LIVE.figure.box.y0 = fig.box.y0;
-      LIVE.figure.box.x1 = fig.box.x1;
-      LIVE.figure.box.y1 = fig.box.y1;
-      LIVE.figure.char.x0 = fig.char.x0;
-      LIVE.figure.char.y0 = fig.char.y0;
-      LIVE.figure.char.x1 = fig.char.x1;
-      LIVE.figure.char.y1 = fig.char.y1;
-    }
-    var link = linkGeom(runtime, slot || 1);
-    LIVE.link.x0 = link.left;
-    LIVE.link.y0 = link.top;
-    LIVE.link.x1 = link.right;
-    LIVE.link.y1 = link.bottom;
-    LIVE.link.w = link.right - link.left;
-    LIVE.link.h = link.bottom - link.top;
+    /* 抽象标记与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
+    var resp = responseGeom(runtime);
+    var link = linkGeom(runtime);
+    var core = coreGeom(runtime);
+    var cx = bandCxOf(runtime.W, H);
+    LIVE.band.cx = cx;
+    LIVE.band.right = runtime.W - cx;
+    LIVE.response.cx = resp.cx;
+    LIVE.response.cy = resp.cy;
+    LIVE.response.r = resp.r;
+    LIVE.response.out = resp.out;
+    LIVE.response.x0 = resp.x0;
+    LIVE.response.y0 = resp.y0;
+    LIVE.response.x1 = resp.x1;
+    LIVE.response.y1 = resp.y1;
+    LIVE.link.x0 = link.x0;
+    LIVE.link.y0 = link.y0;
+    LIVE.link.x1 = link.x1;
+    LIVE.link.y1 = link.y1;
     LIVE.link.coolX = link.cool.x;
     LIVE.link.coolY = link.cool.y;
     LIVE.link.warmX = link.warm.x;
     LIVE.link.warmY = link.warm.y;
+    LIVE.core.cx = core.cx;
+    LIVE.core.cy = core.cy;
+    LIVE.core.r = core.r;
+    LIVE.core.glow = core.glow;
+    LIVE.core.x0 = core.x0;
+    LIVE.core.y0 = core.y0;
+    LIVE.core.x1 = core.x1;
+    LIVE.core.y1 = core.y1;
     LIVE.server.height = SERVER_H * H;
     return runtime;
   }
@@ -1263,12 +1175,11 @@
   /* 只读绘制指标：探针从这里取锚点与断点，测试与绘制只有一个数字来源。 */
   var METRICS = Object.freeze({
     groundY: GROUND_Y,
-    get catX() { return LIVE.catX; },
-    figure: LIVE.figure,
-    catH: CAT_H,
+    band: LIVE.band,
+    response: LIVE.response,
     link: LIVE.link,
+    core: LIVE.core,
     server: LIVE.server,
-    chest: CHEST,
     ringCx: RING_CX,
     ringCy: RING_CY,
     slots: SLOT_COUNT,

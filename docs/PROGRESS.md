@@ -364,3 +364,11 @@
 - 文档回写：`docs/BOTHEART_UI.md` 新增 §3.4 实现契约并清理 850ms/私设预留位/第二全身人等旧描述，§5.3/§6.1 改到 2026-10-26 口径（镜头层保留、只删“两个自己”的语义），§6.2 换成“视口高 >≈1134 CSS px 的净距未覆盖”与“边缘动作缺的是美术评价”；`docs/UI_CHARTER.md` 补跨组时长区间的项目例外、§7.1 转场临时层/终态标记分档预算、§7.2 减少动态与终态、§8/§10 的视口与已知限制条目。本节记录实现与事实边界。
 - 最终验收：1266×803 全站 189 PASS / 0 FAIL / 1 SKIP；减少动态 narrative 83 PASS / 0 FAIL / 1 SKIP、geometry 9 PASS / 0 FAIL / 4 SKIP；900×640 与 1800×1125 geometry 均 12 PASS。整体代码审查与最终修复复审通过。
 - 真实效果：1266/1800 四段与跨组中帧、900 无人物局部均已截图检查；`BotHeart.exe` 已启动并用 `PrintWindow` 验证真实桌面页面。机器未就绪活动数据已停止，胸中核心外环保持固定，不再随时间脉动。
+
+## 2026-10-26 撤下全部人物：抽象世界叙事（最终方案）
+- 用户最终决定不要任何人物：不再描图、不再贴图。删除 `botheart/web/static/kaltsit-paths.js`、`scripts/trace_kaltsit.py`、`tests/test_trace_kaltsit.py`、`docs/ASSETS.md`；`index.html` 移除该脚本；`story-art.js` 不再保留 `BHKaltsitPaths`/`Path2D` 人物/手/连接人物绘制与旧常量（`catX`/`catH`/`chest`/`figure`）。
+- 02“人/回应出现”改为非人形：alpha 0.14 的柔和数据空间 + 两圈 300° 回应弧（0.075H/0.105H、相位差 1.15、alpha 0.52/0.4）+ 中心点；无人事实时只剩 9 个未成形点云。
+- 03 陪伴改为两个抽象节点 + 一条上拱弧（视觉带中心 ±0.11H、y=0.60H、控制点抬高 0.10H），不锚在任何身体上，只在 `activeDays≥2` 后出现，04 不画。
+- 04 的心改为视觉带中央的稳定核心（`y=0.52H`，halo 0.05H / 环 0.03H / 点 0.011H），不再需要“胸中”定位，只在 level=6 出现；服务器剪影、四段世界与 13 页边缘动作全部保留。
+- 新增 `tests/test_world_art.py` 静态契约：人物文件不存在、静态源无人物符号、脚本顺序 navigation → story-art → story → app、`METRICS` 只含 `band/response/link/core/server` 等。`panel_ui_check.py` narrative 增加“运行时无人物资源与路径”“02/03/04 非人形抽象构图可区分”，边缘带净距改用 `METRICS.response.y0`，ghost 负控随人物方案一并删除。
+- 文档：`docs/BOTHEART_UI.md` 升到 v0.5 并改写人物段落（无人物、回应/连接/核心、窄屏省略）；`docs/ASSETS.md` 已删除，不再有任何人物资产。
