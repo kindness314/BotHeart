@@ -1251,9 +1251,9 @@ _JS_REGION_MEASURE = """(() => {
     W: W,
     H: H,
     band: box(W - 240, H * 0.12, W - 2, feet - 2),
-    /* 02 回应：缓慢转动的两圈弧 + 中心点，只在宽屏出现。 */
+    /* 02 回应：蓝点为主、暖点弱，一圈轨道弧刚刚成形，只在宽屏出现。 */
     response: box(response.x0, response.y0, response.x1, response.y1, serverHole),
-    /* 03 连接：两个抽象节点 + 上拱弧，不锚在任何身体上。 */
+    /* 03 连接：红蓝两点沿椭圆轨道互绕，陪伴事实成立后由一条细线相连（不锚身体）。 */
     link: box(link.x0, link.y0, link.x1, link.y1, serverHole),
     /* 04 核心：视觉带中央的稳定核心。 */
     core: box(core.x0, core.y0, core.x1, core.y1, serverHole),
@@ -6252,8 +6252,8 @@ async def suite_narrative(env: CheckEnv) -> None:
             )
 
             marker_parts = {
-                "02 回应构图（两圈弧 + 中心点）": int(marker_stats(audit_02, "response").get("dim") or 0) >= 200,
-                "03 连接构图（两个节点 + 弧线）": int(marker_stats(audit_03, "link").get("dim") or 0) >= 300,
+                "02 回应构图（蓝主暖点 + 轨道弧）": int(marker_stats(audit_02, "response").get("dim") or 0) >= 200,
+                "03 连接构图（红蓝轨道 + 连接线）": int(marker_stats(audit_03, "link").get("dim") or 0) >= 300,
                 "04 核心构图（视觉带中央暖金）": int(marker_stats(audit_04, "core").get("warm") or 0) >= 150,
                 "01 机器段没有标记": (
                     int(marker_stats(audit_01, "response").get("dim") or 0) <= 20

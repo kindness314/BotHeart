@@ -67,7 +67,7 @@
     if (!reason) return;
     if (level === 0) reason.textContent = "正在读取真实运行与互动记录";
     else if (level === 1) reason.textContent = "系统在线 · 等待第一次真实对话";
-    else if (level === 2) reason.textContent = state.sessionCount + " 条真实会话 · 人物与回应进入画面";
+    else if (level === 2) reason.textContent = state.sessionCount + " 条真实会话 · 蓝暖回应进入画面";
     else if (level === 3) reason.textContent = state.memoryCount + " 条记忆 · 年轮与轨迹开始累积";
     else if (level === 4) reason.textContent = "在 " + state.activeDays + " 个不同日期有真实互动";
     else if (level === 5) reason.textContent = "记住 " + state.preferenceCount + " 项偏好、" + state.correctionCount + " 次修正 · 双向回应增强";
