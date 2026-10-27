@@ -155,6 +155,7 @@ function frameOf(spec) {
     view: Object.assign({ warm: 1, rings: 0, companion: 0, love: 0, heart: 0 }, spec.view || {}),
     world: { x: spec.x || 0 },
     time: { phase: "idle", progress: 1, local: 1 },
+    pageTransition: spec.pageTransition || null,
   };
 }
 
@@ -990,6 +991,37 @@ def test_each_screen_has_its_own_motion_path(tmp_path: Path) -> None:
             if gap < 0.12:
                 collision.append((left, right, round(gap, 3)))
     assert collision == [], f"13 屏的运动路径必须两两不同（落点集合，与相位无关）：{collision}"
+
+def test_page_change_eases_between_old_and_new_positions(tmp_path: Path) -> None:
+    """换页首帧留在旧路径，中点插值，末帧才接轨新路径；不得直接换成新坐标。"""
+    now = 2400
+    scenarios = [_page_spec("status", now=now), _page_spec("chat", now=now)]
+    for progress in (0.0, 0.25, 0.5, 0.75, 1.0):
+        spec = _page_spec("chat", now=now)
+        spec["pageTransition"] = {
+            "from": "status", "to": "chat", "active": progress < 1, "progress": progress,
+        }
+        scenarios.append(spec)
+    old, new, *frames = _draw(tmp_path, scenarios)
+    old_state = _norm_state(old)
+    new_state = _norm_state(new)
+    states = [_norm_state(scene) for scene in frames]
+
+    assert states[0] == old_state, f"切页 0% 必须仍在旧页坐标：{states[0]} != {old_state}"
+    assert states[-1] == new_state, f"切页 100% 必须接轨新页坐标：{states[-1]} != {new_state}"
+    for actual, before, after in zip(states[2], old_state, new_state):
+        assert actual == pytest.approx((before + after) / 2, abs=0.002), (
+            f"切页 50% 必须位于新旧路径之间：{states[2]}，旧={old_state}，新={new_state}"
+        )
+    assert states[1] != states[2] != states[3], "中间帧必须真实渐进，不能等到结束才一次跳变"
+
+
+def test_reduced_motion_page_change_lands_on_new_still_frame(tmp_path: Path) -> None:
+    target = _page_spec("chat", now=2400, dt=0)
+    switched = dict(target)
+    switched["pageTransition"] = {"from": "status", "to": "chat", "active": True, "progress": 0}
+    expected, actual = _draw(tmp_path, [target, switched])
+    assert _norm_state(actual) == _norm_state(expected), "减少动态时不得播放光点跨页中间帧"
 
 
 def test_kind_labels_are_unique_and_grouped() -> None:

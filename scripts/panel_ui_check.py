@@ -27,6 +27,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1490,6 +1491,32 @@ async (payload) => {
     canvas: { W: document.getElementById('story').width, H: document.getElementById('story').height },
   };
 }"""
+
+# 页键切换不能直接把光点替换为新路径坐标：首帧须贴近旧位置，中段确实在途中。
+_JS_PAGE_TRANSITION_PROBE = """
+async (payload) => {
+  const p = payload || {};
+  const m = window.BHStoryArt && window.BHStoryArt.METRICS;
+  if (!m || !m.page) return { error: '缺少 METRICS.page' };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const read = () => ({
+    blueX: m.page.blueX, blueY: m.page.blueY,
+    warmX: m.page.warmX, warmY: m.page.warmY,
+    ax: m.page.ax, ay: m.page.ay,
+  });
+  window.BHStory.update(Object.assign({}, p.facts || {}, { scene: p.scene || 'memory', page: 'status' }));
+  await sleep(1000);
+  const before = read();
+  window.BHStory.update({ page: 'chat' });
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  const first = read();
+  await sleep(260);
+  const middle = read();
+  await sleep(850);
+  const last = read();
+  return { before: before, first: first, middle: middle, last: last, state: window.BHStory.getState() };
+}
+"""
 
 # 04 视觉带中央核心的时间稳定性：场景停稳后每隔 300ms 取一次核心外框的像素哈希，连续五帧必须完全一致；
 # 同时从绘制调用侧采集同心弧半径（外环 0.03H、核心点 0.011H），须与 METRICS.core.r 完全一致。
@@ -5607,6 +5634,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "绘制指标由 BHStoryArt.METRICS 单一来源提供",
             "宽窄按视口而非画布判定（1052–1100 边界）",
             "窄屏保留缩略轨道",
+            "切页光点连续渐进交接",
             "背景世界轴跨组持续位移",
             "背景多层视差速度不同",
             "时间沉淀镜头分阶段且终态清理",
@@ -6496,6 +6524,45 @@ async def suite_narrative(env: CheckEnv) -> None:
                 name="level 6 仍保留 13 屏红蓝光点与各自运动",
             )
 
+            # 页键变化本身也必须连续：1200ms 摄影机转场不能掩盖光点的瞬时换坐标。
+            reduced_before_page_move = bool(await page.evaluate(_JS_REDUCED))
+            await page.set_reduced_motion(False)
+            try:
+                page_move = await page.call(
+                    _JS_PAGE_TRANSITION_PROBE,
+                    {"facts": companion_on, "scene": "memory"},
+                ) or {}
+            finally:
+                await page.set_reduced_motion(reduced_before_page_move)
+
+            def point_gap(left: dict[str, Any], right: dict[str, Any]) -> float:
+                return max(
+                    math.hypot(float(left.get(axis) or 0) - float(right.get(axis) or 0))
+                    for axis in ("blueX", "blueY", "warmX", "warmY")
+                )
+
+            move_before = page_move.get("before") or {}
+            move_first = page_move.get("first") or {}
+            move_middle = page_move.get("middle") or {}
+            move_last = page_move.get("last") or {}
+            move_ax = float(move_first.get("ax") or 0)
+            first_jump = point_gap(move_before, move_first)
+            middle_travel = point_gap(move_first, move_middle)
+            middle_left = point_gap(move_middle, move_last)
+            env.reporter.add(
+                "narrative",
+                "切页光点连续渐进交接",
+                bool(page_move) and not page_move.get("error")
+                and first_jump <= max(4.0, move_ax * 0.25)
+                # 新旧路径在切换相位可能恰好很近，不能要求中段必须走固定像素数；
+                # 精确插值由固定相位单元测试负责，这里只验证真实切页首帧连续、途中非静止。
+                and middle_travel > 0.1
+                and middle_left > 0.1,
+                f"首帧离旧位置={first_jump:.2f}px（须≤{max(4.0, move_ax * 0.25):.2f}）"
+                f" 中段已走={middle_travel:.2f}px 尚未到={middle_left:.2f}px"
+                f" 错误={page_move.get('error')}",
+            )
+
             # ---- 抽象世界：运行期无人物资源与路径，三个抽象标记落在右侧视觉带 ----
             # 像素只用来证明“画出来了”，几何只从 BHStoryArt.METRICS 取，不另设数字。
             async def world_audit(patched: dict[str, Any], scene: str, settle: int = 300) -> dict[str, Any]:
@@ -7382,6 +7449,7 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "绘制指标由 BHStoryArt.METRICS 单一来源提供", False, str(exc))
         env.reporter.add("narrative", "宽窄按视口而非画布判定（1052–1100 边界）", False, str(exc))
         env.reporter.add("narrative", "窄屏保留缩略轨道", False, str(exc))
+        env.reporter.add("narrative", "切页光点连续渐进交接", False, str(exc))
         env.reporter.add("narrative", "背景世界轴跨组持续位移", False, str(exc))
         env.reporter.add("narrative", "背景多层视差速度不同", False, str(exc))
         env.reporter.add("narrative", "时间沉淀镜头分阶段且终态清理", False, str(exc))

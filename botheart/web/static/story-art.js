@@ -212,6 +212,19 @@
     var u = motion ? pagePhase(rt, motion) : 0;
     var p = motion ? motion.at(u) : { bx: 0, by: 0, wx: 0, wy: 0 };
     var kind = motion ? motion.kind : null;
+    var transition = rt.pageTransition;
+    var from = transition && PAGE_MOTION[transition.from];
+    if (rt.dt > 0 && transition && transition.active && from && transition.from !== page
+        && (!transition.to || transition.to === page)) {
+      var previous = from.at(pagePhase(rt, from));
+      var k = easeOf(transition.progress);
+      p = {
+        bx: previous.bx + (p.bx - previous.bx) * k,
+        by: previous.by + (p.by - previous.by) * k,
+        wx: previous.wx + (p.wx - previous.wx) * k,
+        wy: previous.wy + (p.wy - previous.wy) * k,
+      };
+    }
     if (!rt.wide) {
       var mini = miniGeom(rt);
       return {
@@ -1479,6 +1492,7 @@
       state: state,
       view: view,
       frontier: worldOf(frame),
+      pageTransition: frame.pageTransition || null,
       time: frame.time || { phase: "idle", progress: 1, local: 1 },
       timeTo: Number((frame.world || {}).to) || 0,
       horizon: horizon,

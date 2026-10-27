@@ -23,6 +23,8 @@
   var WORLD_MOVE_MS = 1200;
   /* 边缘短动作 800ms 一次：只由页键变化触发，不参与世界轴与时间层。 */
   var EDGE_MS = 800;
+  /* 页面光点坐标交接：800ms 内从旧页路径渐进进入新页路径。 */
+  var PAGE_MOVE_MS = 800;
   /* 时间沉淀三阶段按世界进度切分：0–15% 加速、15–75% 流逝、75–100% 沉积；结束即 idle。 */
   var TIME_ACCELERATE_END = 0.15;
   var TIME_ELAPSE_END = 0.75;
@@ -31,6 +33,7 @@
   var shot = { active: false, progress: 1, direction: 1 };
   var world = { from: 0, to: 0, x: 0, start: 0, duration: WORLD_MOVE_MS, active: false, progress: 1 };
   var edge = { page: "status", start: 0, duration: EDGE_MS, active: false, progress: 1 };
+  var pageTransition = { from: "status", to: "status", start: 0, duration: PAGE_MOVE_MS, active: false, progress: 1 };
   var rings = { shown: 0, births: [], initialized: false };
   /* 年轮生成时刻随 view 交给绘制模块：环的 900ms 生长只由真实记忆增加触发。 */
   view.ringBirths = rings.births;
@@ -221,6 +224,12 @@
       changed = true;
     }
     if (typeof patch.page === "string" && PAGES.indexOf(patch.page) >= 0 && patch.page !== state.page) {
+      pageTransition.from = state.page;
+      pageTransition.to = patch.page;
+      pageTransition.start = now;
+      pageTransition.duration = PAGE_MOVE_MS;
+      pageTransition.active = !reduced();
+      pageTransition.progress = pageTransition.active ? 0 : 1;
       state.page = patch.page;
       /* 换页只重播该页的边缘短动作；人物、年轮、摄影机都保持原样。 */
       edge.page = patch.page;
@@ -231,7 +240,7 @@
     }
     updateNote();
     if (changed && !running) {
-      if (world.active) start();
+      if (world.active || pageTransition.active) start();
       else draw(now, 0);
     }
     return getState();
@@ -270,6 +279,20 @@
     }
   }
 
+  /* 光点交接与页面前景分开计时：同组没有摄影机移动，也照样渐进换位。 */
+  function advancePageTransition(now, snap) {
+    if (!pageTransition.active) {
+      pageTransition.progress = 1;
+      return;
+    }
+    var p = clamp01((now - pageTransition.start) / pageTransition.duration);
+    pageTransition.progress = p;
+    if (p >= 1 || snap) {
+      pageTransition.progress = 1;
+      pageTransition.active = false;
+    }
+  }
+
   function draw(now, dt) {
     if (!ctx) return;
     var snap = dt <= 0;
@@ -295,6 +318,7 @@
     }
     advanceWorld(now, snap);
     advanceEdge(now, snap);
+    advancePageTransition(now, snap);
 
     ctx.clearRect(0, 0, W, H);
     ctx.save();
@@ -319,6 +343,7 @@
         view: view,
         world: world,
         time: timeState(),
+        pageTransition: pageTransition,
       };
       art.drawWorld(ctx, frame);
       /* 边缘短动作画在世界之后：它属于当前页的语义注脚，不改变已落笔的构图。 */
