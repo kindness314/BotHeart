@@ -1447,9 +1447,17 @@ async (payload) => {
   const settle = Number(p.settle) || 240;
   const step = Number(p.step) || 320;
   const samples = Number(p.samples) || 2;
+  const levelOfNow = () => Number((window.BHStory.getState() || {}).level);
+  /* 应用 facts 之前页面残留的层级：只作对照写进报文——一旦哪天 facts 又被漏掉，
+     读回的 level 就等于这个残留值，而对不上 Python 侧独立算出的期望层级。 */
+  const priorLevel = levelOfNow();
+  /* 事实必须先落地：payload 的 facts 决定这一轮采到的到底是哪一层（level 4 还是 level 6），
+     逐页只换 page，绝不在这里重新推一套事实，否则“level 6 的 13 屏”会静默沿用上一轮残留状态。 */
+  window.BHStory.update(Object.assign({}, p.facts || {}, { scene: scene }));
+  const level = levelOfNow();
   const rows = [];
   for (const key of keys) {
-    window.BHStory.update({ scene: scene, page: key });
+    window.BHStory.update({ page: key });
     await new Promise((r) => setTimeout(r, settle));
     const first = Object.assign({}, m.page);
     let movedBlue = 0, movedWarm = 0;
@@ -1463,12 +1471,20 @@ async (payload) => {
       dot: first.dot, halo: first.halo, width: first.width,
       box: [first.x0, first.y0, first.x1, first.y1],
       blue: [first.blueX, first.blueY], warm: [first.warmX, first.warmY],
-      movedBlue: movedBlue, movedWarm: movedWarm,
+      movedBlue: movedBlue, movedWarm: movedWarm, level: levelOfNow(),
     });
   }
-  window.BHStory.update({ page: 'status' });
+  /* 负控：把“机器未就绪、没有人”推一遍，层级必须掉到 0。它证明层级是实时读回来的，
+     不是常量；配合下面 Python 侧按 facts 独立算出的期望层级，探针一旦不应用 facts 就会露馅。 */
+  window.BHStory.update({
+    machineReady: false, humanPresent: false, sessionCount: 0, memoryCount: 0,
+    activeDays: 0, preferenceCount: 0, correctionCount: 0,
+  });
+  const negLevel = levelOfNow();
+  window.BHStory.update(Object.assign({}, p.facts || {}, { scene: scene, page: 'status' }));
   return {
     rows: rows, keys: keys, live: live, reduced: reduced,
+    level: level, priorLevel: priorLevel, negLevel: negLevel,
     kinds: (m.pages || {}).kinds, periods: (m.pages || {}).periods,
     groups: (m.pages || {}).groups,
     canvas: { W: document.getElementById('story').width, H: document.getElementById('story').height },
@@ -6173,6 +6189,35 @@ async def suite_narrative(env: CheckEnv) -> None:
             return (row.get(name) or {}) if row else {}
 
 
+        def story_level(patched: dict[str, Any]) -> int:
+            """镜像 `story.js` 的 `levelOf`：只用来核对浏览器读回的层级。
+
+            13 屏运动取证必须落在指定层级上（level 6 那条尤其），所以期望值由 Python 按同一份
+            facts 独立算出，再和探针读回的 level 比——探针若没应用 facts，两边立刻对不上。
+            """
+            if not patched.get("machineReady"):
+                return 0
+            human = bool(patched.get("humanPresent")) or int(patched.get("sessionCount") or 0) > 0
+            companion = human and int(patched.get("activeDays") or 0) >= 2
+            love = int(patched.get("preferenceCount") or 0) + int(patched.get("correctionCount") or 0) > 0
+            heart = (
+                companion and love
+                and int(patched.get("memoryCount") or 0) > 0
+                and int(patched.get("preferenceCount") or 0) > 0
+                and int(patched.get("correctionCount") or 0) > 0
+            )
+            if heart:
+                return 6
+            if companion and love:
+                return 5
+            if companion:
+                return 4
+            if int(patched.get("memoryCount") or 0) > 0:
+                return 3
+            if human:
+                return 2
+            return 1
+
         async def page_orbit_audit(
             patched: dict[str, Any], *, need_ink: int = 50,
             name: str = "13 屏页面光点层逐页绘制且路径互不相同",
@@ -6189,7 +6234,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             try:
                 orbit_pages = await page.call(
                     _JS_PAGE_ORBIT_PROBE,
-                    {"scene": "memory", "settle": 220, "samples": 2, "step": 320},
+                    {"facts": patched, "scene": "memory", "settle": 220, "samples": 2, "step": 320},
                 ) or {}
             finally:
                 await page.set_reduced_motion(reduced_before)
@@ -6222,6 +6267,15 @@ async def suite_narrative(env: CheckEnv) -> None:
                     for row in orbit_rows
                 )
             )
+            expect_level = story_level(patched)
+            orbit_levels = [row.get("level") for row in orbit_rows]
+            orbit_level_ok = (
+                orbit_pages.get("level") == expect_level
+                and len(orbit_levels) == 13
+                and all(value == expect_level for value in orbit_levels)
+                # 负控：层级是实时读回来的（机器未就绪 → 0），不是常量。
+                and orbit_pages.get("negLevel") == 0
+            )
             orbit_moved_ok = all(
                 max(float(row.get("movedBlue") or 0), float(row.get("movedWarm") or 0))
                 >= max(1.5, 0.05 * float(row.get("ax") or 0))
@@ -6246,6 +6300,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                 and orbit_pages.get("reduced") is False
                 and orbit_shape_ok
                 and orbit_rows_ok
+                and orbit_level_ok
                 and orbit_moved_ok
                 and orbit_ink_ok
             )
@@ -6254,6 +6309,9 @@ async def suite_narrative(env: CheckEnv) -> None:
                 name,
                 ok,
                 f"页键={orbit_keys}；运动类型={orbit_kinds_txt}；周期={orbit_periods}"
+                f"；层级={orbit_pages.get('level')}（facts 独立算得 {expect_level}，逐页 "
+                f"{sorted(set(orbit_levels))} 须全等；应用前残留={orbit_pages.get('priorLevel')}；"
+                f"负控“机器未就绪”={orbit_pages.get('negLevel')} 须 0）"
                 f"；分组={ {k: len(v) for k, v in orbit_groups.items()} }"
                 f"；位移（蓝/暖，px）={orbit_shift_txt}"
                 f"（一直在走的 {sorted(orbit_moving)} 须各自 ≥ max(1.5, 0.05×半轴)）"
@@ -6261,6 +6319,12 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；画布循环={orbit_pages.get('live')} 减少动态={orbit_pages.get('reduced')}",
             )
             log(f"13 屏页面光点（{name}）：{orbit_kinds_txt}")
+            log(
+                f"13 屏页面光点层级（{name}）：facts→level={orbit_pages.get('level')}"
+                f"（Python 独立算得 {expect_level}）逐页={sorted(set(orbit_levels))}"
+                f" 应用前残留={orbit_pages.get('priorLevel')}"
+                f" 负控机器未就绪={orbit_pages.get('negLevel')}（须 0）"
+            )
             return ok
 
         # 宽屏判定只有 story_is_wide 一个入口（断点来自 BHStoryArt.METRICS）；
