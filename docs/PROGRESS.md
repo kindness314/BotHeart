@@ -425,3 +425,10 @@
 - 状态复用 `loadStatus` 的四张服务卡汇总：全部正常才显示“好”，任一异常或 `/api/status` 读取失败显示“不好”。`refreshNews`、字符扰动、6s 轮播、`/api/logs` 顶部请求及 `storyNote/storyStage/storyPath/storyReason` DOM、样式和更新逻辑全部删除；六层仍由真实事实驱动背景，不再占用顶部文字区。
 - 新验收先在旧实现失败，再验证初始读取中、全好为好、读取失败为不好、条内只有 1 个节点、六层节点为 0、顶部日志请求为 0。真实页面分别显示 `状态：不好`（1/4 服务正常）与 `状态：好`（全部正常），截图已目视检查。
 - 验证：1266×803 narrative 84 PASS / 0 FAIL / 1 SKIP；1266×803 与 900×640 site 均 57 PASS / 0 FAIL；`tests/test_world_art.py` 36 passed；全量 pytest 输出 205 passed（38.69s，外层 timeout 100 仍因进程未退出以 124 结束）。旧的“story.js 必须有六层可见理由文案”测试按新需求删除，构图审计命名检查保留。
+
+## 2026-10-27 顶部七项真实运行指标
+- 用户进一步明确：顶部不是单一“好/不好”，而是基本功能正常/错误、插件开启数、Token 用量、最近报错、模型成功率、沙盒成功率、沙盒调用次数；余额改显本地 Token 用量，成功率同时保留模型和沙盒两种口径。
+- 基本功能复用运行页四项服务汇总；插件只计 `enabled=true`；最近报错只计最近 200 行日志中的 ERROR；Token 为所有模型累计 prompt+completion，不冒充账户余额。无调用记录时两种成功率都显示 —。
+- `LLMClient` 为每个模型累计 `calls`（成功）与 `errors`（失败），旧 `llm_usage` 恢复时 errors 默认为 0；`SandboxManager` 记录每次执行尝试的 `calls/errors`（重试各算一次），统计随 `sandbox_usage` 持久化恢复。`/api/status` 通过注入的 sandbox 返回真实统计。
+- 模型成功率 = calls/(calls+errors)；沙盒成功率 = (calls-errors)/calls。浏览器验收曾把 8 次/2 失败误算为 80%，修正后为 75%。辅助指标独立刷新，单项读取失败显示 —；插件切换后同步刷新开启数。
+- 验证：后端定向统计 4 passed；固定夹具验证 2 插件、Token 1.5k、2 报错、模型 90%、沙盒 75%、沙盒 8 次；1266×803 narrative 84 PASS / 0 FAIL / 1 SKIP；1266×803 与 900×640 site 均 57 PASS / 0 FAIL；全量 pytest 输出 209 passed（30.30s，外层 timeout 100 仍以 124 结束）。真实预览显示 13 插件、Token 0、最近报错 3、无调用时成功率 —，截图已目视检查。

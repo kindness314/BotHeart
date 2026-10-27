@@ -648,3 +648,59 @@ def test_qq_chat_history_empty_for_never_chatted():
     assert r.status_code == 200
     assert r.json() == {"messages": []}
 
+
+
+async def test_sandbox_usage_counts_every_attempt_and_restores():
+    """沙盒每次执行尝试都计数，结果失败计入 errors；统计可恢复。"""
+    from botheart.sandbox import SandboxManager, SandboxResult
+
+    mgr = SandboxManager(enabled=False, image="", pool_size=0, timeout=30)
+    await mgr.run("print(1)")
+    assert mgr.usage_snapshot() == {"calls": 1, "errors": 1}
+
+    mgr.enabled = True
+    mgr._docker = object()
+    mgr._containers = [object()]
+    results = iter([SandboxResult(ok=True), SandboxResult(ok=False, error="boom")])
+
+    async def fake_exec(container, task_id, code, timeout):
+        return next(results)
+
+    mgr._exec = fake_exec
+    assert (await mgr.run("print(1)")).ok is True
+    assert (await mgr.run("print(1)")).ok is False
+    assert mgr.usage_snapshot() == {"calls": 3, "errors": 2}
+
+    restored = SandboxManager(enabled=False, image="", pool_size=0, timeout=30)
+    restored.load_usage(mgr.usage_snapshot())
+    assert restored.usage_snapshot() == {"calls": 3, "errors": 2}
+
+
+def test_status_exposes_sandbox_usage(tmp_path):
+    """运行状态接口必须返回真实沙盒调用统计，供顶部指标使用。"""
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from botheart.web.api import WebDeps, create_api_router
+
+    class FakeDB:
+        async def query_one(self, _sql):
+            return {"c": 0}
+
+    settings = SimpleNamespace(
+        admin_token="testtoken", data_dir=tmp_path,
+        llm_base_url="http://x/v1", llm_chat_model="m", napcat_ws_url="ws://x",
+        sandbox_enabled=True, initiator_enabled=False,
+    )
+    sandbox = SimpleNamespace(usage_snapshot=lambda: {"calls": 8, "errors": 2})
+    deps = WebDeps(db=FakeDB(), llm=None, settings=settings, sandbox=sandbox)
+    app = FastAPI()
+    app.include_router(create_api_router(deps))
+    client = TestClient(app)
+    client.headers["Authorization"] = "Bearer testtoken"
+
+    response = client.get("/api/status")
+    assert response.status_code == 200
+    assert response.json()["services"]["sandbox"]["usage"] == {"calls": 8, "errors": 2}

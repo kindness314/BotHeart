@@ -142,7 +142,7 @@ async def story_is_wide(page: "PageSession") -> bool:
     return bool(narrow) and float(gate.get("view") or 0) >= narrow
 
 
-COPY_NEWS_INITIAL = "状态：读取中"
+COPY_NEWS_INITIAL = "基本功能 读取中"
 COPY_HISTORY_EMPTY = "还没有会话。第一段对话会从这里开始。"
 COPY_MEMORY_EMPTY = "还没有记忆。随着真实对话积累，这里会留下共同的轨迹。"
 COPY_READ_FAILED = re.compile(r"^读取失败：\S.*。可稍后重试。$")
@@ -1020,22 +1020,37 @@ _JS_FAIL_READS = """
 }
 """
 
-# 整体状态：四个服务全部正常，并记录顶部是否还错误地请求日志。
-_JS_ALL_SERVICES_GOOD = """
+# 顶部运行指标夹具：全部服务正常、2 个插件开启、1.5k Token、2 条 ERROR、模型 90%、沙盒 75%/8 次。
+_JS_RUNTIME_METRICS_FIXTURE = """
 () => {
   if (!window.__bhOriginalFetch) window.__bhOriginalFetch = window.fetch;
-  window.__bhHealthLogRequests = 0;
   window.fetch = async function (input, init) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
-    if (url.indexOf('/api/logs') >= 0) window.__bhHealthLogRequests += 1;
+    if (url.indexOf('/api/plugins') >= 0) {
+      return new Response(JSON.stringify([
+        { name: 'a', enabled: true }, { name: 'b', enabled: true }, { name: 'c', enabled: false },
+      ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.indexOf('/api/logs') >= 0) {
+      return new Response(JSON.stringify({ lines: 'ERROR 磁盘写入失败\\nWARN 模型响应慢\\nERROR 插件加载失败' }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    }
     const response = await window.__bhOriginalFetch.call(this, input, init);
     if (url.indexOf('/api/status') >= 0) {
       const payload = await response.clone().json();
       const services = payload.services || {};
-      if (services.llm) services.llm.mock = false;
+      if (services.llm) {
+        services.llm.mock = false;
+        services.llm.usage = { m: { prompt: 1000, completion: 500, calls: 9, errors: 1 } };
+      }
       if (services.napcat) services.napcat.connected = true;
       if (services.qdrant) services.qdrant.available = true;
-      if (services.sandbox) { services.sandbox.enabled = true; services.sandbox.available = true; }
+      if (services.sandbox) {
+        services.sandbox.enabled = true;
+        services.sandbox.available = true;
+        services.sandbox.usage = { calls: 8, errors: 2 };
+      }
       payload.services = services;
       return new Response(JSON.stringify(payload), { status: response.status, headers: response.headers });
     }
@@ -1078,7 +1093,7 @@ async () => {
   const historyChannels = doc.querySelector('#historyChannels');
   const memRows = doc.querySelector('#memRows');
   return {
-    news: text('#healthStatus'),
+    news: text('#metricBasic'),
     memEmpty: text('#memEmpty .se-main'),
     memNext: text('#memEmpty .se-next'),
     chatEmpty: text('#chatEmpty .se-next'),
@@ -4456,9 +4471,9 @@ async def sample_screen_contract(env: CheckEnv) -> None:
         doc_copy = await page.call(_JS_INITIAL_DOC_COPY, timeout=20.0) or {}
         reporter.add(
             "narrative",
-            "顶部状态条初始为读取中",
+            "顶部基本功能初始为读取中",
             doc_copy.get("news") == COPY_NEWS_INITIAL,
-            f"#healthStatus 初始={doc_copy.get('news')!r}（期望 {COPY_NEWS_INITIAL!r}）",
+            f"#metricBasic 初始={doc_copy.get('news')!r}（期望 {COPY_NEWS_INITIAL!r}）",
         )
         reporter.add(
             "narrative",
@@ -4487,7 +4502,7 @@ async def sample_screen_contract(env: CheckEnv) -> None:
         )
     except (FixtureError, UiCheckError) as exc:
         for name in (
-            "顶部状态条初始为读取中",
+            "顶部基本功能初始为读取中",
             "空记忆文案（初始文档）",
             "空记忆下一步（初始文档）",
             "空对话引导（初始文档）",
@@ -4565,22 +4580,22 @@ async def sample_screen_contract(env: CheckEnv) -> None:
             " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
             timeout=15.0,
         )
-        # 顶部只报整体“不好”，详细失败原因留在运行状态页。
+        # 顶部只报基本功能正常/错误，详细失败原因留在运行状态页。
         await page.wait_for(
-            "(() => { const el = document.querySelector('#healthStatus');"
-            " return !!el && el.textContent.trim() === '状态：不好'; })()",
+            "(() => { const el = document.querySelector('#metricBasic');"
+            " return !!el && el.textContent.trim() === '基本功能 错误'; })()",
             timeout=15.0,
         )
         line = str(await page.evaluate("(document.querySelector('#shLine')||{}).textContent||''")).strip()
         state_text = str(await page.evaluate("(document.querySelector('#shState')||{}).textContent||''")).strip()
-        health_text = str(await page.evaluate("(document.querySelector('#healthStatus')||{}).textContent||''")).strip()
+        health_text = str(await page.evaluate("(document.querySelector('#metricBasic')||{}).textContent||''")).strip()
         reporter.add(
             "narrative",
             "读取失败文案（运行状态）",
             bool(COPY_READ_FAILED.match(line))
-            and health_text == "状态：不好"
+            and health_text == "基本功能 错误"
             and "读取失败" in state_text,
-            f"#shState={state_text!r} #shLine={line!r} #healthStatus={health_text!r}",
+            f"#shState={state_text!r} #shLine={line!r} #metricBasic={health_text!r}",
         )
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "读取失败文案（运行状态）", False, str(exc))
@@ -4602,38 +4617,46 @@ async def sample_screen_contract(env: CheckEnv) -> None:
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "读取失败后状态页可恢复", False, str(exc))
 
-    # ---- 3b) 顶部只保留一个整体状态：全好为好，异常为不好，不再轮播日志 ----
-    name = "整体状态只显示好与不好"
+    # ---- 3b) 顶部七项指标全部来自真实接口统计，不显示余额或六层文字 ----
+    name = "顶部显示七项真实运行指标"
     try:
-        await page.call(_JS_ALL_SERVICES_GOOD)
+        await page.call(_JS_RUNTIME_METRICS_FIXTURE)
         await page.evaluate(_JS_REFRESH_STATUS)
         await page.wait_for(
-            "(() => { const el = document.querySelector('#healthStatus');"
-            " return !!el && el.textContent.trim() === '状态：好'; })()",
+            "(() => { const el = document.querySelector('#metricBasic');"
+            " return !!el && el.textContent.trim() === '基本功能 正常'; })()",
             timeout=15.0,
         )
-        good = await page.evaluate("""(() => ({
-          text: (document.querySelector('#healthStatus') || {}).textContent || '',
-          children: document.querySelector('.news').children.length,
-          storyNodes: document.querySelectorAll('#storyNote, #storyStage, #storyPath, #storyReason').length,
-          logRequests: window.__bhHealthLogRequests || 0,
-        }))()""") or {}
+        good = await page.evaluate("""(() => {
+          const text = (id) => (document.getElementById(id) || {}).textContent || '';
+          return {
+            basic: text('metricBasic'), plugins: text('metricPlugins'), tokens: text('metricTokens'),
+            errors: text('metricErrors'), modelRate: text('metricModelRate'),
+            sandboxRate: text('metricSandboxRate'), sandboxCalls: text('metricSandboxCalls'),
+            children: document.querySelector('.news').children.length,
+            storyNodes: document.querySelectorAll('#storyNote, #storyStage, #storyPath, #storyReason').length,
+          };
+        })()""") or {}
         await page.call(_JS_FAIL_READS, ["/api/status"])
         await page.evaluate(_JS_REFRESH_STATUS)
         await page.wait_for(
-            "(() => { const el = document.querySelector('#healthStatus');"
-            " return !!el && el.textContent.trim() === '状态：不好'; })()",
+            "(() => { const el = document.querySelector('#metricBasic');"
+            " return !!el && el.textContent.trim() === '基本功能 错误'; })()",
             timeout=15.0,
         )
-        bad = str(await page.evaluate("(document.querySelector('#healthStatus')||{}).textContent||''")).strip()
+        bad = str(await page.evaluate("(document.querySelector('#metricBasic')||{}).textContent||''")).strip()
+        expected = {
+            "basic": "基本功能 正常", "plugins": "插件 2 开启", "tokens": "Token 1.5k",
+            "errors": "最近报错 2", "modelRate": "模型成功率 90%",
+            "sandboxRate": "沙盒成功率 75%", "sandboxCalls": "沙盒调用 8",
+        }
         ok = (
-            good.get("text") == "状态：好"
-            and good.get("children") == 1
+            all(good.get(key) == value for key, value in expected.items())
+            and good.get("children") == 7
             and good.get("storyNodes") == 0
-            and good.get("logRequests") == 0
-            and bad == "状态：不好"
+            and bad == "基本功能 错误"
         )
-        reporter.add("narrative", name, ok, f"全好={good} 读取失败后={bad!r}")
+        reporter.add("narrative", name, ok, f"指标={good} 读取失败后={bad!r}")
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", name, False, str(exc))
     finally:
@@ -5664,7 +5687,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "动态偏好开启时画布持续绘制",
             "运行时切换减少动态立即停止画布",
             "运行时恢复动态后画布重新绘制",
-            "顶部状态条初始为读取中",
+            "顶部基本功能初始为读取中",
             "空记忆文案（初始文档）",
             "空记忆下一步（初始文档）",
             "空对话引导（初始文档）",
@@ -5678,7 +5701,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             f"QQ 管理页对话区高度不受样本页收口影响（{env.args.viewport}）",
             *[f"样本页对话区收上界（{key}，{env.args.viewport}）" for key in ("chat", "history")],
             "读取失败文案（运行状态）",
-            "整体状态只显示好与不好",
+            "顶部显示七项真实运行指标",
             "读取失败文案（会话）",
             "读取失败文案（记忆库）",
             "读取失败文案（会话消息）",
@@ -7606,11 +7629,14 @@ def static_site_contract(reporter: Reporter) -> None:
     news_body = news_match.group("body") if news_match else ""
     reporter.add(
         "site",
-        "顶部状态条只含单一整体状态",
+        "顶部包含七项运行指标",
         bool(news_match)
-        and 'id="healthStatus"' in news_body
-        and "状态：读取中" in news_body
-        and not re.search(r'id="(?:errtext|storyNote|storyStage|storyPath|storyReason)"|class="label"', news_body),
+        and all(f'id="{metric}"' in news_body for metric in (
+            "metricBasic", "metricPlugins", "metricTokens", "metricErrors",
+            "metricModelRate", "metricSandboxRate", "metricSandboxCalls",
+        ))
+        and "基本功能 读取中" in news_body
+        and not re.search(r'id="(?:healthStatus|errtext|storyNote|storyStage|storyPath|storyReason)"|class="label"', news_body),
         f"news={news_body.strip()!r}",
     )
 

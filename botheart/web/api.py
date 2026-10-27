@@ -118,6 +118,7 @@ class WebDeps:
     bus: Any = None  # botheart.core.bus.EventBus
     napcat_manager: Any = None  # botheart.napcat.NapCatManager（native 模式）
 
+    sandbox: Any = None  # SandboxManager：执行统计
 
 # ---------------------------------------------------------------- .env 读写
 
@@ -675,6 +676,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             "sandbox": {"enabled": deps.settings.sandbox_enabled, "available": False},
             "initiator": {"enabled": deps.settings.initiator_enabled},
         }
+        if deps.sandbox is not None:
+            services["sandbox"]["usage"] = deps.sandbox.usage_snapshot()
         status: dict[str, Any] = {"services": services, "version": VERSION, "persona_name": ""}
         # 模型自检结果（启动后台探测；未完成时为 None）
         from botheart.core.model_probe import LAST_REPORT as _models_report

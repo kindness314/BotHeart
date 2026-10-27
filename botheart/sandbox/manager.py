@@ -59,6 +59,8 @@ class SandboxManager:
         self._busy: set = set()  # 忙碌中的容器（按对象 id 记录）
         self._lock = asyncio.Lock()  # 保护容器池的互斥锁
         self._warmup_task: asyncio.Task | None = None  # 启动失败容器的后台补起任务
+        self._calls = 0
+        self._errors = 0
 
     # ---- 状态 ----
 
@@ -66,6 +68,14 @@ class SandboxManager:
     def available(self) -> bool:
         """沙箱是否可用：启用且 docker 客户端连接成功才为 True。"""
         return self.enabled and self._docker is not None
+
+    def usage_snapshot(self) -> dict[str, int]:
+        """执行尝试与失败累计；成功率由调用方按 (calls-errors)/calls 计算。"""
+        return {"calls": self._calls, "errors": self._errors}
+
+    def load_usage(self, data: dict[str, int]) -> None:
+        self._calls = int((data or {}).get("calls", 0) or 0)
+        self._errors = int((data or {}).get("errors", 0) or 0)
 
     # ---- 生命周期 ----
 
@@ -158,17 +168,28 @@ class SandboxManager:
 
     async def run(self, code: str, timeout: float | None = None) -> SandboxResult:
         """在空闲沙箱容器中执行代码并返回结果。enabled=False 时安全返回失败结果。"""
+        self._calls += 1
         if not self.available:
+            self._errors += 1
             return SandboxResult(ok=False, error="沙箱不可用（未启用或 Docker 未就绪）")
         if not self._containers:
+            self._errors += 1
             return SandboxResult(ok=False, error="沙箱容器池为空，无法执行")
         seconds = timeout if timeout is not None else float(self.timeout)
-        container = await self._acquire()
-        task_id = uuid.uuid4().hex[:12]
+        container = None
         try:
-            return await self._exec(container, task_id, code, seconds)
+            container = await self._acquire()
+            task_id = uuid.uuid4().hex[:12]
+            result = await self._exec(container, task_id, code, seconds)
+        except Exception:
+            self._errors += 1
+            raise
         finally:
-            await self._release(container)
+            if container is not None:
+                await self._release(container)
+        if not result.ok:
+            self._errors += 1
+        return result
 
     async def _acquire(self):
         """轮询获取一个空闲容器（asyncio.Lock 保护）。"""

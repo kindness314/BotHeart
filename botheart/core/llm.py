@@ -53,14 +53,22 @@ class LLMClient:
         return {}
 
 
+    def _usage_bucket(self, model: str) -> dict[str, int]:
+        return self.usage.setdefault(model, {"prompt": 0, "completion": 0, "calls": 0, "errors": 0})
+
     def _record_usage(self, model: str, usage: Any) -> None:
         """累加一次调用的 token 用量（usage 为 SDK 的 CompletionUsage，可空）。"""
         if usage is None:
             return
-        bucket = self.usage.setdefault(model, {"prompt": 0, "completion": 0, "calls": 0})
+        bucket = self._usage_bucket(model)
         bucket["prompt"] += int(getattr(usage, "prompt_tokens", 0) or 0)
         bucket["completion"] += int(getattr(usage, "completion_tokens", 0) or 0)
-        bucket["calls"] += 1
+
+    def _record_success(self, model: str) -> None:
+        self._usage_bucket(model)["calls"] += 1
+
+    def _record_error(self, model: str) -> None:
+        self._usage_bucket(model)["errors"] += 1
 
     def usage_snapshot(self) -> dict[str, dict[str, int]]:
         """用量快照（供 /api/status 展示）。"""
@@ -75,6 +83,7 @@ class LLMClient:
                 "prompt": int(bucket.get("prompt", 0) or 0),
                 "completion": int(bucket.get("completion", 0) or 0),
                 "calls": int(bucket.get("calls", 0) or 0),
+                "errors": int(bucket.get("errors", 0) or 0),
             }
 
     async def _create_stream(self, **kwargs) -> Any:
@@ -116,24 +125,29 @@ class LLMClient:
             return
         assert self._client is not None
         used_model = model or settings.llm_chat_model
-        stream = await self._create_stream(
-            model=used_model,
-            messages=messages,
-            temperature=temperature if temperature is not None else 0.8,
-            max_tokens=settings.llm_max_tokens,
-            timeout=settings.llm_timeout_s,
-            extra_headers=self._session_headers(session_id) or None,
-        )
-        usage_done = False
-        async for chunk in stream:
-            # usage 挂载方式因供应商而异:OpenAI 在空 choices 末 chunk,DeepSeek 在 finish_reason chunk(choices 非空)
-            if not usage_done and getattr(chunk, "usage", None):
-                self._record_usage(used_model, chunk.usage)
-                usage_done = True
-            if not chunk.choices:
-                continue
-            if chunk.choices[0].delta and chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+        try:
+            stream = await self._create_stream(
+                model=used_model,
+                messages=messages,
+                temperature=temperature if temperature is not None else 0.8,
+                max_tokens=settings.llm_max_tokens,
+                timeout=settings.llm_timeout_s,
+                extra_headers=self._session_headers(session_id) or None,
+            )
+            usage_done = False
+            async for chunk in stream:
+                # usage 挂载方式因供应商而异:OpenAI 在空 choices 末 chunk,DeepSeek 在 finish_reason chunk(choices 非空)
+                if not usage_done and getattr(chunk, "usage", None):
+                    self._record_usage(used_model, chunk.usage)
+                    usage_done = True
+                if not chunk.choices:
+                    continue
+                if chunk.choices[0].delta and chunk.choices[0].delta.content:
+                    yield chunk.choices[0].delta.content
+            self._record_success(used_model)
+        except Exception:
+            self._record_error(used_model)
+            raise
 
     async def chat(
         self,
@@ -160,39 +174,50 @@ class LLMClient:
             return {"content": self._mock_reply(messages), "tool_calls": []}
         assert self._client is not None
         used_model = model or settings.llm_think_model
-        resp = await self._client.chat.completions.create(
-            model=used_model,
-            messages=messages,
-            tools=tools,
-            max_tokens=settings.llm_max_tokens,
-            timeout=settings.llm_timeout_s,
-            extra_headers=self._session_headers(session_id) or None,
-        )
-        self._record_usage(used_model, getattr(resp, "usage", None))
-        msg = resp.choices[0].message
-        tool_calls = []
-        if msg.tool_calls:
-            for tc in msg.tool_calls:
-                tool_calls.append(
-                    {
-                        "id": tc.id,
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    }
-                )
-        return {"content": msg.content or "", "tool_calls": tool_calls}
+        try:
+            resp = await self._client.chat.completions.create(
+                model=used_model,
+                messages=messages,
+                tools=tools,
+                max_tokens=settings.llm_max_tokens,
+                timeout=settings.llm_timeout_s,
+                extra_headers=self._session_headers(session_id) or None,
+            )
+            self._record_usage(used_model, getattr(resp, "usage", None))
+            msg = resp.choices[0].message
+            tool_calls = []
+            if msg.tool_calls:
+                for tc in msg.tool_calls:
+                    tool_calls.append(
+                        {
+                            "id": tc.id,
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        }
+                    )
+            self._record_success(used_model)
+            return {"content": msg.content or "", "tool_calls": tool_calls}
+        except Exception:
+            self._record_error(used_model)
+            raise
 
     # ---- 向量 ----
     async def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
         if self.mock or self._embed_client is None:
             return [_mock_embed(t) for t in texts]
-        resp = await self._embed_client.embeddings.create(
-            model=model or settings.llm_embed_model,
-            input=texts,
-            timeout=settings.llm_timeout_s,
-        )
-        self._record_usage(model or settings.llm_embed_model, getattr(resp, "usage", None))
-        return [d.embedding for d in resp.data]
+        used_model = model or settings.llm_embed_model
+        try:
+            resp = await self._embed_client.embeddings.create(
+                model=used_model,
+                input=texts,
+                timeout=settings.llm_timeout_s,
+            )
+            self._record_usage(used_model, getattr(resp, "usage", None))
+            self._record_success(used_model)
+            return [d.embedding for d in resp.data]
+        except Exception:
+            self._record_error(used_model)
+            raise
 
     # ---- mock 回复 ----
     def _mock_reply(self, messages: list[dict[str, str]]) -> str:
@@ -220,44 +245,49 @@ class LLMClient:
             return
         assert self._client is not None
         used_model = model or settings.llm_think_model
-        stream = await self._create_stream(
-            model=used_model,
-            messages=messages,
-            tools=tools,
-            temperature=temperature if temperature is not None else 0.8,
-            max_tokens=settings.llm_max_tokens,
-            timeout=settings.llm_timeout_s,
-            extra_headers=self._session_headers(session_id) or None,
-        )
-        pending: dict[int, dict[str, str]] = {}
-        usage_done = False
-        async for chunk in stream:
-            if not usage_done and getattr(chunk, "usage", None):
-                self._record_usage(used_model, chunk.usage)
-                usage_done = True
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    idx = tc.index
-                    slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                    if tc.id:
-                        slot["id"] = tc.id
-                    if tc.function and tc.function.name:
-                        slot["name"] += tc.function.name
-                    if tc.function and tc.function.arguments:
-                        slot["arguments"] += tc.function.arguments
-            if delta.content:
-                yield ("content", delta.content)
-        if pending:
-            yield (
-                "tool_calls",
-                [
-                    {"id": s["id"], "name": s["name"], "arguments": s["arguments"]}
-                    for s in pending.values()
-                ],
+        try:
+            stream = await self._create_stream(
+                model=used_model,
+                messages=messages,
+                tools=tools,
+                temperature=temperature if temperature is not None else 0.8,
+                max_tokens=settings.llm_max_tokens,
+                timeout=settings.llm_timeout_s,
+                extra_headers=self._session_headers(session_id) or None,
             )
+            pending: dict[int, dict[str, str]] = {}
+            usage_done = False
+            async for chunk in stream:
+                if not usage_done and getattr(chunk, "usage", None):
+                    self._record_usage(used_model, chunk.usage)
+                    usage_done = True
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if delta.tool_calls:
+                    for tc in delta.tool_calls:
+                        idx = tc.index
+                        slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if tc.id:
+                            slot["id"] = tc.id
+                        if tc.function and tc.function.name:
+                            slot["name"] += tc.function.name
+                        if tc.function and tc.function.arguments:
+                            slot["arguments"] += tc.function.arguments
+                if delta.content:
+                    yield ("content", delta.content)
+            if pending:
+                yield (
+                    "tool_calls",
+                    [
+                        {"id": s["id"], "name": s["name"], "arguments": s["arguments"]}
+                        for s in pending.values()
+                    ],
+                )
+            self._record_success(used_model)
+        except Exception:
+            self._record_error(used_model)
+            raise
 
 
 def cosine_sim(a: list[float], b: list[float]) -> float:

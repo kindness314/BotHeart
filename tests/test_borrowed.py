@@ -260,3 +260,48 @@ async def test_chat_passes_temperature(monkeypatch):
     monkeypatch.setattr(LLMClient, "stream_chat", fake_stream)
     await client.chat([{"role": "user", "content": "hi"}], model="m", temperature=0.3)
     assert seen["temperature"] == 0.3
+
+
+async def test_llm_usage_tracks_successes_and_failures(monkeypatch):
+    """真实模型调用分别累计成功与失败；token 为空也不能漏掉成功次数。"""
+    import pytest
+
+    from types import SimpleNamespace
+
+    from botheart.core.llm import LLMClient
+
+    client = LLMClient("http://x/v1", "sk-test", mock=False)
+
+    async def chunks():
+        yield SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2),
+            choices=[],
+        )
+
+    async def create_stream(**_kwargs):
+        return chunks()
+
+    monkeypatch.setattr(client, "_create_stream", create_stream)
+    assert await client.chat([{"role": "user", "content": "hi"}], model="m") == ""
+
+    async def fail_stream(**_kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(client, "_create_stream", fail_stream)
+    with pytest.raises(RuntimeError, match="provider down"):
+        await client.chat([{"role": "user", "content": "hi"}], model="m")
+
+    assert client.usage_snapshot() == {
+        "m": {"prompt": 3, "completion": 2, "calls": 1, "errors": 1}
+    }
+
+
+def test_llm_usage_restore_defaults_old_failures_to_zero():
+    """旧持久化数据没有 errors 字段时按 0 恢复，不把历史成功当失败。"""
+    from botheart.core.llm import LLMClient
+
+    client = LLMClient("", "", mock=True)
+    client.load_usage({"m": {"prompt": 8, "completion": 4, "calls": 5}})
+    assert client.usage_snapshot()["m"] == {
+        "prompt": 8, "completion": 4, "calls": 5, "errors": 0,
+    }

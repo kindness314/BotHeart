@@ -190,6 +190,10 @@ class AppContext:
                 "INSERT OR REPLACE INTO kv(key, value) VALUES('llm_usage', ?)",
                 (json.dumps(self.llm.usage_snapshot(), ensure_ascii=False),),
             )
+            await self.db.execute(
+                "INSERT OR REPLACE INTO kv(key, value) VALUES('sandbox_usage', ?)",
+                (json.dumps(self.sandbox.usage_snapshot(), ensure_ascii=False),),
+            )
         except Exception:
             log.debug("用量持久化失败", exc_info=True)
 
@@ -200,6 +204,9 @@ class AppContext:
             if row and row["value"]:
                 self.llm.load_usage(json.loads(row["value"]))
                 log.info("LLM 用量已恢复: %d 个模型", len(self.llm.usage))
+            row = await self.db.query_one("SELECT value FROM kv WHERE key='sandbox_usage'")
+            if row and row["value"]:
+                self.sandbox.load_usage(json.loads(row["value"]))
         except Exception:
             log.debug("用量恢复失败", exc_info=True)
 
@@ -471,6 +478,7 @@ def create_app() -> FastAPI:
         approval=ctx.approval,
         bus=ctx.bus,
         napcat_manager=_NapCatManagerRef(ctx),
+        sandbox=ctx.sandbox,
     )
     app = create_web_app(deps)
 

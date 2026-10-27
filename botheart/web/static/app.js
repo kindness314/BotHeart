@@ -155,13 +155,80 @@ function countUp() {
   });
 }
 
-/* 顶部只保留一个整体结果；具体异常仍由运行状态页逐项说明。 */
-function setHealthStatus(good) {
-  const el = $("#healthStatus");
+/* 顶部只展示真实运行指标；读取失败的单项显示 —，不沿用旧值或编造 100%。 */
+let runtimeMetricsEpoch = 0;
+
+function setMetric(id, text) {
+  const el = $("#" + id);
+  if (el) el.textContent = text;
+}
+
+function compactNumber(value) {
+  const n = Math.max(0, Number(value) || 0);
+  const unit = n >= 1000000 ? "M" : n >= 1000 ? "k" : "";
+  if (!unit) return String(Math.round(n));
+  const scaled = n / (unit === "M" ? 1000000 : 1000);
+  return scaled.toFixed(1).replace(/\.0$/, "") + unit;
+}
+
+function successRate(usage, callsIncludeFailures) {
+  const calls = Math.max(0, Number(usage && usage.calls) || 0);
+  const errors = Math.max(0, Number(usage && usage.errors) || 0);
+  const total = callsIncludeFailures ? calls : calls + errors;
+  const succeeded = callsIncludeFailures ? calls - errors : calls;
+  if (!total) return "—";
+  const percent = succeeded / total * 100;
+  return (Math.round(percent * 10) / 10).toString() + "%";
+}
+
+function setBasicHealth(ok) {
+  const el = $("#metricBasic");
   if (!el) return;
-  el.textContent = "状态：" + (good ? "好" : "不好");
-  const bar = el.closest(".news");
-  if (bar) bar.dataset.health = good ? "good" : "bad";
+  el.textContent = "基本功能 " + (ok ? "正常" : "错误");
+  el.dataset.health = ok ? "good" : "bad";
+}
+
+function clearUsageMetrics() {
+  setMetric("metricTokens", "Token —");
+  setMetric("metricModelRate", "模型成功率 —");
+  setMetric("metricSandboxRate", "沙盒成功率 —");
+  setMetric("metricSandboxCalls", "沙盒调用 —");
+}
+
+function renderUsageMetrics(st) {
+  const services = st.services || {};
+  const buckets = Object.values((services.llm && services.llm.usage) || {});
+  const total = buckets.reduce((acc, bucket) => {
+    acc.tokens += Math.max(0, Number(bucket.prompt) || 0) + Math.max(0, Number(bucket.completion) || 0);
+    acc.calls += Math.max(0, Number(bucket.calls) || 0);
+    acc.errors += Math.max(0, Number(bucket.errors) || 0);
+    return acc;
+  }, { tokens: 0, calls: 0, errors: 0 });
+  setMetric("metricTokens", "Token " + compactNumber(total.tokens));
+  setMetric("metricModelRate", "模型成功率 " + successRate(total));
+  const sandbox = (services.sandbox && services.sandbox.usage) || {};
+  setMetric("metricSandboxRate", "沙盒成功率 " + successRate(sandbox, true));
+  setMetric("metricSandboxCalls", "沙盒调用 " + (Number(sandbox.calls) || 0));
+}
+
+async function loadRuntimeAuxMetrics(epoch) {
+  const [pluginsResult, logsResult] = await Promise.allSettled([
+    api("/api/plugins"), api("/api/logs?lines=200"),
+  ]);
+  if (epoch !== runtimeMetricsEpoch) return;
+  if (pluginsResult.status === "fulfilled" && Array.isArray(pluginsResult.value)) {
+    const enabled = pluginsResult.value.filter((plugin) => Boolean(plugin.enabled)).length;
+    setMetric("metricPlugins", "插件 " + enabled + " 开启");
+  } else {
+    setMetric("metricPlugins", "插件 —");
+  }
+  if (logsResult.status === "fulfilled") {
+    const lines = String((logsResult.value && logsResult.value.lines) || "").split("\n");
+    const errors = lines.filter((line) => /\bERROR\b/i.test(line)).length;
+    setMetric("metricErrors", "最近报错 " + errors);
+  } else {
+    setMetric("metricErrors", "最近报错 —");
+  }
 }
 
 /* 时钟（rAF：跳秒 tick + 进度条 + 日期） */
@@ -541,6 +608,8 @@ function switchTab(name) {
 
 async function loadStatus() {
   let st;
+  const metricsEpoch = ++runtimeMetricsEpoch;
+  loadRuntimeAuxMetrics(metricsEpoch);
   try {
     st = await api("/api/status");
   } catch (e) {
@@ -555,8 +624,9 @@ async function loadStatus() {
     }
     const lineEl = $("#shLine");
     if (lineEl) lineEl.textContent = readFailed(reason);
-    /* 顶部只报整体“不好”，详细失败原因留在本屏。 */
-    setHealthStatus(false);
+    /* 顶部只报基本功能错误；未知用量清空，详细失败原因留在本屏。 */
+    setBasicHealth(false);
+    clearUsageMetrics();
     const subEl = $("#shSub");
     if (subEl) subEl.textContent = "";
     /* 上一次的数字不属于这次读取：清空而不是继续展示成“当前状态” */
@@ -637,7 +707,8 @@ async function loadStatus() {
   syncStory();
   const okCount = cards.filter((c) => c.ok).length;
   const allOk = okCount === cards.length;
-  setHealthStatus(allOk);
+  setBasicHealth(allOk);
+  renderUsageMetrics(st);
   $("#shState").textContent = allOk ? "全部正常" : okCount + "/" + cards.length + " 服务正常";
   const dot = document.querySelector(".sh-state .dot");
   if (dot) {
@@ -1545,6 +1616,7 @@ async function loadPlugins() {
         const r = await api("/api/plugins/" + encodeURIComponent(pl.name) + "/toggle", { method: "POST" });
         cb.checked = Boolean(r.enabled);
         toast("插件 " + pl.name + (r.enabled ? " 已启用" : " 已禁用"));
+        loadRuntimeAuxMetrics(runtimeMetricsEpoch);
       } catch (e) {
         cb.checked = !cb.checked;
         toast(e.message, true);

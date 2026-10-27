@@ -284,7 +284,7 @@ code {
 
 .conn-badge.error { color: var(--danger); }
 
-/* ---------- 整体状态条 ---------- */
+/* ---------- 运行指标条 ---------- */
 
 .news {
   position: relative;
@@ -294,23 +294,29 @@ code {
   align-items: center;
   justify-content: center;
   background: var(--fg-hi);
-  color: var(--muted);
-  overflow: hidden;
+  color: var(--ink-0);
+  overflow-x: auto;
+  overflow-y: hidden;
   border-bottom: 1px solid var(--ink);
+  scrollbar-width: none;
 }
+.news::-webkit-scrollbar { display: none; }
 
-.news .text {
-  min-width: 0;
-  padding: 0 var(--s4);
+.news .metric {
+  flex: none;
+  padding: 0 14px;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font: 700 12px var(--mono);
-  letter-spacing: .08em;
+  font: 600 11px var(--mono);
+  letter-spacing: .02em;
+  border-left: 1px solid var(--w-16);
 }
-
-.news[data-health="good"] { color: #146c60; }
-.news[data-health="bad"] { color: #b74635; }
+.news .metric:first-child { border-left: 0; }
+.news #metricBasic[data-health="good"] { color: #146c60; }
+.news #metricBasic[data-health="bad"] { color: #b74635; }
+@media (max-width: 1100px) {
+  .news { justify-content: flex-start; }
+  .news .metric { padding: 0 10px; font-size: 10.5px; }
+}
 
 
 /* ---------- 布局（双裁切：main.viewport > #pageStage > .page-clip > .panel） ---------- */

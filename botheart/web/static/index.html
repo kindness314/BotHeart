@@ -55,8 +55,14 @@
     </div>
   </header>
 
-  <div class="news" data-health="loading">
-    <span class="text" id="healthStatus" role="status" aria-live="polite">状态：读取中</span>
+  <div class="news" aria-label="运行指标">
+    <span class="metric" id="metricBasic" role="status" aria-live="polite" data-health="loading">基本功能 读取中</span>
+    <span class="metric" id="metricPlugins">插件 —</span>
+    <span class="metric" id="metricTokens">Token —</span>
+    <span class="metric" id="metricErrors" title="最近 200 行日志中的 ERROR 数量">最近报错 —</span>
+    <span class="metric" id="metricModelRate">模型成功率 —</span>
+    <span class="metric" id="metricSandboxRate">沙盒成功率 —</span>
+    <span class="metric" id="metricSandboxCalls">沙盒调用 —</span>
   </div>
 
   <main class="viewport" id="viewport">
