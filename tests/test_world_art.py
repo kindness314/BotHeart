@@ -257,6 +257,15 @@ def _warm_dots(dots: list[dict]) -> list[dict]:
     return [dot for dot in dots if dot["rgb"][0] - dot["rgb"][2] >= 40]
 
 
+GOLD_RGB = (255, 215, 135)
+
+
+def _is_gold(dot: dict) -> bool:
+    """金核也是暖色，会落进 `_warm_dots`；它是额外标记，不是页面那一对点里的暖点。"""
+    red, green, blue = dot["rgb"]
+    return red >= 200 and green >= 200 and blue <= 190
+
+
 def _one(dots: list[dict], what: str) -> dict:
     assert len(dots) == 1, f"{what} 应恰好一枚，实测 {len(dots)}"
     return dots[0]
@@ -311,6 +320,17 @@ def _link_box(scene: dict) -> tuple[float, float, float, float]:
 def _core_box(scene: dict) -> tuple[float, float, float, float]:
     core = scene["metrics"]["core"]
     return (core["x0"], core["y0"], core["x1"], core["y1"])
+
+
+def _core_center_box(scene: dict) -> tuple[float, float, float, float]:
+    """金核自己的落笔范围：只有圆心落在核心中心的那一小圈才算金核墨迹。
+
+    level 6 之后页面光点层照样在 0.60H 一带动，宽屏核心盒（0.52H ± 光晕）会罩住
+    它们的运动区间；所以“金核稳定”只对金核自身取证——圆点、环与光晕的圆心都在
+    这一个点上，页面光点的圆心不会落在核心中心（页面轨迹的 y 从不回到 0.52H）。
+    """
+    core = scene["metrics"]["core"]
+    return (core["cx"] - 0.5, core["cy"] - 0.5, core["cx"] + 0.5, core["cy"] + 0.5)
 
 
 def _style_alpha(style) -> float:
@@ -584,14 +604,15 @@ def test_core_merges_into_stable_gold_without_rotation(tmp_path: Path) -> None:
     scenes = _draw(
         tmp_path,
         [
-            {"name": f"t{now}", "x": 3, "now": now, "state": HEART, "view": heart_view, "level": 6}
+            {"name": f"t{now}", "x": 3, "page": "memories", "now": now,
+             "state": HEART, "view": heart_view, "level": 6}
             for now in (0, 5000, 7300)
         ],
     )
     core = scenes[0]["metrics"]["core"]
-    box = _core_box(scenes[0])
+    box = _core_center_box(scenes[0])
     signatures = [_box_signature(scene["events"], box) for scene in scenes]
-    assert signatures[0], "04 的核心区必须真的落笔"
+    assert signatures[0], "04 的核心必须真的落笔"
     assert signatures[0] == signatures[1] == signatures[2], "04 已收束：不同时刻核心必须逐笔一致，不再旋转"
 
     dots = _solid_dots(scenes[0]["events"])
@@ -602,7 +623,13 @@ def test_core_merges_into_stable_gold_without_rotation(tmp_path: Path) -> None:
     red, green, blue = dot["rgb"]
     assert red >= 200 and green >= 150 and blue <= 190, f"金核必须是暖金：{dot['rgb']}"
     assert red > blue + 40 and green > blue + 20, f"金核不得偏蓝：{dot['rgb']}"
-    assert _blue_dots(dots) == [], "红蓝已汇成金核，04 不再有单独的蓝点"
+    centered = [other for other in dots if math.hypot(other["x"] - core["cx"], other["y"] - core["cy"]) <= 1.0]
+    assert _blue_dots(centered) == [], f"核心处只有金核，不许叠一枚蓝点：{centered}"
+    # 金核是叠加，不是替代：04 背景里那对红蓝点照旧在 0.60H 的页面包络里各自走。
+    page_blue, page_warm = _page_dots(scenes[0])
+    assert page_blue["r"] >= 3.0 and page_warm["r"] >= 3.0, "level 6 也必须保留背景红蓝两点"
+    moved = math.hypot(page_blue["x"] - _page_dots(scenes[1])[0]["x"], page_blue["y"] - _page_dots(scenes[1])[0]["y"])
+    assert moved >= 1.0, f"level 6 背景红蓝点仍须各自运动：位移={moved:.2f}px"
 
 
 def test_reduced_motion_keeps_the_orbit_static(tmp_path: Path) -> None:
@@ -739,9 +766,9 @@ def test_narrow_response_and_core_scale_down_into_the_strip(tmp_path: Path) -> N
     core_b = _orbit_at(tmp_path, SMALL, now=7300, level=6, state=HEART, view=heart_view, slot=3)
     beam = core_a["metrics"]["core"]
     assert NEWS_BOTTOM <= beam["y0"] and beam["y1"] <= CONTENT_TOP, f"04 缩略金核必须留在顶部留白：{beam}"
-    assert _box_signature(core_a["events"], _core_box(core_a)) == _box_signature(core_b["events"], _core_box(core_b)), (
-        "04 缩略金核同样不旋转、不脉动"
-    )
+    assert _box_signature(core_a["events"], _core_center_box(core_a)) == _box_signature(
+        core_b["events"], _core_center_box(core_b)
+    ), "04 缩略金核同样不旋转、不脉动（页面红蓝点照旧在缩略盒里动）"
     gold = [
         dot for dot in _solid_dots(core_a["events"])
         if math.hypot(dot["x"] - beam["cx"], dot["y"] - beam["cy"]) <= 1.5
@@ -892,7 +919,8 @@ def _dots_in(scene: dict) -> list[dict]:
 
 
 def _page_dots(scene: dict) -> tuple[dict, dict]:
-    inside = _dots_in(scene)
+    """页面光点层那一对点：窄屏 level 6 时金核也在同一个缩略盒里，先把它排除。"""
+    inside = [dot for dot in _dots_in(scene) if not _is_gold(dot)]
     return _one(_blue_dots(inside), "页面蓝点"), _one(_warm_dots(inside), "页面红暖点")
 
 
@@ -1031,8 +1059,137 @@ def test_page_points_follow_the_facts(tmp_path: Path) -> None:
     assert rings, "陪伴事实成立时轨道圈必须画出来"
     assert blue_on["r"] >= 3.0 and warm_on["r"] >= 3.0
 
-    # level 6：红蓝已经在视觉带中央汇成金核，背景里不再有单独的两点。
-    assert _dots_in(heart) == [], f"心亮起后不许再画背景红蓝点：{_dots_in(heart)}"
+    # level 6：金核只是 04 多出来的一枚稳定标记，红蓝两点照旧留在本屏背景里。
+    heart_blue, heart_warm = _page_dots(heart)
+    assert heart_blue["r"] >= 3.0 and heart_warm["r"] >= 3.0, (
+        f"心亮起后红蓝两点仍必须在场：{heart_blue['r']}/{heart_warm['r']}"
+    )
+    heart_page = heart["metrics"]["page"]
+    assert math.hypot(heart_page["blueX"] - heart_page["warmX"], heart_page["blueY"] - heart_page["warmY"]) >= 2.0, (
+        "心亮起后红蓝两点仍必须各自可辨"
+    )
+
+
+HEART_VIEW = {"warm": 1.0, "rings": 0.0, "companion": 1.0, "love": 1.0, "heart": 1.0}
+
+
+def test_heart_keeps_every_screen_pair_and_its_own_path(tmp_path: Path) -> None:
+    """level 6：金核只是 04 多出来的一枚稳定标记，13 屏的红蓝两点一个都不能少。"""
+    first = _draw(
+        tmp_path,
+        [_page_spec(page, level=6, state=HEART, view=HEART_VIEW) for page in PAGE_KEYS],
+    )
+    for page, scene in zip(PAGE_KEYS, first):
+        blue, warm = _page_dots(scene)
+        assert blue["r"] >= 3.0 and warm["r"] >= 3.0, f"{page} 在 level 6 仍须画出红蓝两点"
+        assert math.hypot(blue["x"] - warm["x"], blue["y"] - warm["y"]) >= 2.0, (
+            f"{page} 在 level 6 两点仍须各自可辨"
+        )
+        box = scene["metrics"]["page"]
+        assert 0 <= box["x0"] and box["x1"] <= MID["W"], f"{page} level 6 页面光点横向溢出：{box}"
+
+    periods = {
+        page: float(scene["metrics"]["pages"]["periods"][page])
+        for page, scene in zip(PAGE_KEYS, first)
+    }
+    walked = _draw(
+        tmp_path,
+        [
+            _page_spec(page, now=int(round(periods[page] * step / PHASES)), level=6,
+                       state=HEART, view=HEART_VIEW)
+            for page in PAGE_KEYS
+            for step in range(PHASES)
+        ],
+    )
+    states: dict[str, list[tuple[float, float, float, float]]] = {page: [] for page in PAGE_KEYS}
+    for index, scene in enumerate(walked):
+        states[PAGE_KEYS[index // PHASES]].append(_norm_state(scene))
+
+    for page, rows in states.items():
+        spans = [max(column) - min(column) for column in zip(*rows)]
+        assert max(spans) >= 0.5, f"{page} 在 level 6 仍须沿自己的路径真实运动：{spans}"
+
+    collision = []
+    for index, left in enumerate(PAGE_KEYS):
+        for right in PAGE_KEYS[index + 1:]:
+            gap = _hausdorff(states[left], states[right])
+            if gap < 0.12:
+                collision.append((left, right, round(gap, 3)))
+    assert collision == [], f"level 6 的 13 条路径也必须两两不同：{collision}"
+
+
+def test_heart_keeps_the_narrow_thumbnail_pair_moving(tmp_path: Path) -> None:
+    """900 小界面在 level 6 同样是“金核 + 一对缩略红蓝点”，不能只剩金核。"""
+    probes = _draw(
+        tmp_path,
+        [_page_spec(page, viewport=SMALL, level=6, state=HEART, view=HEART_VIEW) for page in PAGE_KEYS],
+    )
+    periods = {
+        page: float(scene["metrics"]["pages"]["periods"][page])
+        for page, scene in zip(PAGE_KEYS, probes)
+    }
+    moved = _draw(
+        tmp_path,
+        [
+            _page_spec(page, now=int(round(periods[page] * 0.25)), viewport=SMALL, level=6,
+                       state=HEART, view=HEART_VIEW)
+            for page in PAGE_KEYS
+        ],
+    )
+    # 900 的 level 6 是“金核 + 一对缩略红蓝点”，两者都在缩略盒里：金核必须还在原位。
+    # 金核只属于 04（config 组那一槽），所以拿那一屏取证，其余屏只有这一对点。
+    for page, scene in zip(PAGE_KEYS, probes):
+        core_box = scene["metrics"]["core"]
+        gold = [
+            dot for dot in _solid_dots(scene["events"])
+            if _is_gold(dot) and math.hypot(dot["x"] - core_box["cx"], dot["y"] - core_box["cy"]) <= 1.5
+        ]
+        if PAGE_GROUP[page] == "config":
+            assert len(gold) == 1, f"{page}（04 那一槽）900 level 6 仍需一枚缩略金核：{gold}"
+        else:
+            assert gold == [], f"{page} 不该有金核，它只属于 04：{gold}"
+
+    for page, before, after in zip(PAGE_KEYS, probes, moved):
+        blue, warm = _page_dots(before)
+        for dot in (blue, warm):
+            assert NEWS_BOTTOM <= dot["y"] <= CONTENT_TOP, f"{page} 的缩略光点必须留在顶部留白：{dot}"
+            assert SMALL["W"] - 160 <= dot["x"] <= SMALL["W"] - 22, f"{page} 的缩略光点必须落在右侧：{dot}"
+
+        def gap(scene: dict) -> float:
+            left, right = _page_dots(scene)
+            return math.hypot(left["x"] - right["x"], left["y"] - right["y"])
+
+        # 交替型的两点在同一时刻可能正好重合（例如 status 的脉冲起点），
+        # 所以“各自可辨”看两个相位里较大的那一个，而不是钉死在某一帧。
+        assert max(gap(before), gap(after)) >= 2.0, f"{page} 缩略图里蓝暖两点必须各自可辨"
+        a = _page_dots(before)[0]
+        b = _page_dots(after)[0]
+        assert math.hypot(a["x"] - b["x"], a["y"] - b["y"]) >= 1.0, (
+            f"{page} 在 900 的 level 6 下仍须有自己的缩略运动"
+        )
+
+
+def test_gold_core_is_an_extra_marker_only_on_the_core_screen(tmp_path: Path) -> None:
+    """金核只属于 04；其它屏在 level 6 只多出“金核不存在、红蓝照旧”这一条差别。"""
+    heart_view = HEART_VIEW
+    exchange = _page_spec("chat", level=6, state=HEART, view=heart_view)
+    core = _page_spec("memories", level=6, state=HEART, view=heart_view)
+    core["x"] = 3  # 04：视觉带中央的金核槽
+    other, fourth = _draw(tmp_path, [exchange, core])
+
+    def centered(scene: dict) -> list[dict]:
+        core_geom = scene["metrics"]["core"]
+        return [
+            dot for dot in _solid_dots(scene["events"])
+            if math.hypot(dot["x"] - core_geom["cx"], dot["y"] - core_geom["cy"]) <= 1.0
+        ]
+
+    assert centered(other) == [], "金核只该出现在 04（本组视觉带中央），别的屏不许叠金核"
+    gold = centered(fourth)
+    assert len(gold) == 1, f"04 的视觉带中央必须是一枚金核：{gold}"
+    for scene in (other, fourth):
+        blue, warm = _page_dots(scene)
+        assert blue["r"] >= 3.0 and warm["r"] >= 3.0, "level 6 每一屏的红蓝两点都必须保留"
 
 
 def test_reduced_motion_keeps_every_page_still_yet_distinct(tmp_path: Path) -> None:

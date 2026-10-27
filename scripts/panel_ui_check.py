@@ -1181,7 +1181,7 @@ _JS_REGION_MEASURE = """(() => {
     const py = Math.max(0, Math.round(y0 * dpr));
     const w = Math.min(cv.width - px, Math.max(1, Math.round((x1 - x0) * dpr)));
     const h = Math.min(cv.height - py, Math.max(1, Math.round((y1 - y0) * dpr)));
-    let dim = 0, solid = 0, warm = 0, cool = 0, opaque = 0, hot90 = 0, hot110 = 0, hot130 = 0, peak = 0;
+    let dim = 0, solid = 0, warm = 0, cool = 0, gold = 0, opaque = 0, hot90 = 0, hot110 = 0, hot130 = 0, peak = 0;
     let data;
     try { data = g.getImageData(px, py, w, h).data; } catch (e) { return null; }
     const holeRect = hole
@@ -1206,10 +1206,13 @@ _JS_REGION_MEASURE = """(() => {
         if (a > peak) peak = a;
         if (a >= 120 && data[i] > 170 && data[i + 1] > 120 && data[i + 2] < 190) warm++;
         if (a >= 120 && data[i + 2] > 170 && data[i + 2] > data[i] + 60) cool++;
+        /* 金核 rgb(255,215,135) 与暖点 rgb(255,150,96) 靠绿通道分开：
+           绿 ≥185 才是金核，所以“04 段有没有金核”不必再被页面暖点污染。 */
+        if (a >= 150 && data[i] > 210 && data[i + 1] > 185 && data[i + 2] < 185) gold++;
       }
     }
     return {
-      dim: dim, solid: solid, warm: warm, cool: cool, opaque: opaque, pixels: w * h,
+      dim: dim, solid: solid, warm: warm, cool: cool, gold: gold, opaque: opaque, pixels: w * h,
       hot90: hot90, hot110: hot110, hot130: hot130, peak: peak,
     };
   };
@@ -1501,7 +1504,13 @@ async (payload) => {
   const x0 = Math.max(0, Math.round((cx - side) * dpr));
   const y0 = Math.max(0, Math.round((cy - side) * dpr));
   const w = Math.max(1, Math.min(cv.width - x0, Math.round(side * 2 * dpr)));
-  const h = Math.max(1, Math.min(cv.height - y0, Math.round(side * 2 * dpr)));
+  /* 页面光点层（0.60H）在 level 6 也照旧运动，它的光晕上沿会伸进核心框的下半部；
+     “核心稳定”只对核心自己取证，所以取样框到页面包络上沿为止，仍然完整含住金核本体与环的一半。 */
+  const pageTop = Number((m.page || {}).y0);
+  const bottomPx = Number.isFinite(pageTop)
+    ? Math.min(cv.height, Math.round((Math.min(cy + side, pageTop - 2)) * dpr))
+    : Math.min(cv.height, Math.round((cy + side) * dpr));
+  const h = Math.max(1, Math.min(cv.height - y0, bottomPx - y0));
   const grab = () => {
     const data = g.getImageData(x0, y0, w, h).data;
     let hash = 0, peak = 0;
@@ -5020,16 +5029,27 @@ _JS_EDGE_LIB = r"""
     return out;
   };
   const edgeValues = () => region(ctx, gx, gy, gw, gh, 1);
-  /* I1：整帧减去边缘盒——少女、我、年轮、服务器都在里面，主体一动就会变。 */
+  /* 页面光点层（0.60H 的一对红蓝点）在 level 6 也照旧按本屏路径持续运动，
+     它是构图里合法会动的一层，不是主体；所以“主体是否漂移”把它整块排除。 */
+  const pageOrbitBox = () => {
+    const p = (art.METRICS && art.METRICS.page) || {};
+    if (!p.key) return null;
+    const box = [p.x0, p.y0, p.x1, p.y1].map(Number);
+    return box.every((v) => Number.isFinite(v)) ? { x0: box[0], y0: box[1], x1: box[2], y1: box[3] } : null;
+  };
+  /* I1：整帧减去边缘盒与页面光点盒——少女、我、年轮、服务器都在里面，主体一动就会变。 */
   const restValues = () => {
     const step = 4;
     const full = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const sw = canvas.width;
     const out = [];
+    const orbit = pageOrbitBox();
     for (let y = 0; y < ch; y += step) {
       const inBand = y >= gy - 2 && y <= gy + gh + 2;
+      const inOrbit = !!orbit && y >= orbit.y0 - 2 && y <= orbit.y1 + 2;
       for (let x = 0; x < cw; x += step) {
         if (inBand && x >= gx - 2 && x <= gx + gw + 2) continue;
+        if (inOrbit && x >= orbit.x0 - 2 && x <= orbit.x1 + 2) continue;
         const i = (Math.round(y * dpr) * sw + Math.round(x * dpr)) * 4;
         out.push(full.data[i], full.data[i + 1], full.data[i + 2], full.data[i + 3]);
       }
@@ -6153,7 +6173,10 @@ async def suite_narrative(env: CheckEnv) -> None:
             return (row.get(name) or {}) if row else {}
 
 
-        async def page_orbit_audit(patched: dict[str, Any], *, need_ink: int = 50) -> bool:
+        async def page_orbit_audit(
+            patched: dict[str, Any], *, need_ink: int = 50,
+            name: str = "13 屏页面光点层逐页绘制且路径互不相同",
+        ) -> bool:
             """13 屏页面光点层：每一屏背景都有一对红蓝点，按页键各走各的路径。
 
             逐页切页取生产真实的 METRICS.page：13 个页键、13 个互不相同的运动类型、每页都在画布
@@ -6228,7 +6251,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             )
             env.reporter.add(
                 "narrative",
-                "13 屏页面光点层逐页绘制且路径互不相同",
+                name,
                 ok,
                 f"页键={orbit_keys}；运动类型={orbit_kinds_txt}；周期={orbit_periods}"
                 f"；分组={ {k: len(v) for k, v in orbit_groups.items()} }"
@@ -6237,7 +6260,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；页框落墨 蓝/暖={orbit_ink}（须各 ≥{need_ink}，{orbit_W}×{orbit_H}）"
                 f"；画布循环={orbit_pages.get('live')} 减少动态={orbit_pages.get('reduced')}",
             )
-            log(f"13 屏页面光点：{orbit_kinds_txt}")
+            log(f"13 屏页面光点（{name}）：{orbit_kinds_txt}")
             return ok
 
         # 宽屏判定只有 story_is_wide 一个入口（断点来自 BHStoryArt.METRICS）；
@@ -6371,11 +6394,14 @@ async def suite_narrative(env: CheckEnv) -> None:
             visibility_parts = {
                 "01 机器段没有任何抽象标记": response_status <= 5,
                 "02 回应只在有真实会话时出现": response_on >= 50 and response_off <= 5,
-                "03 连接线只在陪伴事实后出现": wire_on >= 1 and wire_off == 0 and wire_heart == 0,
+                # level 6 同样要有这条线：陪伴事实仍然成立，金核不吞掉红蓝点与连线。
+                "03 连接线只在陪伴事实后出现": wire_on >= 1 and wire_off == 0 and wire_heart >= 1,
+                # 红蓝点现在在 level 6 也照旧画，核心框里的“暖像素”不再等于“有金核”；
+                # 所以用绿通道单独分出来的金核像素判定 04 的核心。
                 "04 核心只在 04 且心层齐备": (
-                    (core_on.get("warm") or 0) >= 150
-                    and (core_off.get("warm") or 0) <= 120
-                    and (core_memory.get("warm") or 0) <= 120
+                    (core_on.get("gold") or 0) >= 60
+                    and (core_off.get("gold") or 0) <= 5
+                    and (core_memory.get("gold") or 0) <= 5
                 ),
                 "03 年轮随有效记忆增长": (
                     ring0.get("dim") or 0
@@ -6390,14 +6416,21 @@ async def suite_narrative(env: CheckEnv) -> None:
                 all(visibility_parts.values()),
                 f"判定={visibility_parts}；回应 hot130 有人={response_on} 无人={response_off} 01 段={response_status}"
                 f"；年轮 dim 0/1/4 条={ring0.get('dim')}/{ring1.get('dim')}/{ring4.get('dim')}"
-                f"；连接线 无陪伴={wire_off} 有陪伴={wire_on}（level6={wire_heart}，须 0）"
+                f"；连接线 无陪伴={wire_off} 有陪伴={wire_on}（level6={wire_heart}，须 ≥1，金核不替代）"
                 f"；红蓝点像素 无陪伴={link_off} 有陪伴={link_on}"
-                f"；核心暖像素 无心意={core_off.get('warm')} 03段={core_memory.get('warm')} 04段={core_on.get('warm')}"
+                f"；核心金核像素 无心意={core_off.get('gold')} 03段={core_memory.get('gold')} 04段={core_on.get('gold')}"
+                f"（须 04≥60、其余 ≤5；同框暖像素 {core_off.get('warm')}/{core_memory.get('warm')}/{core_on.get('warm')} 只作旁证）"
                 f"；03 刻度带差异 1天={tick_one_diff:.4f} 3天={tick_three_diff:.4f}（1 天须为 0，3 天须 >0）",
             )
 
             # 13 屏页面光点层：宽屏下落在视觉带 0.60H，逐页运动各不相同。
             await page_orbit_audit(companion_on)
+            # level 6：金核只是 04 中央额外叠的一枚稳定标记，13 屏红蓝点一个都不能少。
+            await page_orbit_audit(
+                facts(humanPresent=True, sessionCount=3, memoryCount=6, activeDays=9,
+                      preferenceCount=2, correctionCount=1),
+                name="level 6 仍保留 13 屏红蓝光点与各自运动",
+            )
 
             # ---- 抽象世界：运行期无人物资源与路径，三个抽象标记落在右侧视觉带 ----
             # 像素只用来证明“画出来了”，几何只从 BHStoryArt.METRICS 取，不另设数字。
@@ -6579,9 +6612,13 @@ async def suite_narrative(env: CheckEnv) -> None:
             )
             narrow_full = await segment(rich_facts, "config", 320)
             narrow_empty = await segment(facts(), "config", 320)
-            # 页面光点层在 900 下同样逐页绘制：先用一套“有人、有陪伴、未到金核”的事实，
-            # 否则 level 6 只剩金核、页面层按契约不落笔。
+            # 页面光点层在 900 下同样逐页绘制：先用人+陪伴（未到金核）的事实取一对缩略点，
+            # 再用 level 6 的事实反证“金核只是叠加、双点照旧运动”。
             narrow_orbit_facts = facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=3)
+            narrow_heart_facts = facts(
+                humanPresent=True, sessionCount=3, memoryCount=6, activeDays=9,
+                preferenceCount=2, correctionCount=1,
+            )
             # 03 陪伴：缩略轨道必须真的落下蓝暖两枚点，而不是只有一圈淡椭圆。
             # 页面光点层是逐页画的，所以这里同时给出页键：900 下每页各走各的缩略路径。
             narrow_pair = await segment(narrow_orbit_facts, "memory", 320, "memories")
@@ -6642,6 +6679,10 @@ async def suite_narrative(env: CheckEnv) -> None:
             )
             # 900 也要逐页有区分、有真实运动：同一套取证，只是缩略盒里的墨量阈值更小。
             await page_orbit_audit(narrow_orbit_facts, need_ink=6)
+            # level 6 的 900：缩略盒中心多一枚金核，双点照旧各自运动。
+            await page_orbit_audit(
+                narrow_heart_facts, need_ink=6, name="level 6 的 900 仍保留缩略红蓝双点与运动",
+            )
             narrow_detail = (
                 f"900 宽 缩略盒=({mini.get('x0')},{mini.get('y0')})-({mini.get('x1')},{mini.get('y1')})"
                 f"（须落在 x≥{nW - 320}、y∈[{strip_top:.0f},{strip_bottom:.0f}]）"
@@ -6979,7 +7020,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                 "同组边缘动作不改主体与摄影机",
                 same_group_ok,
                 f"页面 {(group.get('pages') or [])} 切换后 world.x {x1}→{x2}（须不变）"
-                f"；整帧减边缘盒差异={rest_diff}（须≤0.001，人数/年轮/服务器若漂移即失败）"
+                f"；整帧减边缘盒与页面光点盒差异={rest_diff}（须≤0.001，人数/年轮/服务器若漂移即失败）"
                 f"；右侧边缘终态差异={edge_diff}（须≥0.01）"
                 f"；边缘带={group.get('box')}",
             )
