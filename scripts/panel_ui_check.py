@@ -1278,8 +1278,11 @@ _JS_REGION_MEASURE = """(() => {
 })()"""
 
 _JS_UPDATE_REGIONS = (
-    """async (patch, scene, settle) => {
-  window.BHStory.update(Object.assign({}, patch, { scene: scene }));
+    """async (patch, scene, settle, pageKey) => {
+  /* pageKey 是 13 屏页面光点层的页键：换页只换运动路径，不换槽位。 */
+  const next = Object.assign({}, patch, { scene: scene });
+  if (pageKey) next.page = pageKey;
+  window.BHStory.update(next);
   /* 换景要走 1200ms 世界轴：采样前等摄影机停稳，不在转场中途取像素。 */
   const deadline = performance.now() + 5000;
   while (performance.now() < deadline) {
@@ -1302,7 +1305,9 @@ _JS_UPDATE_REGIONS = (
 _JS_ACTIVITY_PROBE_INSTALL = """
 (() => {
   const proto = CanvasRenderingContext2D.prototype;
-  window.__bhActivity = { midPath: 0, midDots: 0, birthArcs: 0, birthCloud: 0, coreRadii: [] };
+  window.__bhActivity = {
+    midPath: 0, midDots: 0, birthArcs: 0, birthCloud: 0, pageWire: 0, coreRadii: [],
+  };
   if (proto.__botheartActivityProbe) return true;
   let live = false, lines = 0, quads = 0, beziers = 0, arcR = -1, x0 = null, x1 = null;
   const begin = (ctx) => {
@@ -1362,7 +1367,11 @@ _JS_ACTIVITY_PROBE_INSTALL = """
   proto.stroke = function () {
     if (live) {
       const scale = this.getTransform().a;
-      if (lines >= 100 && quads === 0) {
+      if (lines === 1 && quads === 0 && beziers === 0 && arcR < 0
+          && typeof this.strokeStyle === 'object') {
+        /* 页面光点之间那条蓝→暖渐变细线：生产里唯一“渐变描边 + 单条 M→L”的落笔。 */
+        window.__bhActivity.pageWire += 1;
+      } else if (lines >= 100 && quads === 0) {
         window.__bhActivity.midPath += 1;
       } else if (
         beziers === 1 && lines === 0 && quads === 0
@@ -1381,9 +1390,13 @@ _JS_ACTIVITY_PROBE_INSTALL = """
 
 # 一次换景同时取回“活动落笔计数 + 分区像素”，两者必须同时为零/同时出现。
 _JS_UPDATE_ACTIVITY = (
-    """async (patch, scene, settle) => {
-  window.__bhActivity = { midPath: 0, midDots: 0, birthArcs: 0, birthCloud: 0, coreRadii: [] };
-  window.BHStory.update(Object.assign({}, patch, { scene: scene }));
+    """async (patch, scene, settle, pageKey) => {
+  window.__bhActivity = {
+    midPath: 0, midDots: 0, birthArcs: 0, birthCloud: 0, pageWire: 0, coreRadii: [],
+  };
+  const next = Object.assign({}, patch, { scene: scene });
+  if (pageKey) next.page = pageKey;
+  window.BHStory.update(next);
   const deadline = performance.now() + 5000;
   while (performance.now() < deadline) {
     const cam = (window.BHStory.getState() || {}).camera || {};
@@ -1395,12 +1408,69 @@ _JS_UPDATE_ACTIVITY = (
     midPath: window.__bhActivity.midPath,
     midDots: window.__bhActivity.midDots,
     birthArcs: window.__bhActivity.birthArcs,
-    birthCloud: window.__bhActivity.birthCloud
+    birthCloud: window.__bhActivity.birthCloud,
+    pageWire: window.__bhActivity.pageWire
   }, regions: """
     + _JS_REGION_MEASURE
     + """ };
 }"""
 )
+
+# 13 屏页面光点层：每一屏都有一对红蓝点，按页键各走各的路径。
+# 逐页切页后从 METRICS.page 取生产真实的落点，隔一小段再取一次，位移就证明“这一屏真的在动”。
+_JS_PAGE_ORBIT_PROBE = """
+async (payload) => {
+  const p = payload || {};
+  const art = window.BHStoryArt;
+  const m = art && art.METRICS;
+  if (!m || !m.pages || !m.page) return { error: '缺少 METRICS.pages/page' };
+  const keys = (m.pages.keys || []).slice();
+  /* 先自证画布循环是否真的在跑：减少动态/后台标签页都会让 rAF 停下，
+     此时页面光点只能停在固定构型，位移断言会误报。 */
+  const live = await new Promise((resolve) => {
+    let frames = 0;
+    const timer = setTimeout(() => resolve({ frames: frames, live: false }), 800);
+    const step = () => {
+      frames += 1;
+      if (frames >= 3) { clearTimeout(timer); resolve({ frames: frames, live: true }); }
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  const reduced = window.matchMedia
+    ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    : null;
+  const scene = p.scene || 'memory';
+  const settle = Number(p.settle) || 240;
+  const step = Number(p.step) || 320;
+  const samples = Number(p.samples) || 2;
+  const rows = [];
+  for (const key of keys) {
+    window.BHStory.update({ scene: scene, page: key });
+    await new Promise((r) => setTimeout(r, settle));
+    const first = Object.assign({}, m.page);
+    let movedBlue = 0, movedWarm = 0;
+    for (let i = 0; i < samples; i++) {
+      await new Promise((r) => setTimeout(r, step));
+      movedBlue = Math.max(movedBlue, Math.hypot(m.page.blueX - first.blueX, m.page.blueY - first.blueY));
+      movedWarm = Math.max(movedWarm, Math.hypot(m.page.warmX - first.warmX, m.page.warmY - first.warmY));
+    }
+    rows.push({
+      key: key, kind: first.kind, ax: first.ax, ay: first.ay,
+      dot: first.dot, halo: first.halo, width: first.width,
+      box: [first.x0, first.y0, first.x1, first.y1],
+      blue: [first.blueX, first.blueY], warm: [first.warmX, first.warmY],
+      movedBlue: movedBlue, movedWarm: movedWarm,
+    });
+  }
+  window.BHStory.update({ page: 'status' });
+  return {
+    rows: rows, keys: keys, live: live, reduced: reduced,
+    kinds: (m.pages || {}).kinds, periods: (m.pages || {}).periods,
+    groups: (m.pages || {}).groups,
+    canvas: { W: document.getElementById('story').width, H: document.getElementById('story').height },
+  };
+}"""
 
 # 04 视觉带中央核心的时间稳定性：场景停稳后每隔 300ms 取一次核心外框的像素哈希，连续五帧必须完全一致；
 # 同时从绘制调用侧采集同心弧半径（外环 0.03H、核心点 0.011H），须与 METRICS.core.r 完全一致。
@@ -6070,13 +6140,105 @@ async def suite_narrative(env: CheckEnv) -> None:
             base.update(over)
             return base
 
-        async def segment(patched: dict[str, Any], scene: str, settle: int = 260) -> dict[str, Any]:
-            return await page.call(_JS_UPDATE_REGIONS, patched, scene, settle) or {}
+        async def segment(
+            patched: dict[str, Any], scene: str, settle: int = 260, page_key: str | None = None,
+        ) -> dict[str, Any]:
+            """换景取样；page_key 指定 13 屏页面光点层当前用哪一屏的运动路径。"""
+            return await page.call(_JS_UPDATE_REGIONS, patched, scene, settle, page_key) or {}
 
-        async def region(patched: dict[str, Any], scene: str, name: str, settle: int = 260) -> dict[str, Any]:
-            row = await segment(patched, scene, settle)
+        async def region(
+            patched: dict[str, Any], scene: str, name: str, settle: int = 260, page_key: str | None = None,
+        ) -> dict[str, Any]:
+            row = await segment(patched, scene, settle, page_key)
             return (row.get(name) or {}) if row else {}
 
+
+        async def page_orbit_audit(patched: dict[str, Any], *, need_ink: int = 50) -> bool:
+            """13 屏页面光点层：每一屏背景都有一对红蓝点，按页键各走各的路径。
+
+            逐页切页取生产真实的 METRICS.page：13 个页键、13 个互不相同的运动类型、每页都在画布
+            包络内；位移只对“一直在走”的几类取证（停靠/锁定式的路径有静置段，严格逐页位移由
+            tests/test_world_art.py 的相位采样覆盖）。像素再反证三个大栏目各一屏确实落了蓝暖两色墨。
+            """
+            # 逐页位移只在正常动态下成立：临时开启动态取位移，采完还原本块的减少动态口径。
+            reduced_before = bool(await page.evaluate(_JS_REDUCED))
+            await page.set_reduced_motion(False)
+            try:
+                orbit_pages = await page.call(
+                    _JS_PAGE_ORBIT_PROBE,
+                    {"scene": "memory", "settle": 220, "samples": 2, "step": 320},
+                ) or {}
+            finally:
+                await page.set_reduced_motion(reduced_before)
+            orbit_rows = orbit_pages.get("rows") or []
+            orbit_keys = orbit_pages.get("keys") or []
+            orbit_kinds = orbit_pages.get("kinds") or {}
+            orbit_periods = orbit_pages.get("periods") or {}
+            orbit_groups = orbit_pages.get("groups") or {}
+            orbit_W = int((orbit_pages.get("canvas") or {}).get("W") or 0)
+            orbit_H = int((orbit_pages.get("canvas") or {}).get("H") or 0)
+            orbit_moving = {"pulse", "pingpong", "flow", "sync", "orbit"}
+            orbit_shape_ok = (
+                len(orbit_keys) == 13
+                and len(set(orbit_kinds.values())) == 13
+                and all(float(orbit_periods.get(key) or 0) > 0 for key in orbit_keys)
+                and sorted(orbit_groups.keys()) == ["config", "exchange", "relation", "telemetry"]
+                and sum(len(v) for v in orbit_groups.values()) == 13
+            )
+            orbit_rows_ok = (
+                len(orbit_rows) == 13
+                and [row.get("key") for row in orbit_rows] == orbit_keys
+                and all(row.get("kind") == orbit_kinds.get(row.get("key")) for row in orbit_rows)
+                and all(
+                    0 < float(row.get("dot") or 0) <= 15
+                    and 1.0 <= float(row.get("width") or 0) <= 2.0
+                    and float(row.get("box")[0]) >= 0
+                    and float(row.get("box")[1]) >= 0
+                    and float(row.get("box")[2]) <= orbit_W
+                    and float(row.get("box")[3]) <= orbit_H
+                    for row in orbit_rows
+                )
+            )
+            orbit_moved_ok = all(
+                max(float(row.get("movedBlue") or 0), float(row.get("movedWarm") or 0))
+                >= max(1.5, 0.05 * float(row.get("ax") or 0))
+                for row in orbit_rows
+                if row.get("kind") in orbit_moving
+            )
+            orbit_ink: dict[str, tuple[int, int]] = {}
+            for key in ("status", "memories", "approvals"):
+                ink = await region(patched, "memory", "link", 300, key)
+                orbit_ink[key] = (int(ink.get("cool") or 0), int(ink.get("warm") or 0))
+            orbit_ink_ok = all(cool >= need_ink and warm >= need_ink for cool, warm in orbit_ink.values())
+            orbit_shift_txt = str([
+                (row.get("key"), round(float(row.get("movedBlue") or 0), 2),
+                 round(float(row.get("movedWarm") or 0), 2))
+                for row in orbit_rows
+            ])
+            orbit_kinds_txt = ",".join(f"{row.get('key')}={row.get('kind')}" for row in orbit_rows)
+            ok = (
+                bool(orbit_pages)
+                and not orbit_pages.get("error")
+                and (orbit_pages.get("live") or {}).get("live") is True
+                and orbit_pages.get("reduced") is False
+                and orbit_shape_ok
+                and orbit_rows_ok
+                and orbit_moved_ok
+                and orbit_ink_ok
+            )
+            env.reporter.add(
+                "narrative",
+                "13 屏页面光点层逐页绘制且路径互不相同",
+                ok,
+                f"页键={orbit_keys}；运动类型={orbit_kinds_txt}；周期={orbit_periods}"
+                f"；分组={ {k: len(v) for k, v in orbit_groups.items()} }"
+                f"；位移（蓝/暖，px）={orbit_shift_txt}"
+                f"（一直在走的 {sorted(orbit_moving)} 须各自 ≥ max(1.5, 0.05×半轴)）"
+                f"；页框落墨 蓝/暖={orbit_ink}（须各 ≥{need_ink}，{orbit_W}×{orbit_H}）"
+                f"；画布循环={orbit_pages.get('live')} 减少动态={orbit_pages.get('reduced')}",
+            )
+            log(f"13 屏页面光点：{orbit_kinds_txt}")
+            return ok
 
         # 宽屏判定只有 story_is_wide 一个入口（断点来自 BHStoryArt.METRICS）；
         # 窄屏的契约是“不画抽象标记（回应/连接/核心）”，由后面的窄屏断言单独验证。
@@ -6087,6 +6249,7 @@ async def suite_narrative(env: CheckEnv) -> None:
         )
         metrics_required = (
             "groundY", "band", "response", "link", "core", "server", "ringCx", "ringCy", "slots", "narrow",
+            "page", "pages",
         )
         metrics_keys = (metrics_probe or {}).get("keys") or []
         env.reporter.add(
@@ -6163,9 +6326,19 @@ async def suite_narrative(env: CheckEnv) -> None:
             response_on = hot130(await region(companion_off, "session", "response"))
             response_off = hot130(await region(facts(), "session", "response"))
             response_status = hot130(stat_01.get("response") or {})
-            link_on = hot130(await region(companion_on, "memory", "link"))
-            link_off = hot130(await region(companion_off, "memory", "link"))
-            link_04 = hot130(await region(companion_on, "config", "link"))
+            # 红蓝点现在每一屏都画（页面光点层），所以“连接线”改由落笔指纹判：陪伴事实成立时
+            # 才有一条蓝→暖渐变细线（唯一“渐变描边 + 单条 M→L”的落笔），这是几何不变量，像素桶替不了。
+            await page.evaluate(_JS_ACTIVITY_PROBE_INSTALL)
+
+            async def page_wire(patched: dict[str, Any], scene: str, page_key: str) -> int:
+                row = await page.call(_JS_UPDATE_ACTIVITY, patched, scene, 260, page_key) or {}
+                return int((row.get("counts") or {}).get("pageWire") or 0)
+
+            wire_on = await page_wire(companion_on, "memory", "memories")
+            wire_off = await page_wire(companion_off, "memory", "memories")
+            wire_heart = await page_wire(rich_facts, "config", "approvals")
+            link_on = hot130(await region(companion_on, "memory", "link", 260, "memories"))
+            link_off = hot130(await region(companion_off, "memory", "link", 260, "memories"))
             ring0 = await region(facts(humanPresent=True, sessionCount=1), "memory", "ring", 1100)
             ring1 = await region(facts(humanPresent=True, sessionCount=1, memoryCount=1), "memory", "ring", 1100)
             ring4 = await region(facts(humanPresent=True, sessionCount=1, memoryCount=4), "memory", "ring", 1100)
@@ -6198,7 +6371,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             visibility_parts = {
                 "01 机器段没有任何抽象标记": response_status <= 5,
                 "02 回应只在有真实会话时出现": response_on >= 50 and response_off <= 5,
-                "03 连接只在陪伴事实后出现": link_on >= 50 and link_off <= 5 and link_04 <= link_on * 0.6,
+                "03 连接线只在陪伴事实后出现": wire_on >= 1 and wire_off == 0 and wire_heart == 0,
                 "04 核心只在 04 且心层齐备": (
                     (core_on.get("warm") or 0) >= 150
                     and (core_off.get("warm") or 0) <= 120
@@ -6217,10 +6390,14 @@ async def suite_narrative(env: CheckEnv) -> None:
                 all(visibility_parts.values()),
                 f"判定={visibility_parts}；回应 hot130 有人={response_on} 无人={response_off} 01 段={response_status}"
                 f"；年轮 dim 0/1/4 条={ring0.get('dim')}/{ring1.get('dim')}/{ring4.get('dim')}"
-                f"；连接符号 hot130 无陪伴={link_off} 有陪伴={link_on}（04 段={link_04}）"
+                f"；连接线 无陪伴={wire_off} 有陪伴={wire_on}（level6={wire_heart}，须 0）"
+                f"；红蓝点像素 无陪伴={link_off} 有陪伴={link_on}"
                 f"；核心暖像素 无心意={core_off.get('warm')} 03段={core_memory.get('warm')} 04段={core_on.get('warm')}"
                 f"；03 刻度带差异 1天={tick_one_diff:.4f} 3天={tick_three_diff:.4f}（1 天须为 0，3 天须 >0）",
             )
+
+            # 13 屏页面光点层：宽屏下落在视觉带 0.60H，逐页运动各不相同。
+            await page_orbit_audit(companion_on)
 
             # ---- 抽象世界：运行期无人物资源与路径，三个抽象标记落在右侧视觉带 ----
             # 像素只用来证明“画出来了”，几何只从 BHStoryArt.METRICS 取，不另设数字。
@@ -6402,11 +6579,27 @@ async def suite_narrative(env: CheckEnv) -> None:
             )
             narrow_full = await segment(rich_facts, "config", 320)
             narrow_empty = await segment(facts(), "config", 320)
+            # 页面光点层在 900 下同样逐页绘制：先用一套“有人、有陪伴、未到金核”的事实，
+            # 否则 level 6 只剩金核、页面层按契约不落笔。
+            narrow_orbit_facts = facts(humanPresent=True, sessionCount=2, memoryCount=4, activeDays=3)
             # 03 陪伴：缩略轨道必须真的落下蓝暖两枚点，而不是只有一圈淡椭圆。
-            narrow_pair = await segment(rich_facts, "memory", 320)
+            # 页面光点层是逐页画的，所以这里同时给出页键：900 下每页各走各的缩略路径。
+            narrow_pair = await segment(narrow_orbit_facts, "memory", 320, "memories")
             pair_box = narrow_pair.get("link") or {}
             pair_cool = int(pair_box.get("cool") or 0)
             pair_warm = int(pair_box.get("warm") or 0)
+            # 900 也逐页绘制：另外两屏（配置门形 / 遥测脉冲）同样要在缩略盒里落蓝暖两色墨。
+            narrow_other = {
+                key: await segment(narrow_orbit_facts, "memory", 320, key)
+                for key in ("status", "approvals")
+            }
+            narrow_other_ink = {
+                key: (
+                    int(((row.get("link") or {}).get("cool")) or 0),
+                    int(((row.get("link") or {}).get("warm")) or 0),
+                )
+                for key, row in narrow_other.items()
+            }
             nW = int(narrow_full.get("W") or 0)
             nH = int(narrow_full.get("H") or 0)
             mini = narrow_full.get("mini") or {}
@@ -6435,6 +6628,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                 # 03 有陪伴事实：缩略轨道里蓝暖双点都在（跟宽屏同一套颜色语义）。
                 and pair_cool >= 6
                 and pair_warm >= 6
+                and all(cool >= 6 and warm >= 6 for cool, warm in narrow_other_ink.values())
                 # 04 有事实：顶部留白真的落墨（金核），且带暖色。
                 and band_full >= 3
                 and band_warm >= 1
@@ -6446,6 +6640,8 @@ async def suite_narrative(env: CheckEnv) -> None:
                 and loose <= 2
                 and server_full >= 200
             )
+            # 900 也要逐页有区分、有真实运动：同一套取证，只是缩略盒里的墨量阈值更小。
+            await page_orbit_audit(narrow_orbit_facts, need_ink=6)
             narrow_detail = (
                 f"900 宽 缩略盒=({mini.get('x0')},{mini.get('y0')})-({mini.get('x1')},{mini.get('y1')})"
                 f"（须落在 x≥{nW - 320}、y∈[{strip_top:.0f},{strip_bottom:.0f}]）"
@@ -6453,6 +6649,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；顶部左侧条带 hot110 有事实={tight}/无事实={loose}（须≤2）"
                 f"；缩略构图 hot130={band_core}（有事实须≥3，无事实须≤3）"
                 f"；03 双点 蓝={pair_cool} 暖={pair_warm}（须各≥6）"
+                f"；900 逐页落墨（status/approvals 蓝,暖）={narrow_other_ink}（须各≥6）"
                 f"；服务器区域={server_full}（须仍可读）；画布={nW}×{nH}"
             )
         except (FixtureError, UiCheckError) as exc:

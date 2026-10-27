@@ -149,7 +149,7 @@ function frameOf(spec) {
     W: W, H: H,
     now: spec.now || 0,
     dt: spec.dt == null ? 16 : spec.dt,
-    state: spec.state || {},
+    state: Object.assign({ page: spec.page }, spec.state || {}),
     level: spec.level || 1,
     viewW: spec.viewW == null ? W : spec.viewW,
     view: Object.assign({ warm: 1, rings: 0, companion: 0, love: 0, heart: 0 }, spec.view || {}),
@@ -182,6 +182,16 @@ const out = (payload.scenarios || []).map((spec) => {
         cx: m.response.cx, cy: m.response.cy, r: m.response.r, out: m.response.out,
         x0: m.response.x0, y0: m.response.y0, x1: m.response.x1, y1: m.response.y1,
       },
+      page: {
+        cx: m.page.cx, cy: m.page.cy, ax: m.page.ax, ay: m.page.ay,
+        dot: m.page.dot, halo: m.page.halo, width: m.page.width,
+        blueX: m.page.blueX, blueY: m.page.blueY,
+        warmX: m.page.warmX, warmY: m.page.warmY,
+        x0: m.page.x0, y0: m.page.y0, x1: m.page.x1, y1: m.page.y1,
+      },
+      pageKind: m.page.kind,
+      pageKey: m.page.key,
+      pages: m.pages,
     },
   };
 });
@@ -479,7 +489,10 @@ def test_companion_orbit_moves_slowly_and_wraps_on_its_period(tmp_path: Path) ->
     scenes = _draw(
         tmp_path,
         [
-            {"name": f"t{now}", "x": 2, "now": now, "state": COMPANION, "view": COMPANION_VIEW, "level": 4}
+            {
+                "name": f"t{now}", "x": 2, "now": now, "state": COMPANION,
+                "view": COMPANION_VIEW, "level": 4, "page": "memories",
+            }
             for now in times
         ],
     )
@@ -516,13 +529,35 @@ def test_orbit_and_link_appear_only_after_companion(tmp_path: Path) -> None:
     scenes = _draw(
         tmp_path,
         [
-            {"name": "off", "x": 2, "state": HUMAN, "view": {"warm": 0.4, "companion": 0}, "level": 2},
-            {"name": "on", "x": 2, "state": COMPANION, "view": COMPANION_VIEW, "level": 4},
+            {
+                "name": "off", "x": 2, "state": HUMAN, "view": {"warm": 0.4, "companion": 0},
+                "level": 2, "page": "memories",
+            },
+            {
+                "name": "on", "x": 2, "state": COMPANION, "view": COMPANION_VIEW,
+                "level": 4, "page": "memories",
+            },
         ],
     )
     off, on = scenes
-    assert _blue_dots(_solid_dots(off["events"])) == []
-    assert _warm_dots(_solid_dots(off["events"])) == []
+    # human 成立：两点已经作为背景主体存在，但还没有“连在一起”这条线。
+    _one(_blue_dots(_solid_dots(off["events"])), "有人无陪伴时的蓝点")
+    _one(_warm_dots(_solid_dots(off["events"])), "有人无陪伴时的暖点")
+    page = off["metrics"]["page"]
+    pair = {
+        (round(page["blueX"], 1), round(page["blueY"], 1)),
+        (round(page["warmX"], 1), round(page["warmY"], 1)),
+    }
+    off_wires = [
+        event for event in off["events"]
+        if event.get("op") == "stroke"
+        and [seg[0] for seg in event["path"]] == ["M", "L"]
+        and {
+            (round(event["path"][0][1], 1), round(event["path"][0][2], 1)),
+            (round(event["path"][1][1], 1), round(event["path"][1][2], 1)),
+        } == pair
+    ]
+    assert off_wires == [], "没有陪伴事实就不许把两点连起来"
     on_dots = _solid_dots(on["events"])
     blue = _one(_blue_dots(on_dots), "03 蓝点")
     warm = _one(_warm_dots(on_dots), "03 红暖点")
@@ -574,7 +609,10 @@ def test_reduced_motion_keeps_the_orbit_static(tmp_path: Path) -> None:
     scenes = _draw(
         tmp_path,
         [
-            {"name": f"snap{now}", "x": 2, "now": now, "dt": 0, "state": COMPANION, "view": COMPANION_VIEW, "level": 4}
+            {
+                "name": f"snap{now}", "x": 2, "now": now, "dt": 0, "state": COMPANION,
+                "view": COMPANION_VIEW, "level": 4, "page": "memories",
+            }
             for now in (0, 7300)
         ],
     )
@@ -604,6 +642,7 @@ def _orbit_at(tmp_path: Path, viewport: dict, now: int = 0, dt: int = 16, level:
     spec = {
         "name": f"{viewport.get('viewW')}@{now}",
         "x": slot,
+        "page": "memories",
         "now": now,
         "dt": dt,
         "state": state or COMPANION,
@@ -685,9 +724,15 @@ def test_narrow_response_and_core_scale_down_into_the_strip(tmp_path: Path) -> N
     dots = _solid_dots(response["events"])
     blue = _one(_blue_dots(dots), "02 缩略蓝点")
     warm = _one(_warm_dots(dots), "02 缩略暖点")
-    assert blue["r"] > warm["r"], "缩略回应仍以蓝点为主"
     for dot in (blue, warm):
         assert NEWS_BOTTOM <= dot["y"] <= CONTENT_TOP, f"02 缩略光点必须留在顶部留白：{dot}"
+    box = response["metrics"]["mini"]
+    arcs = [
+        event for event in response["events"]
+        if event.get("op") == "stroke" and [seg[0] for seg in event["path"]] in (["A"], ["E"])
+    ]
+    assert arcs, "02 缩略回应必须保留自己的外弧标记"
+    assert NEWS_BOTTOM <= box["y0"] and box["y1"] <= CONTENT_TOP, f"缩略锚点必须留在顶部留白：{box}"
 
     heart_view = dict(COMPANION_VIEW, love=1.0, heart=1.0)
     core_a = _orbit_at(tmp_path, SMALL, now=0, level=6, state=HEART, view=heart_view, slot=3)
@@ -802,3 +847,370 @@ def test_docs_describe_the_narrow_thumbnail_orbit() -> None:
             and not any(ok in line for ok in _OMISSION_OK)
         ]
         assert stale_lines == [], f"{name} 仍有未标注的窄屏省略口径：{stale_lines}"
+
+
+# ---------------------------------------------------------------- 13 屏页面光点层
+# 红蓝两点不再只属于 03 段：它们是每一屏背景的主体。四个大栏目各有动作类型，
+# 13 个小栏目各有自己的几何路径（不是换相位、更不是换颜色）。
+PAGE_KEYS = (
+    "status", "chat", "history", "tasks", "logs", "memories",
+    "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals",
+)
+PAGE_GROUP = {
+    "status": "telemetry",
+    "chat": "exchange", "history": "exchange", "tasks": "exchange", "logs": "exchange",
+    "memories": "relation", "persons": "relation", "persona": "relation",
+    "settings": "config", "qq": "config", "qqadmin": "config",
+    "plugins": "config", "approvals": "config",
+}
+GROUP_SLOT = {"telemetry": 0, "exchange": 1, "relation": 2, "config": 3}
+PHASES = 24
+
+
+def _page_spec(page: str, now: int = 0, dt: int = 16, state: dict | None = None,
+               view: dict | None = None, level: int = 4, viewport: dict | None = None) -> dict:
+    spec = {
+        "name": f"{page}@{now}",
+        "page": page,
+        "x": GROUP_SLOT[PAGE_GROUP[page]],
+        "now": now,
+        "dt": dt,
+        "state": state or COMPANION,
+        "view": view or COMPANION_VIEW,
+        "level": level,
+    }
+    spec.update(viewport or MID)
+    return spec
+
+
+def _dots_in(scene: dict) -> list[dict]:
+    box = scene["metrics"]["page"]
+    return [
+        dot for dot in _solid_dots(scene["events"])
+        if box["x0"] - 1 <= dot["x"] <= box["x1"] + 1 and box["y0"] - 1 <= dot["y"] <= box["y1"] + 1
+    ]
+
+
+def _page_dots(scene: dict) -> tuple[dict, dict]:
+    inside = _dots_in(scene)
+    return _one(_blue_dots(inside), "页面蓝点"), _one(_warm_dots(inside), "页面红暖点")
+
+
+def _norm_state(scene: dict) -> tuple[float, float, float, float]:
+    """页面光点相对锚点的位置，除以 ax/ay：视口无关的构型坐标。"""
+    page = scene["metrics"]["page"]
+    return tuple(
+        round(v, 4)
+        for v in (
+            (page["blueX"] - page["cx"]) / page["ax"],
+            (page["blueY"] - page["cy"]) / page["ay"],
+            (page["warmX"] - page["cx"]) / page["ax"],
+            (page["warmY"] - page["cy"]) / page["ay"],
+        )
+    )
+
+
+def _hausdorff(a, b) -> float:
+    """两组构型坐标的最大最近邻距离：与相位无关，换相位冒充不了另一条路径。"""
+    def gap(p, q):
+        return max(abs(x - y) for x, y in zip(p, q))
+
+    return max(
+        max(min(gap(p, q) for q in b) for p in a),
+        max(min(gap(p, q) for p in a) for q in b),
+    )
+
+
+def test_every_screen_draws_the_red_blue_pair(tmp_path: Path) -> None:
+    scenes = _draw(tmp_path, [_page_spec(page) for page in PAGE_KEYS])
+    assert len(scenes) == len(PAGE_KEYS)
+    for page, scene in zip(PAGE_KEYS, scenes):
+        blue, warm = _page_dots(scene)
+        assert scene["metrics"]["pageKey"] == page, f"{page} 的页键必须进运行时快照"
+        assert blue["r"] >= 3.0 and warm["r"] >= 3.0, f"{page} 两个光点都必须看得见：{blue['r']}/{warm['r']}"
+        assert math.hypot(blue["x"] - warm["x"], blue["y"] - warm["y"]) >= 2.0, (
+            f"{page} 的红蓝两点必须各自可辨"
+        )
+        box = scene["metrics"]["page"]
+        assert 0 <= box["x0"] and box["x1"] <= MID["W"], f"{page} 的页面光点横向溢出：{box}"
+
+
+def test_each_screen_has_its_own_motion_path(tmp_path: Path) -> None:
+    first = _draw(tmp_path, [_page_spec(page) for page in PAGE_KEYS])
+    periods = {
+        page: float(scene["metrics"]["pages"]["periods"][page])
+        for page, scene in zip(PAGE_KEYS, first)
+    }
+    specs = [
+        _page_spec(page, now=int(round(periods[page] * step / PHASES)))
+        for page in PAGE_KEYS
+        for step in range(PHASES)
+    ]
+    scenes = _draw(tmp_path, specs)
+    states: dict[str, list[tuple[float, float, float, float]]] = {page: [] for page in PAGE_KEYS}
+    for index, scene in enumerate(scenes):
+        states[PAGE_KEYS[index // PHASES]].append(_norm_state(scene))
+
+    for page, rows in states.items():
+        spans = [max(column) - min(column) for column in zip(*rows)]
+        assert max(spans) >= 0.5, f"{page} 的光点必须在自身周期里真实运动：{spans}"
+
+    collision = []
+    for index, left in enumerate(PAGE_KEYS):
+        for right in PAGE_KEYS[index + 1:]:
+            gap = _hausdorff(states[left], states[right])
+            if gap < 0.12:
+                collision.append((left, right, round(gap, 3)))
+    assert collision == [], f"13 屏的运动路径必须两两不同（落点集合，与相位无关）：{collision}"
+
+
+def test_kind_labels_are_unique_and_grouped() -> None:
+    art = _source(STORY_ART)
+    kinds = re.findall(r'kind:\s*"([a-z]+)"', art)
+    assert len(kinds) == 13, f"13 页各有一个动作类型：{kinds}"
+    assert len(set(kinds)) == 13, f"动作类型不得重复：{kinds}"
+
+
+def test_page_points_follow_the_facts(tmp_path: Path) -> None:
+    scenes = _draw(
+        tmp_path,
+        [
+            _page_spec("chat", state=dict(COMPANION, machineReady=False)),
+            _page_spec("chat", state=dict(COMPANION, humanPresent=False, sessionCount=0, activeDays=0)),
+            _page_spec("chat", state=HUMAN, view={"warm": 0.4, "companion": 0}),
+            _page_spec("chat"),
+            _page_spec("chat", state=HEART, level=6, view=dict(COMPANION_VIEW, love=1.0, heart=1.0)),
+        ],
+    )
+    no_machine, no_human, alone, together, heart = scenes
+
+    # 机器未就绪 / 还没有人：背景里根本没有这一对点，不许提前画。
+    for label, scene in (("机器未就绪", no_machine), ("还没有人", no_human)):
+        assert _dots_in(scene) == [], f"{label}时不许画页面光点：{_dots_in(scene)}"
+
+    # human 成立但还没有陪伴事实：两点各自站着，没有连线。
+    blue, warm = _page_dots(alone)
+    assert blue["r"] >= 3.0 and warm["r"] >= 3.0
+    page = alone["metrics"]["page"]
+    pair = {
+        (round(page["blueX"], 1), round(page["blueY"], 1)),
+        (round(page["warmX"], 1), round(page["warmY"], 1)),
+    }
+    wires = [
+        event for event in alone["events"]
+        if event.get("op") == "stroke"
+        and [seg[0] for seg in event["path"]] == ["M", "L"]
+        and {
+            (round(event["path"][0][1], 1), round(event["path"][0][2], 1)),
+            (round(event["path"][1][1], 1), round(event["path"][1][2], 1)),
+        } == pair
+    ]
+    assert wires == [], "没有陪伴事实就不许把两点连起来"
+
+    # 陪伴事实成立：两点 + 一条细线 + 一圈淡椭圆。
+    blue_on, warm_on = _page_dots(together)
+    on_page = together["metrics"]["page"]
+    on_pair = {
+        (round(on_page["blueX"], 1), round(on_page["blueY"], 1)),
+        (round(on_page["warmX"], 1), round(on_page["warmY"], 1)),
+    }
+    on_wires = [
+        event for event in together["events"]
+        if event.get("op") == "stroke"
+        and [seg[0] for seg in event["path"]] == ["M", "L"]
+        and {
+            (round(event["path"][0][1], 1), round(event["path"][0][2], 1)),
+            (round(event["path"][1][1], 1), round(event["path"][1][2], 1)),
+        } == on_pair
+    ]
+    assert len(on_wires) == 1, f"陪伴事实后两点之间应有且只有一条细线：{len(on_wires)}"
+    rings = [
+        event for event in together["events"]
+        if event.get("op") == "stroke" and [seg[0] for seg in event["path"]] == ["E"]
+    ]
+    assert rings, "陪伴事实成立时轨道圈必须画出来"
+    assert blue_on["r"] >= 3.0 and warm_on["r"] >= 3.0
+
+    # level 6：红蓝已经在视觉带中央汇成金核，背景里不再有单独的两点。
+    assert _dots_in(heart) == [], f"心亮起后不许再画背景红蓝点：{_dots_in(heart)}"
+
+
+def test_reduced_motion_keeps_every_page_still_yet_distinct(tmp_path: Path) -> None:
+    first = _draw(tmp_path, [_page_spec(page, now=0, dt=0) for page in PAGE_KEYS])
+    later = _draw(tmp_path, [_page_spec(page, now=7300, dt=0) for page in PAGE_KEYS])
+    still: dict[str, tuple[float, float, float, float]] = {}
+    for page, left, right in zip(PAGE_KEYS, first, later):
+        box = _link_box(left)
+        assert _box_signature(left["events"], box) == _box_signature(right["events"], box), (
+            f"{page} 在减少动态时必须完全静止"
+        )
+        assert _dots_in(left), f"{page} 在减少动态下仍要保留那一对点"
+        still[page] = _norm_state(left)
+
+    collision = []
+    for index, left in enumerate(PAGE_KEYS):
+        for right in PAGE_KEYS[index + 1:]:
+            if _hausdorff([still[left]], [still[right]]) < 0.1:
+                collision.append((left, right))
+    assert collision == [], f"13 页的静帧构型也必须两两不同：{collision}"
+
+
+def test_every_screen_moves_at_every_viewport(tmp_path: Path) -> None:
+    for viewport, label in ((MID, "1266"), (SMALL, "900"), (BIG, "1800")):
+        probes = _draw(tmp_path, [_page_spec(page, viewport=viewport) for page in PAGE_KEYS])
+        periods = {
+            page: float(scene["metrics"]["pages"]["periods"][page])
+            for page, scene in zip(PAGE_KEYS, probes)
+        }
+        # 每页在自己的周期里取四分之一、四分之三两个时刻：交替型的点也能各自跑到两端。
+        walked = [
+            _draw(
+                tmp_path,
+                [
+                    _page_spec(page, now=int(round(periods[page] * at)), viewport=viewport)
+                    for page in PAGE_KEYS
+                ],
+            )
+            for at in (0.25, 0.75)
+        ]
+        quarter, three_quarter = walked
+        for page, start, a, b in zip(PAGE_KEYS, probes, quarter, three_quarter):
+            box = start["metrics"]["page"]
+            assert 0 <= box["x0"] and box["x1"] <= viewport["W"], f"{label}/{page} 横向溢出：{box}"
+            assert 0 <= box["y0"] and box["y1"] <= viewport["H"], f"{label}/{page} 纵向溢出：{box}"
+            blue_a, warm_a = _page_dots(start)
+            need = max(2.0, box["ax"] * 0.12)
+            moved_blue = moved_warm = 0.0
+            for moved in (a, b):
+                blue_b, warm_b = _page_dots(moved)
+                moved_blue = max(
+                    moved_blue, math.hypot(blue_a["x"] - blue_b["x"], blue_a["y"] - blue_b["y"]),
+                )
+                moved_warm = max(
+                    moved_warm, math.hypot(warm_a["x"] - warm_b["x"], warm_a["y"] - warm_b["y"]),
+                )
+            assert moved_blue >= need and moved_warm >= need, (
+                f"{label}/{page} 的两个光点都必须真实移动：{moved_blue:.1f}/{moved_warm:.1f}"
+            )
+            if viewport is SMALL:
+                assert NEWS_BOTTOM <= box["y0"] and box["y1"] <= CONTENT_TOP, (
+                    f"{label}/{page} 的缩略光点必须留在顶部留白：{box}"
+                )
+            else:
+                assert box["y0"] >= start["metrics"]["response"]["y1"] + 8, (
+                    f"{label}/{page} 的页面光点必须与 02 回应区保持净距"
+                )
+
+
+def test_each_group_of_screens_uses_its_own_kind_of_motion(tmp_path: Path) -> None:
+    [scene] = _draw(tmp_path, [_page_spec("status")])
+    pages = scene["metrics"]["pages"]
+    kinds = pages["kinds"]
+    groups = pages["groups"]
+    assert set(kinds) == set(PAGE_KEYS), f"页键必须齐全：{kinds}"
+    assert sum(len(members) for members in groups.values()) == 13, f"13 页必须都归到一个大栏目：{groups}"
+    owner: dict[str, str] = {}
+    for group, members in groups.items():
+        assert set(members) <= set(PAGE_KEYS), f"{group} 里有未知页键：{members}"
+        in_group = {kinds[page] for page in members}
+        assert len(in_group) == len(members), f"{group} 里的小栏目动作必须两两不同：{in_group}"
+        for kind in in_group:
+            assert owner.setdefault(kind, group) == group, f"{kind} 只能属于一个栏目"
+
+
+def _samples(tmp_path: Path, page: str) -> list[tuple[float, float, float, float]]:
+    [probe] = _draw(tmp_path, [_page_spec(page)])
+    period = float(probe["metrics"]["pages"]["periods"][page])
+    steps = 16
+    scenes = _draw(
+        tmp_path,
+        [_page_spec(page, now=int(round(period * i / steps))) for i in range(steps)],
+    )
+    return [_norm_state(scene) for scene in scenes]
+
+
+def _column(rows, index):
+    return [row[index] for row in rows]
+
+
+def test_each_kind_keeps_its_structural_promise(tmp_path: Path) -> None:
+    def close(values, spread=0.02):
+        return max(values) - min(values) <= spread
+
+    kind_of = {
+        "status": "pulse", "chat": "pingpong", "history": "dock", "tasks": "waypoints",
+        "logs": "flow", "memories": "orbit", "persons": "approach", "persona": "lock",
+        "settings": "detent", "qq": "handshake", "qqadmin": "sync",
+        "plugins": "plug", "approvals": "gate",
+    }
+    for page, kind in kind_of.items():
+        rows = _samples(tmp_path, page)
+        bx, by, wx, wy = (_column(rows, i) for i in range(4))
+        if kind == "pulse":
+            assert close(by) and close(wy), "遥测脉冲的纵向必须固定"
+            assert all(abs(x + y) <= 0.05 for x, y in zip(bx, wx)), "对扫的两点必须反向"
+            assert any(x < y for x, y in zip(bx, wx)) and any(x > y for x, y in zip(bx, wx)), (
+                "交替脉冲：两点轮流占住左右两侧"
+            )
+            assert max(bx) - min(bx) >= 1.0 and max(wx) - min(wx) >= 1.0, "两点都必须真的打到两端"
+        elif kind == "pingpong":
+            assert close(by) and close(wy), "乒乓只在一条轴上交换"
+            assert all(abs(x + y) <= 0.05 for x, y in zip(bx, wx)), "两点互换位置，不得一起漂移"
+        elif kind == "dock":
+            assert all(abs(x - y) <= 1e-6 for x, y in zip(bx, wx)), "归档时两点对齐停靠"
+            assert max(bx) - min(bx) >= 0.5, "必须真的行进到停靠位"
+            assert close(bx[-4:]), "停靠后不许再挪"
+        elif kind == "waypoints":
+            assert len({round(v, 3) for v in bx}) <= 4, "航点必须是离散的"
+            assert len({round(v, 3) for v in wx}) <= 4
+        elif kind == "flow":
+            assert close(bx) and close(wx), "纵向短流不许横向漂移"
+            assert max(by) - min(by) >= 0.5, "必须真的向下流"
+        elif kind == "orbit":
+            assert all(abs(x + y) <= 0.05 for x, y in zip(bx, wx)), "互绕的两点始终关于圆心对称"
+            assert all(abs(x + y) <= 0.05 for x, y in zip(by, wy))
+        elif kind == "approach":
+            assert all(abs(x + y) <= 1e-6 for x, y in zip(bx, wx)), "靠近是对称的"
+            assert any(abs(bx[i] - bx[i - 1]) <= 1e-6 for i in range(1, len(bx))), "靠近之后要保持一段距离"
+            assert max(bx) - min(bx) >= 0.5 and max(by) - min(by) >= 0.3
+        elif kind == "lock":
+            assert close(bx[-6:]) and close(by[-6:]), "调好之后必须锁定"
+            assert not close([bx[0], bx[-1]]), "锁定前必须真的调过"
+        elif kind == "detent":
+            assert len({round(v, 3) for v in bx}) <= 5, "定位必须是离散档位"
+            assert set(round(v, 3) for v in wx) == set(round(v, 3) for v in bx), "两点各占相邻档位"
+            assert close(by) and close(wy), "档位行不许上下漂移"
+        elif kind == "handshake":
+            assert max(by) - min(by) >= 0.2, "握手是斜向靠近"
+            assert all(abs(x + y) <= 0.05 for x, y in zip(bx, wx)), "握手必须双向靠近"
+        elif kind == "sync":
+            assert all(abs(x - y) <= 1e-6 for x, y in zip(bx, wx)), "双通道必须同步"
+            assert close(by) and close(wy), "两条通道各自守在自己那一行"
+            assert max(bx) - min(bx) >= 0.5
+        elif kind == "plug":
+            assert all(math.hypot(x - 0.62, y + 0.18) <= 0.25 for x, y in zip(bx, by)), (
+                "蓝点必须一直守在插槽上"
+            )
+            seats = [math.hypot(x - 0.62, y + 0.18) for x, y in zip(wx, wy)]
+            assert min(seats) <= 0.05, "暖点必须真的插进插槽"
+            gaps = [math.hypot(x - u, y - v) for x, y, u, v in zip(bx, by, wx, wy)]
+            assert max(gaps) - min(gaps) >= 0.4, "接入之后还要被释放"
+        elif kind == "gate":
+            assert close(bx) and close(wx), "门轴横向固定"
+            assert all(abs(y + v) <= 1e-6 for y, v in zip(by, wy)), "门形必须上下对称"
+            assert max(abs(v) for v in by) - min(abs(v) for v in by) >= 0.3, "门必须真的开合"
+
+
+def test_docs_describe_the_per_screen_orbit_motion() -> None:
+    ui = _source(ROOT / "docs" / "BOTHEART_UI.md")
+    progress = _source(ROOT / "docs" / "PROGRESS.md")
+    for needle in ("13 屏", "页面光点层", "遥测脉冲", "双向交流", "关系运动", "配置定位",
+                   "减少动态", "缩略"):
+        assert needle in ui, f"BOTHEART_UI.md 缺少：{needle}"
+    for kind in ("pulse", "pingpong", "dock", "waypoints", "flow", "orbit", "approach",
+                 "lock", "detent", "handshake", "sync", "plug", "gate"):
+        assert kind in ui, f"BOTHEART_UI.md 必须列出 {kind} 这条动作"
+    for page in PAGE_KEYS:
+        assert page in ui, f"BOTHEART_UI.md 必须覆盖 {page} 这一屏"
+    for needle in ("全屏红蓝光点差异化运动", "13 屏", "900", "缩略", "红蓝轨道适配大小界面"):
+        assert needle in progress, f"PROGRESS.md 缺少：{needle}"

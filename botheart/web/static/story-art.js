@@ -79,6 +79,13 @@
   var CORE_RING = 0.03;
   var CORE_DOT = 0.011;
   var CORE_GLOW = 0.05;
+  /* 13 屏页面光点层：红蓝两点是每一屏背景的主体，不再只属于 03 段。
+     四个大栏目四种动作类型，13 个小栏目各有自己的几何路径。 */
+  var PAGE_KEYS = [
+    "status", "chat", "history", "tasks", "logs", "memories",
+    "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals",
+  ];
+  var TAU = Math.PI * 2;
   /* 抽象标记的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
    * METRICS 冻结的只是顶层，这几个嵌套对象是活的单一来源。 */
   var LIVE = {
@@ -93,6 +100,11 @@
       radius: 1, halo: 1, ax: 1, ay: 1, width: 1,
     },
     mini: { cx: 1, cy: 1, ax: 1, ay: 1, dot: 1, halo: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
+    page: {
+      cx: 1, cy: 1, ax: 1, ay: 1, blueX: 1, blueY: 1, warmX: 2, warmY: 1,
+      dot: 1, halo: 1, width: 1, x0: 1, y0: 1, x1: 2, y1: 2,
+      key: null, kind: null,
+    },
     core: { cx: 1, cy: 1, r: 1, dot: 1, glow: 1, x0: 1, y0: 1, x1: 2, y1: 2 },
     server: { rightInset: SERVER_RIGHT, width: SERVER_W, height: 0 },
   };
@@ -181,20 +193,32 @@
       y1: Math.max(cy + reach, blueY + halo, warmY + warmHalo),
     };
   }
-  function orbitPhase(rt) {
-    /* 减少动态（snap 帧，dt=0）停在相位 0：静态双点，不播轨道运动。 */
-    if (!(rt.dt > 0)) return 0;
-    var t = rt.now % ORBIT_PERIOD;
-    return (t / ORBIT_PERIOD) * Math.PI * 2;
+  /* 页面光点层只认合法页键：未知页键（含缺省）不画页专属构图，
+     生产里 story.js 永远带一个合法 page，测试替身可以显式传入。 */
+  function pageKeyOf(rt) {
+    var page = rt.state && rt.state.page;
+    return PAGE_KEYS.indexOf(page) >= 0 ? page : null;
   }
-  function orbitGeom(rt) {
-    var a = orbitPhase(rt);
+  function pagePhase(rt, motion) {
+    /* 减少动态（snap 帧，dt=0）停在该页自己的固定构型：静帧逐笔一致，13 页却各不相同。 */
+    if (!(rt.dt > 0)) return motion.still;
+    return fracOf((rt.now || 0) / motion.period);
+  }
+  /* 页面光点几何：宽屏落在视觉带 0.60H，窄屏落在顶部右侧缩略盒；
+     两点位置来自该页的运动函数，包络与旧轨道完全一致（探针与断点只读 METRICS）。 */
+  function pageGeom(rt) {
+    var page = pageKeyOf(rt);
+    var motion = page ? PAGE_MOTION[page] : null;
+    var u = motion ? pagePhase(rt, motion) : 0;
+    var p = motion ? motion.at(u) : { bx: 0, by: 0, wx: 0, wy: 0 };
+    var kind = motion ? motion.kind : null;
     if (!rt.wide) {
       var mini = miniGeom(rt);
       return {
-        cx: mini.cx, cy: mini.cy, ax: mini.ax, ay: mini.ay, phase: a,
-        blue: { x: mini.cx + Math.cos(a) * mini.ax, y: mini.cy + Math.sin(a) * mini.ay },
-        warm: { x: mini.cx - Math.cos(a) * mini.ax, y: mini.cy - Math.sin(a) * mini.ay },
+        cx: mini.cx, cy: mini.cy, ax: mini.ax, ay: mini.ay, phase: u,
+        key: page, kind: kind,
+        blue: { x: mini.cx + p.bx * mini.ax, y: mini.cy + p.by * mini.ay },
+        warm: { x: mini.cx + p.wx * mini.ax, y: mini.cy + p.wy * mini.ay },
         dot: mini.dot,
         halo: mini.halo,
         width: 1,
@@ -209,10 +233,10 @@
     var dot = clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX);
     var halo = dot * ORBIT_HALO_RATIO;
     return {
-      cx: cx, cy: cy, ax: ax, ay: ay, phase: a,
-      /* 两点在同一个椭圆上相位相差 π：中点恒在视觉带中心，所以 04 收束时只需缩到零。 */
-      blue: { x: cx + Math.cos(a) * ax, y: cy + Math.sin(a) * ay },
-      warm: { x: cx - Math.cos(a) * ax, y: cy - Math.sin(a) * ay },
+      cx: cx, cy: cy, ax: ax, ay: ay, phase: u,
+      key: page, kind: kind,
+      blue: { x: cx + p.bx * ax, y: cy + p.by * ay },
+      warm: { x: cx + p.wx * ax, y: cy + p.wy * ay },
       dot: dot,
       halo: halo,
       width: clamp(1.2 * s, 1.2, 2),
@@ -247,6 +271,170 @@
       x0: cx - glow, y0: cy - glow, x1: cx + glow, y1: cy + glow,
     };
   }
+
+  /* ---------------- 13 屏页面光点运动 ----------------
+   * 每个页键一条独立几何路径，坐标是相对锚点的归一化值（bx/by 蓝点、wx/wy 暖点），
+   * 乘上轨道的 ax/ay 才是像素：宽屏与窄屏因此共用同一套运动，只是尺度不同。
+   * 大栏目四种动作类型：遥测脉冲 / 双向交流 / 关系运动 / 配置动作。
+   */
+  function fracOf(v) {
+    return v - Math.floor(v);
+  }
+  /* 交替脉冲：0→1→0，两个半周期各推一次。 */
+  function pulseOf(u) {
+    return Math.max(0, Math.sin(TAU * u));
+  }
+  /* 三角波：0→1→0，用来做往复但不交错的运动。 */
+  function triangleOf(u) {
+    return 1 - Math.abs(2 * fracOf(u) - 1);
+  }
+  function easeOf(v) {
+    var x = clamp01(v);
+    return x * x * (3 - 2 * x);
+  }
+
+  var PAGE_MOTION = {
+    /* 01 遥测脉冲：两点在各自那行上对扫（交错推进再交错退回），纵向恒定，
+       像一条来回扫的读数；两行分开，扫到同一侧也不会叠在一起。 */
+    status: {
+      kind: "pulse", period: 4200, still: 0.06,
+      at: function (u) {
+        var up = 0.5 + 0.5 * Math.sin(TAU * u);
+        return { bx: -0.62 + 1.24 * up, by: -0.36, wx: 0.62 - 1.24 * up, wy: 0.36 };
+      },
+    },
+    /* 会话组：双向交流——两点在同一条轴上交换位置。 */
+    chat: {
+      kind: "pingpong", period: 6000, still: 0.34,
+      at: function (u) {
+        var k = triangleOf(u);
+        return { bx: -0.8 + 1.6 * k, by: -0.16, wx: 0.8 - 1.6 * k, wy: 0.16 };
+      },
+    },
+    history: {
+      kind: "dock", period: 7000, still: 0.72,
+      at: function (u) {
+        /* 归档：两点一起行进到右侧停靠位，停住不动直到本轮结束。 */
+        var k = u < 0.58 ? easeOf(u / 0.58) : 1;
+        var x = -0.84 + 1.52 * k;
+        return { bx: x, by: -0.3, wx: x, wy: 0.3 };
+      },
+    },
+    tasks: {
+      kind: "waypoints", period: 6400, still: 0.42,
+      at: function (u) {
+        /* waypoint：四个离散航点，暖点跟在蓝点上一站。 */
+        var stations = [-0.86, -0.29, 0.29, 0.86];
+        var i = Math.min(3, Math.floor(u * 4));
+        return { bx: stations[i], by: -0.36, wx: stations[(i + 3) % 4], wy: 0.36 };
+      },
+    },
+    logs: {
+      kind: "flow", period: 5200, still: 0.3,
+      at: function (u) {
+        /* 日志纵向短流：两点各自沿一条竖线向下走，走到头折回。 */
+        var down = fracOf(u);
+        var up = fracOf(u + 0.4);
+        return { bx: -0.34, by: -0.82 + 1.64 * down, wx: 0.34, wy: -0.82 + 1.64 * up };
+      },
+    },
+    /* 记忆组：关系运动。 */
+    memories: {
+      kind: "orbit", period: ORBIT_PERIOD, still: 0.13,
+      at: function (u) {
+        var a = TAU * u;
+        return { bx: Math.cos(a), by: Math.sin(a), wx: -Math.cos(a), wy: -Math.sin(a) };
+      },
+    },
+    persons: {
+      kind: "approach", period: 9600, still: 0.22,
+      at: function (u) {
+        /* 靠近 → 保持 → 退开 → 保持距离 → 再靠近 → 回到起点。 */
+        var d;
+        if (u < 0.28) d = easeOf(u / 0.28);
+        else if (u < 0.42) d = 1;
+        else if (u < 0.6) d = 1 - 0.45 * easeOf((u - 0.42) / 0.18);
+        else if (u < 0.72) d = 0.55;
+        else if (u < 0.9) d = 0.55 + 0.45 * easeOf((u - 0.72) / 0.18);
+        else d = 1 - easeOf((u - 0.9) / 0.1);
+        return { bx: 0.2 + 0.7 * d, by: -0.12 - 0.5 * d, wx: -(0.2 + 0.7 * d), wy: 0.12 + 0.5 * d };
+      },
+    },
+    persona: {
+      kind: "lock", period: 10000, still: 0.75,
+      at: function (u) {
+        /* 三段步进调到目标姿态，之后锁定不再动。 */
+        var k = u < 0.48 ? Math.min(1, (Math.floor(u / 0.16) + 1) / 3) : 1;
+        return { bx: -0.55 + 1.15 * k, by: 0.45 - 0.8 * k, wx: 0.55 - 1.15 * k, wy: -0.45 + 0.8 * k };
+      },
+    },
+    /* 配置组：定位动作。 */
+    settings: {
+      kind: "detent", period: 6800, still: 0.5,
+      at: function (u) {
+        /* 五个定位档：两点各占相邻一档，一格一格往前挪，不是平滑滑动。 */
+        var detents = [-0.84, -0.42, 0, 0.42, 0.84];
+        var i = Math.min(4, Math.floor(u * 5));
+        return { bx: detents[i], by: -0.18, wx: detents[(i + 4) % 5], wy: 0.34 };
+      },
+    },
+    qq: {
+      kind: "handshake", period: 7600, still: 0.2,
+      at: function (u) {
+        /* 握手：两点斜向靠近到最近，再各自退回原处。 */
+        var k = triangleOf(u);
+        return { bx: -0.82 + 0.58 * k, by: 0.34 - 0.5 * k, wx: 0.82 - 0.58 * k, wy: -0.34 + 0.5 * k };
+      },
+    },
+    qqadmin: {
+      kind: "sync", period: 7000, still: 0.45,
+      at: function (u) {
+        /* 双通道同步：两条平行轨道同相同向平移。 */
+        var x = -0.78 + 1.56 * triangleOf(u);
+        return { bx: x, by: -0.52, wx: x, wy: 0.52 };
+      },
+    },
+    plugins: {
+      kind: "plug", period: 8200, still: 0.66,
+      at: function (u) {
+        /* 插件：蓝点占住插槽，暖点接入、停留，再被释放。 */
+        var k;
+        if (u < 0.3) k = easeOf(u / 0.3);
+        else if (u < 0.55) k = 1;
+        else k = 1 - easeOf((u - 0.55) / 0.45);
+        /* 蓝点占住插槽；暖点接进来时插槽自己让开一点，接入结束后再回到原位。 */
+        return {
+          bx: 0.62 - 0.14 * k, by: -0.18 + 0.18 * k,
+          wx: -0.8 + 1.42 * k, wy: 0.5 - 0.68 * k,
+        };
+      },
+    },
+    approvals: {
+      kind: "gate", period: 5600, still: 0.32,
+      at: function (u) {
+        /* 门形：两点上下对称分合，闭合与全开各停一下。不表示任何真实审批状态。 */
+        var open = 0.5 - 0.5 * Math.cos(TAU * u);
+        var sep = 0.16 + 0.84 * open;
+        return { bx: -0.16, by: -sep, wx: 0.16, wy: sep };
+      },
+    },
+  };
+  var PAGE_GROUPS = {
+    telemetry: ["status"],
+    exchange: ["chat", "history", "tasks", "logs"],
+    relation: ["memories", "persons", "persona"],
+    config: ["settings", "qq", "qqadmin", "plugins", "approvals"],
+  };
+  var PAGE_PERIODS = (function () {
+    var out = {};
+    for (var i = 0; i < PAGE_KEYS.length; i++) out[PAGE_KEYS[i]] = PAGE_MOTION[PAGE_KEYS[i]].period;
+    return out;
+  })();
+  var PAGE_KINDS = (function () {
+    var out = {};
+    for (var i = 0; i < PAGE_KEYS.length; i++) out[PAGE_KEYS[i]] = PAGE_MOTION[PAGE_KEYS[i]].kind;
+    return out;
+  })();
 
   function rgba(c, a) {
     return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
@@ -588,13 +776,13 @@
      正文不动，也不再有横跨画面的数据空间与汇聚弧。 */
   function drawMiniResponse(ctx, rt, g) {
     if (rt.human) {
+      /* 缩略回应只剩这张外弧：顶部的红蓝两点由页面光点层统一画（每一屏都有，
+         900 也不挤成两对点）。弧和页面光点共用同一个缩略锚点，不是另一套位置。 */
       ctx.beginPath();
       ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
       ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
       ctx.lineWidth = g.width;
       ctx.stroke();
-      drawGlowDot(ctx, g.blueX, g.blueY, g.dot, BLUE, 0.9, g.halo);
-      drawGlowDot(ctx, g.warmX, g.warmY, g.dot * 0.8, RED_WARM, 0.55, g.warmHalo);
       return;
     }
     /* 还没有回应事实：缩略图里只是一小圈尚未聚拢的点。 */
@@ -656,38 +844,42 @@
     ctx.fill();
   }
 
-  /* 03 陪伴：红蓝两点共用一个椭圆，以视觉带中心为共同圆心互相环绕（15 秒一圈），
-   * 一条细线把两点连起来。没有人物，也没有身体：位置只由 frame.now 决定，dt=0 时停在
-   * 相位 0，所以减少动态只剩一对静态双点。04 不再画轨道。 */
-  function drawCompanionLink(ctx, rt, alpha) {
-    var k = clamp01(alpha);
-    if (k <= 0.004 || !rt.companion) return;
-    var g = orbitGeom(rt);
+  /* 页面光点层：每一屏背景的主体都是一对红蓝点，按页键走自己的路径。
+   * 事实门禁：机器未就绪或还没有人 → 一个点都不画；心亮起（level 6）→ 两点已汇成
+   * 视觉带中央的金核，不另画；陪伴事实成立 → 补上椭圆轨道与两点之间的细线。
+   * dt=0（减少动态）时停在每页自己的固定构型，静帧逐笔一致。 */
+  function drawPagePoints(ctx, rt) {
+    var g = pageGeom(rt);
+    if (!g.key) return;
+    if (!rt.state.machineReady || !rt.human) return;
+    if (rt.heart) return;
+    ctx.save();
+    if (rt.companion) {
+      /* 轨道只是一圈极淡的椭圆，给两点一个可读的路径，不是 loading 圆环。 */
+      ctx.beginPath();
+      ctx.ellipse(g.cx, g.cy, g.ax, g.ay, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), 0.12);
+      ctx.lineWidth = 1;
+      ctx.stroke();
 
-    /* 轨道只是一圈极淡的椭圆，给两点一个可读的路径，不是 loading 圆环。 */
-    ctx.beginPath();
-    ctx.ellipse(g.cx, g.cy, g.ax, g.ay, 0, 0, Math.PI * 2);
-    ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), 0.12 * k);
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    /* 连接：两点之间一条细线，蓝到红暖的渐变；它只是“连在一起”，不是光束。 */
-    var wire = ctx.createLinearGradient(g.blue.x, g.blue.y, g.warm.x, g.warm.y);
-    wire.addColorStop(0, rgba(BLUE, 0.55 * k));
-    wire.addColorStop(1, rgba(RED_WARM, 0.62 * k));
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(g.blue.x, g.blue.y);
-    ctx.lineTo(g.warm.x, g.warm.y);
-    ctx.strokeStyle = wire;
-    ctx.lineWidth = g.width;
-    ctx.stroke();
-
-    drawGlowDot(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.92 * k, g.halo);
-    drawGlowDot(ctx, g.warm.x, g.warm.y, g.dot, RED_WARM, 0.9 * k, g.halo);
+      /* 连接：两点之间一条细线，蓝到红暖的渐变；它只是“连在一起”，不是光束。 */
+      var wire = ctx.createLinearGradient(g.blue.x, g.blue.y, g.warm.x, g.warm.y);
+      wire.addColorStop(0, rgba(BLUE, 0.55));
+      wire.addColorStop(1, rgba(RED_WARM, 0.62));
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(g.blue.x, g.blue.y);
+      ctx.lineTo(g.warm.x, g.warm.y);
+      ctx.strokeStyle = wire;
+      ctx.lineWidth = g.width;
+      ctx.stroke();
+    }
+    drawGlowDot(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.92, g.halo);
+    drawGlowDot(ctx, g.warm.x, g.warm.y, g.dot, RED_WARM, 0.9, g.halo);
+    ctx.restore();
   }
 
-  /* 03 陪伴成长：机器退成背景，年轮沉积，陪伴事实成立后红蓝两点被一条细线连起来。 */
+  /* 03 陪伴成长：机器退成背景，年轮沉积；红蓝两点与陪伴连线由页面光点层统一绘制。 */
   function drawCompanionSlot(ctx, rt) {
     var W = rt.W;
     var H = rt.H;
@@ -716,7 +908,6 @@
       ctx.fillRect(W * 0.22, H * 0.42, W * 0.78 - SERVER_RIGHT, H * 0.3);
     }
     drawRings(ctx, rt);
-    drawCompanionLink(ctx, rt, rt.view.companion || 0);
   }
 
   /* 04 成为人：外部数据只剩一条来路；心层齐备时，视觉带中央留下一枚稳定核心。 */
@@ -1264,6 +1455,8 @@
     drawFar(ctx, W, H, runtime.horizon, runtime.frontier, runtime.warm);
     drawMid(ctx, W, H, runtime.horizon, runtime.frontier, runtime.state, runtime.companion, runtime.warm, runtime.now);
     for (var slot = 0; slot < SLOT_COUNT; slot++) drawStage(ctx, runtime, slot);
+    /* 红蓝两点是每一屏背景的主体：它不属于任何槽，换页只换运动路径。 */
+    drawPagePoints(ctx, runtime);
     drawTimeLayer(ctx, runtime);
   }
 
@@ -1301,7 +1494,7 @@
     runtime.wide = runtime.viewW >= NARROW;
     /* 抽象标记与机器的盒子按当前画布回写一次：探针在任何人画出来之前也要读到有效数字。 */
     var resp = responseGeom(runtime);
-    var orbit = orbitGeom(runtime);
+    var page = pageGeom(runtime);
     var core = coreGeom(runtime);
     var mini = miniGeom(runtime);
     var cx = bandCxOf(runtime.W, H);
@@ -1333,19 +1526,36 @@
     LIVE.mini.y0 = mini.y0;
     LIVE.mini.x1 = mini.x1;
     LIVE.mini.y1 = mini.y1;
-    LIVE.link.x0 = orbit.x0;
-    LIVE.link.y0 = orbit.y0;
-    LIVE.link.x1 = orbit.x1;
-    LIVE.link.y1 = orbit.y1;
-    LIVE.link.blueX = orbit.blue.x;
-    LIVE.link.blueY = orbit.blue.y;
-    LIVE.link.redX = orbit.warm.x;
-    LIVE.link.redY = orbit.warm.y;
-    LIVE.link.radius = orbit.dot;
-    LIVE.link.halo = orbit.halo;
-    LIVE.link.ax = orbit.ax;
-    LIVE.link.ay = orbit.ay;
-    LIVE.link.width = orbit.width;
+    LIVE.link.x0 = page.x0;
+    LIVE.link.y0 = page.y0;
+    LIVE.link.x1 = page.x1;
+    LIVE.link.y1 = page.y1;
+    LIVE.link.blueX = page.blue.x;
+    LIVE.link.blueY = page.blue.y;
+    LIVE.link.redX = page.warm.x;
+    LIVE.link.redY = page.warm.y;
+    LIVE.link.radius = page.dot;
+    LIVE.link.halo = page.halo;
+    LIVE.link.ax = page.ax;
+    LIVE.link.ay = page.ay;
+    LIVE.link.width = page.width;
+    LIVE.page.cx = page.cx;
+    LIVE.page.cy = page.cy;
+    LIVE.page.ax = page.ax;
+    LIVE.page.ay = page.ay;
+    LIVE.page.blueX = page.blue.x;
+    LIVE.page.blueY = page.blue.y;
+    LIVE.page.warmX = page.warm.x;
+    LIVE.page.warmY = page.warm.y;
+    LIVE.page.dot = page.dot;
+    LIVE.page.halo = page.halo;
+    LIVE.page.width = page.width;
+    LIVE.page.x0 = page.x0;
+    LIVE.page.y0 = page.y0;
+    LIVE.page.x1 = page.x1;
+    LIVE.page.y1 = page.y1;
+    LIVE.page.key = page.key;
+    LIVE.page.kind = page.kind;
     LIVE.core.cx = core.cx;
     LIVE.core.cy = core.cy;
     LIVE.core.r = core.r;
@@ -1371,6 +1581,13 @@
     response: LIVE.response,
     link: LIVE.link,
     mini: LIVE.mini,
+    page: LIVE.page,
+    pages: Object.freeze({
+      keys: Object.freeze(PAGE_KEYS.slice()),
+      kinds: Object.freeze(PAGE_KINDS),
+      periods: Object.freeze(PAGE_PERIODS),
+      groups: Object.freeze(PAGE_GROUPS),
+    }),
     core: LIVE.core,
     server: LIVE.server,
     ringCx: RING_CX,

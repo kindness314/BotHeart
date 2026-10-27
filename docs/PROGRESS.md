@@ -401,3 +401,13 @@
 - `panel_ui_check.py` 的窄屏 narrative 检查由「窄屏不绘制抽象构图」改为「窄屏保留缩略轨道」：断言缩略盒落在顶部右侧安全留白、有事实时有墨迹且蓝暖双点都在（新增 `cool` 像素桶）、无事实时不落墨、左侧条带干净；断点边界检查改为断言 1076 视口仍走缩略构图。
 - 文档：`docs/BOTHEART_UI.md` 的视觉带/缩略轨道与 02/03/04 契约改到响应式口径，删除「<1100px 全部省略」表述；`docs/PROGRESS.md` 追加本条。
 - 指标盒同步：`responseGeom` 的 `x0/y0/x1/y1` 不再用与 boost 无关的 `RESP_BOX`，而是由真实落笔几何求包络——boost 后的外弧半径、主蓝点/弱暖点各自的偏移与光晕（暖点光晕 ×0.72）；窄屏缩略回应也把两点坐标与光晕收进 geom。1800 时外弧半径 113.1px，旧盒半宽只有 111.4px（漏采 1.7px），现在盒贴着墨迹。探针、断点断言与 `panel_ui_check.py` 仍只读这一处单一来源。
+
+## 2026-10-27 全屏红蓝光点差异化运动
+- 红蓝两点从“03 才互绕”升级为**全部 13 屏的背景主体**：`drawWorld` 在槽位之后、时间层之前画一层 `drawPagePoints`，按 `state.page` 选 `PAGE_MOTION[key]`；13 屏就是 status / chat / history / tasks / logs / memories / persons / persona / settings / qq / qqadmin / plugins / approvals。旧 `orbitGeom` / `drawCompanionLink` 被 `pageGeom` / `drawPagePoints` 取代，02 槽位自己那对点与 04 金核不动。
+- 13 条运动各自独立（`kind` 名互不相同、按 24 相位的落点集合判重，换相位冒充不了）：`pulse`（status 对扫）、`pingpong`（chat 交换位置）、`dock`（history 行进后停靠）、`waypoints`（tasks 四个离散航点）、`flow`（logs 纵向短流折回）、`orbit`（memories 互绕）、`approach`（persons 靠近-保持-退开-再靠近）、`lock`（persona 三段步进后锁定）、`detent`（settings 五个档位、两点各占相邻一档）、`handshake`（qq 斜向靠近再退回）、`sync`（qqadmin 双通道同相平移）、`plug`（plugins 暖点接入插槽后释放、插槽让开再复位）、`gate`（approvals 门形上下对称开合，不表示真实审批状态）。大栏目四种动作类型：遥测脉冲 / 双向交流 / 关系运动 / 配置定位。
+- 事实门禁：`machineReady` 未就绪、或无人事实且会话数为 0 → 一个点都不画；只有人事实 → 两点各自站着；`activeDays≥2`（陪伴）→ 才补 alpha 0.12 的椭圆与蓝→暖渐变细线；level≥6 → 红蓝已汇成金核，页面层不落笔。没有事实就没有笔画。
+- 几何包络沿用旧轨道（宽屏锚点 `(cx, 0.60H)`、半轴 `clamp(60×s,34,118)` 与其 0.56 倍、光点 `clamp(9.6×s,3.2,15)`、光晕 2.8×、线宽 `clamp(1.2×s,1.2,2)`），三档尺寸与夹取断言原样成立；归一点落在 `[-1,1]²`，不会画出画布。
+- 900×640 每页都保留缩略运动：窄屏页面层落在顶部右侧缩略盒（半轴 24–34.5px、双点 3.2px、光晕 7px），02 缩略回应只留外弧、不再另画一对点，所以 900 下永远只有一对红蓝点、且按页键各有不同路径；不覆盖 news/正文/pager。
+- 减少动态：页面层停在该页自己的固定构型（`still` 相位），同页逐笔一致、页与页的静帧也两两不同（13 份静态构图），04 金核照旧稳定不旋转。
+- `tests/test_world_art.py` 先 RED 后 GREEN：harness 透传 `page` 并暴露 `metrics.page` / `pageKind` / `pageKey` / `pages`；新增 13 屏双点齐全、13 条路径两两不同（相位无关的 Hausdorff 判重）、kind 唯一且分组互斥、事实门禁、减少动态每页静帧互异、三档视口每页真实位移、每组动作类型、13 类结构不变量、文档口径共 11 条测试；旧的 03 轨道 6 条改到页面层口径（连线只随陪伴事实出现）。
+- 文档：`docs/BOTHEART_UI.md` 新增「13 屏页面光点层」小节（13 条运动 + 四组动作类型 + 事实门禁 + 缩略口径），旧「03 才画轨道」表述与层级表同步改写。
