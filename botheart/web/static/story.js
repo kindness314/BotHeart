@@ -14,7 +14,6 @@
   var MAX_RINGS = 9;
   var REDUCE_QUERY = "(prefers-reduced-motion: reduce)";
 
-  var STAGE_NAMES = ["连接中", "机器", "人", "成长", "陪伴", "爱", "心"];
   var SCENES = ["status", "session", "memory", "config"];
   var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
   /* 13 屏页键：只用于世界构图，不新增路由；未知页键保持上一个已知页面。 */
@@ -52,30 +51,6 @@
     return 1;
   }
 
-  function updateNote() {
-    var level = levelOf();
-    var note = document.getElementById("storyNote");
-    var stage = document.getElementById("storyStage");
-    var reason = document.getElementById("storyReason");
-    if (note) note.dataset.level = String(level);
-    if (stage) stage.textContent = "0" + level + " " + STAGE_NAMES[level];
-    var path = document.getElementById("storyPath");
-    if (path) {
-      Array.prototype.forEach.call(path.querySelectorAll("[data-stage]"), function (el) {
-        var n = Number(el.dataset.stage);
-        el.classList.toggle("on", n === level);
-        el.classList.toggle("done", n < level);
-      });
-    }
-    if (!reason) return;
-    if (level === 0) reason.textContent = "正在读取真实运行与互动记录";
-    else if (level === 1) reason.textContent = "系统在线 · 等待第一次真实对话";
-    else if (level === 2) reason.textContent = state.sessionCount + " 条真实会话 · 蓝暖回应进入画面";
-    else if (level === 3) reason.textContent = state.memoryCount + " 条记忆 · 年轮与轨迹开始累积";
-    else if (level === 4) reason.textContent = "在 " + state.activeDays + " 个不同日期有真实互动";
-    else if (level === 5) reason.textContent = "记住 " + state.preferenceCount + " 项偏好、" + state.correctionCount + " 次修正 · 双向回应增强";
-    else reason.textContent = "机器、人、记忆与长期互动共同存在";
-  }
 
   function getState() {
     return {
@@ -238,7 +213,7 @@
       edge.progress = edge.active ? 0 : 1;
       changed = true;
     }
-    updateNote();
+
     if (changed && !running) {
       if (world.active || pageTransition.active) start();
       else draw(now, 0);
@@ -408,7 +383,7 @@
   if (cv && typeof ResizeObserver === "function") {
     new ResizeObserver(function () { resize(); }).observe(cv);
   }
-  updateNote();
+
 
   if (cv) {
     resize();

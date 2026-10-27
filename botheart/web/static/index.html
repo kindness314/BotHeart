@@ -55,16 +55,8 @@
     </div>
   </header>
 
-  <div class="news">
-    <span class="label">状态</span>
-    <span class="text" id="errtext">正在读取本机状态…</span>
-    <div class="story-note" id="storyNote" data-level="0" aria-label="世界状态">
-      <span class="story-stage" id="storyStage">00 连接中</span>
-      <span class="story-path" id="storyPath" aria-label="六层导览">
-        <span data-stage="1">机器</span><span data-stage="2">人</span><span data-stage="3">成长</span><span data-stage="4">陪伴</span><span data-stage="5">爱</span><span data-stage="6">心</span>
-      </span>
-      <span class="story-reason" id="storyReason">正在读取真实运行与互动记录</span>
-    </div>
+  <div class="news" data-health="loading">
+    <span class="text" id="healthStatus" role="status" aria-live="polite">状态：读取中</span>
   </div>
 
   <main class="viewport" id="viewport">

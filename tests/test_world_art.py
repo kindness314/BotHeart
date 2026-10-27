@@ -401,14 +401,8 @@ def test_static_sources_have_no_figure_tokens() -> None:
     assert hits == [], f"静态源仍含人物符号：{hits}"
 
 
-def test_level_two_copy_and_audit_names_speak_of_light_points() -> None:
-    story = _source(STORY)
-    match = re.search(r"level === 2\)[^\n]*?textContent\s*=\s*(.+?);", story)
-    assert match, "story.js 必须有 level 2 的可见理由文案"
-    copy = match.group(1)
-    assert "人物" not in copy and "人形" not in copy, f"level 2 文案不得再提人物：{copy}"
-    assert "回应" in copy and "蓝" in copy, f"level 2 文案须描述蓝暖回应：{copy}"
-
+def test_audit_names_speak_of_light_points() -> None:
+    # 顶部六层文字已按用户要求撤下；这里只保留仍然有效的构图审计命名。
     panel = _source(PANEL)
     for stale in ("两圈弧", "两个节点", "中心点）"):
         assert stale not in panel, f"panel_ui_check.py 仍留着旧构图文案：{stale}"

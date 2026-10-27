@@ -142,7 +142,7 @@ async def story_is_wide(page: "PageSession") -> bool:
     return bool(narrow) and float(gate.get("view") or 0) >= narrow
 
 
-COPY_NEWS_INITIAL = "正在读取本机状态…"
+COPY_NEWS_INITIAL = "状态：读取中"
 COPY_HISTORY_EMPTY = "还没有会话。第一段对话会从这里开始。"
 COPY_MEMORY_EMPTY = "还没有记忆。随着真实对话积累，这里会留下共同的轨迹。"
 COPY_READ_FAILED = re.compile(r"^读取失败：\S.*。可稍后重试。$")
@@ -1020,21 +1020,26 @@ _JS_FAIL_READS = """
 }
 """
 
-# 新闻条轮播：/api/logs 返回多条错误行，让 6s 轮播真正跑起来。
-_JS_NEWS_MULTI_LOGS = """
+# 整体状态：四个服务全部正常，并记录顶部是否还错误地请求日志。
+_JS_ALL_SERVICES_GOOD = """
 () => {
   if (!window.__bhOriginalFetch) window.__bhOriginalFetch = window.fetch;
-  window.fetch = function (input, init) {
+  window.__bhHealthLogRequests = 0;
+  window.fetch = async function (input, init) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
-    if (url.indexOf('/api/logs') >= 0) {
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({ lines: 'ERROR 磁盘写入失败\\nWARN 模型响应慢\\nERROR 插件加载失败' }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        )
-      );
+    if (url.indexOf('/api/logs') >= 0) window.__bhHealthLogRequests += 1;
+    const response = await window.__bhOriginalFetch.call(this, input, init);
+    if (url.indexOf('/api/status') >= 0) {
+      const payload = await response.clone().json();
+      const services = payload.services || {};
+      if (services.llm) services.llm.mock = false;
+      if (services.napcat) services.napcat.connected = true;
+      if (services.qdrant) services.qdrant.available = true;
+      if (services.sandbox) { services.sandbox.enabled = true; services.sandbox.available = true; }
+      payload.services = services;
+      return new Response(JSON.stringify(payload), { status: response.status, headers: response.headers });
     }
-    return window.__bhOriginalFetch.call(window, input, init);
+    return response;
   };
   return true;
 }
@@ -1073,7 +1078,7 @@ async () => {
   const historyChannels = doc.querySelector('#historyChannels');
   const memRows = doc.querySelector('#memRows');
   return {
-    news: text('#errtext'),
+    news: text('#healthStatus'),
     memEmpty: text('#memEmpty .se-main'),
     memNext: text('#memEmpty .se-next'),
     chatEmpty: text('#chatEmpty .se-next'),
@@ -4451,9 +4456,9 @@ async def sample_screen_contract(env: CheckEnv) -> None:
         doc_copy = await page.call(_JS_INITIAL_DOC_COPY, timeout=20.0) or {}
         reporter.add(
             "narrative",
-            "首屏新闻条初始文案",
+            "顶部状态条初始为读取中",
             doc_copy.get("news") == COPY_NEWS_INITIAL,
-            f"#errtext 初始={doc_copy.get('news')!r}（期望 {COPY_NEWS_INITIAL!r}）",
+            f"#healthStatus 初始={doc_copy.get('news')!r}（期望 {COPY_NEWS_INITIAL!r}）",
         )
         reporter.add(
             "narrative",
@@ -4482,7 +4487,7 @@ async def sample_screen_contract(env: CheckEnv) -> None:
         )
     except (FixtureError, UiCheckError) as exc:
         for name in (
-            "首屏新闻条初始文案",
+            "顶部状态条初始为读取中",
             "空记忆文案（初始文档）",
             "空记忆下一步（初始文档）",
             "空对话引导（初始文档）",
@@ -4560,22 +4565,22 @@ async def sample_screen_contract(env: CheckEnv) -> None:
             " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
             timeout=15.0,
         )
-        # 新闻条与横幅同源：不能停在引导语“正在读取本机状态…”
+        # 顶部只报整体“不好”，详细失败原因留在运行状态页。
         await page.wait_for(
-            "(() => { const el = document.querySelector('#errtext');"
-            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            "(() => { const el = document.querySelector('#healthStatus');"
+            " return !!el && el.textContent.trim() === '状态：不好'; })()",
             timeout=15.0,
         )
         line = str(await page.evaluate("(document.querySelector('#shLine')||{}).textContent||''")).strip()
         state_text = str(await page.evaluate("(document.querySelector('#shState')||{}).textContent||''")).strip()
-        news_text = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
+        health_text = str(await page.evaluate("(document.querySelector('#healthStatus')||{}).textContent||''")).strip()
         reporter.add(
             "narrative",
             "读取失败文案（运行状态）",
             bool(COPY_READ_FAILED.match(line))
-            and news_text == line
+            and health_text == "状态：不好"
             and "读取失败" in state_text,
-            f"#shState={state_text!r} #shLine={line!r} #errtext={news_text!r}（期望与横幅一致）",
+            f"#shState={state_text!r} #shLine={line!r} #healthStatus={health_text!r}",
         )
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "读取失败文案（运行状态）", False, str(exc))
@@ -4597,44 +4602,38 @@ async def sample_screen_contract(env: CheckEnv) -> None:
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", "读取失败后状态页可恢复", False, str(exc))
 
-    # ---- 3b) 已有轮播时判失败：6s 之后失败文案仍与横幅一致（不被轮播/扰动写回）----
-    name = "轮播中被判失败后文案保持"
+    # ---- 3b) 顶部只保留一个整体状态：全好为好，异常为不好，不再轮播日志 ----
+    name = "整体状态只显示好与不好"
     try:
-        await page.call(_JS_NEWS_MULTI_LOGS)
+        await page.call(_JS_ALL_SERVICES_GOOD)
         await page.evaluate(_JS_REFRESH_STATUS)
         await page.wait_for(
-            "(() => { const el = document.querySelector('#errtext');"
-            " return !!el && el.textContent.trim().indexOf('ERROR') === 0; })()",
+            "(() => { const el = document.querySelector('#healthStatus');"
+            " return !!el && el.textContent.trim() === '状态：好'; })()",
             timeout=15.0,
         )
-        await asyncio.sleep(0.9)  # 第一条扰动落定
-        first = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
-        await asyncio.sleep(6.3)  # 跨过一次 6s 轮播
-        rotated = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
+        good = await page.evaluate("""(() => ({
+          text: (document.querySelector('#healthStatus') || {}).textContent || '',
+          children: document.querySelector('.news').children.length,
+          storyNodes: document.querySelectorAll('#storyNote, #storyStage, #storyPath, #storyReason').length,
+          logRequests: window.__bhHealthLogRequests || 0,
+        }))()""") or {}
         await page.call(_JS_FAIL_READS, ["/api/status"])
         await page.evaluate(_JS_REFRESH_STATUS)
         await page.wait_for(
-            "(() => { const el = document.querySelector('#errtext');"
-            " return !!el && el.textContent.trim().indexOf('读取失败') === 0; })()",
+            "(() => { const el = document.querySelector('#healthStatus');"
+            " return !!el && el.textContent.trim() === '状态：不好'; })()",
             timeout=15.0,
         )
-        failed_at = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
-        await asyncio.sleep(6.8)  # 若轮播没停，这里会被下一次 6s 写入覆盖
-        later = str(await page.evaluate("(document.querySelector('#errtext')||{}).textContent||''")).strip()
-        line = str(await page.evaluate("(document.querySelector('#shLine')||{}).textContent||''")).strip()
+        bad = str(await page.evaluate("(document.querySelector('#healthStatus')||{}).textContent||''")).strip()
         ok = (
-            rotated != first
-            and failed_at.startswith("读取失败")
-            and later == failed_at
-            and line == failed_at
+            good.get("text") == "状态：好"
+            and good.get("children") == 1
+            and good.get("storyNodes") == 0
+            and good.get("logRequests") == 0
+            and bad == "状态：不好"
         )
-        reporter.add(
-            "narrative",
-            name,
-            ok,
-            f"轮播 {first[:12]!r}→{rotated[:12]!r}；失败时={failed_at!r} 6.8s 后={later!r} #shLine={line!r}",
-        )
-        log(f"轮播失败保持：{first[:14]!r} → {rotated[:14]!r}；失败文案={failed_at!r}；6.8s 后={later!r}")
+        reporter.add("narrative", name, ok, f"全好={good} 读取失败后={bad!r}")
     except (FixtureError, UiCheckError) as exc:
         reporter.add("narrative", name, False, str(exc))
     finally:
@@ -5624,7 +5623,7 @@ async def suite_narrative(env: CheckEnv) -> None:
     if not has_story:
         for name in (
             "BHStory.getState 字段完整",
-            "六层状态均有直白层级与事实说明",
+            "六层状态由真实事实递增",
             "旧私设预留框已移除",
             "切页同步叙事 page",
             "13 屏宽屏视觉带",
@@ -5665,7 +5664,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "动态偏好开启时画布持续绘制",
             "运行时切换减少动态立即停止画布",
             "运行时恢复动态后画布重新绘制",
-            "首屏新闻条初始文案",
+            "顶部状态条初始为读取中",
             "空记忆文案（初始文档）",
             "空记忆下一步（初始文档）",
             "空对话引导（初始文档）",
@@ -5679,7 +5678,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             f"QQ 管理页对话区高度不受样本页收口影响（{env.args.viewport}）",
             *[f"样本页对话区收上界（{key}，{env.args.viewport}）" for key in ("chat", "history")],
             "读取失败文案（运行状态）",
-            "轮播中被判失败后文案保持",
+            "整体状态只显示好与不好",
             "读取失败文案（会话）",
             "读取失败文案（记忆库）",
             "读取失败文案（会话消息）",
@@ -6111,7 +6110,7 @@ async def suite_narrative(env: CheckEnv) -> None:
     # ---- 会话列表异常：人物事实与对话回复都不受牵连（放最后，避免影响前面的计数断言）----
     await sample_channel_failure_isolation(env, "叙事验证人物")
 
-    # ---- 六层世界：同一组真实事实必须同时改变构图和直白说明 ----
+    # ---- 六层世界：文字导览已撤下，真实事实仍必须驱动层级与背景构图 ----
     stage_rows: list[dict[str, Any]] = []
     try:
         await page.set_reduced_motion(True)
@@ -6128,32 +6127,17 @@ async def suite_narrative(env: CheckEnv) -> None:
                 """async (patch) => {
                   window.BHStory.update(patch);
                   await new Promise((resolve) => setTimeout(resolve, 60));
-                  const state = window.BHStory.getState();
-                  return {
-                    level: state.level,
-                    stage: (document.getElementById('storyStage') || {}).textContent || '',
-                    reason: (document.getElementById('storyReason') || {}).textContent || '',
-                    path: Array.from(document.querySelectorAll('#storyPath [data-stage]')).map((el) => (el.textContent || '').trim()),
-                    activePath: Number((document.querySelector('#storyPath .on') || {}).dataset?.stage || 0),
-                  };
+                  return { level: window.BHStory.getState().level };
                 }""",
                 patch,
             ) or {}
             stage_rows.append(row)
-        expected_reasons = ("系统", "会话", "记忆", "日期", "偏好", "共同")
-        descriptions_ok = len(stage_rows) == 6 and all(
-            row.get("level") == index + 1
-            and str(row.get("stage") or "").startswith(f"0{index + 1} ")
-            and expected_reasons[index] in str(row.get("reason") or "")
-            and row.get("path") == ["机器", "人", "成长", "陪伴", "爱", "心"]
-            and row.get("activePath") == index + 1
-            for index, row in enumerate(stage_rows)
-        )
+        levels_ok = [row.get("level") for row in stage_rows] == [1, 2, 3, 4, 5, 6]
         env.reporter.add(
             "narrative",
-            "六层状态均有直白层级与事实说明",
-            descriptions_ok,
-            f"层级/说明={[(r.get('level'), r.get('stage'), r.get('reason')) for r in stage_rows]}",
+            "六层状态由真实事实递增",
+            levels_ok,
+            f"层级={ [row.get('level') for row in stage_rows] }",
         )
         slot_copy = await page.call(
             """() => {
@@ -7442,7 +7426,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             except FixtureError as exc:
                 log(f"还原动态偏好失败：{exc}")
     except (FixtureError, UiCheckError) as exc:
-        env.reporter.add("narrative", "六层状态均有直白层级与事实说明", False, str(exc))
+        env.reporter.add("narrative", "六层状态由真实事实递增", False, str(exc))
         env.reporter.add("narrative", "旧私设预留框已移除", False, str(exc))
         env.reporter.add("narrative", "四段世界长卷构图可区分", False, str(exc))
         env.reporter.add("narrative", "段内真实事实可见性", False, str(exc))
@@ -7618,14 +7602,16 @@ def static_site_contract(reporter: Reporter) -> None:
         f"残留图片={webp_left}；残留人物文件={figure_left}（须为空，画面里没有人物）",
     )
 
-    note_pos = html.find('id="storyNote"')
-    viewport_pos = html.find('<main class="viewport"')
-    note_in_news = re.search(r'<div class="news">(?:(?!</div>).)*<div class="story-note" id="storyNote"', html, re.S)
+    news_match = re.search(r'<div class="news"[^>]*>(?P<body>.*?)</div>', html, re.S)
+    news_body = news_match.group("body") if news_match else ""
     reporter.add(
         "site",
-        "世界层级说明位于状态条且不覆盖正文",
-        bool(note_in_news) and viewport_pos > note_pos >= 0,
-        f"note_in_news={bool(note_in_news)} storyNote={note_pos} viewport={viewport_pos}",
+        "顶部状态条只含单一整体状态",
+        bool(news_match)
+        and 'id="healthStatus"' in news_body
+        and "状态：读取中" in news_body
+        and not re.search(r'id="(?:errtext|storyNote|storyStage|storyPath|storyReason)"|class="label"', news_body),
+        f"news={news_body.strip()!r}",
     )
 
 
