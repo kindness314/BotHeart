@@ -180,13 +180,28 @@ async def test_vector_recall_respects_scope_status_and_importance(db, vector_off
     offline_results = await offline.recall(MemoryRecall(**params))
     assert {e.id for e in offline_results} == expected
 
-    # 在线：向量库把全部条目（含跨人物/失效/低重要）都作为高相似命中返回
+    # 在线：向量库把全部条目（含跨人物/失效/低重要）都作为命中返回。
+    # 只给 global 记忆高相似度，pA 核心记忆相似度为 0：若向量路径被静默降级，
+    # 排序会退回「按重要性」而让 pA 核心记忆排第一，下面的顺序断言即失败。
     vector_online.fake_hits = [
-        {"id": mid, "score": 0.95, "content": ""} for mid in ids.values()
+        {"id": mid, "score": 0.99 if mid == ids["global_sem"] else 0.0, "content": ""}
+        for mid in ids.values()
     ]
+    search_calls = 0
+    real_search = vector_online.search
+
+    async def counting_search(vector, limit):
+        nonlocal search_calls
+        search_calls += 1
+        return await real_search(vector, limit)
+
+    vector_online.search = counting_search
     online = MemoryRecallService(db, store, vector_online)
     online_results = await online.recall(MemoryRecall(**params))
+    assert search_calls == 1, "向量检索未被调用，本用例失去意义"
     assert {e.id for e in online_results} == expected
+    # 相似度确实参与排名：global 靠 sim 压过重要性更高的 pA 核心记忆
+    assert [e.id for e in online_results] == [ids["global_sem"], ids["pA_core"]]
 
     # global 请求只接受 global：pA/pB 记忆即使向量高相似也不得返回
     vector_online.fake_hits = [
@@ -197,6 +212,7 @@ async def test_vector_recall_respects_scope_status_and_importance(db, vector_off
     global_results = await online.recall(
         MemoryRecall(query="全局设定", person_id="global", limit=10)
     )
+    assert search_calls == 2
     assert {e.id for e in global_results} == {ids["global_sem"]}
 
     # 被过滤的记忆不得触发 touch
