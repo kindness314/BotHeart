@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS messages (
   segments_json TEXT,
   ts REAL,
   platform_msg_id TEXT DEFAULT '',
-  archived INTEGER DEFAULT 0
+  archived INTEGER DEFAULT 0,
+  recalled_at REAL DEFAULT 0,        -- >0：显式撤证（与压缩的 archived 区分）
+  experience_skip INTEGER DEFAULT 0  -- 迁移前已存在：不进入经历账本（禁止猜测回填）
 );
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
@@ -149,6 +151,10 @@ class DB:
         self._conn: aiosqlite.Connection | None = None
     async def init(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        if self._conn is not None:
+            # 重复初始化（迁移验证/热重启）不能泄漏旧连接：aiosqlite 工作线程会残留
+            await self._conn.close()
+            self._conn = None
         self._conn = await aiosqlite.connect(self.path)
         self._conn.row_factory = aiosqlite.Row
         # WAL：读写并发不互锁（聊天写入频繁，默认 journal 模式高并发会锁库）；
@@ -166,29 +172,53 @@ class DB:
             "ALTER TABLE memories ADD COLUMN source_type TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0",
             "ALTER TABLE messages ADD COLUMN recalled_at REAL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN experience_skip INTEGER DEFAULT 0",
         ):
             try:
                 await self._conn.execute(alter)
             except aiosqlite.OperationalError:
                 pass  # 列已存在
-        await self._record_experience_watermark()
+        await self._record_experience_boundary()
         await self._conn.commit()
         log.info("数据库就绪: %s", self.path)
 
-    async def _record_experience_watermark(self) -> None:
-        """登记经历摄取水位：迁移前已有的消息不猜测回填（旧 archived 分不清压缩与撤回）。
+    async def _record_experience_boundary(self) -> None:
+        """登记经历账本的迁移边界（kv 存 JSON 复合游标）并标出迁移前的消息。
 
-        只在首次升级时取值（kv 已存在则保持原水位），之后新产生的消息才进入经历账本。
+        边界取迁移时最后一条消息的 (ts, id)；迁移前已存在的消息一律标
+        `experience_skip=1`（旧 archived 分不清压缩与撤回，禁止猜测回填）。
+        摄取按 (ts, id) 稳定分页，因此迁移后即使时间戳回退（时钟回拨、掉线补推、
+        导入旧数据），只要消息是迁移后新写入的就仍会被摄取，不会被边界永久挡住。
         """
-        cur = await self._conn.execute("SELECT value FROM kv WHERE key='experience_capture_ts'")
+        cur = await self._conn.execute("SELECT value FROM kv WHERE key='experience_boundary'")
         if await cur.fetchone() is not None:
             return
-        cur = await self._conn.execute("SELECT MAX(ts) FROM messages")
-        row = await cur.fetchone()
-        boundary = float(row[0]) if row and row[0] is not None else 0.0
+        # 上一版的单一时间水位：沿用原值作边界，避免把迁移后的新消息误标为不回填
+        cur = await self._conn.execute("SELECT value FROM kv WHERE key='experience_capture_ts'")
+        legacy = await cur.fetchone()
+        boundary_id = ""
+        if legacy is not None and legacy[0]:
+            boundary_ts = float(legacy[0])
+            cur = await self._conn.execute("SELECT MAX(id) FROM messages WHERE ts = ?", (boundary_ts,))
+            row = await cur.fetchone()
+            boundary_id = (row[0] or "") if row else ""
+            await self._conn.execute("DELETE FROM kv WHERE key='experience_capture_ts'")
+        else:
+            cur = await self._conn.execute(
+                "SELECT ts, id FROM messages WHERE ts IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1"
+            )
+            row = await cur.fetchone()
+            boundary_ts = float(row[0]) if row else 0.0
+            boundary_id = (row[1] or "") if row else ""
         await self._conn.execute(
-            "INSERT OR IGNORE INTO kv(key, value) VALUES('experience_capture_ts', ?)",
-            (str(boundary),),
+            "INSERT OR IGNORE INTO kv(key, value) VALUES('experience_boundary', ?)",
+            (json.dumps({"ts": boundary_ts, "id": boundary_id}, ensure_ascii=False),),
+        )
+        # 迁移前已存在的消息（含与边界同 ts 的）不进入经历账本
+        await self._conn.execute(
+            "UPDATE messages SET experience_skip=1 WHERE ts IS NOT NULL"
+            " AND (ts < ? OR (ts = ? AND id <= ?))",
+            (boundary_ts, boundary_ts, boundary_id),
         )
 
     async def close(self) -> None:

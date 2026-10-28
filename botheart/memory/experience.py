@@ -1,7 +1,9 @@
 """经历账本：幂等摄取、可见范围与撤回语义。
 
 三条边界：
-- 摄取只沿 messages 的 (ts, id) 稳定分页，按 source_key 唯一去重；重复运行不重建经历。
+- 摄取按 messages 的 (ts, id) 稳定分页，按 source_key 唯一去重；重复运行不重建经历。
+  迁移时 DB 用 `experience_skip=1` 标出迁移前已存在的消息，因此晚到（时间戳更小）的
+  新消息也能被摄取，而旧历史不会被猜测回填。
 - 可见范围由 GrowthContext(person_id, channel_key) 决定，群聊读不到私聊来源。
 - 历史压缩（archived=1）只代表退出短期历史，不影响证据效力；撤回（recalled_at>0）
   立即让关联经历失效。
@@ -28,7 +30,9 @@ _ACTOR_BY_ROLE = {
     "tool": ExperienceActor.TOOL,
 }
 
-_WATERMARK_KEY = "experience_capture_ts"
+# 一条 messages 行可能带多个平台消息 id（回复被拆成多条时以逗号分隔），
+# 撤回任一平台消息都要能命中该行。
+PLATFORM_ID_MATCH = "instr(',' || {column} || ',', ',' || ? || ',') > 0"
 
 
 def experience_from_row(row: dict[str, Any]) -> Experience:
@@ -54,35 +58,29 @@ class ExperienceStore:
 
     # ---- 摄取 ----
     async def capture_messages(self, limit: int = 100) -> int:
-        """按稳定分页摄取尚未登记的消息，返回本轮新增经历数。
+        """按 (ts, id) 稳定分页摄取尚未登记的消息，返回本轮新增经历数。
 
-        只处理迁移水位之后的新消息：旧 archived 无法区分“压缩”与“撤回”，不猜测回填。
+        只要不是迁移前已存在的消息（`experience_skip=1`）、且未登记过来源，就会摄取；
+        因此时间戳回退的晚到消息不会被边界漏掉。旧 archived 无法区分“压缩”与“撤回”，
+        迁移前历史不猜测回填。
         """
         if limit <= 0:
             return 0
-        watermark = await self._watermark()
         rows = await self.db.query(
             "SELECT m.id, m.channel_key, m.role, m.content, m.ts, m.recalled_at"
             " FROM messages m"
-            " WHERE m.ts IS NOT NULL AND m.ts > ?"
+            " WHERE m.ts IS NOT NULL AND COALESCE(m.experience_skip, 0) = 0"
             " AND NOT EXISTS (SELECT 1 FROM experience_sources s WHERE s.message_id = m.id)"
             " ORDER BY m.ts ASC, m.id ASC LIMIT ?",
-            (watermark, limit),
+            (limit,),
         )
         created = 0
         for row in rows:
             if await self._capture_message(row):
                 created += 1
         if created:
-            log.info("经历摄取 %d 条（水位 %.0f）", created, watermark)
+            log.info("经历摄取 %d 条", created)
         return created
-
-    async def _watermark(self) -> float:
-        value = await self.db.kv_get(_WATERMARK_KEY)
-        try:
-            return float(value) if value else 0.0
-        except ValueError:
-            return 0.0
 
     async def _capture_message(self, row: dict[str, Any]) -> bool:
         source_key = f"msg:{row['id']}"
@@ -169,12 +167,17 @@ class ExperienceStore:
 
     # ---- 撤回 ----
     async def recall_messages(self, channel_key: str, platform_message_id: str) -> int:
-        """显式撤证：标记消息 recalled_at 并让关联经历失效，返回新标记的消息数。"""
+        """显式撤证：标记消息 recalled_at 并让关联经历失效，返回新标记的消息数。
+
+        消息的 platform_msg_id 可能是逗号分隔的多个平台 id（拆条回复），撤回其中
+        任一条都要命中整行；该行内容是实际发出的合并文本。
+        """
         now = time.time()
+        match = PLATFORM_ID_MATCH.format(column="platform_msg_id")
         affected = await self.db.execute_mod(
-            "UPDATE messages SET recalled_at=?"
-            " WHERE channel_key=? AND platform_msg_id=?"
-            " AND COALESCE(recalled_at, 0)=0",
+            f"UPDATE messages SET recalled_at=?"
+            f" WHERE channel_key=? AND {match}"
+            f" AND COALESCE(recalled_at, 0)=0",
             (now, channel_key, platform_message_id),
         )
         await self.db.execute(
@@ -182,7 +185,8 @@ class ExperienceStore:
             " WHERE COALESCE(invalidated_at, 0)=0 AND id IN ("
             "   SELECT s.experience_id FROM experience_sources s"
             "   JOIN messages m ON m.id = s.message_id"
-            "   WHERE m.channel_key=? AND m.platform_msg_id=? AND COALESCE(m.recalled_at, 0) > 0)",
+            f"   WHERE m.channel_key=? AND {PLATFORM_ID_MATCH.format(column='m.platform_msg_id')}"
+            "   AND COALESCE(m.recalled_at, 0) > 0)",
             (now, channel_key, platform_message_id),
         )
         return affected

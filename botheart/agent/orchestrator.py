@@ -32,7 +32,7 @@ from botheart.core.bus import (
 )
 from botheart.core.db import DB, dumps_json
 from botheart.core.vision import describe_image
-from botheart.memory.experience import ExperienceStore
+from botheart.memory.experience import PLATFORM_ID_MATCH, ExperienceStore
 from botheart.schemas.memory import MemoryEntry, MemoryKind, MemoryRecall
 from botheart.schemas.message import (
     ChannelType,
@@ -195,10 +195,13 @@ class AgentOrchestrator:
         if not text:
             return
         adapter = self.adapters.get(channel.platform)
+        platform_id = ""
         if adapter:
-            await adapter.send(channel, [text_segment(text)])
+            resp = await adapter.send(channel, [text_segment(text)])
+            platform_id = getattr(resp, "group_msg_id", "") or ""  # 没返回就留空，不假填
             await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": channel.key(), "text": text})
         # 落库为 assistant 历史：用户回复时上下文里有 bot 的主动问候（连贯性）
+        # 平台消息 id 用于撤回时让这条 self 经历失效；适配器没返回就留空，不假填
         await self._save_history(
             ChatMessage(
                 platform=channel.platform,
@@ -207,6 +210,7 @@ class AgentOrchestrator:
                 sender_name=person.name,
                 raw_text=text,
                 is_self=True,
+                msg_id=platform_id,
             ),
             "assistant",
         )
@@ -236,6 +240,8 @@ class AgentOrchestrator:
 
         send_buf: list[str] = []
 
+        sent_platform_ids: list[str] = []  # 实际发出的平台消息 id：撤回时据此让 self 经历失效
+
         async def flush_send() -> None:
             """合并缓冲发送：群聊首条带引用；超长按 reply_split_len 切分。"""
             nonlocal sent_any
@@ -256,7 +262,11 @@ class AgentOrchestrator:
                     segs.append(Segment(type=SegmentType.REPLY, data={"id": msg.msg_id}))
                 segs.append(text_segment(chunk))
                 if adapter:
-                    await adapter.send(msg.channel, segs)
+                    resp = await adapter.send(msg.channel, segs)
+                    # 适配器没返回 id 时留空，不假填：这类 self 经历无法被平台撤回撤证
+                    platform_id = getattr(resp, "group_msg_id", "") if resp is not None else ""
+                    if platform_id:
+                        sent_platform_ids.append(str(platform_id))
                     await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": msg.channel.key(), "text": chunk})
                 sent_any = True
 
@@ -287,6 +297,8 @@ class AgentOrchestrator:
                     sender_name=msg.sender_name,
                     raw_text=reply_text,
                     is_self=True,
+                    # 拆条回复的多个平台 id 逗号分隔：撤回任一条都能让该来源失效
+                    msg_id=",".join(sent_platform_ids),
                 ),
                 "assistant",
             )
@@ -948,15 +960,17 @@ class AgentOrchestrator:
             return
         platform_id = str(msg_id)
         try:
+            # 一行可能带多个平台 id（拆条回复逗号分隔），撤回任一条都要命中该行
+            match = PLATFORM_ID_MATCH.format(column="platform_msg_id")
             rows = await self.db.query(
-                "SELECT DISTINCT channel_key FROM messages WHERE platform_msg_id=?",
+                f"SELECT DISTINCT channel_key FROM messages WHERE {match}",
                 (platform_id,),
             )
             if not rows:
                 return
             await self.db.execute(
-                "UPDATE messages SET archived=1, recalled_at=?"
-                " WHERE platform_msg_id=? AND COALESCE(recalled_at, 0)=0",
+                f"UPDATE messages SET archived=1, recalled_at=?"
+                f" WHERE {match} AND COALESCE(recalled_at, 0)=0",
                 (time.time(), platform_id),
             )
             store = ExperienceStore(self.db)
