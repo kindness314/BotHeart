@@ -116,8 +116,28 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
   status TEXT DEFAULT 'active',    -- active / done / cancelled
   created_at REAL
 );
+CREATE TABLE IF NOT EXISTS experiences (
+  id TEXT PRIMARY KEY,
+  source_key TEXT NOT NULL UNIQUE,   -- 唯一来源键（消息为 msg:<id>），幂等摄取依据
+  episode_id TEXT NOT NULL,          -- 同通道相邻互动 ≤30 分钟归同一 episode
+  actor TEXT NOT NULL,               -- user / self / tool
+  person_id TEXT DEFAULT '',         -- 关系范围；群聊为空，由 channel_key 界定
+  channel_key TEXT NOT NULL,
+  content TEXT DEFAULT '',
+  outcome TEXT DEFAULT '',           -- 行动结果；对话经历为空
+  occurred_at REAL NOT NULL,
+  invalidated_at REAL DEFAULT 0      -- >0 表示来源已撤回，不再是有效证据
+);
+CREATE TABLE IF NOT EXISTS experience_sources (
+  experience_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  PRIMARY KEY (experience_id, message_id)
+);
 -- 高频查询索引（IF NOT EXISTS：旧库启动时自动补齐）
 CREATE INDEX IF NOT EXISTS idx_messages_channel_ts ON messages(channel_key, ts);
+CREATE INDEX IF NOT EXISTS idx_experiences_channel_ts ON experiences(channel_key, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_experiences_person_ts ON experiences(person_id, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_experience_sources_message ON experience_sources(message_id);
 CREATE INDEX IF NOT EXISTS idx_memories_person_status ON memories(person_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_bindings_person ON bindings(person_id);
@@ -145,13 +165,31 @@ class DB:
             "ALTER TABLE memories ADD COLUMN subject TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN source_type TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0",
+            "ALTER TABLE messages ADD COLUMN recalled_at REAL DEFAULT 0",
         ):
             try:
                 await self._conn.execute(alter)
             except aiosqlite.OperationalError:
                 pass  # 列已存在
+        await self._record_experience_watermark()
         await self._conn.commit()
         log.info("数据库就绪: %s", self.path)
+
+    async def _record_experience_watermark(self) -> None:
+        """登记经历摄取水位：迁移前已有的消息不猜测回填（旧 archived 分不清压缩与撤回）。
+
+        只在首次升级时取值（kv 已存在则保持原水位），之后新产生的消息才进入经历账本。
+        """
+        cur = await self._conn.execute("SELECT value FROM kv WHERE key='experience_capture_ts'")
+        if await cur.fetchone() is not None:
+            return
+        cur = await self._conn.execute("SELECT MAX(ts) FROM messages")
+        row = await cur.fetchone()
+        boundary = float(row[0]) if row and row[0] is not None else 0.0
+        await self._conn.execute(
+            "INSERT OR IGNORE INTO kv(key, value) VALUES('experience_capture_ts', ?)",
+            (str(boundary),),
+        )
 
     async def close(self) -> None:
         if self._conn:

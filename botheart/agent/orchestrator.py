@@ -32,6 +32,7 @@ from botheart.core.bus import (
 )
 from botheart.core.db import DB, dumps_json
 from botheart.core.vision import describe_image
+from botheart.memory.experience import ExperienceStore
 from botheart.schemas.memory import MemoryEntry, MemoryKind, MemoryRecall
 from botheart.schemas.message import (
     ChannelType,
@@ -937,16 +938,31 @@ class AgentOrchestrator:
         )
 
     async def _on_message_recalled(self, payload) -> None:
-        """消息撤回：把对应历史标记归档，bot 不再引用已撤回内容。"""
+        """消息撤回：同时记录 recalled_at 与原有 archived 行为，并让关联经历立即失效。
+
+        archived 只表示“退出短期历史”（压缩也用它），recalled_at 才是显式撤证；
+        因此不再以 archived=0 为条件，已压缩的消息同样可以被撤回。
+        """
         msg_id = payload.get("message_id") if isinstance(payload, dict) else None
         if not msg_id:
             return
+        platform_id = str(msg_id)
         try:
-            await self.db.execute(
-                "UPDATE messages SET archived=1 WHERE platform_msg_id=? AND archived=0",
-                (str(msg_id),),
+            rows = await self.db.query(
+                "SELECT DISTINCT channel_key FROM messages WHERE platform_msg_id=?",
+                (platform_id,),
             )
-            log.info("消息已撤回并归档: %s", msg_id)
+            if not rows:
+                return
+            await self.db.execute(
+                "UPDATE messages SET archived=1, recalled_at=?"
+                " WHERE platform_msg_id=? AND COALESCE(recalled_at, 0)=0",
+                (time.time(), platform_id),
+            )
+            store = ExperienceStore(self.db)
+            for row in rows:
+                await store.recall_messages(row["channel_key"], platform_id)
+            log.info("消息已撤回并作废其经历来源: %s", platform_id)
         except Exception:
             log.warning("撤回处理失败: %s", msg_id, exc_info=True)
 
