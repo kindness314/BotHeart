@@ -135,3 +135,76 @@ async def test_consolidation_lock_prevents_duplicate_ingest(db, llm_mock, vector
     await asyncio.gather(con.run_consolidation(), con.run_consolidation())
     rows = await db.query("SELECT COUNT(*) AS c FROM memories")
     assert rows[0]["c"] == 1, "并发固化不得重复摄取"
+
+
+async def _seed_scope_matrix(db, vector):
+    """构造召回资格矩阵：pA / global / pB、非 active、低重要、类型不匹配。"""
+    store = MemoryStore(db, vector)
+    specs = {
+        "pA_core": dict(person_id="pA", kind=MemoryKind.CORE, content="pA 核心事实", importance=0.9),
+        "pA_low": dict(person_id="pA", kind=MemoryKind.CORE, content="pA 低重要事实", importance=0.2),
+        "global_sem": dict(person_id="global", kind=MemoryKind.SEMANTIC, content="全局语义设定", importance=0.8),
+        "pA_superseded": dict(person_id="pA", kind=MemoryKind.CORE, content="pA 已被取代", importance=0.9, status="superseded"),
+        "pA_archived": dict(person_id="pA", kind=MemoryKind.CORE, content="pA 已归档", importance=0.9, status="archived"),
+        "pA_episodic": dict(person_id="pA", kind=MemoryKind.EPISODIC, content="pA 事件", importance=0.9),
+        "pB_core": dict(person_id="pB", kind=MemoryKind.CORE, content="pB 核心事实", importance=0.9),
+    }
+    ids: dict[str, str] = {}
+    for key, spec in specs.items():
+        entry = await store.add(MemoryEntry(**spec))
+        ids[key] = entry.id
+    return store, ids
+
+
+async def test_vector_recall_respects_scope_status_and_importance(db, vector_offline, vector_online):
+    """向量命中不得绕过召回资格：跨人物、superseded/archived、低重要、类型不符一律过滤。
+
+    同一参数矩阵分别跑离线 SQL 候选与在线向量命中，返回集合必须一致；
+    被过滤条目不得被 touch（access_count 不变）。
+    """
+    from botheart.memory import MemoryRecallService
+    from botheart.schemas.memory import MemoryRecall
+
+    store, ids = await _seed_scope_matrix(db, vector_offline)
+    params = dict(
+        query="核心事实",
+        person_id="pA",
+        limit=10,
+        kinds=[MemoryKind.CORE, MemoryKind.SEMANTIC],
+        min_importance=0.5,
+    )
+    expected = {ids["pA_core"], ids["global_sem"]}
+
+    # 离线：纯 SQLite 候选路径
+    offline = MemoryRecallService(db, store, vector_offline)
+    offline_results = await offline.recall(MemoryRecall(**params))
+    assert {e.id for e in offline_results} == expected
+
+    # 在线：向量库把全部条目（含跨人物/失效/低重要）都作为高相似命中返回
+    vector_online.fake_hits = [
+        {"id": mid, "score": 0.95, "content": ""} for mid in ids.values()
+    ]
+    online = MemoryRecallService(db, store, vector_online)
+    online_results = await online.recall(MemoryRecall(**params))
+    assert {e.id for e in online_results} == expected
+
+    # global 请求只接受 global：pA/pB 记忆即使向量高相似也不得返回
+    vector_online.fake_hits = [
+        {"id": ids["pA_core"], "score": 0.99, "content": ""},
+        {"id": ids["pB_core"], "score": 0.98, "content": ""},
+        {"id": ids["global_sem"], "score": 0.5, "content": ""},
+    ]
+    global_results = await online.recall(
+        MemoryRecall(query="全局设定", person_id="global", limit=10)
+    )
+    assert {e.id for e in global_results} == {ids["global_sem"]}
+
+    # 被过滤的记忆不得触发 touch
+    rows = await db.query("SELECT id, access_count FROM memories")
+    counts = {row["id"]: row["access_count"] for row in rows}
+    allowed = expected | {ids["global_sem"]}
+    for key, mid in ids.items():
+        if mid in allowed:
+            assert counts[mid] >= 1
+        else:
+            assert counts[mid] == 0, f"{key} 被过滤却仍被 touch"

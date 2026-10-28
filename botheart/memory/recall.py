@@ -67,6 +67,24 @@ class MemoryRecallService:
         return list(merged.values())
 
     @staticmethod
+    def _eligible(entry: MemoryEntry, request: MemoryRecall) -> bool:
+        """召回资格：状态有效、归属可见、类型与重要性达标。
+
+        SQL 候选已按同一契约筛选，向量命中可能带回跨人物或其他人的记忆，
+        或已删除/superseded/archived 的旧版本，故合并后、排名前统一复查。
+        """
+        if entry.status != "active":
+            return False
+        if request.person_id == "global":
+            if entry.person_id != "global":
+                return False
+        elif entry.person_id not in (request.person_id, "global"):
+            return False
+        if request.kinds and entry.kind not in request.kinds:
+            return False
+        return entry.importance >= request.min_importance
+
+    @staticmethod
     def _recency(created_at: float, now: float) -> float:
         """按创建时间把记忆新鲜度归一化到 0~1（半衰期可配置）。"""
         half_life = settings.memory_recency_halflife_days * 86400
@@ -97,8 +115,8 @@ class MemoryRecallService:
         for entry in await self._sqlite_candidates(r, k):
             pool.setdefault(entry.id, (entry, 0.0))
 
-        if r.kinds:
-            pool = {i: v for i, v in pool.items() if v[0].kind in r.kinds}
+        # 向量命中可能带回跨人物或已失效的记忆，排名前统一复查召回资格
+        pool = {i: v for i, v in pool.items() if self._eligible(v[0], r)}
 
         now = time.time()
 
