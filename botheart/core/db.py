@@ -119,6 +119,26 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
   status TEXT DEFAULT 'active',    -- active / done / cancelled
   created_at REAL
 );
+CREATE TABLE IF NOT EXISTS memory_generation_attempts (
+  kind TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  attempted_at REAL NOT NULL,
+  PRIMARY KEY (kind, scope, fingerprint)
+);
+CREATE TABLE IF NOT EXISTS profile_generation_cache (
+  person_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  profile_json TEXT NOT NULL,
+  generated_at REAL NOT NULL,
+  source_ts REAL NOT NULL,
+  PRIMARY KEY (person_id, fingerprint)
+);
+CREATE TABLE IF NOT EXISTS compaction_attempt_sources (
+  channel_key TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  PRIMARY KEY (channel_key, message_id)
+);
 CREATE TABLE IF NOT EXISTS experiences (
   id TEXT PRIMARY KEY,
   source_key TEXT NOT NULL UNIQUE,   -- 唯一来源键（消息为 msg:<id>），幂等摄取依据
