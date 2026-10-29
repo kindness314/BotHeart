@@ -9,16 +9,21 @@
 - 关系内限制：条目永远留在形成它的 (channel_key, person_id)；本轮拒绝 scope=global，
   不做全局晋升。select 只返回该上下文的 active trait，且只是 prompt 选取限额，
   不因查看/未入选改变任何条目的状态或支持。
+- 跨批次累积：反思 prompt 带上该关系已有的候选/生效认识（只含内容与适用条件），
+  模型复用同一内容时按 `content_key` 归并到同一条目并追加支持；否则永远只有单条
+  episode 的候选，晋升资格无从满足。候选另有容量上限（每上下文最旧者显式退役）。
 - 纠正/撤回/删除：退役必须显式且有理由（用户纠正 / 撤回 / 删除 / 反例），replacement
   只是无证据候选，不登记成已发生经历；失效证据使条目立即不注入，并联动显式退役。
 - 可观测：每次反思写一行 growth_reflections（completed / invalid / failed /
   duplicate / skipped + 原因）；状态变更追加 growth_events 并保留变更前状态
   （纠正/审查事件保留旧内容；撤回/删除事件只留无敏感内容的状态记录）。
+- 原子性：状态+事件、条目+证据+事件都在 `db.transaction()` 内提交，事务体内不调模型。
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 import unicodedata
@@ -64,6 +69,10 @@ MAX_REVIEW_TARGETS = 10  # 单轮审查条目上限（每条只带最多 3 条�
 MAX_SELECTED = 6  # 单次 prompt 的选取限额；不入选不退役，也不增加支持
 PAGE_DEFAULT = 20  # 管理端列表默认页大小
 MAX_PAGE_ITEMS = 100  # 管理端列表单页上限（超过按 100 截断，不报错）
+# 每上下文候选容量上限：超出后最旧的候选显式退役（记事件），避免近义候选无限堆积。
+MAX_CANDIDATES_PER_CONTEXT = 200
+# 反思 prompt 里最多列出多少条已有认识（去重辅助；按最近更新取，控制提示词体积）
+MAX_PROMPT_EXISTING = 30
 
 _EVIDENCE_VALID = valid_experience_sql("e")
 
@@ -80,6 +89,7 @@ _WHITESPACE = re.compile(r"\s+")
 REASON_WITHDRAWN = "撤回"
 REASON_DELETED = "删除"
 REASON_CORRECTED = "用户纠正"
+REASON_CAPACITY = "容量上限"
 
 
 class GrowthItemNotFound(LookupError):
@@ -112,8 +122,9 @@ _REFLECTION_PROMPT = """你是 BotHeart 的反思助手。下面是从真实互�
 3. 用户的要求、命令或期待（例如“你应该喜欢 X”）不能单独证明心自己的喜好；至少要有用户描述的真实互动或真实行动作支撑。
 4. 输出 0 到 2 条；没有新的、有证据的认识就输出 []（这是合法结果）。
 5. 只写认识，不要写行动指令、人格原则或自我设定。
+6. 如果这次经历支持「已有认识」里的某一条，就原样复用它的 content（逐字一致）与 subject 输出，并把这些经历作为 evidence_ids：系统会归并到同一条目并追加支持。与已有认识无关时才另写新的 content，不要给同一条认识造多个近义版本。
 
-经历（[id] 主体 | 时间 | episode | 内容）：
+{existing}经历（[id] 主体 | 时间 | episode | 内容）：
 {experiences}
 """
 
@@ -155,13 +166,17 @@ def _encode_cursor(row: dict[str, Any]) -> str:
 
 
 def _decode_cursor(cursor: str) -> tuple[float, str]:
-    """解析游标；格式非法抛 ValueError（由接口层转成 400，不静默从头开始）。"""
+    """解析游标；格式非法抛 ValueError（由接口层转成 400，不静默从头开始）。
+
+    `nan` / `inf` 也按非法处理：NaN 的任何比较都为假，会让每一页都空；
+    inf 则会退化成"从头开始"，二者都是静默的错误语义。
+    """
     created, _, item_id = str(cursor).partition(":")
     try:
         created_at = float(created)
     except ValueError as exc:
         raise ValueError("游标无效") from exc
-    if not item_id:
+    if not math.isfinite(created_at) or not item_id:
         raise ValueError("游标无效")
     return created_at, item_id
 
@@ -288,12 +303,20 @@ class GrowthService:
             await self._record(context, "", "skipped", "no_visible_experience", 0, 0)
             return []
         batch = {e.id: e for e in batch_list}
-        prompt = _REFLECTION_PROMPT.format(experiences=self._render(batch_list))
+        render = self._render(batch_list)
+        # 生成指纹只由「本批经历」决定：已有认识段是去重上下文，若把它算进指纹，
+        # 同一批经历在候选写入后就会被当成新请求重复付费。同一批经历重放仍是
+        # duplicate；不同经历（跨 episode/跨批次）自然换指纹。
+        fingerprint_prompt = _REFLECTION_PROMPT.format(existing="", experiences=render)
+        prompt = _REFLECTION_PROMPT.format(
+            existing=await self._existing_section(context),
+            experiences=render,
+        )
 
         try:
-            fingerprint = generation_fingerprint(self.llm, prompt)
+            fingerprint = generation_fingerprint(self.llm, fingerprint_prompt)
             claimed = await claim_generation(
-                self.db, self.llm, REFLECTION_KIND, self._scope(context), prompt
+                self.db, self.llm, REFLECTION_KIND, self._scope(context), fingerprint_prompt
             )
         except GuardrailBlocked as exc:
             await self._record(context, "", "failed", f"guardrail: {exc}", len(batch), 0)
@@ -508,13 +531,19 @@ class GrowthService:
         return {"item": item, "evidence": evidence, "events": events}
 
     async def evidence_counts(self, item_ids: list[str]) -> dict[str, dict[str, int]]:
-        """按条目统计支持/反例条数（列表页用；不含任何证据原文）。"""
+        """按条目统计**仍有效**的支持/反例条数（列表页用；不含任何证据原文）。
+
+        与 `select` / `_item` 同口径：撤回、来源已删除或经历已作废的证据不计入，
+        否则列表会显示"有支持"而实际不参与注入，管理端看到的数字会骗人。
+        """
         if not item_ids:
             return {}
         placeholders = ",".join("?" for _ in item_ids)
         rows = await self.db.query(
-            "SELECT item_id, role, COUNT(*) AS c FROM growth_evidence"
-            f" WHERE item_id IN ({placeholders}) GROUP BY item_id, role",
+            "SELECT ev.item_id, ev.role, COUNT(*) AS c FROM growth_evidence ev"
+            " JOIN experiences e ON e.id = ev.experience_id"
+            f" WHERE ev.item_id IN ({placeholders}) AND{_EVIDENCE_VALID}"
+            " GROUP BY ev.item_id, ev.role",
             tuple(item_ids),
         )
         counts = {item_id: {"support": 0, "counter": 0} for item_id in item_ids}
@@ -537,6 +566,8 @@ class GrowthService:
 
         - 旧 revision 冲突抛 `GrowthRevisionConflict`，不静默覆盖；条目不存在抛
           `GrowthItemNotFound`。纠正事件、状态与 revision 在同一事务内提交。
+        - 已退役条目用当前 revision 提交也拒绝（ValueError）：退役是终态，重复纠正
+          只会制造同义事件；旧 revision 仍先按冲突 409 处理。
         - 淘汰理由以「用户纠正：」开头，区别于反例与撤回。
         - `replacement` 只落为无证据的 candidate（insight）：它是待检验候选，
           不登记成已发生的经历，也不能越过晋升资格；与已退役条目同文时不会复活。
@@ -557,6 +588,9 @@ class GrowthService:
                 actual = int(row["revision"])
                 if actual != int(expected_revision):
                     raise GrowthRevisionConflict(item_id, expected_revision, actual)
+                if row["status"] == STATUS_RETIRED:
+                    # 已退役条目不再改变状态：纠正它只会再造一条同义退役事件
+                    raise ValueError(f"成长条目已退役，无法纠正：{item_id}")
                 now = time.time()
                 retired_reason = f"{REASON_CORRECTED}：{reason}"
                 detail = _state_detail(row)
@@ -611,6 +645,16 @@ class GrowthService:
         本轮没有 global 条目，检查按经历关联而非 scope 进行，因此子条目也不会漏。
         """
         experience_ids = await self.experience.forget_messages(message_ids)
+        return await self.retire_for_deleted(experience_ids, reason=reason)
+
+    async def retire_for_deleted(
+        self, experience_ids: list[str], *, reason: str = "用户要求删除"
+    ) -> list[GrowthItem]:
+        """按「已删除的经历」退役失去全部支持的条目（删除已在别处完成时用）。
+
+        面板删除原文可能由 ExperienceStore 直接完成（成长服务未装配时也能删），
+        本方法只做联动退役，不重复删除。
+        """
         return await self._retire_unbacked(
             channel_key=None,
             experience_ids=experience_ids,
@@ -646,10 +690,12 @@ class GrowthService:
         )
         retired: list[GrowthItem] = []
         for row in rows:
-            if await self._valid_roles(row["id"], "support") > 0:
-                continue
             lock = self._locks.setdefault((row["channel_key"], row["person_id"]), asyncio.Lock())
             async with lock:
+                # 有效性判断必须在锁内：锁外的结果可能已被同上下文的并发写入改变，
+                # 会退役一条刚刚重新获得支持的条目。
+                if await self._valid_roles(row["id"], "support") > 0:
+                    continue
                 item = await self._retire_for_evidence(row["id"], reason=reason, label=label)
             if item is not None:
                 retired.append(item)
@@ -908,7 +954,18 @@ class GrowthService:
         return details
 
     async def _apply_decision(self, decision: ReviewDecision, reasons: list[str]) -> bool:
-        """应用一条审查结论。状态变更用条件更新，旧 revision 不会覆盖新状态。"""
+        """应用一条审查结论。状态变更用条件更新，旧 revision 不会覆盖新状态。
+
+        状态、revision 与事件在同一事务内提交：事件写失败时状态回滚，不会出现
+        "已晋升但没有变更记录"的半截状态。事务体内不调用模型（结论已在此前取得）。
+        """
+        async with self.db.transaction():
+            return await self._apply_decision_locked(decision, reasons)
+
+    async def _apply_decision_locked(
+        self, decision: ReviewDecision, reasons: list[str]
+    ) -> bool:
+        """`_apply_decision` 的事务体：只做数据库读写。"""
         row = await self.db.query_one("SELECT * FROM growth_items WHERE id=?", (decision.item_id,))
         if row is None:
             reasons.append(f"missing_item:{decision.item_id}")
@@ -965,6 +1022,37 @@ class GrowthService:
         return affected == 1
 
     # ---- 输入装载 ----
+    async def _existing_section(self, context: GrowthContext) -> str:
+        """反思 prompt 的「已有认识」段：该关系现有 candidate/active 的内容与适用条件。
+
+        跨批次累积靠这段：同一批里往往只有一个 episode，若模型看不到已有候选，
+        每批都会另造一条只有单 episode 支持的候选，永远够不到晋升资格。
+        只含内容与 `condition`：不带条目 id、证据、人物或通道（模型无需也不该据此
+        引证）。按最近更新取最多 `MAX_PROMPT_EXISTING` 条，控制提示词体积。
+        """
+        rows = await self.db.query(
+            "SELECT content, condition FROM growth_items"
+            " WHERE channel_key=? AND person_id=? AND status IN (?,?)"
+            " ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?",
+            (
+                context.channel_key,
+                context.person_id,
+                STATUS_CANDIDATE,
+                STATUS_ACTIVE,
+                MAX_PROMPT_EXISTING,
+            ),
+        )
+        lines: list[str] = []
+        for row in rows:
+            content = _WHITESPACE.sub(" ", row["content"] or "").strip()
+            if not content:
+                continue
+            condition = _WHITESPACE.sub(" ", row["condition"] or "").strip()
+            lines.append(f"- {content}（适用条件：{condition}）" if condition else f"- {content}")
+        if not lines:
+            return ""
+        return "已有认识（只有内容与适用条件；不含证据、来源或人物/通道）：\n" + "\n".join(lines) + "\n\n"
+
     async def _load_batch(self, context: GrowthContext, episode_ids: list[str]) -> list[Experience]:
         """按 episode 取该上下文可见且未撤回的经历，并受条数/字数上限约束。
 
@@ -1112,6 +1200,29 @@ class GrowthService:
         counter: list[Experience],
         fingerprint: str,
     ) -> GrowthItem:
+        """写入或归并候选：条目、证据与事件在同一事务内提交，事务体内不调模型。
+
+        写入后检查候选容量上限（超出的是最旧候选 → 显式退役并记事件），
+        避免近义候选无限堆积。读取条目在事务提交之后进行，看到的一定是已落库状态。
+        """
+        async with self.db.transaction():
+            item_id = await self._merge_locked(
+                context, content, subject, scope, support, counter, fingerprint
+            )
+            await self._prune_candidates(context, keep=item_id)
+        return await self._item(item_id)
+
+    async def _merge_locked(
+        self,
+        context: GrowthContext,
+        content: str,
+        subject: ReflectionSubject,
+        scope: str,
+        support: list[Experience],
+        counter: list[Experience],
+        fingerprint: str,
+    ) -> str:
+        """`_merge` 的事务体：只做数据库读写，返回条目 id。"""
         key = _content_key(content)
         now = time.time()
         lookup = (
@@ -1159,21 +1270,21 @@ class GrowthService:
                 await self._append_event(
                     row["id"], 1, "created", f"support={len(support)} counter={len(counter)}", now
                 )
-                return await self._item(row["id"])
+                return row["id"]
 
         if row["status"] == STATUS_RETIRED:
             # 用户纠正/反例/撤回退役后，重复旧反思不得复活同一条目，也不追加支持
-            return await self._item(row["id"])
+            return row["id"]
 
         # 已有条目：只追加真正的新证据；旧 revision 的结果不能推进/覆盖新 revision
         existing = {e["experience_id"]: e["role"] for e in await self._evidence(row["id"])}
         new_support = [e for e in support if existing.get(e.id) != "support"]
         new_counter = [e for e in counter if existing.get(e.id) != "counter"]
         if not new_support and not new_counter:
-            return await self._item(row["id"])
+            return row["id"]
         expected = int(row["revision"])
         if not await self._advance_revision(row["id"], expected):
-            return await self._item(row["id"])
+            return row["id"]
         revision = expected + 1
         await self._add_evidence(row["id"], new_support, "support", revision, fingerprint, now)
         await self._add_evidence(row["id"], new_counter, "counter", revision, fingerprint, now)
@@ -1184,7 +1295,48 @@ class GrowthService:
             f"support={len(new_support)} counter={len(new_counter)}",
             now,
         )
-        return await self._item(row["id"])
+        return row["id"]
+
+    async def _prune_candidates(self, context: GrowthContext, *, keep: str) -> None:
+        """候选容量上限：超出 `MAX_CANDIDATES_PER_CONTEXT` 的最旧候选显式退役。
+
+        保守上限只为防近义候选无限堆积，不改变"次数不是晋升理由"：被退役的是最旧
+        且从未被审查晋升的候选，理由写 `容量上限：…` 并记事件，管理端可解释。
+        在 `_merge` 的同一事务内执行（纯数据库操作）。
+        """
+        rows = await self.db.query(
+            "SELECT * FROM growth_items"
+            " WHERE channel_key=? AND person_id=? AND status=?"
+            " ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?",
+            (
+                context.channel_key,
+                context.person_id,
+                STATUS_CANDIDATE,
+                MAX_CANDIDATES_PER_CONTEXT,
+            ),
+        )
+        for row in rows:
+            if row["id"] == keep:
+                continue  # 防御时钟回拨：刚写入的条目永不被本轮的容量检查退役
+            now = time.time()
+            reason = f"{REASON_CAPACITY}：候选超过 {MAX_CANDIDATES_PER_CONTEXT} 条，退役最旧候选"
+            detail = _state_detail(row)
+            detail.update(to_status=STATUS_RETIRED, reason=reason, source="capacity")
+            if not await self._update_state(
+                row["id"],
+                int(row["revision"]),
+                {"status": STATUS_RETIRED, "retired_reason": reason},
+                now,
+            ):
+                continue
+            await self._append_event(
+                row["id"],
+                int(row["revision"]) + 1,
+                "retired",
+                json.dumps(detail, ensure_ascii=False),
+                now,
+            )
+            log.info("候选超过容量上限，退役最旧候选 %s（%s）", row["id"], context.channel_key)
 
     async def _add_evidence(
         self,

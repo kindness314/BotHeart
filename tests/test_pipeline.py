@@ -889,3 +889,29 @@ async def test_chat_permission_denied_poke_silent(db, tmp_path, llm_mock, vector
     assert qq.sent == [], "被禁会话戳一戳不应回复"
     rows = await db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_key='qq:private:30003'")
     assert rows[0]["c"] == 1, "戳一戳也应落库"
+
+
+async def test_growth_switch_off_stops_injection_then_resumes(
+    db, tmp_path, vector_offline, monkeypatch
+):
+    """运行时开关：关闭后回复提示词不含成长段，打开后立即恢复（不需重启）。"""
+    from botheart.config import settings
+
+    _no_wait(monkeypatch)
+    llm = GrowthProbeLLM()
+    orch, qq = await make_orch(db, tmp_path, llm, vector_offline, growth=GrowthService(db, llm))
+    person_a = await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    await add_active_trait(db, person_id=person_a.id, channel_key="qq:private:10001")
+    await db.kv_set("qq:private:10001", "0")
+
+    monkeypatch.setattr(settings, "growth_enabled", False)
+    await orch.handle_message(_private_msg("10001", "在吗"))
+    system = llm.calls[-1][0]["content"]
+    assert "# 成长倾向" not in system and llm.without == qq.sent[-1]
+
+    await db.kv_set("qq:private:10001", "0")
+    monkeypatch.setattr(settings, "growth_enabled", True)
+    await orch.handle_message(_private_msg("10001", "在吗"))
+    system = llm.calls[-1][0]["content"]
+    assert "# 成长倾向" in system and "- 我好像越来越喜欢爵士乐" in system
+    assert llm.with_trait == qq.sent[-1]

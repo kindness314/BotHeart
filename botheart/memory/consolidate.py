@@ -312,8 +312,9 @@ class MemoryConsolidator:
 
         # 反思 + 审查：每个可见上下文每轮最多一次；只对本次真正装入的经历建立指纹。
         # review 先形成/追加候选证据，再对够资格或出现反例的条目做状态判定
-        # （无目标时不产生额外的审查请求）。mock 模式不做（模拟回复不是判断）。
-        if self.growth is not None and not self.llm.mock:
+        # （无目标时不产生额外的审查请求）。mock 模式不做（模拟回复不是判断）；
+        # 运行时开关关闭时整段短路，不产生任何反思/审查请求。
+        if self.growth is not None and settings.growth_enabled and not self.llm.mock:
             stats["reviewed"] = await self._review_contexts(by_group, last_ts)
 
         # 衰减与清理（CORE 不衰减）
@@ -381,6 +382,7 @@ class MemoryConsolidator:
         反思形成/追加候选证据，审查决定 candidate → active(trait) → retired；
         没有够资格或带反例的条目时不会产生额外的审查请求。失败只记日志，不影响
         记忆固化本身。只处理私聊上下文：群聊没有一对一关系，不形成成长条目。
+        运行时开关 `settings.growth_enabled` 关闭时不会被调用（见 `run_consolidation`）。
         """
         touched = 0
         seen: set[tuple[str, str]] = set()

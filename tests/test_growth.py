@@ -26,6 +26,7 @@ from botheart.schemas.growth import GrowthContext, ReflectionProposal
 PRIVATE = "qq:private:u1"
 OTHER_PRIVATE = "qq:private:u2"
 GROUP = "qq:group:g1"
+_EXISTING_HEADER = "已有认识（只有内容与适用条件"
 
 
 async def bind(db, person_id="p1", external_id="u1", platform="qq"):
@@ -1102,14 +1103,22 @@ async def test_correct_replacement_is_unverified_candidate(db):
     assert detail["origin"] == "user_correction"
     assert detail["replaces"] == item.id
 
-    # 用户第二次纠正又拿回旧内容：退役条目不会被“替换”复活
+    # 已退役条目不能再纠正：再次纠正抛 ValueError，状态/revision 不变，也不制造同义事件
     current = await item_row(db, item.id)
-    again = await svc.correct(
-        item.id, int(current["revision"]), reason="再想了一下", replacement=item.content
-    )
-    assert again.id == item.id
-    assert (await item_row(db, item.id))["status"] == "retired"
+    with pytest.raises(ValueError):
+        await svc.correct(
+            item.id, int(current["revision"]), reason="再想了一下", replacement=item.content
+        )
+    after = await item_row(db, item.id)
+    assert (after["status"], after["revision"]) == ("retired", current["revision"])
     assert len(await item_rows(db)) == 2
+    kinds = [
+        e["kind"]
+        for e in await db.query(
+            "SELECT kind FROM growth_events WHERE item_id=? ORDER BY id", (item.id,)
+        )
+    ]
+    assert kinds.count("corrected") == 1  # 没有第二次退役事件
 
 
 async def test_repeated_reflection_does_not_resurrect_corrected_item(db):
@@ -1425,3 +1434,301 @@ async def test_select_context_stops_immediately_after_evidence_recall(db):
 
     await store.recall_messages(PRIVATE, pm2)
     assert await svc.select_context(ctx) == ""
+
+
+# ---- 跨批次累积、容量上限与事务原子性（最终审查修复） ----
+
+
+class ReusingReflectionLLM:
+    """确定性替身：从反思 prompt 的「已有认识」段读到候选就逐字复用。
+
+    只用于证明提示词里确实带上了已有认识、且复用后证据归并到同一条目；
+    它不判断内容好坏，也不调用真实模型。
+    """
+
+    mock = False
+    base_url = "http://fake.local/v1"
+    api_key = "test-key"
+
+    def __init__(self, db, content="我好像越来越喜欢爵士乐"):
+        self.db = db
+        self.content = content
+        self.reflect_prompts: list[str] = []
+        self.review_prompts: list[str] = []
+
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
+        prompt = messages[-1]["content"]
+        if "成长审查" in prompt:
+            self.review_prompts.append(prompt)
+            row = await self.db.query_one(
+                "SELECT id FROM growth_items ORDER BY created_at ASC, id ASC LIMIT 1"
+            )
+            return decisions(decision(row["id"], reason="两个不同 episode/日期")) if row else "[]"
+        if "反思助手" not in prompt:
+            return "[]"  # 记忆总结等其它请求：不产出内容
+        self.reflect_prompts.append(prompt)
+        # 替身模拟"新经历支持提示词里的已有认识"：逐字复用同一 content
+        reused = self.content
+        ids = [
+            line[1 : line.index("]")]
+            for line in prompt.splitlines()
+            if line.startswith("[") and "]" in line
+        ]
+        return proposals(proposal(reused, ids))
+
+
+async def test_cross_batch_candidate_accumulates_and_promotes(db, vector_offline):
+    """跨批次累积：第二批反思看到已有候选并原样复用 → 证据归并 → 两 episode 晋升。
+
+    每批只有一个 episode（第二批的 `since` 边界之后只有新经历），因此若不把已有
+    候选带给模型，候选永远只有一条 episode 支持，`_review_targets` 不会审它，
+    面板也永远只有候选。这里用确定性替身断言整条链路。
+    """
+    from botheart.memory import MemoryConsolidator, MemoryStore
+
+    await bind(db)
+    # 私聊第一天；另有一条更晚的群消息把固化游标推到私聊消息之后
+    await add_message(db, "m1", content="这周我们聊了很多爵士乐", ts=DAY)
+    await add_message(db, "g1", channel_key=GROUP, content="群里闲聊", ts=3 * DAY)
+    llm = ReusingReflectionLLM(db)
+    growth = GrowthService(db, llm)
+    consolidator = MemoryConsolidator(db, MemoryStore(db, vector_offline), llm, growth=growth)
+
+    await consolidator.run_consolidation()
+    rows = await item_rows(db)
+    assert len(rows) == 1
+    item_id = rows[0]["id"]
+    assert (rows[0]["status"], rows[0]["kind"]) == ("candidate", "insight")
+    assert len(llm.reflect_prompts) == 1
+    assert _EXISTING_HEADER not in llm.reflect_prompts[0]  # 第一次没有可复用的候选
+    support = await db.query(
+        "SELECT experience_id FROM growth_evidence WHERE item_id=? AND role='support'", (item_id,)
+    )
+    assert len(support) == 1
+    assert llm.review_prompts == []  # 单 episode 不进入审查
+
+    # 第四天的新 episode：second batch 只装这条经历
+    await add_message(db, "m2", content="今天又聊了一整晚爵士乐", ts=4 * DAY)
+    await consolidator.run_consolidation()
+
+    second_prompt = llm.reflect_prompts[-1]
+    assert _EXISTING_HEADER in second_prompt  # 已有认识段确实出现在第二批 prompt
+    assert "- 我好像越来越喜欢爵士乐" in second_prompt  # 行为断言：prompt 里确实有已有候选
+    assert item_id not in second_prompt  # 只带内容，不带条目 id
+    assert PRIVATE not in second_prompt
+    assert "p1" not in second_prompt
+
+    rows = await item_rows(db)
+    assert len(rows) == 1  # 复用同一内容：归并，不新建近义候选
+    assert (rows[0]["status"], rows[0]["kind"]) == ("active", "trait")
+    groups = await db.query(
+        "SELECT e.episode_id, e.occurred_at FROM growth_evidence ev"
+        " JOIN experiences e ON e.id = ev.experience_id"
+        " WHERE ev.item_id=? AND ev.role='support'",
+        (item_id,),
+    )
+    assert len({g["episode_id"] for g in groups}) == 2
+    assert len({_utc_day(g["occurred_at"]) for g in groups}) == 2
+    assert len(llm.review_prompts) == 1
+    assert await growth.select_context(GrowthContext(person_id="p1", channel_key=PRIVATE)) == (
+        "我好像越来越喜欢爵士乐"
+    )
+
+
+def _utc_day(ts: float) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(float(ts)))
+
+
+async def test_candidate_capacity_retires_oldest_and_records_event(db):
+    """候选容量上限：每上下文最多 200 条候选，超出的最旧候选显式退役并记事件。"""
+    from botheart.agent.growth import MAX_CANDIDATES_PER_CONTEXT, REASON_CAPACITY
+
+    await bind(db)
+    for i in range(MAX_CANDIDATES_PER_CONTEXT):
+        await db.execute(
+            "INSERT INTO growth_items(id, person_id, channel_key, content, content_key, subject,"
+            " scope, kind, status, revision, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,1,?,?)",
+            (
+                f"old{i:04d}",
+                "p1",
+                PRIVATE,
+                f"旧候选{i}",
+                f"旧候选{i}",
+                "other",
+                "relation",
+                "insight",
+                "candidate",
+                1000.0 + i,
+                1000.0 + i,
+            ),
+        )
+    # active 不受候选上限影响
+    await add_item(db, "keep", content="已生效的认识", status="active", kind="trait")
+
+    e1, ep1 = await captured(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0 + DAY)
+    llm = FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e1], subject="other")))
+    await GrowthService(db, llm).reflect(GrowthContext(person_id="p1", channel_key=PRIVATE), [ep1])
+
+    candidates = await db.query(
+        "SELECT id FROM growth_items WHERE status='candidate' ORDER BY created_at ASC, id ASC"
+    )
+    assert len(candidates) == MAX_CANDIDATES_PER_CONTEXT
+    assert "old0000" not in [row["id"] for row in candidates]  # 最旧的被退役
+    assert "old0001" in [row["id"] for row in candidates]
+
+    pruned = await item_row(db, "old0000")
+    assert pruned["status"] == "retired"
+    assert pruned["retired_reason"].startswith(REASON_CAPACITY)
+    assert pruned["revision"] == 2
+    events = await db.query(
+        "SELECT kind, detail FROM growth_events WHERE item_id='old0000' ORDER BY id"
+    )
+    assert [e["kind"] for e in events] == ["retired"]
+    detail = json.loads(events[0]["detail"])
+    assert detail["from_status"] == "candidate" and detail["to_status"] == "retired"
+    assert detail["reason"].startswith(REASON_CAPACITY)
+    assert (await item_row(db, "keep"))["status"] == "active"
+
+
+async def test_merge_rolls_back_item_and_evidence_when_event_write_fails(db, monkeypatch):
+    """条目+证据+事件同事务：事件写入失败时条目与证据都不落库。"""
+    await bind(db)
+    e1, ep1 = await captured(db, "m1", content="这周我们聊了很多爵士乐")
+    svc = GrowthService(db, FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e1]))))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("事件写入失败")
+
+    monkeypatch.setattr(svc, "_append_event", boom)
+    with pytest.raises(RuntimeError):
+        await svc.reflect(GrowthContext(person_id="p1", channel_key=PRIVATE), [ep1])
+
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_items") == [{"c": 0}]
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_evidence") == [{"c": 0}]
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_events") == [{"c": 0}]
+
+
+async def test_decision_rolls_back_state_when_event_write_fails(db, monkeypatch):
+    """状态+事件同事务：事件写入失败时状态与 revision 不推进（不出现"已晋升无记录"）。"""
+    await bind(db)
+    e1, ep1 = await captured(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
+    e2, ep2 = await captured(db, "m2", content="今天又聊了一整晚爵士乐", ts=1000.0 + DAY)
+    content = "我好像越来越喜欢爵士乐"
+    item = (
+        await GrowthService(db, FakeLLM(proposals(proposal(content, [e1, e2])))).reflect(
+            GrowthContext(person_id="p1", channel_key=PRIVATE), [ep1, ep2]
+        )
+    )[0]
+    assert item.status == "candidate"
+
+    svc = GrowthService(db, GrowthRoutingLLM(review=[decisions(decision(item.id))]))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("事件写入失败")
+
+    monkeypatch.setattr(svc, "_append_event", boom)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    with pytest.raises(RuntimeError):
+        await svc.review(ctx, [])
+
+    row = await item_row(db, item.id)
+    assert (row["status"], row["kind"], row["revision"]) == ("candidate", "insight", 1)
+    promoted = await db.query("SELECT COUNT(*) AS c FROM growth_events WHERE kind='promoted'")
+    assert promoted == [{"c": 0}]
+    assert await svc.select_context(ctx) == ""
+
+
+async def test_evidence_counts_ignore_invalid_and_dangling_evidence(db):
+    """列表计数与 select 同口径：撤回/来源删除/经历缺失的证据不计入。"""
+    await bind(db)
+    await add_item(db, "i1", exp_id="e1")
+    await db.execute(
+        "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key,"
+        " content, occurred_at, invalidated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        ("e2", "ev:e2", "ep-e2", "user", "p1", PRIVATE, "被撤回的话", 1000.0, time.time()),
+    )
+    await db.execute(
+        "INSERT INTO growth_evidence(item_id, experience_id, role, revision, fingerprint, added_at)"
+        " VALUES(?,?,?,?,?,?)",
+        ("i1", "e2", "support", 2, "f", 1000.0),
+    )
+    await db.execute(
+        "INSERT INTO growth_evidence(item_id, experience_id, role, revision, fingerprint, added_at)"
+        " VALUES(?,?,?,?,?,?)",
+        ("i1", "gone", "counter", 2, "f", 1000.0),  # 悬空：经历行不存在
+    )
+    svc = GrowthService(db, FakeLLM())
+    assert await svc.evidence_counts(["i1"]) == {"i1": {"support": 1, "counter": 0}}
+    assert await svc.evidence_counts(["i1", "nope"]) == {
+        "i1": {"support": 1, "counter": 0},
+        "nope": {"support": 0, "counter": 0},
+    }
+
+
+async def test_retire_unbacked_rechecks_validity_inside_lock(db, monkeypatch):
+    """失效判断在锁内重做：判断发生时上下文锁必须已被持有，旧结论不能直接退役。"""
+    await bind(db)
+    await add_item(db, "i1", exp_id="e1")
+    svc = GrowthService(db, FakeLLM())
+    locked_at_check: list[bool] = []
+
+    async def fake_valid_roles(item_id, role):
+        locked_at_check.append(svc._locks[(PRIVATE, "p1")].locked())
+        return 1  # 锁内复查：仍有有效支持，不退役
+
+    monkeypatch.setattr(svc, "_valid_roles", fake_valid_roles)
+    retired = await svc.retire_for_deleted(["e1"])
+    assert retired == []
+    assert locked_at_check == [True]
+    assert (await item_row(db, "i1"))["status"] == "active"
+
+
+class CountingReflectionLLM:
+    """记录请求并按类型应答的确定性替身（记忆总结一律空结果）。"""
+
+    mock = False
+    base_url = "http://fake.local/v1"
+    api_key = "test-key"
+
+    def __init__(self, db):
+        self.db = db
+        self.calls: list[str] = []
+
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
+        prompt = messages[-1]["content"]
+        self.calls.append(prompt)
+        if "反思助手" not in prompt:
+            return "[]"
+        row = await self.db.query_one("SELECT id FROM experiences ORDER BY occurred_at ASC LIMIT 1")
+        return proposals(proposal("我好像越来越喜欢爵士乐", [row["id"]])) if row else "[]"
+
+
+async def test_growth_switch_off_stops_consolidation_then_resumes(db, vector_offline, monkeypatch):
+    """运行时开关：关闭后固化为 0 反思、0 条目；打开后同一条链路恢复。"""
+    from botheart.config import settings
+    from botheart.memory import MemoryConsolidator, MemoryStore
+
+    await bind(db)
+    await add_message(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
+    llm = CountingReflectionLLM(db)
+    consolidator = MemoryConsolidator(
+        db, MemoryStore(db, vector_offline), llm, growth=GrowthService(db, llm)
+    )
+
+    monkeypatch.setattr(settings, "growth_enabled", False)
+    stats = await consolidator.run_consolidation()
+    assert stats["reviewed"] == 0
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_items") == [{"c": 0}]
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_reflections") == [{"c": 0}]
+    assert not [c for c in llm.calls if "反思助手" in c]
+    # 经历照常入账：关的是成长，不是经历账本
+    assert (await db.query("SELECT COUNT(*) AS c FROM experiences"))[0]["c"] == 1
+
+    monkeypatch.setattr(settings, "growth_enabled", True)
+    await add_message(db, "m2", content="今天又聊了一整晚爵士乐", ts=1000.0 + DAY)
+    stats = await consolidator.run_consolidation()
+    assert stats["reviewed"] == 1
+    rows = await item_rows(db)
+    assert len(rows) == 1 and rows[0]["status"] == "candidate"
+    assert [c for c in llm.calls if "反思助手" in c]
