@@ -185,6 +185,7 @@ async def test_group_message_without_mention_skipped(db, tmp_path, llm_mock, vec
 
 async def test_group_message_mentioned_replies(db, tmp_path, llm_mock, vector_offline):
     orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await db.kv_set("qq:group:g1", "0")
     at = Segment(type=SegmentType.AT, data={"qq": "bot001"})
     msg = ChatMessage(
         platform=Platform.QQ,
@@ -209,6 +210,7 @@ async def test_self_message_ignored(db, tmp_path, llm_mock, vector_offline):
 
 async def test_group_reply_to_bot_triggers(db, tmp_path, llm_mock, vector_offline):
     orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await db.kv_set("qq:group:g1", "0")
     msg = ChatMessage(
         platform=Platform.QQ,
         channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
@@ -243,6 +245,7 @@ async def test_group_reply_to_other_skipped(db, tmp_path, llm_mock, vector_offli
 
 async def test_poke_triggers_reply(db, tmp_path, llm_mock, vector_offline):
     orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await db.kv_set("qq:group:g1", "0")
     msg = ChatMessage(
         platform=Platform.QQ,
         channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
@@ -309,6 +312,7 @@ async def test_rate_limit_skips_second_reply(db, tmp_path, llm_mock, vector_offl
 
     monkeypatch.setattr(settings, "rate_cool_down_s", 60.0)
     orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await db.kv_set("qq:private:10001", "0")
     msg = ChatMessage(
         platform=Platform.QQ,
         channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
@@ -327,6 +331,7 @@ async def test_poke_not_rate_limited(db, tmp_path, llm_mock, vector_offline, mon
 
     monkeypatch.setattr(settings, "rate_cool_down_s", 60.0)
     orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await db.kv_set("qq:group:g1", "0")
     msg = ChatMessage(
         platform=Platform.QQ,
         channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
@@ -342,6 +347,7 @@ async def test_proactive_message_saved_to_history(db, tmp_path, llm_mock, vector
     """主动问候落库为 assistant 历史：用户回复时上下文包含 bot 的问候。"""
     orch, qq = await make_orch(db, tmp_path, FakeRealLLM(), vector_offline)
     person = await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    await db.kv_set("qq:private:10001", "0")
     channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001")
     await orch.proactive_message(person, channel)
     assert qq.sent, "主动消息应发送"
@@ -658,6 +664,7 @@ async def test_group_reply_reference_emoji_merge(db, tmp_path, vector_offline):
         "下午一起去海边走走吧。",
     ])
     orch, qq = await make_orch(db, tmp_path, llm, vector_offline, adapter_factory=RecAdapter)
+    await db.kv_set("qq:group:g1", "0")
     msg = ChatMessage(
         platform=Platform.QQ,
         channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
@@ -680,6 +687,7 @@ async def test_action_line_merged_with_main(db, tmp_path, vector_offline):
     """动作描述行（括号）与主句同语义单元，不单独发出刷屏。"""
     llm = MultiLLM(["（微微一愣，轻轻笑了下）\n你说得对，那我们去试试吧。"])
     orch, qq = await make_orch(db, tmp_path, llm, vector_offline, adapter_factory=RecAdapter)
+    await db.kv_set("qq:group:g1", "0")
     msg = ChatMessage(
         platform=Platform.QQ,
         channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
@@ -739,6 +747,7 @@ async def test_recovery_replies_private_only_when_bot_not_last(db, tmp_path, llm
         db, tmp_path, llm_mock, vector_offline,
         adapter_factory=lambda bus: _HistoryAdapter(bus, hist(last_is_bot=False)),
     )
+    await db.kv_set("qq:private:20001", "0")
     await db.execute(
         "INSERT INTO channels(key, platform, channel_type, channel_id, last_active) VALUES(?,?,?,?,?)",
         ("qq:private:20001", "qq", "private", "20001", _time.time() - 120),
@@ -765,3 +774,50 @@ async def test_recovery_replies_private_only_when_bot_not_last(db, tmp_path, llm
     await orch2._on_adapter_connected({"platform": "qq"})
     await orch2._recovery_task
     assert len(qq2.sent) == 0, "bot 收尾的通道不应补回"
+
+
+async def test_chat_permission_default_denied(db, tmp_path, llm_mock, vector_offline):
+    """会话权限默认禁止：QQ 会话无 kv 记录 → 消息落库但 bot 不回复。"""
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="30001"),
+        sender_id="30001", sender_name="李四",
+        segments=[text_segment("在吗")], raw_text="在吗",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent == [], "无 kv 记录（默认禁止）不应回复"
+    rows = await db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_key='qq:private:30001' AND role='user'")
+    assert rows[0]["c"] == 1, "消息应已落库"
+
+
+async def test_chat_permission_allowed_replies(db, tmp_path, llm_mock, vector_offline):
+    """kv 存 "0"（允许）→ 正常回复。"""
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    await db.kv_set("qq:private:30002", "0")
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="30002"),
+        sender_id="30002", sender_name="王五",
+        segments=[text_segment("在吗")], raw_text="在吗",
+    )
+    await orch.handle_message(msg)
+    assert len(qq.sent) == 1, "允许的会话应正常回复"
+
+
+async def test_chat_permission_denied_poke_silent(db, tmp_path, llm_mock, vector_offline):
+    """被禁会话戳一戳也不回复（闸门在 poke 分支之前）。"""
+    from botheart.schemas.message import text_segment
+
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)
+    msg = ChatMessage(
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="30003"),
+        sender_id="30003", sender_name="赵六",
+        trigger="poke",
+        segments=[text_segment("[戳一戳]")], raw_text="[戳一戳]",
+    )
+    await orch.handle_message(msg)
+    assert qq.sent == [], "被禁会话戳一戳不应回复"
+    rows = await db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_key='qq:private:30003'")
+    assert rows[0]["c"] == 1, "戳一戳也应落库"
