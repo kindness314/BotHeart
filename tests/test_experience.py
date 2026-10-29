@@ -1,5 +1,9 @@
 """经历账本测试：幂等摄取、可见范围、撤回语义与 episode 边界。"""
+import time
+from types import SimpleNamespace
+
 import aiosqlite
+import pytest
 
 from botheart.core.db import DB
 from botheart.memory.experience import ExperienceStore
@@ -385,3 +389,362 @@ async def test_self_reply_without_platform_id_stays_empty(db, monkeypatch):
     await _run_reply(orch, monkeypatch)
     row = await db.query_one("SELECT platform_msg_id FROM messages WHERE role='assistant'")
     assert row["platform_msg_id"] == ""
+
+
+# ---------------------------------------------------------------- 完整互动与行动结果
+
+
+class _FlakyAdapter:
+    """前 fail_at-1 次发送成功，之后抛错：验证部分发送只保留已发部分。"""
+
+    platform = Platform.QQ
+
+    def __init__(self, fail_at: int = 2):
+        self.fail_at = fail_at
+        self.calls = 0
+        self.sent: list[str] = []
+
+    async def send(self, channel, segments):
+        self.calls += 1
+        if self.calls >= self.fail_at:
+            raise RuntimeError("平台发送超时")
+        self.sent.append(extract_text(segments))
+        return OutgoingMessage(channel=channel, segments=segments, group_msg_id=f"bot-{self.calls}")
+
+
+class _Plugins:
+    """工具桩：按名字返回固定文本/结果，sensitive 集合内的工具走审批。"""
+
+    def __init__(self, results=None, sensitive=()):
+        self.results = results or {}
+        self.sensitive = set(sensitive)
+        self.calls: list[str] = []
+
+    def is_sensitive(self, name):
+        return name in self.sensitive
+
+    async def invoke_tool(self, name, arguments_json, msg=None):
+        self.calls.append(name)
+        return self.results.get(name, f"{name} 已执行")
+
+
+class _Approval:
+    def __init__(self, reply="[审批中] 该操作需要主人批准（审批号 ap_1）"):
+        self.reply = reply
+        self.requests: list[str] = []
+
+    async def request(self, tool_name, args, channel, requester_id, requester_name):
+        self.requests.append(tool_name)
+        return self.reply
+
+
+def _action_orchestrator(db, *, adapter=None, plugins=None, sandbox=None, approval=None, llm=None):
+    """构造只带行动登记依赖的编排器（不启动流水线）。"""
+    from types import SimpleNamespace
+
+    from botheart.agent.orchestrator import AgentOrchestrator
+    from botheart.core.bus import EventBus
+
+    adapters = {}
+    if adapter is not None:
+        adapters[Platform.QQ] = adapter
+    return AgentOrchestrator(
+        EventBus(),
+        db,
+        llm or SimpleNamespace(mock=False),
+        None,
+        _EmotionStub(),
+        None,
+        None,
+        None,
+        plugins,
+        sandbox or SimpleNamespace(available=True, network_enabled=False),
+        None,
+        adapters,
+        approval,
+    )
+
+
+def _private_msg(msg_id="m-user", text="在吗"):
+    return ChatMessage(
+        id=msg_id,
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="u1"),
+        sender_id="u1",
+        sender_name="小明",
+        segments=[text_segment(text)],
+        raw_text=text,
+    )
+
+
+async def _reply_with_parts(orch, monkeypatch, parts):
+    from botheart.agent.types import AgentResult
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "reply_min_interval_s", 0.0)
+    monkeypatch.setattr(settings, "reply_split_len", 500)
+    monkeypatch.setattr(settings, "max_message_chars", 3000)
+
+    async def fake_generate(msg, person, on_part=None):
+        for part in parts:
+            await on_part(part)
+        return AgentResult(text="")
+
+    async def noop_compact(channel_key):
+        return None
+
+    orch._generate_reply = fake_generate
+    orch._safe_compact = noop_compact
+    await orch._reply_inner(_private_msg(), None, 0.0, [], False)
+
+
+async def test_consolidation_captures_both_sides_before_memory_selection(db, llm_mock, vector_offline):
+    """用户“嗯”和心“我在”都进经历；长期记忆仍只留高价值用户消息，不掺 assistant 原话。"""
+    from botheart.memory import MemoryConsolidator, MemoryStore
+
+    await bind(db)
+    store = MemoryStore(db, vector_offline)
+    con = MemoryConsolidator(db, store, llm_mock)
+    t0 = time.time()
+    await add_message(db, "u-low", role="user", content="嗯", ts=t0)
+    await add_message(db, "a-reply", role="assistant", content="我在", ts=t0 + 1, sender_id="bot001")
+    high = "记住，我下周三要去杭州出差，别忘了提醒我带伞"
+    await add_message(db, "u-high", role="user", content=high, ts=t0 + 2)
+
+    stats = await con.run_consolidation()
+    assert stats["experiences"] == 3
+
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    experiences = await ExperienceStore(db).visible(ctx)
+    assert {(e.actor, e.content) for e in experiences} == {
+        (ExperienceActor.USER, "嗯"),
+        (ExperienceActor.SELF, "我在"),
+        (ExperienceActor.USER, high),
+    }
+
+    memories = await db.query("SELECT person_id, content FROM memories")
+    contents = {m["content"] for m in memories}
+    assert "我在" not in contents, "assistant 回复不能写成用户事实"
+    assert "嗯" not in contents, "低重要性消息仍按 0.35 阈值跳过"
+    assert any("杭州" in c for c in contents), "高价值用户消息仍按阈值精选进长期记忆"
+    assert {m["person_id"] for m in memories} == {"p1"}
+
+
+async def test_consolidation_is_idempotent_for_experiences(db, llm_mock, vector_offline):
+    """同一批消息重复固化不重建经历（source_key 唯一）。"""
+    from botheart.memory import MemoryConsolidator, MemoryStore
+
+    await bind(db)
+    con = MemoryConsolidator(db, MemoryStore(db, vector_offline), llm_mock)
+    await add_message(db, "u1msg", role="user", content="今天好累", ts=1000.0)
+    assert (await con.run_consolidation())["experiences"] == 1
+    assert (await con.run_consolidation())["experiences"] == 0
+    assert await db.query_one("SELECT COUNT(*) AS c FROM experiences") == {"c": 1}
+
+
+async def test_reply_experience_matches_adapter_received_text(db, monkeypatch):
+    """普通回复：经历内容与适配器实际收到的文本完全一致（生成但没发的部分不算说过）。"""
+    await bind(db)
+    adapter = _IdAdapter(with_id=True)
+    orch = _bare_orchestrator(db, adapter)
+    await _reply_with_parts(orch, monkeypatch, ("第一段" * 10, "第二段" * 10))
+    received = "".join(adapter.sent)
+    store = ExperienceStore(db)
+    assert await store.capture_messages() == 1
+    experience = (await store.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)))[0]
+    assert experience.actor == ExperienceActor.SELF
+    assert experience.content == received
+    assert experience.outcome == "", "对话经历没有行动结果"
+
+
+async def test_partial_send_keeps_only_sent_part(db, monkeypatch):
+    """部分发送：只保存已发出的片段，并把这次发送失败登记为行动结局。"""
+    await bind(db)
+    adapter = _FlakyAdapter(fail_at=2)
+    orch = _bare_orchestrator(db, adapter)
+    await _reply_with_parts(orch, monkeypatch, ("第一段" * 10, "第二段" * 10, "第三段" * 10))
+    assert len(adapter.sent) == 1
+    row = await db.query_one("SELECT content FROM messages WHERE role='assistant'")
+    assert row["content"] == adapter.sent[0]
+    assert "第三段" not in row["content"]
+
+    await ExperienceStore(db).capture_messages()
+    actions = await db.query("SELECT content, outcome FROM experiences WHERE actor='tool'")
+    assert len(actions) == 1
+    assert actions[0]["outcome"] == "failed"
+    assert "send_message" in actions[0]["content"]
+
+
+async def test_unsent_reply_is_not_recorded_as_said(db, monkeypatch):
+    """没有可用适配器：生成内容不落 assistant 历史，也不成为“心说过的话”。"""
+    await bind(db)
+    orch = _action_orchestrator(db)
+    await _reply_with_parts(orch, monkeypatch, ("第一段" * 10, "第二段" * 10))
+    assert await db.query_one("SELECT COUNT(*) AS c FROM messages WHERE role='assistant'") == {"c": 0}
+    actions = await db.query("SELECT outcome, content FROM experiences")
+    assert len(actions) == 1
+    assert actions[0]["outcome"] == "failed"
+
+
+async def test_tool_action_outcomes_and_idempotency(db):
+    """工具成功/失败按真实返回登记；同一调用重复登记不产生第二份证据。"""
+    await bind(db)
+    plugins = _Plugins(
+        {
+            "good_tool": "结果：已写入日历",
+            "bad_tool": "工具执行出错：权限不足",
+        }
+    )
+    orch = _action_orchestrator(db, plugins=plugins)
+    msg = _private_msg()
+    assert await orch._exec_tool("good_tool", "{}", msg, "call-1") == "结果：已写入日历"
+    await orch._exec_tool("good_tool", "{}", msg, "call-1")  # 同一工具调用被重复登记
+    await orch._exec_tool("bad_tool", "{}", msg, "call-2")
+
+    rows = await db.query(
+        "SELECT source_key, actor, outcome, content FROM experiences ORDER BY source_key"
+    )
+    assert [r["source_key"] for r in rows] == ["tool:m-user:call-1", "tool:m-user:call-2"]
+    assert [r["outcome"] for r in rows] == ["succeeded", "failed"]
+    assert {r["actor"] for r in rows} == {ExperienceActor.TOOL.value}
+    assert rows[0]["content"].startswith("good_tool")
+    assert await orch.experience.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)) != []
+
+
+async def test_tool_action_redacts_credentials(db):
+    """工具返回内容里的认证头/密钥不落库。"""
+    await bind(db)
+    plugins = _Plugins(
+        {"cred_tool": '调用完成 Authorization: Bearer abcdef1234567890 api_key="sk-live-123456789012345"'}
+    )
+    orch = _action_orchestrator(db, plugins=plugins)
+    await orch._exec_tool("cred_tool", '{"api_key":"sk-live-abcdefghijklmnop"}', _private_msg())
+    row = await db.query_one("SELECT content FROM experiences WHERE actor='tool'")
+    assert "abcdef1234567890" not in row["content"]
+    assert "sk-live-abcdefghijklmnop" not in row["content"]
+    assert "***" in row["content"]
+
+
+async def test_pending_approval_and_denied_actions(db):
+    """待审批不登记；能力缺失/护栏拒绝登记 denied。"""
+    await bind(db)
+    approval = _Approval()
+    orch = _action_orchestrator(
+        db,
+        plugins=_Plugins(sensitive={"danger"}),
+        sandbox=SimpleNamespace(available=False, network_enabled=False),
+        approval=approval,
+    )
+    msg = _private_msg()
+    reply = await orch._exec_tool("danger", '{"x": 1}', msg)
+    assert "审批中" in reply
+    assert await db.query_one("SELECT COUNT(*) AS c FROM experiences") == {"c": 0}
+
+    refusal = await orch._exec_tool("sandbox_exec", '{"code":"print(1)"}', msg, "call-s")
+    assert "拒绝" in refusal
+    row = await db.query_one("SELECT outcome, source_key FROM experiences")
+    assert row == {"outcome": "denied", "source_key": "tool:m-user:call-s"}
+
+    orch.plugins = _Plugins()
+    from botheart.guardrails import GuardrailBlocked
+
+    async def blocked(name, arguments_json, msg=None):
+        raise GuardrailBlocked("对外 API 请求已暂停")
+
+    orch.plugins.invoke_tool = blocked
+    with pytest.raises(GuardrailBlocked):
+        await orch._exec_tool("web_tool", "{}", msg, "call-g")
+    rows = await db.query("SELECT outcome FROM experiences ORDER BY occurred_at")
+    assert [r["outcome"] for r in rows] == ["denied", "denied"]
+
+
+async def test_approval_decision_records_real_outcome(db):
+    """审批拒绝登记 denied；批准后执行成功/失败分别登记 succeeded/failed。"""
+    await bind(db)
+    adapter = _IdAdapter(with_id=True)
+    plugins = _Plugins({"fail_tool": "工具执行出错：服务不可用", "good_tool": "已执行"})
+    orch = _action_orchestrator(db, adapter=adapter, plugins=plugins)
+    base = {"channel_key": PRIVATE, "args": {}}
+    await orch._on_approval_decided({"id": "ap-1", "status": "rejected", "tool_name": "danger", **base})
+    await orch._on_approval_decided({"id": "ap-2", "status": "approved", "tool_name": "fail_tool", **base})
+    await orch._on_approval_decided({"id": "ap-3", "status": "approved", "tool_name": "good_tool", **base})
+    rows = await db.query("SELECT source_key, outcome FROM experiences ORDER BY source_key")
+    assert [(r["source_key"], r["outcome"]) for r in rows] == [
+        ("approval:ap-1", "denied"),
+        ("approval:ap-2", "failed"),
+        ("approval:ap-3", "succeeded"),
+    ]
+    # 审批只执行一次：重复收到同一决定不产生第二份证据
+    await orch._on_approval_decided({"id": "ap-3", "status": "approved", "tool_name": "good_tool", **base})
+    assert await db.query_one("SELECT COUNT(*) AS c FROM experiences") == {"c": 3}
+
+
+class _ProactiveLLM:
+    """主动对话桩：非 mock，chat 返回固定文本。"""
+
+    mock = False
+
+    async def chat(self, messages, model=None, temperature=None):
+        return "今天的晚霞很好看，你那边呢"
+
+
+async def test_proactive_message_experience_matches_sent_text(db):
+    """主动回复沿同样路径登记：经历内容 = 适配器实际收到的文本。"""
+    from types import SimpleNamespace
+
+    await bind(db)
+    adapter = _IdAdapter(with_id=True)
+    orch = _action_orchestrator(db, adapter=adapter, llm=_ProactiveLLM())
+    orch.persona = SimpleNamespace(get=lambda: SimpleNamespace(name="心", speech_style="温柔"))
+    orch.emotion = SimpleNamespace(get_state=lambda: None)
+    orch.recall_svc = SimpleNamespace(recall=_empty_recall)
+    await db.kv_set(PRIVATE, "0")
+    person = SimpleNamespace(id="p1", name="小明")
+    channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="u1")
+
+    assert await orch.proactive_message(person, channel) is True
+    assert adapter.sent == ["今天的晚霞很好看，你那边呢"]
+    store = ExperienceStore(db)
+    assert await store.capture_messages() == 1
+    experience = (await store.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)))[0]
+    assert experience.actor == ExperienceActor.SELF
+    assert experience.content == adapter.sent[0]
+
+
+async def _empty_recall(*args, **kwargs):
+    return []
+
+
+async def test_proactive_send_failure_not_recorded_as_said(db):
+    """主动消息发送失败：不落 assistant 历史，登记一条 failed 行动。"""
+    from types import SimpleNamespace
+
+    await bind(db)
+    orch = _action_orchestrator(db, adapter=_FlakyAdapter(fail_at=1), llm=_ProactiveLLM())
+    orch.persona = SimpleNamespace(get=lambda: SimpleNamespace(name="心", speech_style="温柔"))
+    orch.emotion = SimpleNamespace(get_state=lambda: None)
+    orch.recall_svc = SimpleNamespace(recall=_empty_recall)
+    await db.kv_set(PRIVATE, "0")
+    person = SimpleNamespace(id="p1", name="小明")
+    channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="u1")
+
+    assert await orch.proactive_message(person, channel) is False
+    assert await db.query_one("SELECT COUNT(*) AS c FROM messages WHERE role='assistant'") == {"c": 0}
+    row = await db.query_one("SELECT outcome, content FROM experiences WHERE actor='tool'")
+    assert row["outcome"] == "failed"
+    assert "平台发送超时" in row["content"]
+
+
+async def test_record_action_rejects_unknown_outcome(db):
+    """行动结局只允许 succeeded/failed/denied。"""
+    store = ExperienceStore(db)
+    with pytest.raises(ValueError):
+        await store.record_action(
+            source_key="k1",
+            context=GrowthContext(person_id="p1", channel_key=PRIVATE),
+            episode_id="",
+            name="tool",
+            outcome="maybe",
+            content="x",
+            source_message_ids=[],
+        )

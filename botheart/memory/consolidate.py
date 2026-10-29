@@ -16,6 +16,7 @@ from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.schemas.memory import MemoryEntry, MemoryKind
 
 from botheart.memory.store import MemoryStore
+from botheart.memory.experience import ExperienceStore
 
 log = get_logger(__name__)
 
@@ -110,10 +111,14 @@ def _parse_summary(raw: str) -> list[dict]:
 class MemoryConsolidator:
     """对话摄取（启发式评分落库）+ 定期固化（LLM 总结 + 记忆衰减）。"""
 
-    def __init__(self, db: DB, store: MemoryStore, llm: Any) -> None:
+    def __init__(
+        self, db: DB, store: MemoryStore, llm: Any, experience: ExperienceStore | None = None
+    ) -> None:
         self.db = db
         self.store = store
         self.llm = llm
+        # 经历账本与记忆同库：完整互动先进 experiences，再按阈值精选长期记忆
+        self.experience = experience or ExperienceStore(db)
         self._lock = asyncio.Lock()  # 防定时循环与 /梦境 并发固化导致重复摄取
 
     # ---- 对话摄取 ----
@@ -189,6 +194,10 @@ class MemoryConsolidator:
 
     async def _run_consolidation_locked(self) -> dict[str, int]:
         stats = {"ingested": 0, "summarized": 0, "decayed": 0, "deleted": 0, "profiles": 0}
+
+        # 先在锁内把完整互动（双方原话）摄进经历账本，再做面向长期记忆的阈值精选：
+        # 经历不设重要性门槛（“嗯”与“我在”都在），长期记忆仍按原规则只挑高价值用户消息。
+        stats["experiences"] = await self.experience.capture_messages()
 
         last_ts = 0.0
         raw_ts = await self.db.kv_get("last_consolidated_ts")

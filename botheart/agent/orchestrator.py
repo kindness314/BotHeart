@@ -36,6 +36,7 @@ from botheart.core.llm import LLMClient
 from botheart.core.vision import describe_image
 from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.memory.experience import PLATFORM_ID_MATCH, ExperienceStore
+from botheart.schemas.growth import GrowthContext
 from botheart.schemas.memory import MemoryEntry, MemoryKind, MemoryRecall
 from botheart.schemas.message import (
     ChannelType,
@@ -50,6 +51,10 @@ from botheart.schemas.message import (
 log = logging.getLogger(__name__)
 
 _COMPACT_UPTO_PREFIX = "compacted:"
+
+# 工具返回值里代表“没有成功执行”的固定前缀（插件加载器与沙箱管理器各自约定）
+_TOOL_ERROR_PREFIXES = ("工具执行出错：", "未知工具：", "工具参数必须是 JSON 对象")
+_SANDBOX_FAILED_PREFIX = "执行失败"
 
 
 class AgentOrchestrator:
@@ -68,6 +73,7 @@ class AgentOrchestrator:
         identity,
         adapters,
         approval,
+        experience: ExperienceStore | None = None,
     ) -> None:
         self.bus = bus
         self.db = db
@@ -82,6 +88,7 @@ class AgentOrchestrator:
         self.identity = identity
         self.adapters = adapters
         self.approval = approval
+        self.experience = experience or ExperienceStore(db)
         self._self_ids: dict[str, str] = {}  # platform -> bot id
         self._started = False
         self._quoted: dict[str, dict] = {}  # msg_id -> 引用消息信息（含 is_bot），防重复查询
@@ -218,7 +225,18 @@ class AgentOrchestrator:
         text = (text or "").strip()
         if not text:
             return False
-        resp = await adapter.send(channel, [text_segment(text)])
+        try:
+            resp = await adapter.send(channel, [text_segment(text)])
+        except Exception as exc:
+            log.warning("主动消息发送失败: %s", channel.key(), exc_info=True)
+            await self._log_action(
+                source_key=f"send:proactive:{channel.key()}:{int(time.time() * 1000)}",
+                name="send_message",
+                outcome="failed",
+                detail=f"{type(exc).__name__}: {exc}",
+                channel_key=channel.key(),
+            )
+            return False
         await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": channel.key(), "text": text})
         # 落库为 assistant 历史：用户回复时上下文里有 bot 的主动问候（连贯性）
         # 平台消息 id 用于撤回时让这条 self 经历失效；适配器没返回就留空，不假填
@@ -262,9 +280,14 @@ class AgentOrchestrator:
         send_buf: list[str] = []
 
         sent_platform_ids: list[str] = []  # 实际发出的平台消息 id：撤回时据此让 self 经历失效
+        sent_chunks: list[str] = []  # 实际发出的文本：生成但没发出去的不算“说过”
 
         async def flush_send() -> None:
-            """合并缓冲发送：群聊首条带引用；超长按 reply_split_len 切分。"""
+            """合并缓冲发送：群聊首条带引用；超长按 reply_split_len 切分。
+
+            只有适配器确认发送的片段才进入历史/经历；失败时保留已发出的部分，
+            并把这次发送失败登记为行动结局。
+            """
             nonlocal sent_any
             if not send_buf:
                 return
@@ -272,6 +295,15 @@ class AgentOrchestrator:
             send_buf.clear()
             chunks = self._split_reply(text) if len(text) > settings.reply_split_len else [text]
             adapter = self.adapters.get(msg.platform)
+            if adapter is None:
+                await self._log_action(
+                    source_key=f"send:{msg.id}",
+                    name="send_message",
+                    outcome="failed",
+                    detail="没有可用的平台适配器，回复未发送",
+                    msg=msg,
+                )
+                return
             for i, chunk in enumerate(chunks):
                 is_first = not sent_any  # 仅整条回复的第一条带引用
                 if is_first:
@@ -282,14 +314,25 @@ class AgentOrchestrator:
                 if is_group and is_first and chunk and msg.msg_id:
                     segs.append(Segment(type=SegmentType.REPLY, data={"id": msg.msg_id}))
                 segs.append(text_segment(chunk))
-                if adapter:
+                try:
                     resp = await adapter.send(msg.channel, segs)
-                    # 适配器没返回 id 时留空，不假填：这类 self 经历无法被平台撤回撤证
-                    platform_id = getattr(resp, "group_msg_id", "") if resp is not None else ""
-                    if platform_id:
-                        sent_platform_ids.append(str(platform_id))
-                    await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": msg.channel.key(), "text": chunk})
+                except Exception as exc:
+                    log.warning("发送失败: %s", msg.channel.key(), exc_info=True)
+                    await self._log_action(
+                        source_key=f"send:{msg.id}",
+                        name="send_message",
+                        outcome="failed",
+                        detail=f"{type(exc).__name__}: {exc}",
+                        msg=msg,
+                    )
+                    return  # 已发出的片段保留在 sent_chunks，后续不再发送
+                # 适配器没返回 id 时留空，不假填：这类 self 经历无法被平台撤回撤证
+                platform_id = getattr(resp, "group_msg_id", "") if resp is not None else ""
+                if platform_id:
+                    sent_platform_ids.append(str(platform_id))
+                sent_chunks.append(chunk)
                 sent_any = True
+                await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": msg.channel.key(), "text": chunk})
 
         async def on_part(text: str) -> None:
             """人话化推送：短句攒到 80 字或 2 段再发，降低消息频率。"""
@@ -307,29 +350,31 @@ class AgentOrchestrator:
         await flush_send()
 
         # 历史落库 + 情感观察（记忆摄取由 consolidator 定期完成）
-        # user 消息已在 _handle_message_locked 入站时落库（platform_msg_id 去重），这里只存 assistant 回复
-        reply_text = "".join(parts)
-        if reply_text:
+        # user 消息已在 _handle_message_locked 入站时落库（platform_msg_id 去重），这里只存 assistant 回复。
+        # 存实际发出的文本：生成但没发出去的内容不能当成“心说过的”，部分发送只保留已发部分。
+        sent_text = "".join(sent_chunks)
+        reply_text = sent_text or "".join(parts)
+        if sent_text:
             await self._save_history(
                 ChatMessage(
                     platform=msg.platform,
                     channel=msg.channel,
                     sender_id=msg.sender_id,
                     sender_name=msg.sender_name,
-                    raw_text=reply_text,
+                    raw_text=sent_text,
                     is_self=True,
                     # 拆条回复的多个平台 id 逗号分隔：撤回任一条都能让该来源失效
                     msg_id=",".join(sent_platform_ids),
                 ),
                 "assistant",
             )
-            await self.emotion.observe(reply_text, is_user=False)
+            await self.emotion.observe(sent_text, is_user=False)
             # 群聊被 @ 或引用机器人触发：按回复内容选情绪表情贴标（QQ 快速表情回应，非发送）
             if is_group and msg.msg_id and (msg.mentioned or (quoted and quoted.get("is_bot"))):
                 adapter = self.adapters.get(msg.platform)
-                if adapter and hasattr(adapter, "add_emoji_like") and reply_text:
+                if adapter and hasattr(adapter, "add_emoji_like") and sent_text:
                     try:
-                        await adapter.add_emoji_like(msg.msg_id, self._emoji_for_text(reply_text))
+                        await adapter.add_emoji_like(msg.msg_id, self._emoji_for_text(sent_text))
                     except Exception:
                         log.warning("表情贴标失败", exc_info=True)
 
@@ -552,7 +597,9 @@ class AgentOrchestrator:
                     if search_key and search_key in search_results:
                         tool_result = search_results[search_key]
                     else:
-                        tool_result = await self._exec_tool(tc["name"], tc["arguments"], msg)
+                        tool_result = await self._exec_tool(
+                            tc["name"], tc["arguments"], msg, tc.get("id", "")
+                        )
                         if search_key:
                             search_results[search_key] = tool_result
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_result})
@@ -596,17 +643,84 @@ class AgentOrchestrator:
             return "Docker 无网后端不支持 Shell，执行已拒绝"
         return ""
 
-    async def _exec_tool(self, name: str, arguments_json: str, msg: ChatMessage | None = None) -> str:
+    # ---- 行动经历 ----
+    @staticmethod
+    def _action_source_key(
+        name: str, arguments_json: str, msg: ChatMessage | None, call_id: str
+    ) -> str:
+        """同一调用的稳定来源键：有 tool_call id 用它，否则按工具名+参数指纹。"""
+        scope = msg.id if msg is not None else ""
+        if call_id:
+            return f"tool:{scope}:{call_id}"
+        digest = hashlib.sha1(f"{name}\x00{arguments_json}".encode()).hexdigest()[:16]
+        return f"tool:{scope}:{name}:{digest}"
+
+    @staticmethod
+    def _tool_outcome(text: str) -> str:
+        """按工具返回值判定真实结局：插件错误前缀与沙箱失败前缀都算 failed。"""
+        if text.startswith(_TOOL_ERROR_PREFIXES) or text.startswith(_SANDBOX_FAILED_PREFIX):
+            return "failed"
+        return "succeeded"
+
+    async def _log_action(
+        self,
+        *,
+        source_key: str,
+        name: str,
+        outcome: str,
+        detail: str,
+        msg: ChatMessage | None = None,
+        channel_key: str = "",
+    ) -> None:
+        """把真实发生的行动结局写入经历账本；登记失败只记日志，绝不打断回复。"""
+        channel_key = channel_key or (msg.channel.key() if msg is not None else "")
+        if not source_key or not channel_key:
+            return
+        try:
+            episode_id = await self.experience.episode_at(
+                channel_key, msg.timestamp if msg is not None else time.time()
+            )
+            await self.experience.record_action(
+                source_key=source_key,
+                context=GrowthContext(person_id="", channel_key=channel_key),
+                episode_id=episode_id,
+                name=name,
+                outcome=outcome,
+                content=detail,
+                source_message_ids=[msg.id] if msg is not None and msg.id else [],
+            )
+        except Exception:
+            log.warning("行动经历登记失败: %s", source_key, exc_info=True)
+
+    async def _exec_tool(
+        self, name: str, arguments_json: str, msg: ChatMessage | None = None, call_id: str = ""
+    ) -> str:
         try:
             args = json.loads(arguments_json or "{}")
         except json.JSONDecodeError:
             args = {}
         log.info("工具调用: %s %s", name, arguments_json[:120])
+        source_key = self._action_source_key(name, arguments_json, msg, call_id)
+
+        async def record(outcome: str, detail: str) -> None:
+            """只登记真实发生的结局：denied/failed/succeeded，待审批不登记。"""
+            if msg is None:
+                # 没有来源会话就没有可见范围：无法归属的行动不入账
+                return
+            await self._log_action(
+                source_key=source_key,
+                name=name,
+                outcome=outcome,
+                detail=f"{arguments_json} → {detail}",
+                msg=msg,
+            )
+
         # 沙箱名称保留：能力缺失时拒绝，不能转交同名插件绕过审批。
         is_sandbox = name in ("sandbox_exec", "sandbox_shell")
         if is_sandbox:
             capability_error = self._sandbox_capability_error(name)
             if capability_error:
+                await record("denied", capability_error)
                 return capability_error
             sensitive = settings.sandbox_requires_approval or (
                 self.sandbox.network_enabled and settings.sandbox_net_requires_approval
@@ -616,18 +730,31 @@ class AgentOrchestrator:
         if sensitive:
             if msg is None:
                 return "敏感工具需要主人审批，缺少来源会话，执行已拒绝"
+            # 待审批：操作尚未发生，不产生已完成行动；结局在审批决定后登记
             return await self.approval.request(
                 name, args, msg.channel, msg.sender_id, msg.sender_name
             )
         if is_sandbox:
-            if name == "sandbox_shell":
-                text, files = await self.sandbox.run_shell_with_files(args.get("commands", ""))
-            else:
-                text, files = await self.sandbox.run_with_files(args.get("code", ""))
+            try:
+                if name == "sandbox_shell":
+                    text, files = await self.sandbox.run_shell_with_files(args.get("commands", ""))
+                else:
+                    text, files = await self.sandbox.run_with_files(args.get("code", ""))
+            except Exception as exc:
+                await record("failed", f"{type(exc).__name__}: {exc}")
+                raise
             if files and msg is not None:
                 await self._send_sandbox_files(msg.channel, files)
+            await record(self._tool_outcome(text), text)
             return text
-        return await self.plugins.invoke_tool(name, arguments_json, msg=msg)
+        try:
+            result = await self.plugins.invoke_tool(name, arguments_json, msg=msg)
+        except GuardrailBlocked as exc:
+            # 护栏拦截：请求没有发生，结局是 denied
+            await record("denied", str(exc))
+            raise
+        await record(self._tool_outcome(result), result)
+        return result
 
     async def _send_sandbox_files(self, channel: ChatChannel, files: list[dict]) -> None:
         """把沙箱产出文件发到来源会话:图片走图片段(NapCat 支持 base64),其余走文件上传。"""
@@ -824,13 +951,24 @@ class AgentOrchestrator:
         return summary[: settings.history_summary_max_chars], key_msgs
 
     async def _on_approval_decided(self, payload: dict) -> None:
-        """审批通过后主动告知来源会话并自动执行工具。"""
-        if payload.get("status") != "approved":
-            return
+        """审批决定：拒绝登记 denied；通过后再执行，并按真实结果登记 succeeded/failed。"""
+        status = payload.get("status")
         tool_name = payload.get("tool_name")
         channel_key = payload.get("channel_key")
         args = payload.get("args") or {}
         if not channel_key or not tool_name:
+            return
+        action_key = f"approval:{payload.get('id')}"
+        if status == "rejected":
+            await self._log_action(
+                source_key=action_key,
+                name=tool_name,
+                outcome="denied",
+                detail="主人拒绝了这次操作，未执行",
+                channel_key=channel_key,
+            )
+            return
+        if status != "approved":
             return
         try:
             platform_s, ctype_s, cid = channel_key.split(":")
@@ -859,10 +997,32 @@ class AgentOrchestrator:
                 result = await self.plugins.invoke_tool(
                     tool_name, json.dumps(args, ensure_ascii=False), msg=None
                 )
+            outcome = self._tool_outcome(result) if result else "succeeded"
+            await self._log_action(
+                source_key=action_key,
+                name=tool_name,
+                outcome=outcome,
+                detail=result,
+                channel_key=channel_key,
+            )
             text = f"主人批准了，我来帮你执行：\n{result}"
         except GuardrailBlocked as exc:
+            await self._log_action(
+                source_key=action_key,
+                name=tool_name,
+                outcome="denied",
+                detail=str(exc),
+                channel_key=channel_key,
+            )
             text = f"对外 API 请求已暂停：{exc}。请在管理面板的禁令页处理。"
         except Exception as exc:
+            await self._log_action(
+                source_key=action_key,
+                name=tool_name,
+                outcome="failed",
+                detail=f"{type(exc).__name__}: {exc}",
+                channel_key=channel_key,
+            )
             text = f"主人批准了，但我执行失败了：{exc}"
         await adapter.send(channel, [text_segment(text)])
 
@@ -1097,9 +1257,8 @@ class AgentOrchestrator:
                 f" WHERE {match} AND COALESCE(recalled_at, 0)=0",
                 (time.time(), platform_id),
             )
-            store = ExperienceStore(self.db)
             for row in rows:
-                await store.recall_messages(row["channel_key"], platform_id)
+                await self.experience.recall_messages(row["channel_key"], platform_id)
             log.info("消息已撤回并作废其经历来源: %s", platform_id)
         except Exception:
             log.warning("撤回处理失败: %s", msg_id, exc_info=True)

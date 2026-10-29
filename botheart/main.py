@@ -30,6 +30,7 @@ from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.identity import IdentityResolver
 from botheart.logging import get_logger, setup_chat_log, setup_logging
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore, VectorStore
+from botheart.memory.experience import ExperienceStore
 from botheart.plugins import PluginLoader
 from botheart.sandbox import SandboxManager
 from botheart.schemas.message import Platform
@@ -122,7 +123,11 @@ class AppContext:
         self.vector = VectorStore(settings.qdrant_collection, settings.qdrant_url, embed_fn, probe_timeout=probe_timeout)
         self.memory_store = MemoryStore(self.db, self.vector)
         self.recall_svc = MemoryRecallService(self.db, self.memory_store, self.vector)
-        self.consolidator = MemoryConsolidator(self.db, self.memory_store, self.llm)
+        # 经历账本：固化时摄取完整互动，编排器登记真实行动结局
+        self.experience = ExperienceStore(self.db)
+        self.consolidator = MemoryConsolidator(
+            self.db, self.memory_store, self.llm, experience=self.experience
+        )
         self.identity = IdentityResolver(self.db)
         self.approval = ApprovalService(self.db, self.bus)
         self.adapters = AdapterRegistry()
@@ -291,6 +296,7 @@ async def _build(ctx: AppContext) -> None:
         identity=ctx.identity,
         adapters=ctx.adapters,
         approval=ctx.approval,
+        experience=ctx.experience,
     )
     await ctx.orchestrator.start()
 

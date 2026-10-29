@@ -10,10 +10,12 @@
 """
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from typing import Any
 
+from botheart.config import settings
 from botheart.core.db import DB
 from botheart.logging import get_logger
 from botheart.schemas.growth import Experience, ExperienceActor, GrowthContext
@@ -21,6 +23,9 @@ from botheart.schemas.growth import Experience, ExperienceActor, GrowthContext
 log = get_logger(__name__)
 
 EPISODE_GAP_SECONDS = 30 * 60  # 同一通道相邻互动间隔 ≤30 分钟属同一 episode
+
+# 行动结局只有这三种：未执行、待审批、只生成未发生的一律不登记。
+ACTION_OUTCOMES = frozenset({"succeeded", "failed", "denied"})
 
 # messages.role → 经历主体。assistant 是心自己说的话，不能当成对方提供的事实。
 _ACTOR_BY_ROLE = {
@@ -33,6 +38,32 @@ _ACTOR_BY_ROLE = {
 # 一条 messages 行可能带多个平台消息 id（回复被拆成多条时以逗号分隔），
 # 撤回任一平台消息都要能命中该行。
 PLATFORM_ID_MATCH = "instr(',' || {column} || ',', ',' || ? || ',') > 0"
+
+# 凭据边界：行动记录会带工具参数与返回内容，落库前抹掉认证头与密钥字面量。
+_SECRET_PATTERNS = (
+    (re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"), r"\1***"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
+    (
+        re.compile(
+            r"(?i)((?:api[_-]?key|access[_-]?token|token|secret|password|passwd|cookie)"
+            r"[\"']?\s*[:=]\s*[\"']?)[^\s\"',;}]{6,}"
+        ),
+        r"\1***",
+    ),
+    (re.compile(r"\bsk-[A-Za-z0-9._-]{12,}"), "sk-***"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """抹掉工具 payload 里的凭据字面量（API key、认证头、token、cookie）。"""
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def _is_private(channel_key: str) -> bool:
+    parts = channel_key.split(":", 2)
+    return len(parts) == 3 and parts[1] == "private"
 
 
 def experience_from_row(row: dict[str, Any]) -> Experience:
@@ -133,17 +164,79 @@ class ExperienceStore:
 
     async def _person_for(self, channel_key: str) -> str:
         """经历的关系范围：私聊归属对方人物；群聊不归到某个人的名下。"""
-        parts = channel_key.split(":", 2)
-        if len(parts) != 3:
+        if not _is_private(channel_key):
             return ""
-        platform, channel_type, channel_id = parts
-        if channel_type != "private":
-            return ""
+        platform, _, channel_id = channel_key.split(":", 2)
         row = await self.db.query_one(
             "SELECT person_id FROM bindings WHERE platform=? AND external_id=?",
             (platform, channel_id),
         )
         return row["person_id"] if row else ""
+
+    # ---- 行动 ----
+    async def episode_at(self, channel_key: str, occurred_at: float) -> str:
+        """某时刻在该通道应归属的 episode，供行动经历与对话经历对齐。"""
+        return await self._episode_for(channel_key, occurred_at)
+
+    async def record_action(
+        self,
+        *,
+        source_key: str,
+        context: GrowthContext,
+        episode_id: str,
+        name: str,
+        outcome: str,
+        content: str,
+        source_message_ids: list[str],
+    ) -> Experience | None:
+        """登记一次真实发生的行动（工具调用/发送失败等）。
+
+        只接受 succeeded / failed / denied：待审批、未执行、只生成未发送的调用没有
+        结局，不能登记成已完成行动。source_key 唯一的语义是同一调用重复登记不产生
+        第二份证据（重复登记返回首次那条）。内容截断并抹掉凭据，可见范围仍由
+        GrowthContext 决定，不会变成全局公开事实。
+        """
+        if outcome not in ACTION_OUTCOMES:
+            raise ValueError(f"非法的行动结局：{outcome}")
+        if not source_key:
+            raise ValueError("行动记录必须绑定 source_key")
+        occurred_at = time.time()
+        if not episode_id:
+            episode_id = await self._episode_for(context.channel_key, occurred_at)
+        # 群聊不归到某个人名下；私聊优先用调用方给的人物，其次按通道绑定解析
+        person_id = (context.person_id or await self._person_for(context.channel_key)) if _is_private(
+            context.channel_key
+        ) else ""
+        payload = redact_secrets(f"{name} {content}".strip())[: settings.memory_content_max_chars]
+        created = await self.db.execute_mod(
+            "INSERT OR IGNORE INTO experiences"
+            "(id, source_key, episode_id, actor, person_id, channel_key, content, outcome,"
+            " occurred_at, invalidated_at) VALUES (?,?,?,?,?,?,?,?,?,0)",
+            (
+                uuid.uuid4().hex[:16],
+                source_key,
+                episode_id,
+                ExperienceActor.TOOL.value,
+                person_id,
+                context.channel_key,
+                payload,
+                outcome,
+                occurred_at,
+            ),
+        )
+        row = await self.db.query_one("SELECT * FROM experiences WHERE source_key=?", (source_key,))
+        if row is None:
+            return None
+        if created:
+            for message_id in source_message_ids:
+                if not message_id:
+                    continue
+                await self.db.execute(
+                    "INSERT OR IGNORE INTO experience_sources(experience_id, message_id) VALUES (?,?)",
+                    (row["id"], message_id),
+                )
+            log.info("行动经历: %s %s（%s）", name, outcome, context.channel_key)
+        return experience_from_row(row)
 
     # ---- 读取 ----
     async def visible(self, context: GrowthContext, limit: int = 100) -> list[Experience]:
