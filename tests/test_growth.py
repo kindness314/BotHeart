@@ -1246,3 +1246,139 @@ async def test_item_filters_withdrawn_counterevidence(db):
     assert (await svc._item(item.id)).counterevidence_ids == [e2]
     await ExperienceStore(db).recall_messages(PRIVATE, "cp2")
     assert (await svc._item(item.id)).counterevidence_ids == []
+
+
+# ---- 提示词消费：select_context（Task 7） ----
+
+
+async def add_item(
+    db,
+    item_id,
+    *,
+    content="我好像越来越喜欢爵士乐",
+    person_id="p1",
+    channel_key=PRIVATE,
+    status="active",
+    kind="trait",
+    condition="",
+    exp_id=None,
+    exp_channel=None,
+    invalidated=0.0,
+    ts=1000.0,
+):
+    """直接写一条成长条目（可选带一条支持经历），只用于选取/格式化测试。"""
+    now = time.time()
+    if exp_id is not None:
+        await db.execute(
+            "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key,"
+            " content, occurred_at, invalidated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                exp_id,
+                f"ev:{exp_id}",
+                f"ep-{exp_id}",
+                "user",
+                person_id if exp_channel is None else "p1",
+                exp_channel or channel_key,
+                f"经历{exp_id}",
+                ts,
+                invalidated,
+            ),
+        )
+    await db.execute(
+        "INSERT INTO growth_items(id, person_id, channel_key, content, content_key, subject, scope,"
+        " kind, status, condition, revision, created_at, updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,2,?,?)",
+        (
+            item_id,
+            person_id,
+            channel_key,
+            content,
+            _content_key(content),
+            "self",
+            "relation",
+            kind,
+            status,
+            condition,
+            now,
+            now + ts,
+        ),
+    )
+    if exp_id is not None:
+        await db.execute(
+            "INSERT INTO growth_evidence(item_id, experience_id, role, revision, fingerprint, added_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (item_id, exp_id, "support", 2, "f", now),
+        )
+
+
+async def test_select_context_returns_abstract_lines_only(db):
+    """成长段只有抽象行为内容：无条目 id、无通道/人物、无证据原文。"""
+    await bind(db)
+    await add_item(db, "g1", condition="聊到音乐时", exp_id="gexp1")
+    svc = GrowthService(db, FakeLLM())
+    text = await svc.select_context(GrowthContext(person_id="p1", channel_key=PRIVATE))
+    assert text == "我好像越来越喜欢爵士乐（适用条件：聊到音乐时）"
+    assert "g1" not in text and "gexp1" not in text
+    assert PRIVATE not in text and "p1" not in text
+    assert "经历gexp1" not in text
+
+
+async def test_select_context_drops_newlines_from_trait_content(db):
+    """条目内容里的换行被压成一行：不能借内容伪造新的提示词章节。"""
+    await bind(db)
+    await add_item(db, "g1", content="第一句\n# 假装标题", exp_id="gexp1")
+    text = await GrowthService(db, FakeLLM()).select_context(
+        GrowthContext(person_id="p1", channel_key=PRIVATE)
+    )
+    assert text == "第一句 # 假装标题"
+    assert "\n" not in text
+
+
+async def test_select_context_is_scoped_by_channel_and_person(db):
+    """pA 私聊 / pB 私聊 / 群聊互不串；同人不同通道也不串。"""
+    await bind(db)
+    await add_item(db, "a", content="在 A 的关系里更爱聊音乐", exp_id="ea")
+    await add_item(db, "b", content="在 B 的关系里更安静", person_id="p2",
+                   channel_key=OTHER_PRIVATE, exp_id="eb")
+    await add_item(db, "g", content="群里更爱接梗", person_id="", channel_key=GROUP, exp_id="eg")
+    svc = GrowthService(db, FakeLLM())
+
+    assert await svc.select_context(GrowthContext(person_id="p1", channel_key=PRIVATE)) == "在 A 的关系里更爱聊音乐"
+    assert await svc.select_context(GrowthContext(person_id="p2", channel_key=OTHER_PRIVATE)) == "在 B 的关系里更安静"
+    assert await svc.select_context(GrowthContext(person_id="", channel_key=GROUP)) == "群里更爱接梗"
+    # 其他人物 / 同人换通道 / 未知人物都不加载
+    assert await svc.select_context(GrowthContext(person_id="p2", channel_key=PRIVATE)) == ""
+    assert await svc.select_context(GrowthContext(person_id="p1", channel_key=OTHER_PRIVATE)) == ""
+    assert await svc.select_context(GrowthContext(person_id="pX", channel_key=PRIVATE)) == ""
+
+
+async def test_select_context_skips_candidate_retired_and_broken_evidence(db):
+    """candidate / retired / 证据失效都不进成长段，也不改它们的状态。"""
+    await bind(db)
+    now = time.time()
+    await add_item(db, "ok", content="生效的认识", exp_id="eok")
+    await add_item(db, "cand", content="候选认识", status="candidate", kind="insight", exp_id="ec")
+    await add_item(db, "ret", content="退役认识", status="retired", exp_id="er")
+    await add_item(db, "broken", content="失去支持的倾向", exp_id="eb2", invalidated=now)
+    text = await GrowthService(db, FakeLLM()).select_context(
+        GrowthContext(person_id="p1", channel_key=PRIVATE)
+    )
+    assert text == "生效的认识"
+    for item_id, status in (("cand", "candidate"), ("ret", "retired"), ("broken", "active")):
+        assert (await item_row(db, item_id))["status"] == status
+
+
+async def test_select_context_stops_immediately_after_evidence_recall(db):
+    """支持证据全部撤回后，下一次读取立即不含该条（不等固化/重启）。"""
+    await bind(db)
+    item, (pm1, pm2) = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    svc = GrowthService(db, FakeLLM())
+    assert await svc.select_context(ctx) == item.content
+
+    store = ExperienceStore(db)
+    await store.recall_messages(PRIVATE, pm1)
+    assert await svc.select_context(ctx) == item.content  # 还有一条有效支持
+
+    await store.recall_messages(PRIVATE, pm2)
+    assert await svc.select_context(ctx) == ""

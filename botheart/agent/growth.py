@@ -221,8 +221,9 @@ def _parse_decisions(
 class GrowthService:
     """成长服务：经历 -> 候选认识 -> 经审查生效/退役的关系内倾向。
 
-    只写成长四表；不写 memories、不改人格文件与 principles。active trait 的注入
-    由后续任务接入对话路径，本模块只负责状态与可追溯性。
+    只写成长四表；不写 memories、不改人格文件与 principles。对话路径通过
+    `select_context` 取本上下文仍有效的 active trait，作为可修正的经历认识注入
+    system prompt（不高于人格根基，也不是工具指令）。
     """
 
     def __init__(self, db: DB, llm: Any, experience: ExperienceStore | None = None) -> None:
@@ -352,6 +353,23 @@ class GrowthService:
             (context.channel_key, context.person_id, STATUS_ACTIVE, KIND_TRAIT, count),
         )
         return [await self._item(r["id"]) for r in rows]
+
+    async def select_context(self, context: GrowthContext, limit: int = MAX_SELECTED) -> str:
+        """本次提示词可用的成长段正文：逐行一条抽象认识，不含来源原文与标识。
+
+        与 `select` 同口径（只含本上下文仍有效的 active trait），额外做两件事：
+        - 每条压成单行，防止内容里的换行伪造新的提示词章节；
+        - `condition` 非空时附在行尾，让收窄后的认识按边界生效。
+        不返回条目 id、证据原文、人物或通道信息；persona 层只负责加标题与说明。
+        """
+        lines: list[str] = []
+        for item in await self.select(context, limit):
+            content = _WHITESPACE.sub(" ", item.content or "").strip()
+            if not content:
+                continue
+            condition = _WHITESPACE.sub(" ", item.condition or "").strip()
+            lines.append(f"{content}（适用条件：{condition}）" if condition else content)
+        return "\n".join(lines)
 
     # ---- 纠正与证据失效 ----
     async def correct(

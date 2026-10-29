@@ -7,11 +7,11 @@ from __future__ import annotations
 # 系统提示词模板（三层人格，优先级从高到低）：
 #   人格根基 {foundation}（不变层，永不自动改写）
 #   → 初始气质 {initial}（起点描述；自定义宪法原文保留并标为初始描述）
-#   → 成长倾向段（Task 7 由 active trait 注入，位置在初始气质之后）
+#   → 成长倾向 {growth}（active trait，位置在初始气质之后；空时整段省略）
 #   → 对话示例 / 情感状态 / 当前时间 / 记忆注入区。
-# `{foundation}`/`{initial}` 为空时整段省略；`{memory_context}` 非空时按格式
-# `——相关记忆——\n{memory_context}\n——` 呈现，为空时省略。
-SYSTEM_PROMPT_TEMPLATE = """{foundation}{initial}# 对话示例（仅作语气参照，不要照搬句式）
+# `{foundation}`/`{initial}`/`{growth}` 为空时整段省略；`{memory_context}` 非空时按
+# 格式 `——相关记忆——\n{memory_context}\n——` 呈现，为空时省略。
+SYSTEM_PROMPT_TEMPLATE = """{foundation}{initial}{growth}# 对话示例（仅作语气参照，不要照搬句式）
 {dialogue_examples}
 
 # 当前状态

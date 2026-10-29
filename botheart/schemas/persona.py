@@ -15,8 +15,8 @@ class PersonaCard(BaseModel):
     - principles：人格根基（不变层，设计附录五段文本）。系统永不自动改写，只在
       新建默认卡时写入；旧卡缺该字段时读取为空，不擅自覆盖。
     - 其余字段（含 constitution）：初始气质与初始描述，是成长起点，不是最终自我。
-    - 成长层：`growth_items` 中 active 的 trait，经 `GrowthService.select` 读取，
-      不属于本卡，也不由本卡写入。
+    - 成长层：`growth_items` 中 active 的 trait，经 `GrowthService.select_context` 读取，
+      由编排器注入 system prompt；不属于本卡，也不由本卡写入。
 
     constitution：人格宪法全文（可选）。提供时原文完整注入「初始气质」段，
     标记为初始描述；不再以字符串替换它的章节。

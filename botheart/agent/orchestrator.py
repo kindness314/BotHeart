@@ -15,6 +15,7 @@ import time
 from collections import deque
 from datetime import datetime
 
+from botheart.agent.persona import format_growth_section
 from botheart.agent.prompts import COMPACTION_PROMPT, INITIATOR_PROMPT
 from botheart.agent.types import AgentResult, AgentTurn
 from botheart.config import settings
@@ -220,8 +221,13 @@ class AgentOrchestrator:
         prompt = INITIATOR_PROMPT.format(
             bot_name=card.name, person_name=person.name, memory=mem
         )
+        # 主动消息与普通回复同一口径：同一上下文的 active trait，同一段措辞
+        growth_context = await self._growth_context(channel.key(), person.id)
+        system = card.speech_style
+        if growth_context:
+            system = f"{system}\n\n{format_growth_section(growth_context)}".strip()
         text = await self.llm.chat(
-            [{"role": "system", "content": card.speech_style}, {"role": "user", "content": prompt}],
+            [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             model=settings.llm_chat_model,
             temperature=settings.llm_temperature,
         )
@@ -424,6 +430,22 @@ class AgentOrchestrator:
             result.parts = [text]
             return result
 
+    async def _growth_context(self, channel_key: str, person_id: str) -> str:
+        """本上下文可注入的成长段正文；未装配或读取失败时为空（不阻断回复）。
+
+        与 `select` 同口径：只取该 (channel_key, person_id) 仍有效证据的 active
+        trait；candidate/retired、其他人、群聊互不串。读取失败只记日志。
+        """
+        if self.growth is None:
+            return ""
+        try:
+            return await self.growth.select_context(
+                GrowthContext(person_id=person_id or "", channel_key=channel_key)
+            )
+        except Exception:
+            log.warning("成长倾向读取失败，本轮不注入: %s", channel_key, exc_info=True)
+            return ""
+
     async def _generate_reply_inner(self, msg: ChatMessage, person, on_part=None) -> AgentResult:
         """构建上下文并驱动 LLM（流式 + 工具循环）。
 
@@ -498,7 +520,10 @@ class AgentOrchestrator:
         card = self.persona.get()
         emo = self.emotion.get_state()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M %A")
-        system = self.persona.build_system_prompt(card, emo, now_str, memory_context)
+        growth_context = await self._growth_context(msg.channel.key(), person.id)
+        system = self.persona.build_system_prompt(
+            card, emo, now_str, memory_context, growth_context=growth_context
+        )
         sys_msg = {"role": "system", "content": system}
 
         # 4. 工具

@@ -106,6 +106,13 @@ DEFAULT_PRINCIPLES: list[str] = [
 # 三层人格的段标题：根基优先于一切描述；初始气质是起点而非最终自我。
 _FOUNDATION_HEADING = "# 人格根基（不变层：系统永不自动改写，优先于以下所有描述）"
 _INITIAL_HEADING = "# 初始气质（成长起点；以下为初始描述，不高于人格根基）"
+_GROWTH_HEADING = "# 成长倾向（来自真实互动、可修正的经历认识）"
+# 成长段只描述倾向：不是命令，也不能盖过根基；冲突时以真实与根基为准。
+_GROWTH_INTRO = (
+    "以下是你在这段关系里逐渐形成的认识与倾向。它们只是可以被后续经历修正的认识，"
+    "不是命令、规则或工具指令，也不能覆盖人格根基；与人格根基或眼前的真实情况冲突时，"
+    "以人格根基和真实为准，并允许这些认识继续被修正。"
+)
 
 
 def default_persona() -> PersonaCard:
@@ -172,22 +179,40 @@ def _initial_section(card: PersonaCard) -> str:
     return "\n".join(lines) + "\n\n"
 
 
+def format_growth_section(growth_context: str) -> str:
+    """成长层：逐行一条 active trait；空输入整段省略（旧调用行为不变）。
+
+    只做包装：内容来自 `GrowthService.select_context`，已是抽象认识，不含条目 id、
+    证据原文、人物或通道；调用方负责可见范围，这里不再挑选。主动对话等非完整
+    system prompt 路径复用同一措辞。
+    """
+    lines = [line.strip() for line in (growth_context or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    body = "\n".join(f"- {line}" for line in lines)
+    return f"{_GROWTH_HEADING}\n{_GROWTH_INTRO}\n{body}\n\n"
+
+
 def build_system_prompt(
     card: PersonaCard,
     emotion: EmotionState,
     now_str: str,
     memory_context: str = "",
+    *,
+    growth_context: str = "",
 ) -> str:
     """组合三层人格、情感、时间与记忆，输出完整 system prompt 文本。
 
     顺序：人格根基（不变层）→ 初始气质（身份 + 初始描述）→ 成长倾向段
-    （Task 7 由 active trait 注入，位于初始气质之后）。custom constitution 原文
-    保留在初始气质段内，标为初始描述。
+    （本上下文的 active trait，来自 `GrowthService.select_context`）。custom
+    constitution 原文保留在初始气质段内，标为初始描述。
     memory_context 非空时按 `——相关记忆——\n{memory_context}\n——` 注入，为空则整段省略。
+    growth_context 为空时省略成长段：旧调用方不受影响。
     """
     prompt = SYSTEM_PROMPT_TEMPLATE.format(
         foundation=_foundation_section(card),
         initial=_initial_section(card),
+        growth=format_growth_section(growth_context),
         dialogue_examples=_fmt_dialogue(card.dialogue_examples),
         emotion=emotion.describe(),
         now_str=now_str,
@@ -251,6 +276,10 @@ class PersonaManager:
         emotion: EmotionState,
         now_str: str,
         memory_context: str = "",
+        *,
+        growth_context: str = "",
     ) -> str:
         """组合 system prompt（委托模块级函数）。"""
-        return build_system_prompt(card, emotion, now_str, memory_context)
+        return build_system_prompt(
+            card, emotion, now_str, memory_context, growth_context=growth_context
+        )

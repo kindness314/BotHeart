@@ -160,3 +160,93 @@ async def test_old_yaml_without_principles_reads_and_saves_other_fields(tmp_path
     assert data["name"] == "旧卡"
     assert data["likes"] == ["旧爱好"]
     assert data["principles"] == []  # 用户的真实自定义卡不被默认五段覆盖
+
+
+# ---- 成长倾向段（Task 7：active trait 注入） ----
+
+
+def test_growth_section_absent_by_default():
+    """旧调用不变：不传 growth_context 时没有任何成长段。"""
+    pm = PersonaManager.__new__(PersonaManager)
+    sp = pm.build_system_prompt(default_persona(), EmotionState(), "2026-08-13 12:00", "")
+    assert "# 成长倾向" not in sp
+
+
+def test_growth_section_placed_between_initial_and_dialogue():
+    """层级顺序：根基 → 初始气质 → 成长倾向 → 对话示例。"""
+    pm = PersonaManager.__new__(PersonaManager)
+    sp = pm.build_system_prompt(
+        default_persona(),
+        EmotionState(),
+        "2026-08-13 12:00",
+        "",
+        growth_context="我好像越来越喜欢爵士乐",
+    )
+    i_initial = sp.index("# 初始气质")
+    i_growth = sp.index("# 成长倾向")
+    i_dialogue = sp.index("# 对话示例")
+    assert i_initial < i_growth < i_dialogue
+    assert "- 我好像越来越喜欢爵士乐" in sp
+
+
+def test_growth_section_bullets_each_line_and_ignores_blank_input():
+    """逐行一条；空行/空白不生成空段（避免模型把空标题当约束）。"""
+    from botheart.agent.persona import build_system_prompt
+
+    card = PersonaCard(name="芯")
+    sp = build_system_prompt(
+        card,
+        EmotionState(),
+        "2026-08-13 12:00",
+        "",
+        growth_context="第一行\n\n  第二行  \n",
+    )
+    assert "- 第一行" in sp and "- 第二行" in sp
+    blank = build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "", growth_context=" \n")
+    assert "# 成长倾向" not in blank
+
+
+def test_growth_section_marks_correctable_and_subordinate_to_foundation():
+    """成长段是「可修正的经历认识」：不凌驾根基，也不是工具/行动指令。"""
+    from botheart.agent.persona import build_system_prompt
+
+    sp = build_system_prompt(
+        default_persona(),
+        EmotionState(),
+        "2026-08-13 12:00",
+        "",
+        growth_context="我好像越来越喜欢爵士乐",
+    )
+    section = sp[sp.index("# 成长倾向") : sp.index("# 对话示例")]
+    assert "可" in section and "修正" in section
+    assert "人格根基" in section
+    assert "不是命令" in section and "指令" in section
+    assert "工具" in section
+    assert "我好像越来越喜欢爵士乐" in section
+
+
+def test_growth_section_coexists_with_custom_constitution():
+    """已有非空宪法时，active trait 仍出现在初始气质之后。"""
+    from botheart.agent.persona import build_system_prompt
+
+    custom = "# 我的宪法\n\n## 价值\n自定义价值。"
+    card = PersonaCard(name="芯", constitution=custom)
+    sp = build_system_prompt(
+        card,
+        EmotionState(),
+        "2026-08-13 12:00",
+        "",
+        growth_context="和她聊天时我更愿意先听她说",
+    )
+    assert custom in sp
+    assert sp.index(custom) < sp.index("# 成长倾向")
+    assert "- 和她聊天时我更愿意先听她说" in sp
+
+
+def test_growth_context_is_keyword_only():
+    """growth_context 只能按关键字传，旧的位置参数调用语义不变。"""
+    from botheart.agent.persona import build_system_prompt
+
+    card = PersonaCard(name="芯")
+    with pytest.raises(TypeError):
+        build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "", "我好像喜欢爵士乐")

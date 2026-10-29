@@ -1,6 +1,9 @@
 """端到端流水线测试：编排器在 mock LLM 下的行为。"""
+import time
+
 from botheart.adapters.base import Adapter, AdapterRegistry
 from botheart.agent.emotion import EmotionEngine
+from botheart.agent.growth import GrowthService
 from botheart.agent.orchestrator import AgentOrchestrator
 from botheart.agent.persona import PersonaManager
 from botheart.core.bus import EventBus
@@ -72,7 +75,7 @@ class FakeQQAdapter(Adapter):
         return table.get(msg_id)
 
 
-async def make_orch(db, tmp_path, llm_mock, vector_offline, adapter_factory=FakeQQAdapter):
+async def make_orch(db, tmp_path, llm_mock, vector_offline, adapter_factory=FakeQQAdapter, growth=None):
     from botheart.core.approval import ApprovalService
 
     bus = EventBus()
@@ -99,6 +102,7 @@ async def make_orch(db, tmp_path, llm_mock, vector_offline, adapter_factory=Fake
         bus=bus, db=db, llm=llm_mock, persona_mgr=pm, emotion=EmotionEngine(),
         memory_store=store, recall_svc=recall, consolidator=con, plugins=loader,
         sandbox=sandbox, identity=identity, adapters=adapters, approval=approval,
+        growth=growth,
     )
     await orch.start()
     return orch, qq
@@ -346,6 +350,270 @@ async def test_proactive_message_saved_to_history(db, tmp_path, llm_mock, vector
     )
     assert len(rows) == 1
     assert "这是真实路径的回复" in rows[0]["content"]
+
+
+# ---- 成长倾向注入：正常/流式、工具后续、主动消息（Task 7） ----
+
+
+async def add_active_trait(
+    db,
+    *,
+    item_id="g1",
+    person_id,
+    channel_key,
+    content="我好像越来越喜欢爵士乐",
+    condition="",
+    platform_msg_id="",
+):
+    """直接写一条 active trait（+ 一条支持经历），只用于对话路径的确定性测试。"""
+    from botheart.agent.growth import _content_key
+
+    now = time.time()
+    exp_id = f"exp-{item_id}"
+    if platform_msg_id:
+        await db.execute(
+            "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name,"
+            " segments_json, ts, platform_msg_id, archived)"
+            " VALUES(?,?,?,?,?,?,?,?,?,0)",
+            (
+                f"m-{item_id}",
+                channel_key,
+                "user",
+                "这周我们聊了很多爵士乐",
+                "u1",
+                "小明",
+                "[]",
+                now,
+                platform_msg_id,
+            ),
+        )
+    await db.execute(
+        "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key,"
+        " content, occurred_at, invalidated_at) VALUES(?,?,?,?,?,?,?,?,0)",
+        (exp_id, f"ev:{exp_id}", f"ep-{exp_id}", "user", person_id, channel_key, "这周我们聊了很多爵士乐", now),
+    )
+    if platform_msg_id:
+        await db.execute(
+            "INSERT INTO experience_sources(experience_id, message_id) VALUES(?,?)",
+            (exp_id, f"m-{item_id}"),
+        )
+    await db.execute(
+        "INSERT INTO growth_items(id, person_id, channel_key, content, content_key, subject, scope,"
+        " kind, status, condition, revision, created_at, updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,2,?,?)",
+        (
+            item_id,
+            person_id,
+            channel_key,
+            content,
+            _content_key(content),
+            "self",
+            "relation",
+            "trait",
+            "active",
+            condition,
+            now,
+            now,
+        ),
+    )
+    await db.execute(
+        "INSERT INTO growth_evidence(item_id, experience_id, role, revision, fingerprint, added_at)"
+        " VALUES(?,?,?,?,?,?)",
+        (item_id, exp_id, "support", 2, "f", now),
+    )
+
+
+class GrowthProbeLLM(FakeRealLLM):
+    """非 mock 替身：记录收到的 messages，并按 system 里有无成长段选择回复。
+
+    替身只用来让「成长段是否到达模型」成为确定性边界；它不能证明真实模型的
+    人格变化（那需要 P5 的真实模型对照）。
+    """
+
+    def __init__(
+        self,
+        *,
+        marker="爵士乐",
+        with_trait="我最近确实越来越喜欢爵士乐",
+        without="今天想聊点别的",
+    ):
+        super().__init__()
+        self.marker = marker
+        self.with_trait = with_trait
+        self.without = without
+        self.calls: list[list[dict]] = []
+        self.chat_calls: list[list[dict]] = []
+
+    def _choose(self, messages, bucket) -> str:
+        bucket.append([dict(m) for m in messages])
+        system = messages[0]["content"] if messages else ""
+        return self.with_trait if self.marker in system else self.without
+
+    async def stream_chat(self, messages, model=None, temperature=None, session_id=None):
+        yield self._choose(messages, self.calls)
+
+    async def stream_chat_with_tools(self, messages, tools=None, model=None, temperature=None, session_id=None):
+        yield ("content", self._choose(messages, self.calls))
+
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
+        return self._choose(messages, self.chat_calls)
+
+
+def _private_msg(sender_id, text, name="小明", msg_id=""):
+    return ChatMessage(
+        id=msg_id,
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id=sender_id),
+        sender_id=sender_id,
+        sender_name=name,
+        segments=[text_segment(text)],
+        raw_text=text,
+    )
+
+
+def _group_msg(sender_id, text, name="小明", msg_id=""):
+    return ChatMessage(
+        id=msg_id,
+        platform=Platform.QQ,
+        channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="g1"),
+        sender_id=sender_id,
+        sender_name=name,
+        segments=[Segment(type=SegmentType.AT, data={"qq": "bot001"}), text_segment(text)],
+        raw_text=f"@ {text}",
+        mentioned=True,
+    )
+
+
+def _no_wait(monkeypatch):
+    from botheart.config import settings
+
+    monkeypatch.setattr(settings, "rate_cool_down_s", 0.0)
+    monkeypatch.setattr(settings, "reply_min_interval_s", 0.0)
+
+
+async def test_growth_trait_reaches_reply_only_in_its_context(db, tmp_path, vector_offline, monkeypatch):
+    """pA 私聊形成的 active trait 影响 pA 的回复策略；pB/群聊拿不到。"""
+    _no_wait(monkeypatch)
+    llm = GrowthProbeLLM()
+    orch, qq = await make_orch(db, tmp_path, llm, vector_offline, growth=GrowthService(db, llm))
+    person_a = await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    await add_active_trait(db, person_id=person_a.id, channel_key="qq:private:10001")
+    await db.kv_set("qq:private:10001", "0")
+
+    await orch.handle_message(_private_msg("10001", "在吗"))
+    assert qq.sent[-1] == llm.with_trait
+    system = llm.calls[-1][0]["content"]
+    assert "人格公理" in system  # 默认宪法非空，仍注入成长段
+    assert "# 成长倾向" in system and "- 我好像越来越喜欢爵士乐" in system
+    assert system.index("# 初始气质") < system.index("# 成长倾向")
+
+    # pB：同一进程、另一段关系，不加载 pA 的成长
+    qq.sent.clear()
+    await db.kv_set("qq:private:10002", "0")
+    await orch.handle_message(_private_msg("10002", "在吗", "小红"))
+    assert qq.sent[-1] == llm.without
+    assert "# 成长倾向" not in llm.calls[-1][0]["content"]
+
+    # 群聊：同一发送者在群里也拿不到私聊形成的认识
+    qq.sent.clear()
+    await db.kv_set("qq:group:g1", "0")
+    await orch.handle_message(_group_msg("10001", "在吗"))
+    assert qq.sent[-1] == llm.without
+    assert "# 成长倾向" not in llm.calls[-1][0]["content"]
+
+
+async def test_growth_trait_stops_injecting_right_after_evidence_recall(
+    db, tmp_path, vector_offline, monkeypatch
+):
+    """关键证据撤回后，下一次真实回复立即不再注入（不等固化或重启）。"""
+    from botheart.memory.experience import ExperienceStore
+
+    _no_wait(monkeypatch)
+    llm = GrowthProbeLLM()
+    orch, qq = await make_orch(db, tmp_path, llm, vector_offline, growth=GrowthService(db, llm))
+    person = await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    await add_active_trait(
+        db, person_id=person.id, channel_key="qq:private:10001", platform_msg_id="pm-g1"
+    )
+    await db.kv_set("qq:private:10001", "0")
+
+    await orch.handle_message(_private_msg("10001", "在吗"))
+    assert qq.sent[-1] == llm.with_trait
+    assert "# 成长倾向" in llm.calls[-1][0]["content"]
+
+    assert await ExperienceStore(db).recall_messages("qq:private:10001", "pm-g1") == 1
+    qq.sent.clear()
+    await orch.handle_message(_private_msg("10001", "还在吗"))
+    assert qq.sent[-1] == llm.without
+    assert "# 成长倾向" not in llm.calls[-1][0]["content"]
+
+
+async def test_proactive_message_uses_same_growth_context(db, tmp_path, vector_offline):
+    """主动消息路径与普通回复同口径：只有对应上下文的 active trait 生效。"""
+    llm = GrowthProbeLLM()
+    orch, qq = await make_orch(db, tmp_path, llm, vector_offline, growth=GrowthService(db, llm))
+    person = await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    await add_active_trait(db, person_id=person.id, channel_key="qq:private:10001")
+    await db.kv_set("qq:private:10001", "0")
+    channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001")
+
+    assert await orch.proactive_message(person, channel) is True
+    assert qq.sent[-1] == llm.with_trait
+    system = llm.chat_calls[-1][0]["content"]
+    assert "# 成长倾向" in system and "- 我好像越来越喜欢爵士乐" in system
+
+    other = await orch.identity.resolve(Platform.QQ, "10002", "小红")
+    await db.kv_set("qq:private:10002", "0")
+    channel2 = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10002")
+    assert await orch.proactive_message(other, channel2) is True
+    assert "# 成长倾向" not in llm.chat_calls[-1][0]["content"]
+
+
+async def test_tool_round_keeps_growth_section(db, tmp_path, vector_offline, monkeypatch):
+    """工具后续轮沿用同一 system prompt：第二轮仍带成长段。"""
+    _no_wait(monkeypatch)
+
+    class ToolThenTextLLM(GrowthProbeLLM):
+        def __init__(self):
+            super().__init__()
+            self.rounds = 0
+
+        async def stream_chat_with_tools(self, messages, tools=None, model=None, temperature=None, session_id=None):
+            self.calls.append([dict(m) for m in messages])
+            self.rounds += 1
+            if self.rounds == 1:
+                yield (
+                    "tool_calls",
+                    [{"id": "call-1", "name": "calculate", "arguments": '{"expression": "1+1"}'}],
+                )
+            else:
+                yield ("content", "算好了，是 2。")
+
+    llm = ToolThenTextLLM()
+    orch, qq = await make_orch(db, tmp_path, llm, vector_offline, growth=GrowthService(db, llm))
+    monkeypatch.setattr(
+        orch.plugins,
+        "get_tools",
+        lambda: [
+            {
+                "type": "function",
+                "function": {
+                    "name": "calculate",
+                    "description": "计算",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+    )
+    person = await orch.identity.resolve(Platform.QQ, "10001", "小明")
+    await add_active_trait(db, person_id=person.id, channel_key="qq:private:10001")
+    await db.kv_set("qq:private:10001", "0")
+
+    await orch.handle_message(_private_msg("10001", "帮我算 1+1"))
+    assert llm.rounds == 2, f"应先调用工具再回答，实际 {llm.rounds} 轮"
+    for call in llm.calls:
+        assert "# 成长倾向" in call[0]["content"]
+        assert "- 我好像越来越喜欢爵士乐" in call[0]["content"]
 
 
 class RecAdapter(FakeQQAdapter):
