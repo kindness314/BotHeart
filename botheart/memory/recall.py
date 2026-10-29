@@ -8,6 +8,7 @@ from typing import Any
 from botheart.config import settings
 from botheart.core.db import DB
 from botheart.logging import get_logger
+from botheart.guardrails import GuardrailBlocked
 from botheart.schemas.memory import MemoryEntry, MemoryRecall
 
 from botheart.memory.store import MemoryStore, entry_from_row
@@ -90,7 +91,24 @@ class MemoryRecallService:
         half_life = settings.memory_recency_halflife_days * 86400
         return math.exp(-max(0.0, now - created_at) / half_life)
 
-    async def recall(self, r: MemoryRecall) -> list[MemoryEntry]:
+    async def embed_query(self, query: str) -> list[float]:
+        """为同一轮的不同召回范围生成一次向量；空输入/离线不请求。"""
+        text = (query or "").strip()
+        if not text or not self.vector.available:
+            return []
+        try:
+            vectors = await self.vector.embed_fn([text])
+            return vectors[0] if vectors else []
+        except GuardrailBlocked:
+            raise
+        except Exception:
+            log.warning("召回查询向量化失败，退化为 SQLite 候选", exc_info=True)
+            return []
+
+    async def recall(
+        self, r: MemoryRecall, *, query_embedding: list[float] | None = None,
+        touched_ids: set[str] | None = None,
+    ) -> list[MemoryEntry]:
         limit = r.limit or settings.memory_recall_k
         k = max(limit * 2, 10)
 
@@ -100,15 +118,17 @@ class MemoryRecallService:
         query_text = (r.query or "").strip()
         if query_text and self.vector.available:
             try:
-                vecs = await self.vector.embed_fn([query_text])
-                if vecs:
-                    hits = await self.vector.search(vecs[0], k)
+                vector = query_embedding if query_embedding is not None else await self.embed_query(query_text)
+                if vector:
+                    hits = await self.vector.search(vector, k)
                     for hit in hits:
                         entry = await self.store.get(hit["id"])
                         if entry is None:
                             continue  # 向量里有但 SQLite 已删，跳过
                         sim = max(0.0, min(1.0, float(hit.get("score", 0.0))))
                         pool[entry.id] = (entry, sim)
+            except GuardrailBlocked:
+                raise
             except Exception:
                 log.warning("向量召回失败，退化为 SQLite 候选", exc_info=True)
 
@@ -131,7 +151,10 @@ class MemoryRecallService:
         ranked = sorted(pool.values(), key=rank, reverse=True)[:limit]
         results: list[MemoryEntry] = []
         for entry, _sim in ranked:
-            await self.store.touch(entry.id)
+            if touched_ids is None or entry.id not in touched_ids:
+                await self.store.touch(entry.id)
+                if touched_ids is not None:
+                    touched_ids.add(entry.id)
             entry.embedding = None  # 返回结果不含向量，省内存
             results.append(entry)
         return results

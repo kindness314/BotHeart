@@ -6,6 +6,7 @@ import uuid
 from typing import Any, Awaitable, Callable
 
 from botheart.logging import get_logger
+from botheart.guardrails import GuardrailBlocked
 
 log = get_logger(__name__)
 
@@ -62,11 +63,11 @@ class VectorStore:
         client: Any = None
         try:
             client = AsyncQdrantClient(url=self.url, timeout=3.0)
+            collections = await asyncio.wait_for(client.get_collections(), timeout=3.0)
             probe = await asyncio.wait_for(self.embed_fn(["记忆维度探针"]), timeout=self.probe_timeout)
             dim = len(probe[0]) if probe else 0
             if dim <= 0:
                 raise RuntimeError("embed 探针返回空向量")
-            collections = await asyncio.wait_for(client.get_collections(), timeout=3.0)
             names = {c.name for c in collections.collections}
             if self.collection not in names:
                 await asyncio.wait_for(
@@ -104,6 +105,11 @@ class VectorStore:
             self._dim = dim
             self.available = True
             log.info("向量库就绪：%s（集合 %s，维度 %d）", self.url, self.collection, dim)
+        except GuardrailBlocked:
+            self._init_done = False
+            if client is not None:
+                await client.close()
+            raise
         except Exception:
             log.warning(
                 "向量库不可用，向量记忆降级为纯 SQLite；"

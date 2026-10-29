@@ -22,6 +22,8 @@ from typing import Any
 import httpx
 from openai import AsyncOpenAI
 
+from botheart.guardrails import GuardrailBlocked, get_guardrails, is_pro_model
+
 log = logging.getLogger(__name__)
 
 # 最近一次自检结果（面板状态接口读取；None 表示尚未探测）
@@ -79,10 +81,13 @@ async def list_models(base_url: str, api_key: str, timeout: float = 15.0) -> lis
     """端点可用模型列表：[{id, image}]；取不到返回空列表。"""
     url = base_url.rstrip("/") + "/models"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
-            resp.raise_for_status()
-            payload = resp.json()
+        async with get_guardrails().request(base_url, operation="models", billable=False):
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
+                resp.raise_for_status()
+                payload = resp.json()
+    except GuardrailBlocked:
+        raise
     except Exception as exc:
         log.warning("模型列表获取失败: %s (%s)", url, exc)
         return []
@@ -101,13 +106,17 @@ async def model_works(base_url: str, api_key: str, model: str, timeout: float = 
     if not model:
         return False
     try:
-        client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
-        await client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": "ping"}],
-            max_tokens=1,
-        )
+        async with get_guardrails().request(base_url, model, "chat") as call:
+            client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=1,
+            )
+            call.record_usage(getattr(resp, "usage", None))
         return True
+    except GuardrailBlocked:
+        raise
     except Exception as exc:
         log.info("模型探测失败: %s (%s)", model, exc)
         return False
@@ -140,26 +149,55 @@ async def vision_works(base_url: str, api_key: str, model: str, timeout: float =
     if not model:
         return False
     try:
-        client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
         kwargs: dict = {}
         if "deepseek" in model:
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-        await client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": [
-                {"type": "text", "text": "看图"},
-                {"type": "image_url", "image_url": {"url": _PNG_1PX}},
-            ]}],
-            max_tokens=8,
-            **kwargs,
-        )
+        async with get_guardrails().request(base_url, model, "vision") as call:
+            client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": [
+                    {"type": "text", "text": "看图"},
+                    {"type": "image_url", "image_url": {"url": _PNG_1PX}},
+                ]}],
+                max_tokens=8,
+                **kwargs,
+            )
+            call.record_usage(getattr(resp, "usage", None))
         return True
+    except GuardrailBlocked:
+        raise
     except Exception as exc:
         log.info("视觉模型探测失败: %s (%s)", model, exc)
         return False
 
 
 async def probe_and_apply(
+    settings: Any, base_url: str | None = None, api_key: str | None = None, env_path: str = ".env"
+) -> dict:
+    """门禁拒绝立即停止整轮探测，并保留所有角色配置。"""
+    global LAST_REPORT
+    original = {name: getattr(settings, name) for name in (
+        "llm_chat_model", "llm_think_model", "vision_model"
+    )}
+    try:
+        service = get_guardrails()
+        service.check_open()
+        for model in original.values():
+            service.check_model(model, block_pro=getattr(settings, "llm_block_pro", None))
+        return await _probe_and_apply(settings, base_url, api_key, env_path)
+    except GuardrailBlocked as exc:
+        for name, value in original.items():
+            setattr(settings, name, value)
+        LAST_REPORT = {
+            "base_url": base_url or settings.llm_base_url,
+            "endpoint_ok": False, "roles": {}, "paused": True,
+            "warnings": [f"模型自检已暂停：{exc}"],
+        }
+        raise
+
+
+async def _probe_and_apply(
     settings: Any, base_url: str | None = None, api_key: str | None = None, env_path: str = ".env"
 ) -> dict:
     """探测并对不可用的配置自动改配（原地修改 settings + 回写 .env），返回报告。"""
@@ -180,6 +218,8 @@ async def probe_and_apply(
     report["endpoint_ok"] = True
     report["available"] = [m["id"] for m in models]
     probe_timeout = float(getattr(settings, "llm_timeout_s", 90) or 90)
+    if bool(getattr(settings, "llm_block_pro", False)):
+        models = [m for m in models if not is_pro_model(m["id"])]
 
     async def resolve_text_role(role: str, configured: str) -> str:
         if not configured:

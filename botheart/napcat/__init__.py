@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from botheart.guardrails import get_guardrails
+
 log = logging.getLogger(__name__)
 
 # NapCat Shell Windows Node 包（不含 Node.js 运行时，需系统已装 Node.js）
@@ -171,7 +173,7 @@ class NapCatManager:
             # 从 GitHub API 获取最新 release tag
             import aiohttp
 
-            async with aiohttp.ClientSession() as session:
+            async with get_guardrails().request("https://api.github.com", operation="release", billable=False), aiohttp.ClientSession() as session:
                 async with session.get(
                     "https://api.github.com/repos/NapNeko/NapCatQQ/releases/latest"
                 ) as resp:
@@ -188,7 +190,7 @@ class NapCatManager:
         # 下载
         import aiohttp
 
-        async with aiohttp.ClientSession() as session:
+        async with get_guardrails().request("https://github.com", operation="download", billable=False), aiohttp.ClientSession() as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"下载失败: HTTP {resp.status}")

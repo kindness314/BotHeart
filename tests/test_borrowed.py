@@ -218,9 +218,17 @@ async def test_recall_does_not_leak_other_person_memory(db, llm_mock, vector_off
 
 
 
-async def test_embed_uses_configured_model(monkeypatch):
+async def test_embed_uses_configured_model(monkeypatch, tmp_path):
     """embed 必须把模型名传给客户端（配置的 llm_embed_model 生效，而非硬编码）。"""
     from botheart.core.llm import LLMClient
+    from botheart.config import settings
+    from botheart.guardrails import get_guardrails
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    get_guardrails().set_prices([{
+        "provider": "http://x/v1", "model": "my-embed-model", "operation": "embed",
+        "currency": "CNY", "cny_per_unit": "1", "input_per_million": "0",
+        "output_per_million": "0", "cached_input_per_million": "0", "per_request": "0",
+    }])
 
     client = LLMClient("http://x/v1", "sk-test", mock=False)
     seen: dict = {}
@@ -262,13 +270,21 @@ async def test_chat_passes_temperature(monkeypatch):
     assert seen["temperature"] == 0.3
 
 
-async def test_llm_usage_tracks_successes_and_failures(monkeypatch):
+async def test_llm_usage_tracks_successes_and_failures(monkeypatch, tmp_path):
     """真实模型调用分别累计成功与失败；token 为空也不能漏掉成功次数。"""
     import pytest
 
     from types import SimpleNamespace
 
     from botheart.core.llm import LLMClient
+    from botheart.config import settings
+    from botheart.guardrails import get_guardrails
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    get_guardrails().set_prices([{
+        "provider": "http://x/v1", "model": "m", "operation": "chat",
+        "currency": "CNY", "cny_per_unit": "1", "input_per_million": "0",
+        "output_per_million": "0", "cached_input_per_million": "0", "per_request": "0",
+    }])
 
     client = LLMClient("http://x/v1", "sk-test", mock=False)
 
@@ -281,13 +297,13 @@ async def test_llm_usage_tracks_successes_and_failures(monkeypatch):
     async def create_stream(**_kwargs):
         return chunks()
 
-    monkeypatch.setattr(client, "_create_stream", create_stream)
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_stream)))
     assert await client.chat([{"role": "user", "content": "hi"}], model="m") == ""
 
     async def fail_stream(**_kwargs):
         raise RuntimeError("provider down")
 
-    monkeypatch.setattr(client, "_create_stream", fail_stream)
+    client._client.chat.completions.create = fail_stream
     with pytest.raises(RuntimeError, match="provider down"):
         await client.chat([{"role": "user", "content": "hi"}], model="m")
 

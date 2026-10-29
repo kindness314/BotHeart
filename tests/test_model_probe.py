@@ -1,5 +1,15 @@
 """模型自检与自动适配测试（端点模型列表/探测全部打桩，不发真实请求）。"""
 from types import SimpleNamespace
+import pytest
+
+from botheart.config import settings
+from botheart.guardrails import GuardrailBlocked
+
+
+@pytest.fixture(autouse=True)
+def isolated_guardrails(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "llm_block_pro", False)
 
 import botheart.core.model_probe as mp
 
@@ -106,3 +116,50 @@ async def test_probe_skips_when_endpoint_unreachable(monkeypatch):
     assert (s.llm_chat_model, s.llm_think_model, s.vision_model) == ("old", "old", "old-v")
     assert report["endpoint_ok"] is False
     assert report["warnings"]
+
+
+async def test_probe_pro_denial_stops_without_changing_configuration(monkeypatch):
+    """禁令拒绝不是模型失效：不得自动替换角色或继续探测。"""
+    sent = []
+    async def forbidden_list(*args, **kwargs):
+        sent.append(args)
+        return [{"id": "deepseek-flash", "image": True}]
+    monkeypatch.setattr(mp, "list_models", forbidden_list)
+    s = _settings(chat="deepseek-v4-pro", think="deepseek-v4-pro", vision="deepseek-v4-pro")
+    s.llm_block_pro = True
+    with pytest.raises(GuardrailBlocked):
+        await mp.probe_and_apply(s)
+    assert (s.llm_chat_model, s.llm_think_model, s.vision_model) == (
+        "deepseek-v4-pro", "deepseek-v4-pro", "deepseek-v4-pro",
+    )
+    assert sent == []
+    assert mp.LAST_REPORT["paused"] is True
+
+
+async def test_probe_midflight_denial_rolls_back_all_adaptation(monkeypatch, tmp_path):
+    """前一个角色已找到替代时，后续计费门禁仍必须保留全部原配置和.env。"""
+    _stub(monkeypatch, [{"id": "new-flash", "image": True}], {"new-flash"})
+    sent = []
+    async def works(base, key, model, timeout=30):
+        sent.append(model)
+        if len(sent) == 3:
+            raise GuardrailBlocked("费用未知，暂停")
+        return model == "new-flash"
+    monkeypatch.setattr(mp, "model_works", works)
+    env = tmp_path / ".env"
+    env.write_text("BOTHEART_LLM_CHAT_MODEL=old\n", encoding="utf-8")
+    s = _settings()
+    with pytest.raises(GuardrailBlocked):
+        await mp.probe_and_apply(s, env_path=str(env))
+    assert (s.llm_chat_model, s.llm_think_model, s.vision_model) == ("old", "old", "old-v")
+    assert env.read_text(encoding="utf-8") == "BOTHEART_LLM_CHAT_MODEL=old\n"
+    assert sent == ["old", "new-flash", "old"]
+
+
+async def test_probe_keeps_pro_models_when_rule_disabled(monkeypatch):
+    _stub(monkeypatch, [{"id": "deepseek-pro", "image": True}], {"deepseek-pro"}, {"deepseek-pro"})
+    s = _settings(chat="deepseek-pro", think="deepseek-pro", vision="deepseek-pro")
+    s.llm_block_pro = False
+    report = await mp.probe_and_apply(s)
+    assert report["warnings"] == []
+    assert s.llm_chat_model == s.llm_think_model == s.vision_model == "deepseek-pro"

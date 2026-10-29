@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from typing import Awaitable, Callable
 
+from botheart.config import settings
 from botheart.core.db import DB
 from botheart.logging import get_logger
 from botheart.schemas import ChannelType, ChatChannel, Person, Platform, PlatformBinding
@@ -32,7 +33,7 @@ class Initiator:
 
     def __init__(
         self,
-        run_proactive: Callable[[Person, ChatChannel], Awaitable[None]],
+        run_proactive: Callable[[Person, ChatChannel], Awaitable[bool]],
         interval_min: int,
         max_per_day: int,
         wake_hour: int,
@@ -136,9 +137,13 @@ class Initiator:
                 channel_id=row["channel_id"],
             )
             try:
-                await self.run_proactive(person, channel)
+                sent = await self.run_proactive(person, channel)
+                if sent is False:
+                    continue
             except Exception:
                 log.exception("主动消息发送失败 person=%s channel=%s", person.name, key)
+                await self.db.kv_set(f"init:{key}", str(now_ts))
+                break  # 失败可能已计费，冷却后再处理，不伪记成功次数
             # 记录触发时间与每日计数
             await self.db.kv_set(f"init:{key}", str(now_ts))
             await self.db.kv_set(count_key, str(count + 1))

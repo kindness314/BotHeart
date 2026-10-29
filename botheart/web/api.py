@@ -29,11 +29,21 @@ from pydantic import BaseModel, Field, ValidationError
 from botheart.core.bus import EVENT_PERSONA_CHANGED
 from botheart.core.db import loads_json
 from botheart.agent.growth import GrowthItemNotFound, GrowthRevisionConflict
+from botheart.guardrails import GuardrailBlocked, GuardrailService, get_guardrails
 from botheart.config import settings
 from botheart.logging import get_logger
 from botheart.memory.experience import ExperienceStore
 from botheart.schemas import MemoryKind, Person, PersonaCard, Platform, PlatformBinding
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, text_segment
+from botheart.tasks import (
+    STATUS_CLAIMED,
+    TEMPLATE_MD,
+    TaskStore,
+    normalize_status,
+    normalize_task_id,
+    parse_due,
+    render_board,
+)
 
 log = get_logger(__name__)
 
@@ -51,6 +61,7 @@ _EDITABLE_KEYS: dict[str, str] = {
     "llm_embed_model": "BOTHEART_LLM_EMBED_MODEL",
     "llm_temperature": "BOTHEART_LLM_TEMPERATURE",
     "llm_mock": "BOTHEART_LLM_MOCK",
+    "llm_block_pro": "BOTHEART_LLM_BLOCK_PRO",
     "asr_enabled": "BOTHEART_ASR_ENABLED",
     "asr_base_url": "BOTHEART_ASR_BASE_URL",
     "asr_api_key": "BOTHEART_ASR_API_KEY",
@@ -122,6 +133,9 @@ class WebDeps:
     # EVENT_PERSONA_CHANGED 事件，见交付说明「需要主开发确认的变更」。
     bus: Any = None  # botheart.core.bus.EventBus
     napcat_manager: Any = None  # botheart.napcat.NapCatManager（native 模式）
+    tasks: Any = None  # botheart.tasks.store.TaskStore（任务板）
+    guardrails: Any = None  # 独立禁令服务，不受插件启停影响
+    guardrail_recover_fn: Callable[[], Any] | None = None  # 人工处理后重新初始化受阻组件
     growth: Any = None  # botheart.agent.growth.GrowthService（成长记录查看与纠正）
     experience: Any = None  # botheart.memory.experience.ExperienceStore（删除原文时清经历）
 
@@ -281,6 +295,7 @@ async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str
     url = base_url.rstrip("/") + "/models"
 
     def _sync_probe() -> tuple[bool, str]:
+        get_guardrails().check_open()
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA})
         try:
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -298,7 +313,8 @@ async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str
         detail = f"：{', '.join(names)}" + ("…" if len(models) > 5 else "") if names else ""
         return True, f"连接成功，共 {len(models)} 个模型{detail}"
 
-    return await asyncio.to_thread(_sync_probe)
+    async with get_guardrails().request(base_url, operation="models", billable=False):
+        return await asyncio.to_thread(_sync_probe)
 
 
 async def _fetch_llm_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]:
@@ -308,6 +324,7 @@ async def _fetch_llm_models(base_url: str, api_key: str) -> tuple[bool, list[str
     url = base_url.rstrip("/") + "/models"
 
     def _sync_fetch() -> tuple[bool, list[str], str]:
+        get_guardrails().check_open()
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA})
         try:
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -324,7 +341,8 @@ async def _fetch_llm_models(base_url: str, api_key: str) -> tuple[bool, list[str
         ids = [str(m.get("id")) for m in models if isinstance(m, dict) and m.get("id")]
         return True, ids, ""
 
-    return await asyncio.to_thread(_sync_fetch)
+    async with get_guardrails().request(base_url, operation="models", billable=False):
+        return await asyncio.to_thread(_sync_fetch)
 
 
 async def _probe_napcat(ws_url: str, token: str) -> tuple[bool, str]:
@@ -590,6 +608,7 @@ class SettingsUpdate(BaseModel):
     llm_embed_model: str | None = None
     llm_temperature: float | None = None
     llm_mock: bool | None = None
+    llm_block_pro: bool | None = None
     vision_model: str | None = None
     vision_base_url: str | None = None
     vision_api_key: str | None = None
@@ -661,6 +680,55 @@ class BindBody(BaseModel):
     name: str = ""
 
 
+class TaskCreateBody(BaseModel):
+    """面板新建任务。"""
+
+    title: str
+    description: str = ""
+    priority: str = "normal"
+    status: str = "todo"
+    assignee: str = ""
+    due: str = ""
+    tags: list[str] = Field(default_factory=list)
+    external_url: str = ""
+
+
+class TaskUpdateBody(BaseModel):
+    """面板更新任务（只更新显式传入的字段）。"""
+
+    title: str | None = None
+    description: str | None = None
+    priority: str | None = None
+    status: str | None = None
+    assignee: str | None = None
+    due: str | None = None
+    tags: list[str] | None = None
+    external_url: str | None = None
+
+
+class TaskImportBody(BaseModel):
+    """固定格式 Markdown 导入。"""
+
+    markdown: str
+
+
+class GuardrailPricesBody(BaseModel):
+    prices: list[dict[str, Any]]
+
+
+class GuardrailCostBody(BaseModel):
+    enabled: bool
+
+
+class GuardrailPriceImportBody(BaseModel):
+    usd_cny: str | None = None
+
+
+class GuardrailResumeBody(BaseModel):
+    incident_id: str = Field(min_length=1)
+    note: str = Field(min_length=1)
+
+
 class GrowthCorrectBody(BaseModel):
     """纠正请求：必须带界面读到的 revision，旧界面不能静默覆盖新状态。"""
 
@@ -711,6 +779,85 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     router = APIRouter()
     # 内层 /api 子路由：统一挂 Bearer 鉴权依赖
     api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
+
+    def guards() -> GuardrailService:
+        service = getattr(deps, "guardrails", None)
+        if service is None:
+            service = get_guardrails(deps.settings.data_dir)
+            deps.guardrails = service
+        return service
+
+    def block_pro_enabled() -> bool:
+        # settings 按 WebDeps 契约是宽松注入（测试/嵌入方可能只提供部分字段），缺省按配置默认值拦 pro
+        return bool(getattr(deps.settings, "llm_block_pro", True))
+
+    @api.get("/guardrails")
+    async def get_guardrails_status() -> dict:
+        result = guards().snapshot()
+        result["block_pro"] = block_pro_enabled()
+        return result
+
+    @api.put("/guardrails/cost")
+    async def put_guardrail_cost(body: GuardrailCostBody) -> dict:
+        guards().set_cost_enabled(body.enabled)
+        if deps.guardrail_recover_fn is not None and not guards().snapshot()["paused"]:
+            await deps.guardrail_recover_fn()
+        return await get_guardrails_status()
+
+    @api.put("/guardrails/prices")
+    async def put_guardrail_prices(body: GuardrailPricesBody) -> dict:
+        try:
+            guards().set_prices(body.prices)
+        except GuardrailBlocked:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if deps.guardrail_recover_fn is not None and not guards().snapshot()["paused"]:
+            await deps.guardrail_recover_fn()
+        return await get_guardrails_status()
+
+    @api.post("/guardrails/prices/preview")
+    async def preview_guardrail_prices(body: GuardrailPriceImportBody) -> dict:
+        import httpx
+        from botheart.guardrails.pricing import fetch_prices
+
+        groups: dict[str, list[tuple[str, str]]] = {}
+        for provider, model, operation in (
+            (deps.settings.llm_base_url, deps.settings.llm_chat_model, "chat"),
+            (deps.settings.llm_base_url, deps.settings.llm_think_model, "chat"),
+            (deps.settings.llm_base_url, deps.settings.llm_embed_model, "embed"),
+            (deps.settings.vision_base_url or deps.settings.llm_base_url, deps.settings.vision_model, "vision"),
+            (deps.settings.asr_base_url or deps.settings.llm_base_url, deps.settings.asr_model, "asr"),
+        ):
+            if model:
+                groups.setdefault(provider.rstrip("/"), []).append((model, operation))
+        prices, warnings = [], []
+        for provider, models in groups.items():
+            try:
+                rows, notes = await fetch_prices(provider, models, body.usd_cny)
+                prices.extend(rows)
+                warnings.extend(notes)
+            except (ValueError, httpx.HTTPError) as exc:
+                warnings.append(provider + "：" + str(exc))
+        # 预览合并保留人工报价与其他供应商，管理员明确保存后才改变门禁。
+        imported = {(p["provider"], p["model"], p["operation"]) for p in prices}
+        preserved = [p for p in guards().snapshot()["prices"]
+            if (p["provider"], p["model"], p["operation"]) not in imported]
+        return {"prices": preserved + prices, "imported": len(prices), "imported_keys": list(imported), "warnings": warnings}
+
+    @api.post("/guardrails/resume")
+    async def resume_guardrails(body: GuardrailResumeBody) -> dict:
+        if not body.note.strip():
+            raise HTTPException(status_code=422, detail="请填写人工处理说明")
+        try:
+            guards().resume(body.incident_id, body.note.strip(), "web-admin")
+        except GuardrailBlocked:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if deps.guardrail_recover_fn is not None:
+            await deps.guardrail_recover_fn()
+        return await get_guardrails_status()
 
     # ------------------------------------------------------------ 状态
 
@@ -777,6 +924,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 _deep_merge(status, deps.status_fn())
             except Exception:
                 log.exception("status_fn 调用失败")
+        status["guardrails"] = await get_guardrails_status()
         return status
 
     @api.get("/story")
@@ -926,6 +1074,14 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         updates = body.model_dump(exclude_none=True)
         if not updates:
             return _settings_snapshot(deps)
+        # pro 禁令：开启时拒绝把 pro 级模型写进任何角色（含档案保存路径的间接写入也经此处校验）
+        block_pro = updates.get("llm_block_pro", block_pro_enabled())
+        for key in ("llm_chat_model", "llm_think_model", "llm_embed_model", "vision_model", "asr_model"):
+            if key in updates:
+                try:
+                    guards().check_model(updates[key], block_pro=block_pro)
+                except GuardrailBlocked as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
         env = await asyncio.to_thread(_env_read, ENV_PATH)
         changed: list[str] = []
         for key, value in updates.items():
@@ -1030,6 +1186,11 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         name = name.strip()
         if not name:
             raise HTTPException(status_code=400, detail="档案名不能为空")
+        for key in ("llm_chat_model", "llm_think_model", "llm_embed_model"):
+            try:
+                guards().check_model(getattr(body, key, ""), block_pro=block_pro_enabled())
+            except GuardrailBlocked as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         profiles = await asyncio.to_thread(_profiles_read, deps)
         existing = next((p for p in profiles if p["name"] == name), None)
         record: dict[str, str] = {"name": name}
@@ -1063,6 +1224,11 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"档案不存在: {name}")
         if not profile.get("llm_api_key"):
             raise HTTPException(status_code=400, detail="档案缺少 API Key，无法应用")
+        for key in ("llm_chat_model", "llm_think_model", "llm_embed_model"):
+            try:
+                guards().check_model(profile.get(key, ""), block_pro=block_pro_enabled())
+            except GuardrailBlocked as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         env = await asyncio.to_thread(_env_read, ENV_PATH)
         for key in _LLM_PROFILE_FIELDS:
             env[_EDITABLE_KEYS[key]] = profile.get(key, "")
@@ -1342,6 +1508,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                     return {"reply": console.last_texts[-1]}
                 if consumed:
                     return {"reply": "(命令已执行，无文本回复)"}
+            except GuardrailBlocked:
+                raise
             except Exception as exc:
                 log.warning("测试对话插件分发失败（回退 LLM）: %s", exc, exc_info=True)
         # 2) 走 LLM
@@ -1350,6 +1518,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         try:
             reply = await deps.orchestrator.handle_text(text)
             return {"reply": str(reply) if reply else ""}
+        except GuardrailBlocked:
+            raise
         except Exception as exc:
             return {"reply": f"(调用失败：{exc})"}
 
@@ -1801,6 +1971,135 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         if not ok:
             raise HTTPException(status_code=404, detail=f"审批单 {approval_id} 不存在或已处理")
         return {"ok": True, "id": approval_id, "status": "approved" if action == "approve" else "rejected"}
+
+    # ------------------------------------------------------------ 任务板
+
+    async def _get_task_store() -> TaskStore:
+        store = deps.tasks
+        if not isinstance(store, TaskStore):
+            store = TaskStore(deps.db, Path(deps.settings.data_dir) / "tasks" / "BOARD.md")
+            deps.tasks = store
+        await store.init()
+        return store
+
+    @api.get("/tasks")
+    async def list_tasks(
+        status: str = Query("", description="状态筛选，留空=全部"),
+        assignee: str = Query("", description="按 person_id 筛选"),
+        q: str = Query("", description="标题/描述/编号搜索"),
+        include_cancelled: bool = Query(True),
+        limit: int = Query(200, ge=1, le=1000),
+    ) -> dict:
+        store = await _get_task_store()
+        tasks = await store.list_tasks(
+            status=status or None,
+            assignee_person_id=assignee or None,
+            query_text=q,
+            include_cancelled=include_cancelled,
+            limit=limit,
+        )
+        return {"tasks": tasks, "stats": await store.stats()}
+
+    @api.get("/tasks/template.md")
+    async def get_task_template() -> Response:
+        return Response(
+            content=TEMPLATE_MD,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="TASKS_TEMPLATE.md"'},
+        )
+
+    @api.get("/tasks/board.md")
+    async def get_task_board() -> Response:
+        store = await _get_task_store()
+        tasks = await store.list_tasks(limit=100000)
+        return Response(
+            content=render_board(tasks),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="BOARD.md"'},
+        )
+
+    @api.post("/tasks")
+    async def create_task(body: TaskCreateBody) -> dict:
+        store = await _get_task_store()
+        due_ts, due_err = parse_due(body.due)
+        if due_err:
+            raise HTTPException(status_code=400, detail=due_err)
+        try:
+            task = await store.create(
+                body.title,
+                description=body.description,
+                priority=body.priority,
+                status=body.status,
+                assignee=body.assignee,
+                created_by="web",
+                created_by_name="面板主人",
+                source="Web 面板",
+                tags=body.tags,
+                due_at=due_ts,
+                external_url=body.external_url,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "task": task}
+
+    @api.post("/tasks/import")
+    async def import_tasks(body: TaskImportBody) -> dict:
+        store = await _get_task_store()
+        result = await store.import_markdown(body.markdown, "web", "面板主人")
+        return {"ok": not result["errors"], **result}
+
+    @api.patch("/tasks/{task_id}")
+    async def update_task(task_id: str, body: TaskUpdateBody) -> dict:
+        store = await _get_task_store()
+        tid = normalize_task_id(task_id)
+        task = await store.get(tid) if tid else None
+        if task is None:
+            raise HTTPException(status_code=404, detail=f"任务 {task_id} 不存在")
+        data = body.model_dump(exclude_unset=True)
+        target_status = None
+        if "status" in data:
+            target_status = normalize_status(str(data.pop("status") or ""), default="")
+            if not target_status:
+                raise HTTPException(status_code=400, detail="状态不能为空或未知")
+            if target_status == STATUS_CLAIMED:
+                if "assignee" in data:
+                    raw_assignee = data["assignee"]
+                    if not isinstance(raw_assignee, str) or not raw_assignee.strip():
+                        raise HTTPException(status_code=400, detail="状态为已认领时必须填写认领人")
+                    assignee_id, assignee_name = await store.resolve_assignee(raw_assignee)
+                    if not (assignee_id or assignee_name):
+                        raise HTTPException(status_code=400, detail="认领人无法解析")
+                elif not (task["assignee_person_id"] or task["assignee_name"]):
+                    raise HTTPException(status_code=400, detail="状态为已认领时必须填写认领人")
+        if "due" in data:
+            due_ts, due_err = parse_due(str(data.pop("due") or ""))
+            if due_err:
+                raise HTTPException(status_code=400, detail=due_err)
+            data["due_at"] = due_ts
+        if data:
+            ok, msg = await store.update_fields(
+                tid, data, "web", "面板主人", action="web", detail="面板编辑"
+            )
+            if not ok:
+                raise HTTPException(status_code=400, detail=msg)
+        if target_status is not None:
+            ok, msg = await store.update_status(
+                tid, target_status, "web", "面板主人", is_owner=True
+            )
+            if not ok:
+                raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "task": await store.get(tid)}
+
+    @api.delete("/tasks/{task_id}")
+    async def delete_task(task_id: str) -> dict:
+        store = await _get_task_store()
+        tid = normalize_task_id(task_id)
+        if not tid:
+            raise HTTPException(status_code=404, detail=f"任务 {task_id} 不存在")
+        ok, msg = await store.delete(tid, "web", "面板主人")
+        if not ok:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": True}
 
     # ------------------------------------------------------------ 日志
 

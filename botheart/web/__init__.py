@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from botheart.guardrails import GuardrailBlocked
 
 from botheart.web.api import WebDeps, create_api_router
 
@@ -18,4 +20,9 @@ def create_web_app(deps: WebDeps) -> FastAPI:
     """
     app = FastAPI(title="BotHeart 管理面板", version="0.1.0")
     app.include_router(create_api_router(deps))
+
+    @app.exception_handler(GuardrailBlocked)
+    async def guardrail_blocked(request, exc: GuardrailBlocked):
+        return JSONResponse(status_code=423, content={"detail": str(exc), "code": "guardrail_blocked"})
+
     return app

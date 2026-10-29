@@ -7,15 +7,18 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+from contextlib import aclosing
 from typing import Any, AsyncIterator
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 
 from botheart.config import settings
+from botheart.guardrails import GuardrailBlocked, get_guardrails
 
 log = logging.getLogger(__name__)
 
 _MOCK_EMBED_DIM = 64
+
 
 
 def _mock_embed(text: str) -> list[float]:
@@ -40,8 +43,8 @@ class LLMClient:
             self._client: AsyncOpenAI | None = None
             self._embed_client: AsyncOpenAI | None = None
         else:
-            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
-            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
+            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
+            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
         # token 用量累计:{model: {prompt, completion, calls}},持久化到 kv(60s 周期 + 关停落盘)
         self.usage: dict[str, dict[str, int]] = {}
 
@@ -86,17 +89,40 @@ class LLMClient:
                 "errors": int(bucket.get("errors", 0) or 0),
             }
 
-    async def _create_stream(self, **kwargs) -> Any:
-        """带 include_usage 的流式请求；供应商不支持 stream_options 时降级重试。"""
+    async def _create_stream(self, **kwargs) -> AsyncIterator[Any]:
+        """结算流式用量；仅明确拒绝 usage 参数的 400 响应允许兼容重发。"""
         kwargs["stream"] = True
         kwargs["stream_options"] = {"include_usage": True}
-        try:
-            return await self._client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            if "stream_options" in str(exc) or "include_usage" in str(exc):
-                kwargs.pop("stream_options", None)
-                return await self._client.chat.completions.create(**kwargs)
-            raise
+        for attempt in range(2):
+            created = False
+            try:
+                async with get_guardrails().request(self.base_url, kwargs["model"], "chat") as call:
+                    stream = await self._client.chat.completions.create(**kwargs)
+                    created = True
+                    try:
+                        async for chunk in stream:
+                            usage = getattr(chunk, "usage", None)
+                            if usage is not None:
+                                call.record_usage(usage)
+                            yield chunk
+                    finally:
+                        close = getattr(stream, "close", None)
+                        if close is not None:
+                            await close()
+                return
+            except GuardrailBlocked:
+                raise
+            except Exception as exc:
+                if (
+                    not created and attempt == 0 and isinstance(exc, BadRequestError)
+                    and ("stream_options" in str(exc) or "include_usage" in str(exc))
+                    and any(term in str(exc).lower() for term in (
+                        "unsupported", "not supported", "unknown parameter", "unrecognized", "unexpected keyword",
+                    ))
+                ):
+                    kwargs.pop("stream_options", None)
+                    continue
+                raise
 
     def reconfigure(self, base_url: str, api_key: str, mock: bool = False) -> None:
         """Web 面板热更新配置。"""
@@ -107,8 +133,8 @@ class LLMClient:
             self._client = None
             self._embed_client = None
         else:
-            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
-            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, default_headers=self._session_headers() or None)
+            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
+            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
 
     # ---- 对话 ----
     async def stream_chat(
@@ -126,7 +152,7 @@ class LLMClient:
         assert self._client is not None
         used_model = model or settings.llm_chat_model
         try:
-            stream = await self._create_stream(
+            stream = self._create_stream(
                 model=used_model,
                 messages=messages,
                 temperature=temperature if temperature is not None else 0.8,
@@ -135,16 +161,19 @@ class LLMClient:
                 extra_headers=self._session_headers(session_id) or None,
             )
             usage_done = False
-            async for chunk in stream:
-                # usage 挂载方式因供应商而异:OpenAI 在空 choices 末 chunk,DeepSeek 在 finish_reason chunk(choices 非空)
-                if not usage_done and getattr(chunk, "usage", None):
-                    self._record_usage(used_model, chunk.usage)
-                    usage_done = True
-                if not chunk.choices:
-                    continue
-                if chunk.choices[0].delta and chunk.choices[0].delta.content:
-                    yield chunk.choices[0].delta.content
+            async with aclosing(stream):
+                async for chunk in stream:
+                    # usage 可在末尾空 choices 或供应商的 finish_reason chunk 上。
+                    if not usage_done and getattr(chunk, "usage", None):
+                        self._record_usage(used_model, chunk.usage)
+                        usage_done = True
+                    if not chunk.choices:
+                        continue
+                    if chunk.choices[0].delta and chunk.choices[0].delta.content:
+                        yield chunk.choices[0].delta.content
             self._record_success(used_model)
+        except GuardrailBlocked:
+            raise
         except Exception:
             self._record_error(used_model)
             raise
@@ -175,15 +204,17 @@ class LLMClient:
         assert self._client is not None
         used_model = model or settings.llm_think_model
         try:
-            resp = await self._client.chat.completions.create(
-                model=used_model,
-                messages=messages,
-                tools=tools,
-                max_tokens=settings.llm_max_tokens,
-                timeout=settings.llm_timeout_s,
-                extra_headers=self._session_headers(session_id) or None,
-            )
-            self._record_usage(used_model, getattr(resp, "usage", None))
+            async with get_guardrails().request(self.base_url, used_model, "chat") as call:
+                resp = await self._client.chat.completions.create(
+                    model=used_model,
+                    messages=messages,
+                    tools=tools,
+                    max_tokens=settings.llm_max_tokens,
+                    timeout=settings.llm_timeout_s,
+                    extra_headers=self._session_headers(session_id) or None,
+                )
+                call.record_usage(getattr(resp, "usage", None))
+                self._record_usage(used_model, getattr(resp, "usage", None))
             msg = resp.choices[0].message
             tool_calls = []
             if msg.tool_calls:
@@ -197,6 +228,8 @@ class LLMClient:
                     )
             self._record_success(used_model)
             return {"content": msg.content or "", "tool_calls": tool_calls}
+        except GuardrailBlocked:
+            raise
         except Exception:
             self._record_error(used_model)
             raise
@@ -207,14 +240,18 @@ class LLMClient:
             return [_mock_embed(t) for t in texts]
         used_model = model or settings.llm_embed_model
         try:
-            resp = await self._embed_client.embeddings.create(
-                model=used_model,
-                input=texts,
-                timeout=settings.llm_timeout_s,
-            )
-            self._record_usage(used_model, getattr(resp, "usage", None))
+            async with get_guardrails().request(self.base_url, used_model, "embed") as call:
+                resp = await self._embed_client.embeddings.create(
+                    model=used_model,
+                    input=texts,
+                    timeout=settings.llm_timeout_s,
+                )
+                call.record_usage(getattr(resp, "usage", None))
+                self._record_usage(used_model, getattr(resp, "usage", None))
             self._record_success(used_model)
             return [d.embedding for d in resp.data]
+        except GuardrailBlocked:
+            raise
         except Exception:
             self._record_error(used_model)
             raise
@@ -246,7 +283,7 @@ class LLMClient:
         assert self._client is not None
         used_model = model or settings.llm_think_model
         try:
-            stream = await self._create_stream(
+            stream = self._create_stream(
                 model=used_model,
                 messages=messages,
                 tools=tools,
@@ -257,25 +294,26 @@ class LLMClient:
             )
             pending: dict[int, dict[str, str]] = {}
             usage_done = False
-            async for chunk in stream:
-                if not usage_done and getattr(chunk, "usage", None):
-                    self._record_usage(used_model, chunk.usage)
-                    usage_done = True
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                if delta.tool_calls:
-                    for tc in delta.tool_calls:
-                        idx = tc.index
-                        slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                        if tc.id:
-                            slot["id"] = tc.id
-                        if tc.function and tc.function.name:
-                            slot["name"] += tc.function.name
-                        if tc.function and tc.function.arguments:
-                            slot["arguments"] += tc.function.arguments
-                if delta.content:
-                    yield ("content", delta.content)
+            async with aclosing(stream):
+                async for chunk in stream:
+                    if not usage_done and getattr(chunk, "usage", None):
+                        self._record_usage(used_model, chunk.usage)
+                        usage_done = True
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    if delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            idx = tc.index
+                            slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc.id:
+                                slot["id"] = tc.id
+                            if tc.function and tc.function.name:
+                                slot["name"] += tc.function.name
+                            if tc.function and tc.function.arguments:
+                                slot["arguments"] += tc.function.arguments
+                    if delta.content:
+                        yield ("content", delta.content)
             if pending:
                 yield (
                     "tool_calls",
@@ -285,6 +323,8 @@ class LLMClient:
                     ],
                 )
             self._record_success(used_model)
+        except GuardrailBlocked:
+            raise
         except Exception:
             self._record_error(used_model)
             raise

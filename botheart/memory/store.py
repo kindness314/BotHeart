@@ -6,6 +6,7 @@ from typing import Any
 
 from botheart.core.db import DB, dumps_json, loads_json
 from botheart.logging import get_logger
+from botheart.guardrails import GuardrailBlocked
 from botheart.schemas.memory import MemoryEntry, MemoryKind
 
 from botheart.memory.vector import VectorStore
@@ -62,6 +63,8 @@ class MemoryStore:
             if vecs:
                 entry.embedding = vecs[0]
                 await self.vector.upsert(entry.id, entry.embedding, self._payload(entry))
+        except GuardrailBlocked:
+            raise
         except Exception:
             log.warning("记忆向量化失败（不影响 SQLite 存储）: %s", entry.id, exc_info=True)
 

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import asyncio
+from urllib.parse import urlsplit
 
 import aiohttp
 
 from botheart.config import settings
 from botheart.logging import get_logger
+from botheart.guardrails import GuardrailBlocked, get_guardrails
 
 log = get_logger(__name__)
 
@@ -28,6 +30,7 @@ async def transcribe_voice(client, file_id: str) -> str | None:
         return None
     if not file_id:
         return None
+    get_guardrails().check_open()
     audio = await _fetch_audio(client, file_id)
     if audio is None:
         return None
@@ -40,6 +43,8 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
         resp = await client.call_action(
             "get_record", {"file": file_id, "out_format": "mp3"}
         )
+    except GuardrailBlocked:
+        raise
     except Exception:
         log.warning("get_record 调用异常", exc_info=True)
         return None
@@ -60,16 +65,21 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
                 return None
             return await asyncio.to_thread(_read_local)
         if url or path.startswith("http"):
-            async with aiohttp.ClientSession() as s:
-                async with s.get(url or path, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                    if r.status == 200:
-                        # 流式读取并硬性截断:全量 r.read() 会被大文件撑爆内存
-                        buf = bytearray()
-                        async for chunk in r.content.iter_chunked(65536):
-                            buf.extend(chunk)
-                            if len(buf) > _MAX_AUDIO_BYTES:
-                                return None
-                        return bytes(buf)
+            source = urlsplit(url or path)
+            provider = f"{source.scheme}://{source.netloc}"
+            async with get_guardrails().request(provider, operation="audio_download", billable=False):
+                async with aiohttp.ClientSession() as s:
+                    async with s.get(url or path, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                        if r.status == 200:
+                            # 流式读取并硬性截断，避免全量读入超大文件。
+                            buf = bytearray()
+                            async for chunk in r.content.iter_chunked(65536):
+                                buf.extend(chunk)
+                                if len(buf) > _MAX_AUDIO_BYTES:
+                                    return None
+                            return bytes(buf)
+    except GuardrailBlocked:
+        raise
     except Exception:
         log.warning("读取语音文件失败: %s", file_id, exc_info=True)
     return None
@@ -77,6 +87,8 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
 
 async def _transcribe(audio: bytes) -> str | None:
     """POST OpenAI 兼容 /audio/transcriptions（multipart）。"""
+    if not audio:
+        return None
     base = (settings.asr_base_url or settings.llm_base_url).rstrip("/")
     key = settings.asr_api_key or settings.llm_api_key
     if not key:
@@ -87,20 +99,21 @@ async def _transcribe(audio: bytes) -> str | None:
     form.add_field("model", settings.asr_model)
     form.add_field("file", audio, filename="voice.mp3", content_type="audio/mpeg")
     try:
-        async with aiohttp.ClientSession() as s:
-            async with s.post(
-                url,
-                data=form,
-                headers={"Authorization": f"Bearer {key}"},
-                timeout=aiohttp.ClientTimeout(total=settings.llm_timeout_s),
-            ) as r:
-                if r.status != 200:
-                    body = (await r.text())[:200]
-                    log.warning("ASR 接口返回 HTTP %s: %s", r.status, body)
-                    return None
-                data = await r.json(content_type=None)
-                text = (data.get("text") or "").strip()
-                return text or None
+        async with get_guardrails().request(base, settings.asr_model, "asr") as call:
+            async with aiohttp.ClientSession() as s:
+                async with s.post(
+                    url,
+                    data=form,
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=aiohttp.ClientTimeout(total=settings.llm_timeout_s),
+                ) as r:
+                    r.raise_for_status()
+                    data = await r.json(content_type=None)
+                    call.record_usage(data.get("usage"))
+                    text = (data.get("text") or "").strip()
+            return text or None
+    except GuardrailBlocked:
+        raise
     except Exception:
         log.warning("ASR 请求失败", exc_info=True)
         return None

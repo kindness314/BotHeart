@@ -16,6 +16,7 @@ import re
 import httpx
 
 from botheart.config import settings
+from botheart.guardrails import GuardrailBlocked
 from botheart.plugins.base import BotPlugin, PluginContext
 
 plugin = BotPlugin(
@@ -72,15 +73,16 @@ def _format(results: list[tuple[str, str, str]]) -> str:
     return "\n".join(lines)
 
 
-async def _search_bing(query: str) -> list[tuple[str, str, str]]:
-    """免 key 抓取必应结果页。"""
-    async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
-        resp = await client.get(
-            "https://www.bing.com/search",
-            params={"q": query, "setlang": "zh-CN"},
-            headers={"User-Agent": _UA},
-        )
-        resp.raise_for_status()
+async def _search_bing(ctx: PluginContext, query: str) -> list[tuple[str, str, str]]:
+    """免 key 抓取必应结果页；免费请求仍检查全局暂停。"""
+    async with ctx.guardrails.request("https://www.bing.com", operation="search", billable=False):
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://www.bing.com/search",
+                params={"q": query, "setlang": "zh-CN"},
+                headers={"User-Agent": _UA},
+            )
+            resp.raise_for_status()
     out = []
     for block in _BING_BLOCK_RE.findall(resp.text):
         m = _BING_TITLE_RE.search(block)
@@ -92,28 +94,32 @@ async def _search_bing(query: str) -> list[tuple[str, str, str]]:
     return out
 
 
-async def _search_bocha(query: str) -> list[tuple[str, str, str]]:
-    """博查 Web Search API（中文优化）。"""
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        resp = await client.post(
-            "https://api.bochaai.com/v1/web-search",
-            json={"query": query, "count": _MAX_RESULTS, "summary": True},
-            headers={"Authorization": f"Bearer {settings.search_api_key}"},
-        )
-        resp.raise_for_status()
+async def _search_bocha(ctx: PluginContext, query: str) -> list[tuple[str, str, str]]:
+    """博查 Web Search API（按请求固定计费）。"""
+    async with ctx.guardrails.request("https://api.bochaai.com/v1", operation="search") as call:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.post(
+                "https://api.bochaai.com/v1/web-search",
+                json={"query": query, "count": _MAX_RESULTS, "summary": True},
+                headers={"Authorization": f"Bearer {settings.search_api_key}"},
+            )
+            resp.raise_for_status()
+        call.record_usage({})
     pages = ((resp.json().get("data") or {}).get("webPages") or {}).get("value") or []
     return [(p.get("name", ""), p.get("summary") or p.get("snippet", ""), p.get("url", "")) for p in pages]
 
 
-async def _search_tavily(query: str) -> list[tuple[str, str, str]]:
-    """Tavily Search API。"""
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        resp = await client.post(
-            "https://api.tavily.com/search",
-            json={"query": query, "max_results": _MAX_RESULTS},
-            headers={"Authorization": f"Bearer {settings.search_api_key}"},
-        )
-        resp.raise_for_status()
+async def _search_tavily(ctx: PluginContext, query: str) -> list[tuple[str, str, str]]:
+    """Tavily Search API（按请求固定计费）。"""
+    async with ctx.guardrails.request("https://api.tavily.com", operation="search") as call:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.post(
+                "https://api.tavily.com/search",
+                json={"query": query, "max_results": _MAX_RESULTS},
+                headers={"Authorization": f"Bearer {settings.search_api_key}"},
+            )
+            resp.raise_for_status()
+        call.record_usage({})
     return [(r.get("title", ""), r.get("content", ""), r.get("url", "")) for r in resp.json().get("results") or []]
 
 
@@ -140,13 +146,15 @@ async def _web_search(ctx: PluginContext, query: str = "") -> str:
         if provider == "bocha":
             if not settings.search_api_key:
                 return "bocha 搜索需要配置 search_api_key"
-            results = await _search_bocha(q)
+            results = await _search_bocha(ctx, q)
         elif provider == "tavily":
             if not settings.search_api_key:
                 return "tavily 搜索需要配置 search_api_key"
-            results = await _search_tavily(q)
+            results = await _search_tavily(ctx, q)
         else:
-            results = await _search_bing(q)
+            results = await _search_bing(ctx, q)
+    except GuardrailBlocked:
+        raise
     except Exception as exc:
         return f"搜索失败：{exc}"
     return _format(results)

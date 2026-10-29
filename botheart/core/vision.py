@@ -11,6 +11,7 @@ import logging
 from openai import AsyncOpenAI
 
 from botheart.config import settings
+from botheart.guardrails import GuardrailBlocked, get_guardrails
 
 log = logging.getLogger(__name__)
 
@@ -31,28 +32,35 @@ async def describe_image(url: str) -> str:
         client = AsyncOpenAI(
             base_url=settings.vision_base_url or settings.llm_base_url,
             api_key=api_key,
+            max_retries=0,
         )
         kwargs: dict = {}
         # deepseek-flash 是推理模型：不关 thinking 时推理会烧光 max_tokens 导致输出为空
         # （实测 800 token 全被 reasoning 吃掉，finish_reason=length）。描述任务不需要深思
         if "deepseek" in settings.vision_model:
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-        resp = await client.chat.completions.create(
-            model=settings.vision_model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": _DESCRIBE_PROMPT},
-                        {"type": "image_url", "image_url": {"url": url}},
-                    ]
-                }
-            ],
-            max_tokens=800,
-            timeout=settings.llm_timeout_s,
-            **kwargs,
-        )
+        async with get_guardrails().request(
+            settings.vision_base_url or settings.llm_base_url, settings.vision_model, "vision"
+        ) as call:
+            resp = await client.chat.completions.create(
+                model=settings.vision_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": _DESCRIBE_PROMPT},
+                            {"type": "image_url", "image_url": {"url": url}},
+                        ]
+                    }
+                ],
+                max_tokens=800,
+                timeout=settings.llm_timeout_s,
+                **kwargs,
+            )
+            call.record_usage(getattr(resp, "usage", None))
         return (resp.choices[0].message.content or "").strip()
+    except GuardrailBlocked:
+        raise
     except Exception:
         log.warning("视觉模型描述图片失败", exc_info=True)
         return ""

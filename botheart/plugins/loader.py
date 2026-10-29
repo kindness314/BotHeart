@@ -19,6 +19,7 @@ from typing import Any, Callable
 from botheart.config import settings
 from botheart.core.bus import EVENT_PLUGIN_LOADED, EVENT_PLUGIN_UNLOADED, EventBus
 from botheart.logging import get_logger
+from botheart.guardrails import GuardrailBlocked
 from botheart.schemas.message import ChatMessage
 
 from botheart.plugins.base import BotPlugin, Command, PluginContext, Rule, StopProcessing
@@ -44,6 +45,8 @@ class PluginLoader:
         try:
             ctx = self.ctx_builder()
             return ctx.bus if ctx is not None else None
+        except GuardrailBlocked:
+            raise
         except Exception:
             return None
 
@@ -59,6 +62,8 @@ class PluginLoader:
             return
         try:
             await self._bus.emit(event, payload)
+        except GuardrailBlocked:
+            raise
         except Exception:
             log.exception("插件事件发送失败: %s", event)
 
@@ -96,6 +101,8 @@ class PluginLoader:
         """导入单个模块并注册其中的 plugin 实例。"""
         try:
             module = self._import_module(import_name, path)
+        except GuardrailBlocked:
+            raise
         except Exception:
             log.exception("插件模块导入失败: %s", path)
             return
@@ -198,10 +205,14 @@ class PluginLoader:
                             if Path(mod_path) == p:
                                 try:
                                     await self.reload(name)
+                                except GuardrailBlocked:
+                                    raise
                                 except Exception:
                                     log.exception("插件热重载失败: %s", p)
                                 break
             except asyncio.CancelledError:
+                raise
+            except GuardrailBlocked:
                 raise
             except Exception:
                 log.exception("插件目录监听异常退出")
@@ -286,6 +297,8 @@ class PluginLoader:
                 result = await rule.fn(ctx, msg)
             except StopProcessing:
                 return True
+            except GuardrailBlocked:
+                raise
             except Exception:
                 log.exception("插件规则执行异常: %s", rule)
                 continue
@@ -319,6 +332,8 @@ class PluginLoader:
             result = await cmd.fn(ctx, msg, args)
         except StopProcessing:
             return True
+        except GuardrailBlocked:
+            raise
         except Exception:
             log.exception("插件命令执行异常: /%s", cmd.name)
             return True
@@ -389,6 +404,8 @@ class PluginLoader:
                         return "工具参数必须是 JSON 对象"
                     result = await tool.fn(ctx, **kwargs)
                     return str(result) if result is not None else ""
+                except GuardrailBlocked:
+                    raise
                 except Exception as exc:
                     log.exception("工具 %s 执行出错", name)
                     return f"工具执行出错：{exc}"

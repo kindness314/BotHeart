@@ -7,6 +7,7 @@ import time
 from botheart.adapters.base import Adapter
 from botheart.adapters.onebot11.client import OneBot11Client
 from botheart.config import settings
+from botheart.guardrails import GuardrailBlocked
 from botheart.core.bus import (
     EVENT_ADAPTER_CONNECTED,
     EVENT_ADAPTER_DISCONNECTED,
@@ -52,6 +53,7 @@ class OneBot11Adapter(Adapter):
         self._self_id: str = ""
         self._bot_name: str = ""
         self._name_cache: dict[str, tuple[str, float]] = {}  # qq -> (昵称, 获取时间)，10 分钟 TTL
+        self._seen_messages: dict[tuple[str, str, str, str], None] = {}
 
     def _make_client(self) -> OneBot11Client:
         return OneBot11Client(
@@ -104,6 +106,17 @@ class OneBot11Adapter(Adapter):
             return
         sender = data.get("sender") or {}
         user_id = str(data.get("user_id") or "")
+        if user_id and user_id == str(data.get("self_id") or self._self_id):
+            return
+        message_id = str(data.get("message_id") or "")
+        if message_id:
+            channel_id = str(data.get("group_id") or "") if message_type == "group" else user_id
+            key = (str(data.get("self_id") or self._self_id), f"{message_type}:{channel_id}", user_id, message_id)
+            if key in self._seen_messages:
+                return
+            self._seen_messages[key] = None  # 在首次 await 前登记，覆盖并发重推的 ASR
+            if len(self._seen_messages) > 2048:
+                self._seen_messages.pop(next(iter(self._seen_messages)))
         if message_type == "group":
             channel = ChatChannel(
                 platform=Platform.QQ,
@@ -121,7 +134,12 @@ class OneBot11Adapter(Adapter):
         segments = self._to_segments(data.get("message") or [])
         # 语音转写：ASR 开启时把语音段替换为文本段（失败保留原段 → [语音] 占位）
         if settings.asr_enabled and any(s.type == SegmentType.VOICE for s in segments):
-            segments = await self._transcribe_voice_segments(segments)
+            try:
+                segments = await self._transcribe_voice_segments(segments)
+            except GuardrailBlocked as exc:
+                # 只终止当前事件；长期收信任务保留，人工恢复后可处理新消息。
+                log.info("语音消息处理已暂停：%s", exc)
+                return
         mentioned = False
         if message_type == "group" and self._self_id:
             mentioned = any(

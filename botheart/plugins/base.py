@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Awaitable, Callable
 
 from botheart.core.bus import EVENT_MESSAGE_SENT
+from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.schemas.memory import MemoryEntry, MemoryKind
 from botheart.schemas.message import ChatChannel, ChatMessage, text_segment
 
@@ -29,16 +30,19 @@ class PluginContext:
         approval=None,
         consolidator=None,
         scheduler=None,
+        tasks=None,
     ) -> None:
         self.bus = bus
         self.db = db
         self.llm = llm
+        self.guardrails = get_guardrails()
         self.adapters = adapters  # AdapterRegistry 或 None
         self.memory_store = memory_store  # MemoryStore 或 None
         self.orchestrator = orchestrator
         self.approval = approval  # ApprovalService 或 None
         self.consolidator = consolidator  # MemoryConsolidator 或 None（/梦境 手动固化用）
         self.scheduler = scheduler  # SchedulerService（定时提醒）
+        self.tasks = tasks  # TaskStore（任务板）
         # 由 PluginLoader 注入：
         self.commands: list[Command] = []  # 全部插件的 Command 元数据（help 插件使用）
         self.is_owner_fn: Callable[[ChatMessage], Awaitable[bool]] | None = None
@@ -71,6 +75,8 @@ class PluginContext:
         )
         try:
             await self.memory_store.add(entry)
+        except GuardrailBlocked:
+            raise
         except Exception:
             # 记忆写失败不应影响消息回复
             pass

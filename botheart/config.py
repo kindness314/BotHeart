@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -53,6 +54,8 @@ class Settings(BaseSettings):
     llm_chat_model: str = "gpt-4o-mini"
     # 强模型：复杂任务/工具调用/记忆整理
     llm_think_model: str = "gpt-4o"
+    # pro 禁令：开启时禁止任何角色使用 pro 级模型（按模型名分词含 "pro" 判定），防高单价模型烧钱
+    llm_block_pro: bool = True
     llm_embed_model: str = "text-embedding-3-small"
     llm_temperature: float = Field(0.85, ge=0.0, le=2.0)
     # LLM 单次请求超时（秒）：超时断开防通道锁被占死（SDK 默认 600s 太长）
@@ -88,6 +91,17 @@ class Settings(BaseSettings):
     asr_api_key: str = ""
     # ASR 模型名（如 whisper-1、FunAudioLLM/SenseVoiceSmall）
     asr_model: str = ""
+    # ---- GitHub 提醒 ----
+    # 监控仓库：逗号分隔的 owner/repo，例如 "NapNeko/NapCatQQ,owner/repo"
+    github_repos: str = ""
+    # 可选 GitHub Token（私有仓库或提高 API 限额；公开仓库可留空）
+    github_token: str = ""
+    # 轮询间隔（分钟）
+    github_poll_min: int = Field(5, ge=1, le=1440)
+    # 通知目标：qq:private:123 / qq:group:456；留空则发给 owner_binding
+    github_notify_channel: str = ""
+    # 首次启动是否补发当前已有的 issue/PR（默认只提醒之后新增的）
+    github_notify_existing: bool = False
     # ---- 安全与限流 ----
     # Web 面板监听地址（原生运行时生效；Docker 内固定 0.0.0.0）
     web_host: str = "127.0.0.1"
@@ -111,10 +125,16 @@ class Settings(BaseSettings):
     embed_local_model: str = "BAAI/bge-small-zh-v1.5"
     # ---- 代码沙箱 ----
     sandbox_enabled: bool = False
+    sandbox_backend: Literal["docker", "gvisor"] = "docker"
+    sandbox_executor_url: str = "http://sandbox-executor:8099"
+    sandbox_executor_token_file: Path = Path("/run/secrets/sandbox_token")
+    sandbox_exec_timeout: int = Field(120, ge=1, le=1800)
+    sandbox_net_requires_approval: bool = True
+    sandbox_max_concurrent: int = Field(1, ge=1, le=4)
     sandbox_image: str = "botheart-sandbox:latest"
     sandbox_pool_size: int = Field(2, ge=0, le=20)
     sandbox_timeout: int = Field(30, ge=1, le=300)
-    # 沙箱执行失败后的重试次数（超时/容器异常等；0=不重试）
+    # 仅无网 Docker 执行失败后的重试次数；联网执行始终不重试
     sandbox_retry_attempts: int = Field(1, ge=0, le=5)
 
     # ---- 主动对话 ----
