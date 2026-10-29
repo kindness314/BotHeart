@@ -24,7 +24,7 @@ from typing import Any, Callable, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from botheart.core.bus import EVENT_PERSONA_CHANGED
 from botheart.core.db import loads_json
