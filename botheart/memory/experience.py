@@ -67,6 +67,23 @@ def _is_private(channel_key: str) -> bool:
     return len(parts) == 3 and parts[1] == "private"
 
 
+def valid_experience_sql(alias: str = "e") -> str:
+    """「仍可作证的经历」SQL 条件（供经历读取与成长证据共用）。
+
+    有效 = 未被显式作废，且每个来源消息都仍存在、未被撤回。来源消息被删除
+    （悬空来源关联）与撤回同样处理：经历内容可能来自已删除的私人内容，一律
+    不可注入。没有来源关联的行动经历不受影响。
+    """
+    return (
+        f" COALESCE({alias}.invalidated_at, 0) = 0"
+        f" AND NOT EXISTS ("
+        f"   SELECT 1 FROM experience_sources s"
+        f"   LEFT JOIN messages m ON m.id = s.message_id"
+        f"   WHERE s.experience_id = {alias}.id"
+        f"   AND (m.id IS NULL OR COALESCE(m.recalled_at, 0) > 0))"
+    )
+
+
 def experience_from_row(row: dict[str, Any]) -> Experience:
     return Experience(
         id=row["id"],
@@ -233,8 +250,11 @@ class ExperienceStore:
             for message_id in source_message_ids:
                 if not message_id:
                     continue
-                await self.db.execute(
-                    "INSERT OR IGNORE INTO experience_sources(experience_id, message_id) VALUES (?,?)",
+                # 只关联真实存在的消息：悬空来源关联会让行动证据无法判断有效性
+                # （触发消息未被持久化时，行动本身仍可作为独立证据）
+                await self.db.execute_mod(
+                    "INSERT OR IGNORE INTO experience_sources(experience_id, message_id)"
+                    " SELECT ?, id FROM messages WHERE id=?",
                     (row["id"], message_id),
                 )
             log.info("行动经历: %s %s（%s）", name, outcome, context.channel_key)
@@ -251,10 +271,7 @@ class ExperienceStore:
             "SELECT e.* FROM experiences e"
             " WHERE e.channel_key = ?"
             " AND (e.person_id = ? OR e.person_id = '')"
-            " AND COALESCE(e.invalidated_at, 0) = 0"
-            " AND NOT EXISTS ("
-            "   SELECT 1 FROM experience_sources s JOIN messages m ON m.id = s.message_id"
-            "   WHERE s.experience_id = e.id AND COALESCE(m.recalled_at, 0) > 0)"
+            f" AND{valid_experience_sql('e')}"
             " ORDER BY e.occurred_at ASC, e.id ASC LIMIT ?",
             (context.channel_key, context.person_id, limit),
         )
@@ -277,10 +294,7 @@ class ExperienceStore:
             f" WHERE e.episode_id IN ({placeholders})"
             " AND e.channel_key = ?"
             " AND (e.person_id = ? OR e.person_id = '')"
-            " AND COALESCE(e.invalidated_at, 0) = 0"
-            " AND NOT EXISTS ("
-            "   SELECT 1 FROM experience_sources s JOIN messages m ON m.id = s.message_id"
-            "   WHERE s.experience_id = e.id AND COALESCE(m.recalled_at, 0) > 0)"
+            f" AND{valid_experience_sql('e')}"
             " ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?",
             (*ids, context.channel_key, context.person_id, limit),
         )
@@ -312,3 +326,45 @@ class ExperienceStore:
             (now, channel_key, platform_message_id),
         )
         return affected
+
+    async def forget_messages(self, message_ids: list[str]) -> list[str]:
+        """显式删除请求：物理清除消息与来源经历（含私人内容），返回受影响经历 id。
+
+        与「记忆衰减」不同，这里不再保留副本：消息行、来源关联和经历行在同一事务
+        内删除。删除后仍留在 `growth_evidence` 里的关联自然指向不存在的经历，
+        读取路径按不可作证处理；调用方据此让关联成长条目显式退役（事件只记状态）。
+        只删除消息（无经历）也允许，重复删除幂等。
+        """
+        ids = [m for m in dict.fromkeys(message_ids or []) if m]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        source_keys = [f"msg:{m}" for m in ids]
+        key_placeholders = ",".join("?" for _ in source_keys)
+        async with self.db.transaction():
+            rows = await self.db.query(
+                "SELECT DISTINCT experience_id AS id FROM experience_sources"
+                f" WHERE message_id IN ({placeholders})"
+                f" UNION SELECT id FROM experiences WHERE source_key IN ({key_placeholders})",
+                (*ids, *source_keys),
+            )
+            experience_ids = [row["id"] for row in rows]
+            if not experience_ids:
+                await self.db.execute_mod(
+                    f"DELETE FROM messages WHERE id IN ({placeholders})", tuple(ids)
+                )
+                return []
+            exp_placeholders = ",".join("?" for _ in experience_ids)
+            await self.db.execute_mod(
+                f"DELETE FROM experience_sources WHERE message_id IN ({placeholders})"
+                f" OR experience_id IN ({exp_placeholders})",
+                (*ids, *experience_ids),
+            )
+            await self.db.execute_mod(
+                f"DELETE FROM messages WHERE id IN ({placeholders})", tuple(ids)
+            )
+            await self.db.execute_mod(
+                f"DELETE FROM experiences WHERE id IN ({exp_placeholders})", tuple(experience_ids)
+            )
+        log.info("删除请求：清除 %d 条消息、%d 条经历", len(ids), len(experience_ids))
+        return experience_ids

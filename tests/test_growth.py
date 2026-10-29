@@ -9,7 +9,12 @@ import time
 
 import pytest
 
-from botheart.agent.growth import GrowthService, _content_key
+from botheart.agent.growth import (
+    GrowthItemNotFound,
+    GrowthRevisionConflict,
+    GrowthService,
+    _content_key,
+)
 from botheart.memory.experience import ExperienceStore
 from botheart.schemas.growth import GrowthContext, ReflectionProposal
 
@@ -873,3 +878,263 @@ async def test_active_trait_survives_restart(tmp_path):
         assert [(i.id, i.status, i.kind) for i in selected] == [(item.id, "active", "trait")]
     finally:
         await reopened.close()
+
+
+# ---- 纠正、撤销与证据失效闭环 ----
+
+
+async def make_active_tracked(
+    db, *, prefix="t", content="我好像越来越喜欢爵士乐", platform_prefix="pm"
+):
+    """带平台消息 id 的 active trait：平台撤回事件可以把它撤证。"""
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    pm1, pm2 = f"{platform_prefix}{prefix}1", f"{platform_prefix}{prefix}2"
+    e1, ep1 = await captured(
+        db, f"{prefix}1", content="这周我们聊了很多爵士乐", ts=1000.0, platform_msg_id=pm1
+    )
+    e2, ep2 = await captured(
+        db, f"{prefix}2", content="今天又聊了一整晚爵士乐", ts=1000.0 + DAY, platform_msg_id=pm2
+    )
+    item = (
+        await GrowthService(db, FakeLLM(proposals(proposal(content, [e1, e2])))).reflect(ctx, [ep1, ep2])
+    )[0]
+    await GrowthService(db, GrowthRoutingLLM(review=[decisions(decision(item.id))])).review(ctx, [])
+    row = await item_row(db, item.id)
+    assert row["status"] == "active"
+    current = await GrowthService(db, FakeLLM())._item(item.id)
+    return current, (pm1, pm2)
+
+
+async def test_select_excludes_item_immediately_after_evidence_recall(db):
+    """撤回后下一次 select 立即排除（不等固化）；部分撤证仍有有效支持时保留。"""
+    await bind(db)
+    item, (pm1, pm2) = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    svc = GrowthService(db, FakeLLM())
+    store = ExperienceStore(db)
+    assert [i.id for i in await svc.select(ctx)] == [item.id]
+
+    assert await store.recall_messages(PRIVATE, pm1) == 1
+    assert [i.id for i in await svc.select(ctx)] == [item.id]
+    assert await svc.retire_withdrawn(PRIVATE) == []
+    assert (await item_row(db, item.id))["status"] == "active"
+
+    assert await store.recall_messages(PRIVATE, pm2) == 1
+    assert await svc.select(ctx) == []
+    # select 只读：立即排除不等于改状态
+    assert (await item_row(db, item.id))["status"] == "active"
+
+
+async def test_recall_retires_unbacked_item_with_explicit_reason(db):
+    """支持证据全部撤回时显式退役，理由标为撤回；事件不保留来源原文。"""
+    await bind(db)
+    item, (pm1, pm2) = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    svc = GrowthService(db, FakeLLM())
+    store = ExperienceStore(db)
+    await store.recall_messages(PRIVATE, pm1)
+    await store.recall_messages(PRIVATE, pm2)
+
+    retired = await svc.retire_withdrawn(PRIVATE)
+    assert [i.id for i in retired] == [item.id]
+    row = await item_row(db, item.id)
+    assert row["status"] == "retired"
+    assert row["retired_reason"].startswith("撤回")
+    assert await svc.select(ctx) == []
+
+    event = (
+        await db.query(
+            "SELECT kind, detail FROM growth_events WHERE item_id=? ORDER BY id DESC LIMIT 1", (item.id,)
+        )
+    )[0]
+    assert event["kind"] == "retired"
+    detail = json.loads(event["detail"])
+    assert detail["from_status"] == "active"
+    assert "content" not in detail  # 撤回后事件不复制敏感原文
+    # 再跑一次不重复退役、也不重复推进 revision
+    assert await svc.retire_withdrawn(PRIVATE) == []
+    assert (await item_row(db, item.id))["revision"] == row["revision"]
+
+
+async def test_compressed_archive_does_not_invalidate_evidence(db):
+    """历史压缩（archived=1、recalled_at=0）不代表撤回：仍可注入。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    svc = GrowthService(db, FakeLLM())
+    await db.execute("UPDATE messages SET archived=1 WHERE channel_key=?", (PRIVATE,))
+    assert [i.id for i in await svc.select(ctx)] == [item.id]
+    assert await svc.retire_withdrawn(PRIVATE) == []
+    assert (await item_row(db, item.id))["status"] == "active"
+
+
+async def test_deleted_source_message_is_not_injectable(db):
+    """来源消息被物理删除（留下悬空来源关联）→ 经历不可注入。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    await db.execute("DELETE FROM messages WHERE id IN (?,?)", ("t1", "t2"))
+    assert await GrowthService(db, FakeLLM()).select(ctx) == []
+    # 条目本身不被只读的 select 改动
+    assert (await item_row(db, item.id))["status"] == "active"
+
+
+async def test_missing_experience_row_is_not_injectable(db):
+    """证据经历整行缺失（被删除）→ 支持证据无效，条目不再注入。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    await db.execute("DELETE FROM experiences WHERE source_key IN ('msg:t1','msg:t2')")
+    assert await GrowthService(db, FakeLLM()).select(ctx) == []
+
+
+async def test_correct_requires_matching_revision_and_retires(db):
+    """用户纠正按 revision 条件更新；旧 revision 返回可识别冲突，不静默覆盖。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    svc = GrowthService(db, FakeLLM())
+    corrected = await svc.correct(item.id, item.revision, reason="她其实并不喜欢爵士乐")
+    assert corrected.id == item.id
+    assert corrected.status == "retired"
+    assert corrected.revision == item.revision + 1
+    assert corrected.retired_reason == "用户纠正：她其实并不喜欢爵士乐"
+
+    events = await db.query("SELECT kind, detail FROM growth_events WHERE item_id=? ORDER BY id", (item.id,))
+    assert events[-1]["kind"] == "corrected"
+    detail = json.loads(events[-1]["detail"])
+    assert detail["from_status"] == "active"
+    assert detail["content"] == item.content  # 历史可重建；内容本身不被改写
+
+    with pytest.raises(GrowthRevisionConflict) as conflict:
+        await svc.correct(item.id, item.revision, reason="过期界面的再次提交")
+    assert conflict.value.item_id == item.id
+    assert conflict.value.expected_revision == item.revision
+    assert conflict.value.actual_revision == corrected.revision
+    assert (await item_row(db, item.id))["retired_reason"] == "用户纠正：她其实并不喜欢爵士乐"
+
+    with pytest.raises(GrowthItemNotFound):
+        await svc.correct("does-not-exist", 1, reason="无此条目")
+    with pytest.raises(ValueError):
+        await svc.correct(item.id, corrected.revision, reason="   ")
+
+
+async def test_correct_replacement_is_unverified_candidate(db):
+    """replacement 落为无证据候选：不是已发生经验，也不越过晋升资格。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    svc = GrowthService(db, FakeLLM())
+    await svc.correct(
+        item.id,
+        item.revision,
+        reason="她更喜欢安静的相处",
+        replacement="我喜欢安静一点的夜晚",
+    )
+
+    rows = await item_rows(db)
+    assert len(rows) == 2
+    replacement = next(r for r in rows if r["id"] != item.id)
+    assert (replacement["status"], replacement["kind"], replacement["revision"]) == (
+        "candidate",
+        "insight",
+        1,
+    )
+    assert (
+        await db.query("SELECT COUNT(*) AS c FROM growth_evidence WHERE item_id=?", (replacement["id"],))
+    )[0]["c"] == 0
+    # 没有登记新经历：replacement 不能冒充“已经发生过的经验”
+    assert (await db.query("SELECT COUNT(*) AS c FROM experiences"))[0]["c"] == 2
+    assert await svc.select(ctx) == []
+
+    # 没有支持证据的候选不进入审查（资格门槛先拦住），模型不能把它直接抬成 active
+    llm = GrowthRoutingLLM(review=[decisions(decision(replacement["id"]))])
+    assert await GrowthService(db, llm).review(ctx, []) == []
+    assert llm.review_calls == 0
+    assert (await item_row(db, replacement["id"]))["status"] == "candidate"
+
+    events = await db.query(
+        "SELECT kind, detail FROM growth_events WHERE item_id=? ORDER BY id", (replacement["id"],)
+    )
+    assert [e["kind"] for e in events] == ["created"]
+    detail = json.loads(events[0]["detail"])
+    assert detail["origin"] == "user_correction"
+    assert detail["replaces"] == item.id
+
+    # 用户第二次纠正又拿回旧内容：退役条目不会被“替换”复活
+    current = await item_row(db, item.id)
+    again = await svc.correct(
+        item.id, int(current["revision"]), reason="再想了一下", replacement=item.content
+    )
+    assert again.id == item.id
+    assert (await item_row(db, item.id))["status"] == "retired"
+    assert len(await item_rows(db)) == 2
+
+
+async def test_repeated_reflection_does_not_resurrect_corrected_item(db):
+    """用户纠正退役后，同一内容的旧反思重放不会复活条目、也不追加支持。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    svc = GrowthService(db, FakeLLM())
+    corrected = await svc.correct(item.id, item.revision, reason="不要这样记住我")
+
+    e3, ep3 = await captured(db, "t3", content="今天又在聊爵士乐", ts=1000.0 + 2 * DAY)
+    touched = await GrowthService(
+        db, FakeLLM(proposals(proposal(item.content, [e3])))
+    ).reflect(ctx, [ep3])
+    assert [i.id for i in touched] == [item.id]
+    assert len(await item_rows(db)) == 1
+    row = await item_row(db, item.id)
+    assert (row["status"], row["revision"]) == ("retired", corrected.revision)
+    assert (
+        await db.query("SELECT COUNT(*) AS c FROM growth_evidence WHERE experience_id=?", (e3,))
+    )[0]["c"] == 0
+    assert await svc.select(ctx) == []
+
+
+async def test_correction_is_one_transaction(db):
+    """纠正事件/状态/revision 同事务：写事件失败时状态与 revision 回滚。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    svc = GrowthService(db, FakeLLM())
+    before_events = (await db.query("SELECT COUNT(*) AS c FROM growth_events"))[0]["c"]
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("事件写入失败")
+
+    svc._append_event = boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await svc.correct(item.id, item.revision, reason="事务测试")
+
+    row = await item_row(db, item.id)
+    assert (row["status"], row["revision"], row["retired_reason"]) == ("active", item.revision, "")
+    assert (await db.query("SELECT COUNT(*) AS c FROM growth_events"))[0]["c"] == before_events
+
+
+async def test_forget_messages_retires_items_and_keeps_events_content_free(db):
+    """删除请求：私人内容物理清除，关联条目显式退役，事件只留无内容状态记录。"""
+    await bind(db)
+    item, _ = await make_active_tracked(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    svc = GrowthService(db, FakeLLM())
+    forgotten = await svc.forget_messages(["t1", "t2"], reason="用户要求删除")
+    assert [i.id for i in forgotten] == [item.id]
+
+    row = await item_row(db, item.id)
+    assert row["status"] == "retired"
+    assert row["retired_reason"] == "删除：用户要求删除"
+    assert (await db.query("SELECT COUNT(*) AS c FROM messages"))[0]["c"] == 0
+    assert (await db.query("SELECT COUNT(*) AS c FROM experiences"))[0]["c"] == 0
+    assert (await db.query("SELECT COUNT(*) AS c FROM experience_sources"))[0]["c"] == 0
+    assert await svc.select(ctx) == []
+
+    event = (
+        await db.query(
+            "SELECT kind, detail FROM growth_events WHERE item_id=? ORDER BY id DESC LIMIT 1", (item.id,)
+        )
+    )[0]
+    assert event["kind"] == "retired"
+    detail = json.loads(event["detail"])
+    assert detail["from_status"] == "active"
+    assert "content" not in detail
+    assert "爵士乐" not in event["detail"]

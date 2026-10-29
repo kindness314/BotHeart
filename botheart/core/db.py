@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 import aiosqlite
 
@@ -198,12 +199,15 @@ class DB:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
+        # 事务深度：>0 时 execute* 不再自行提交，由 transaction() 统一提交/回滚
+        self._tx_depth = 0
     async def init(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         if self._conn is not None:
             # 重复初始化（迁移验证/热重启）不能泄漏旧连接：aiosqlite 工作线程会残留
             await self._conn.close()
             self._conn = None
+        self._tx_depth = 0
         self._conn = await aiosqlite.connect(self.path)
         self._conn.row_factory = aiosqlite.Row
         # WAL：读写并发不互锁（聊天写入频繁，默认 journal 模式高并发会锁库）；
@@ -284,21 +288,51 @@ class DB:
             raise RuntimeError("数据库未初始化，请先调用 await db.init()")
         return self._conn
 
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator["DB"]:
+        """把多条写语句合成一个事务：要么全部生效，要么全部回滚。
+
+        事务内的 execute* 不再自行提交；嵌套调用复用最外层事务。BEGIN IMMEDIATE
+        立即拿写锁，避免读到半途状态后再被别处提交打断。事务体应只做短小的数据库
+        操作（不要在里面调模型/网络），否则会长时间独占写锁。
+        """
+        if self._tx_depth:
+            self._tx_depth += 1
+            try:
+                yield self
+            finally:
+                self._tx_depth -= 1
+            return
+        await self.conn.execute("BEGIN IMMEDIATE")
+        self._tx_depth = 1
+        try:
+            yield self
+        except BaseException:
+            self._tx_depth = 0
+            await self.conn.rollback()
+            raise
+        else:
+            self._tx_depth = 0
+            await self.conn.commit()
+
     async def execute(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回 lastrowid。"""
         cur = await self.conn.execute(sql, params)
-        await self.conn.commit()
+        if not self._tx_depth:
+            await self.conn.commit()
         return cur.lastrowid or 0
 
     async def execute_mod(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回受影响行数（条件更新判成败用）。"""
         cur = await self.conn.execute(sql, params)
-        await self.conn.commit()
+        if not self._tx_depth:
+            await self.conn.commit()
         return cur.rowcount
 
     async def execute_many(self, sql: str, seq: list[tuple]) -> None:
         await self.conn.executemany(sql, seq)
-        await self.conn.commit()
+        if not self._tx_depth:
+            await self.conn.commit()
 
     async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         cur = await self.conn.execute(sql, params)

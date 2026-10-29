@@ -4,8 +4,9 @@
 账本接入真实链路：固化时先摄取双方完整互动，再按原规则精选长期记忆；编排器在工具/发送
 的真实结局处登记行动经历。P2 增加了**只观察、不注入**的候选反思：从真实经历生成
 `candidate` 条目。P3 第一部分加入人格三层（根基 / 初始气质 / 成长倾向）与成长状态机：
-`candidate → active(trait) → retired`，晋升有资格门槛与审查判断。提示词注入、纠正入口
-与全局晋升仍未实现，因此**不能据此认为成长功能已在对话中生效**。
+`candidate → active(trait) → retired`，晋升有资格门槛与审查判断；用户纠正、撤回与
+删除请求会让关联条目立即失效并显式退役。提示词注入、面板入口与全局晋升仍未实现，
+因此**不能据此认为成长功能已在对话中生效**。
 
 ## 与 memories 的分工
 
@@ -51,6 +52,12 @@
 - 撤回先于摄取的顺序同样安全：摄取时直接记为已失效，不会成为有效证据。
 - 心自己的回复会把**实际发送返回的平台消息 id** 回填到 `messages.platform_msg_id`
   （拆条回复以逗号分隔多个 id）。撤回其中任一条都会命中该行，使对应 `self` 经历失效。
+- 来源消息被删除（`experience_sources` 留下悬空关联）与撤回同样处理：该经历不再可见、
+  不再作为有效证据。经历是否有效由 `valid_experience_sql()` 统一判定（未作废 + 每个来源
+  消息仍存在且未撤回）；没有来源关联的行动经历不受影响。
+- `ExperienceStore.forget_messages(ids)` 是显式删除请求：同一事务内物理删除消息行、
+  来源关联与整条经历（含私人内容）。经历账本**不随 memories 衰减删除**，只有这个显式
+  入口会清除内容。
 - 已知限制：适配器没有返回平台 id 时（连接断开丢弃、控制台测试台、部分平台）不假填，
   `platform_msg_id` 留空，这类 `self` 经历无法被平台撤回事件撤证。反思与成长检验路径
   必须把“来源不可撤证”的 `self` 证据按不可撤证处理，不能当作已确认事实。
@@ -183,9 +190,11 @@
 | `active` | `trait` | 经审查生效的成长倾向（关系内） |
 | `retired` | 保持退役前的 `kind` | 已退役：反例/纠正/撤回（理由写在 `retired_reason`）。候选直接退役仍是 `insight`，只有晋升过又退役的才是 `trait` |
 
-- 每次状态或条件变更 `revision + 1`，并追加 `growth_events`（`promoted` /
-  `retired` / `conditioned`）；事件 `detail` 里保存变更前的 `status`/`kind`/
-  `condition` 与**完整旧内容**，内容本身从不被改写，历史可由此重建。
+- 每次状态或条件变更 `revision + 1`，并追加 `growth_events`（`created` /
+  `evidence` / `promoted` / `retired` / `conditioned` / `corrected`）。审查与
+  用户纠正的事件 `detail` 保存变更前的 `status`/`kind`/`condition` 与完整旧内容，
+  内容本身从不被改写，历史可由此重建；撤回/删除触发的事件只保留状态与理由，
+  不复述来源原文。
 - 状态变更用 `WHERE revision = ?` 条件更新：旧 revision 的审查结果不会覆盖新状态。
 - insight 永远不直接注入；只有 `active` 且 `kind=trait` 的条目会被 `select` 返回。
 
@@ -221,12 +230,38 @@
 只有支持证据**全部**无效（`no_valid_support`）或全部只是用户命令
 （`command_only_support`）时整条提案才被拒绝。
 
+### 纠正、撤回与删除（P3 第二部分）
+
+- **用户纠正** `GrowthService.correct(item_id, expected_revision, *, reason, replacement=None)`：
+  - 条目按 `revision` 条件退役；旧 revision 抛 `GrowthRevisionConflict`（带 `expected_revision`
+    与 `actual_revision`），不静默覆盖；条目不存在抛 `GrowthItemNotFound`。理由为空拒绝。
+  - 纠正事件、状态与 `revision + 1` 在同一事务内提交：事件写入失败时全部回滚。
+  - `retired_reason` 以「用户纠正：」开头；审查判定的反例保留模型理由；撤回/删除分别以
+    「撤回：」「删除：」开头。三者与自然遗忘区分，不混写。
+  - 退役后同一内容的旧反思重放不会复活条目：`_merge` 对 retired 条目只回取、不追加证据、
+    不推进 revision。
+- **replacement**：只写为 `candidate` / `insight`、零证据的新条目；不创建 `experiences`，
+  不能冒充“已发生过的经验”。它仍须满足晋升资格（两个不同 episode、两个 UTC 日期）并
+  经过审查，因此不会直接注入；与已退役条目同文时不会被复活。事件记录
+  `origin=user_correction` 与被替代条目 id。
+- **撤回联动**：`retire_withdrawn(channel_key)` 扫描支持证据已全部失效（撤回/来源删除）
+  的 candidate/active 条目并显式退役，事件只写状态与理由、**不复制来源原文**。平台撤回
+  事件在 `recall_messages` 之后调用它；`select` 自身也即时排除无效证据，不等下一轮固化。
+- **删除联动**：`forget_messages(message_ids)` 先物理清除内容，再退役失去全部支持的条目
+  （理由「删除：…」）。检查按经历关联而不是 scope 进行，所以同一经历支持的所有条目——
+  包括未来跨范围推广产生的子条目——都会被联动处理；本轮没有 `global` 条目。
+- 压缩归档（`archived=1`、`recalled_at=0`）不触发撤证：仍可注入。
+- 已知限制：`claim_generation` 在请求前登记指纹；若模型调用失败，同一输入不会自动重试
+  （只有输入变化才会重新请求）。失败会留在 `growth_reflections`（`failed`）供排查，但
+  本轮不实现失败释放/TTL。
+
 ### 选取（select）
 
 `GrowthService.select(context, limit=6)` 返回本上下文的有效 active trait：
 
 - 只取该 `(channel_key, person_id)`；其他人物、群聊都不会拿到。
-- 至少一条支持经历仍有效（未撤回 / 未失效），否则不返回（失效联动由 Task 6 补齐）。
+- 每条支持经历都必须仍有效（未撤回、来源未删除、经历未作废）；一条有效支持都没有的条目
+  立即不返回。消息撤回/删除后无需等待固化或重启。
 - 最多 6 条只是**本次 prompt 的选取限额**：未入选不会被退役，也不会因为被查看而
   增加支持或改变 revision。
 
@@ -239,5 +274,7 @@
 ## 尚未完成
 
 - 提示词注入与面板查看在后续任务：`select` 目前没有对话路径消费者，成长只影响
-  状态记录，不影响回复。
-- 撤回证据的即时排除、用户纠正入口（Task 6）与全局晋升政策（未批准）仍未实现。
+  状态记录，不影响回复；纠正目前只有服务接口，面板入口未接。
+- 全局晋升政策未批准：`scope=global` 在提案阶段即拒绝，因此不存在跨范围子条目；
+  删除/撤回联动按经历关联检查，未来若启用子条目也不会漏。
+- 生成失败后的同输入自动重试（失败释放/TTL）未实现（见上节已知限制）。

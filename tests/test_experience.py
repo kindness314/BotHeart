@@ -792,3 +792,34 @@ async def test_text_reported_failure_keeps_raw_content(db):
     assert "缺少表达式" in result
     row = await db.query_one("SELECT content FROM experiences WHERE actor='tool'")
     assert "缺少表达式" in row["content"], "反思路径要能读到失败原文，不能只信 outcome"
+
+
+# ---- 删除来源与证据失效 ----
+
+
+async def test_deleted_source_message_is_not_visible(db):
+    """来源消息被删除但来源关联残留：经历不再可见（缺失来源按不可注入处理）。"""
+    await bind(db)
+    await add_message(db, "m1", ts=1000.0)
+    store = ExperienceStore(db)
+    assert await store.capture_messages() == 1
+    await db.execute("DELETE FROM messages WHERE id='m1'")
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    assert await store.visible(ctx) == []
+    assert await store.visible_episodes(ctx, ["episode-none"]) == []
+
+
+async def test_forget_messages_clears_private_content_and_sources(db):
+    """显式删除请求：消息与经历内容物理清除，来源关联不留悬空行。"""
+    await bind(db)
+    await add_message(db, "m1", content="这是一段私人的话", ts=1000.0)
+    store = ExperienceStore(db)
+    assert await store.capture_messages() == 1
+    affected = await store.forget_messages(["m1"])
+    assert len(affected) == 1
+    assert (await db.query("SELECT COUNT(*) AS c FROM messages"))[0]["c"] == 0
+    assert (await db.query("SELECT COUNT(*) AS c FROM experiences"))[0]["c"] == 0
+    assert (await db.query("SELECT COUNT(*) AS c FROM experience_sources"))[0]["c"] == 0
+    assert await store.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)) == []
+    # 未知/重复删除是幂等的
+    assert await store.forget_messages(["m1"]) == []

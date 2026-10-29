@@ -74,6 +74,7 @@ class AgentOrchestrator:
         adapters,
         approval,
         experience: ExperienceStore | None = None,
+        growth=None,
     ) -> None:
         self.bus = bus
         self.db = db
@@ -89,6 +90,8 @@ class AgentOrchestrator:
         self.adapters = adapters
         self.approval = approval
         self.experience = experience or ExperienceStore(db)
+        # 成长联动（撤回/删除使失效证据对应的条目显式退役）；可为空（测试/精简装配）
+        self.growth = growth
         self._self_ids: dict[str, str] = {}  # platform -> bot id
         self._started = False
         self._quoted: dict[str, dict] = {}  # msg_id -> 引用消息信息（含 is_bot），防重复查询
@@ -1271,6 +1274,13 @@ class AgentOrchestrator:
             )
             for row in rows:
                 await self.experience.recall_messages(row["channel_key"], platform_id)
+                if self.growth is not None:
+                    try:
+                        # 支持证据被撤回后：立即退役失去全部支持的条目（理由标为撤回），
+                        # select 本身也已即时排除，不必等下一轮固化
+                        await self.growth.retire_withdrawn(row["channel_key"])
+                    except Exception:
+                        log.warning("成长证据失效联动失败: %s", platform_id, exc_info=True)
             log.info("消息已撤回并作废其经历来源: %s", platform_id)
         except Exception:
             log.warning("撤回处理失败: %s", msg_id, exc_info=True)

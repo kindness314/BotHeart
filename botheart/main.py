@@ -300,6 +300,7 @@ async def _build(ctx: AppContext) -> None:
         adapters=ctx.adapters,
         approval=ctx.approval,
         experience=ctx.experience,
+        growth=ctx.growth,
     )
     await ctx.orchestrator.start()
 

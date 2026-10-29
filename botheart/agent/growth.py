@@ -9,8 +9,11 @@
 - 关系内限制：条目永远留在形成它的 (channel_key, person_id)；本轮拒绝 scope=global，
   不做全局晋升。select 只返回该上下文的 active trait，且只是 prompt 选取限额，
   不因查看/未入选改变任何条目的状态或支持。
+- 纠正/撤回/删除：退役必须显式且有理由（用户纠正 / 撤回 / 删除 / 反例），replacement
+  只是无证据候选，不登记成已发生经历；失效证据使条目立即不注入，并联动显式退役。
 - 可观测：每次反思写一行 growth_reflections（completed / invalid / failed /
-  duplicate / skipped + 原因）；状态变更追加 growth_events 并保留变更前的内容。
+  duplicate / skipped + 原因）；状态变更追加 growth_events 并保留变更前状态
+  （纠正/审查事件保留旧内容；撤回/删除事件只留无敏感内容的状态记录）。
 """
 from __future__ import annotations
 
@@ -27,7 +30,7 @@ from botheart.core.db import DB
 from botheart.guardrails import GuardrailBlocked
 from botheart.logging import get_logger
 from botheart.memory.consolidate import claim_generation, generation_fingerprint
-from botheart.memory.experience import ExperienceStore
+from botheart.memory.experience import ExperienceStore, valid_experience_sql
 from botheart.schemas.growth import (
     Experience,
     ExperienceActor,
@@ -60,12 +63,7 @@ MIN_SUPPORT_DATES = 2
 MAX_REVIEW_TARGETS = 10  # 单轮审查条目上限（每条只带最多 3 条支持 + 3 条反例摘要）
 MAX_SELECTED = 6  # 单次 prompt 的选取限额；不入选不退役，也不增加支持
 
-_EVIDENCE_VALID = (
-    " COALESCE(e.invalidated_at, 0) = 0"
-    " AND NOT EXISTS ("
-    "   SELECT 1 FROM experience_sources s JOIN messages m ON m.id = s.message_id"
-    "   WHERE s.experience_id = e.id AND COALESCE(m.recalled_at, 0) > 0)"
-)
+_EVIDENCE_VALID = valid_experience_sql("e")
 
 # 用户的要求/命令与“你（心）喜欢…”式转述：只能说明对方期待什么，不能单独证明
 # 心自己的喜好已经形成。
@@ -75,6 +73,31 @@ _COMMAND_PATTERN = re.compile(
 )
 
 _WHITESPACE = re.compile(r"\s+")
+
+# 显式淘汰理由前缀：撤回/删除/用户纠正与审查判定的“反例”区分开，不混成自然遗忘。
+REASON_WITHDRAWN = "撤回"
+REASON_DELETED = "删除"
+REASON_CORRECTED = "用户纠正"
+
+
+class GrowthItemNotFound(LookupError):
+    """纠正目标不存在。"""
+
+    def __init__(self, item_id: str) -> None:
+        self.item_id = item_id
+        super().__init__(f"成长条目不存在：{item_id}")
+
+
+class GrowthRevisionConflict(Exception):
+    """乐观并发冲突：条目已被其他操作修改，旧界面/旧结果不能覆盖新状态。"""
+
+    def __init__(self, item_id: str, expected_revision: int, actual_revision: int | None) -> None:
+        self.item_id = item_id
+        self.expected_revision = int(expected_revision)
+        self.actual_revision = None if actual_revision is None else int(actual_revision)
+        super().__init__(
+            f"成长条目 {item_id} 的 revision 已变为 {self.actual_revision}（期望 {self.expected_revision}）"
+        )
 
 _REFLECTION_PROMPT = """你是 BotHeart 的反思助手。下面是从真实互动中整理出的经历，请判断其中是否有值得记为「候选认识」的内容。
 
@@ -329,6 +352,227 @@ class GrowthService:
             (context.channel_key, context.person_id, STATUS_ACTIVE, KIND_TRAIT, count),
         )
         return [await self._item(r["id"]) for r in rows]
+
+    # ---- 纠正与证据失效 ----
+    async def correct(
+        self,
+        item_id: str,
+        expected_revision: int,
+        *,
+        reason: str,
+        replacement: str | None = None,
+    ) -> GrowthItem:
+        """用户纠正：把条目显式退役，可附带一条待检验的替代认识。
+
+        - 旧 revision 冲突抛 `GrowthRevisionConflict`，不静默覆盖；条目不存在抛
+          `GrowthItemNotFound`。纠正事件、状态与 revision 在同一事务内提交。
+        - 淘汰理由以「用户纠正：」开头，区别于反例与撤回。
+        - `replacement` 只落为无证据的 candidate（insight）：它是待检验候选，
+          不登记成已发生的经历，也不能越过晋升资格；与已退役条目同文时不会复活。
+        """
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValueError("纠正必须给出理由")
+        replacement_text = _WHITESPACE.sub(" ", replacement or "").strip()
+        row = await self.db.query_one("SELECT * FROM growth_items WHERE id=?", (item_id,))
+        if row is None:
+            raise GrowthItemNotFound(item_id)
+        lock = self._locks.setdefault((row["channel_key"], row["person_id"]), asyncio.Lock())
+        async with lock:
+            async with self.db.transaction():
+                row = await self.db.query_one("SELECT * FROM growth_items WHERE id=?", (item_id,))
+                if row is None:
+                    raise GrowthItemNotFound(item_id)
+                actual = int(row["revision"])
+                if actual != int(expected_revision):
+                    raise GrowthRevisionConflict(item_id, expected_revision, actual)
+                now = time.time()
+                retired_reason = f"{REASON_CORRECTED}：{reason}"
+                detail = _state_detail(row)
+                detail.update(
+                    to_status=STATUS_RETIRED,
+                    reason=retired_reason,
+                    source="user_correction",
+                )
+                if replacement_text:
+                    detail["replacement_id"] = await self._add_replacement(
+                        row, replacement_text, item_id, now
+                    )
+                if not await self._update_state(
+                    item_id,
+                    actual,
+                    {"status": STATUS_RETIRED, "retired_reason": retired_reason},
+                    now,
+                ):
+                    current = await self.db.query_one(
+                        "SELECT revision FROM growth_items WHERE id=?", (item_id,)
+                    )
+                    raise GrowthRevisionConflict(
+                        item_id, expected_revision, int(current["revision"]) if current else None
+                    )
+                await self._append_event(
+                    item_id, actual + 1, "corrected", json.dumps(detail, ensure_ascii=False), now
+                )
+            return await self._item(item_id)
+
+    async def retire_withdrawn(
+        self, channel_key: str | None = None, *, reason: str = "证据来源已撤回"
+    ) -> list[GrowthItem]:
+        """撤回联动：支持证据全部失效的 candidate/active 条目立即显式退役。
+
+        仍有有效支持的条目不退役；`select` 本身也会立即排除无效证据，这里的退役
+        只是把状态与理由写入历史（重启后仍不注入）。事件不复制来源原文。
+        """
+        return await self._retire_unbacked(
+            channel_key=channel_key,
+            experience_ids=None,
+            reason=reason,
+            label=REASON_WITHDRAWN,
+        )
+
+    async def forget_messages(
+        self, message_ids: list[str], *, reason: str = "用户要求删除"
+    ) -> list[GrowthItem]:
+        """删除请求的联动入口：清除私人内容并把失去全部支持的条目显式退役。
+
+        经历账本不与 memories 一起衰减删除，只有显式删除请求才物理清除；删除后
+        所有引用这些经历的条目（含未来跨范围推广产生的子条目）都会在此被检查。
+        本轮没有 global 条目，检查按经历关联而非 scope 进行，因此子条目也不会漏。
+        """
+        experience_ids = await self.experience.forget_messages(message_ids)
+        return await self._retire_unbacked(
+            channel_key=None,
+            experience_ids=experience_ids,
+            reason=reason,
+            label=REASON_DELETED,
+        )
+
+    async def _retire_unbacked(
+        self,
+        *,
+        channel_key: str | None,
+        experience_ids: list[str] | None,
+        reason: str,
+        label: str,
+    ) -> list[GrowthItem]:
+        """扫描失去全部有效支持的条目并退役；调用方用通道或经历 id 限定范围。"""
+        if experience_ids is not None and not experience_ids:
+            return []
+        clauses = ["i.status IN (?,?)", "ev.role = 'support'"]
+        params: list[Any] = [STATUS_CANDIDATE, STATUS_ACTIVE]
+        if channel_key is not None:
+            clauses.append("i.channel_key = ?")
+            params.append(channel_key)
+        if experience_ids is not None:
+            placeholders = ",".join("?" for _ in experience_ids)
+            clauses.append(f"ev.experience_id IN ({placeholders})")
+            params.extend(experience_ids)
+        rows = await self.db.query(
+            "SELECT DISTINCT i.id, i.channel_key, i.person_id FROM growth_items i"
+            " JOIN growth_evidence ev ON ev.item_id = i.id"
+            f" WHERE {' AND '.join(clauses)}",
+            tuple(params),
+        )
+        retired: list[GrowthItem] = []
+        for row in rows:
+            if await self._valid_roles(row["id"], "support") > 0:
+                continue
+            lock = self._locks.setdefault((row["channel_key"], row["person_id"]), asyncio.Lock())
+            async with lock:
+                item = await self._retire_for_evidence(row["id"], reason=reason, label=label)
+            if item is not None:
+                retired.append(item)
+        return retired
+
+    async def _retire_for_evidence(
+        self, item_id: str, *, reason: str, label: str
+    ) -> GrowthItem | None:
+        """条件退役（状态 + revision + 事件同事务）；事件不含 content。"""
+        async with self.db.transaction():
+            row = await self.db.query_one("SELECT * FROM growth_items WHERE id=?", (item_id,))
+            if row is None or row["status"] not in (STATUS_CANDIDATE, STATUS_ACTIVE):
+                return None
+            revision = int(row["revision"])
+            retired_reason = f"{label}：{reason}"
+            now = time.time()
+            detail = {
+                "from_status": row["status"],
+                "from_kind": row["kind"] or KIND_INSIGHT,
+                "from_condition": row["condition"] or "",
+                "from_retired_reason": row["retired_reason"] or "",
+                "to_status": STATUS_RETIRED,
+                "reason": retired_reason,
+                # 撤回/删除后不复述来源原文：事件只保留状态记录
+            }
+            if not await self._update_state(
+                item_id,
+                revision,
+                {"status": STATUS_RETIRED, "retired_reason": retired_reason},
+                now,
+            ):
+                return None
+            await self._append_event(
+                item_id, revision + 1, "retired", json.dumps(detail, ensure_ascii=False), now
+            )
+        return await self._item(item_id)
+
+    async def _add_replacement(
+        self, source: dict[str, Any], content: str, source_item_id: str, now: float
+    ) -> str:
+        """把用户给的替代认识写成无证据候选；返回新条目 id（不能复活则空串）。"""
+        key = _content_key(content)
+        lookup = (
+            source["channel_key"],
+            source["person_id"],
+            source["subject"],
+            source["scope"],
+            key,
+        )
+        existing = await self.db.query_one(
+            "SELECT * FROM growth_items WHERE channel_key=? AND person_id=? AND subject=? AND scope=?"
+            " AND content_key=?",
+            lookup,
+        )
+        if existing is not None:
+            # 已存在的认识不重建；已退役的条目不会被“替换”复活
+            return "" if existing["status"] == STATUS_RETIRED else existing["id"]
+        item_id = uuid.uuid4().hex[:16]
+        await self.db.execute_mod(
+            "INSERT OR IGNORE INTO growth_items"
+            "(id, person_id, channel_key, content, content_key, subject, scope, kind, status, revision,"
+            " fingerprint, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,1,'',?,?)",
+            (
+                item_id,
+                source["person_id"],
+                source["channel_key"],
+                content,
+                key,
+                source["subject"],
+                source["scope"],
+                KIND_INSIGHT,
+                STATUS_CANDIDATE,
+                now,
+                now,
+            ),
+        )
+        row = await self.db.query_one(
+            "SELECT * FROM growth_items WHERE channel_key=? AND person_id=? AND subject=? AND scope=?"
+            " AND content_key=?",
+            lookup,
+        )
+        if row is None:
+            raise RuntimeError("替代候选写入失败")
+        if row["id"] != item_id:
+            return "" if row["status"] == STATUS_RETIRED else row["id"]
+        await self._append_event(
+            item_id,
+            1,
+            "created",
+            json.dumps({"origin": "user_correction", "replaces": source_item_id}, ensure_ascii=False),
+            now,
+        )
+        return item_id
 
     async def _review_locked(self, context: GrowthContext) -> list[GrowthItem]:
         """对够资格晋升或出现反例的条目请求一次审查；同输入不重付。"""
@@ -677,7 +921,14 @@ class GrowthService:
             " WHERE s.experience_id=? AND COALESCE(m.recalled_at, 0) > 0 LIMIT 1",
             (experience_id,),
         )
-        return "recalled" if recalled else "not_in_input"
+        if recalled:
+            return "recalled"
+        missing = await self.db.query_one(
+            "SELECT 1 AS hit FROM experience_sources s LEFT JOIN messages m ON m.id = s.message_id"
+            " WHERE s.experience_id=? AND m.id IS NULL LIMIT 1",
+            (experience_id,),
+        )
+        return "deleted_source" if missing else "not_in_input"
 
     # ---- 写入 ----
     async def _merge(
@@ -738,6 +989,10 @@ class GrowthService:
                     row["id"], 1, "created", f"support={len(support)} counter={len(counter)}", now
                 )
                 return await self._item(row["id"])
+
+        if row["status"] == STATUS_RETIRED:
+            # 用户纠正/反例/撤回退役后，重复旧反思不得复活同一条目，也不追加支持
+            return await self._item(row["id"])
 
         # 已有条目：只追加真正的新证据；旧 revision 的结果不能推进/覆盖新 revision
         existing = {e["experience_id"]: e["role"] for e in await self._evidence(row["id"])}
