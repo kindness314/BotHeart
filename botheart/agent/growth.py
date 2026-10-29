@@ -146,8 +146,12 @@ def _utc(ts: float) -> str:
 
 
 def _encode_cursor(row: dict[str, Any]) -> str:
-    """分页游标：`created_at:id`（id 为十六进制，不含分隔符）。"""
-    return f"{float(row['created_at']):.6f}:{row['id']}"
+    """分页游标：`created_at:id`（created_at 用 repr 无损往返，id 为十六进制）。
+
+    time.time() 是 7 位小数的双精度值，定点格式化会改变数值；游标一旦比真实值大，
+    下一页的 `created_at < 游标` 就会再次命中边界行。repr(float) 保证读回同一个数。
+    """
+    return f"{float(row['created_at'])!r}:{row['id']}"
 
 
 def _decode_cursor(cursor: str) -> tuple[float, str]:

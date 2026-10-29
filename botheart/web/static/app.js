@@ -34,7 +34,9 @@ async function api(path, options = {}) {
         detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
       }
     } catch (e) { /* 忽略解析失败 */ }
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = resp.status;
+    throw err;
   }
   const text = await resp.text();
   return text ? JSON.parse(text) : null;
@@ -1560,12 +1562,17 @@ async function fillGrowthDetail(item) {
       growthDetailCache.set(key, data);
     }
     const detailItem = data.item || item;
+    const canCorrect = detailItem.status !== "retired" && Boolean(detailItem.person_id);
     box.innerHTML =
       "<h4>证据（仅管理端可见，不进入对话与提示词）</h4>" +
       '<ul class="growth-evidence-list">' + growthEvidenceHtml(data.evidence || []) + "</ul>" +
       "<h4>变更事件</h4>" +
       '<ol class="growth-event-list">' + growthEventHtml(data.events || []) + "</ol>" +
-      (detailItem.status !== "retired" ? growthCorrectHtml(detailItem) : "");
+      (canCorrect
+        ? growthCorrectHtml(detailItem)
+        : '<p class="hint">' +
+            esc(!detailItem.person_id ? "历史群级条目不生效，只能查看。" : "该条已退役，只能查看。") +
+          "</p>");
   } catch (e) {
     box.innerHTML = readErrorHtml(reasonOf(e));
   }
@@ -1597,6 +1604,19 @@ async function toggleGrowthDetail(itemId) {
   box.hidden = false;
   if (button) button.textContent = "收起证据与变更";
   if (!box.innerHTML.trim()) await fillGrowthDetail(item);
+}
+
+/* 行内“撤销 / 纠正”不是死按钮：展开该条详情并把焦点放到理由输入框。 */
+async function openGrowthCorrection(itemId) {
+  const node = $$("#growthList .growth-item").find((el) => el.dataset.id === itemId);
+  if (!node) return;
+  const box = node.querySelector(".growth-detail");
+  if (growthOpenId !== itemId || (box && box.hidden)) await toggleGrowthDetail(itemId);
+  const input = node.querySelector('.growth-correct [name="reason"]');
+  if (input) {
+    input.focus();
+    input.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
 }
 
 function renderGrowthList() {
@@ -1699,6 +1719,7 @@ $("#growthList").addEventListener("click", (event) => {
   const card = button.closest(".growth-item");
   if (!card) return;
   if (button.dataset.growthAct === "evidence") toggleGrowthDetail(card.dataset.id);
+  if (button.dataset.growthAct === "correct") openGrowthCorrection(card.dataset.id);
 });
 $("#growthList").addEventListener("submit", (event) => {
   const form = event.target.closest(".growth-correct");

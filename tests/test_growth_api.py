@@ -168,6 +168,40 @@ async def test_list_paginates_without_gaps_or_duplicates(api):
     assert len(seen) == 25
 
 
+async def test_cursor_round_trips_seven_decimal_timestamps(api):
+    """游标无损往返：time.time() 的 7 位小数不能被格式化改变，翻页不重复不遗漏。
+
+    定点 ``%.6f`` 会四舍五入；游标偏大时下一页的 ``created_at < 游标`` 会再次命中
+    边界行（实测 8 条 limit=3 出现 3 条重复）。
+    """
+    client, db, _ = api
+    base = 1761000000.5347126  # 真实 time.time() 形态：7 位小数
+    ids = [f"p{i}" for i in range(8)]
+    for index, item_id in enumerate(ids):
+        # 相邻条目相差 1ms，小数位仍保留 7 位；定点 %.6f 会把 .5347126 进位成 .534713
+        await seed_item(
+            db, item_id, content=f"认识 {item_id}", created_at=base + index * 0.001
+        )
+    expected = list(reversed(ids))  # created_at DESC, id DESC
+
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        params = {"limit": 3}
+        if cursor:
+            params["cursor"] = cursor
+        resp = await client.get("/api/growth", params=params)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        seen.extend(item["id"] for item in body["items"])
+        cursor = body["next_cursor"]
+        if not cursor:
+            break
+
+    assert seen == expected, f"分页顺序/去重错误：{seen}"
+    assert len(seen) == len(set(seen)) == 8
+
+
 async def test_list_filters_and_limits(api):
     """status/person_id 过滤生效；limit 上限 100；非法状态 422。"""
     client, db, _ = api
@@ -185,6 +219,18 @@ async def test_list_filters_and_limits(api):
     capped = (await client.get("/api/growth", params={"limit": 1000})).json()
     assert capped["next_cursor"] is None
     assert len(capped["items"]) == 3
+
+    # 单页上限 100：120 条种子时只返回 100 条，且仍有下一页
+    for index in range(120):
+        await seed_item(
+            db,
+            f"bulk{index:03d}",
+            content=f"批量认识 {index}",
+            created_at=2000.0 + index,
+        )
+    hard_cap = (await client.get("/api/growth", params={"limit": 1000})).json()
+    assert len(hard_cap["items"]) == 100
+    assert hard_cap["next_cursor"], "截断到 100 条时必须给出下一页游标"
 
     bad = await client.get("/api/growth", params={"status": "gone"})
     assert bad.status_code == 422
