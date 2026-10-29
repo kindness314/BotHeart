@@ -1378,6 +1378,8 @@ async function loadPersona() {
   setVal("pRules", (p.rules || []).join("\n"));
   setVal("pConstitution", p.constitution || "");
   renderExamples();
+  renderPersonaLayers(p);
+  loadGrowth({ reset: true });
 }
 
 $("#btnAddExample").addEventListener("click", () => {
@@ -1407,6 +1409,302 @@ $("#btnPersonaSave").addEventListener("click", () => {
   api("/api/persona", { method: "PUT", body: card })
     .then(() => toast("人设已保存"))
     .catch((e) => toast("保存失败：" + e.message, true));
+});
+
+/* ---------------- 成长记录（人格页内） ---------------- */
+
+const GROWTH_STATUS = {
+  active: { label: "生效", cls: "badge-ok", note: "已进入对话" },
+  candidate: { label: "候选", cls: "badge-warn", note: "尚未生效，不注入" },
+  retired: { label: "已退役", cls: "badge-unknown", note: "保留历史，不再注入" },
+};
+
+const GROWTH_EVENT_LABELS = {
+  created: "建立",
+  evidence: "追加证据",
+  promoted: "晋升生效",
+  retired: "退役",
+  conditioned: "收窄适用条件",
+  corrected: "用户纠正",
+};
+
+let growthCursor = null;
+let growthItems = [];
+let growthOpenId = "";
+const growthDetailCache = new Map();
+
+function renderPersonaLayers(persona) {
+  const root = $("#growthRoot");
+  if (!root) return;
+  const principles = (persona.principles || []).filter(Boolean);
+  root.textContent = principles.length
+    ? principles.join("\n")
+    : "（未写入人格根基；面板不提供修改入口，如需调整请直接编辑人设文件）";
+  root.classList.toggle("is-empty", !principles.length);
+
+  const base = $("#growthBase");
+  const pieces = [
+    (persona.personality || []).join("、"),
+    persona.background,
+    persona.speech_style,
+    persona.constitution ? "已写入人格宪法（完整注入初始气质段）" : "",
+  ].filter(Boolean);
+  base.textContent = pieces.length ? pieces.join(" ｜ ") : "（未填写初始气质）";
+}
+
+function growthScopeText(item) {
+  if (!item.person_id) return "历史群级 · 不生效";
+  const scope = item.scope === "relation" ? "这层关系内" : item.scope || "未标注";
+  return "适用：" + scope;
+}
+
+function growthStatusOf(item) {
+  // 历史群级条目（person_id 为空）永不注入：直白标注，不冒充“生效”
+  if (!item.person_id) {
+    return { label: "历史群级 · 不生效", cls: "badge-unknown", note: "群聊历史条目，永不进入对话" };
+  }
+  return GROWTH_STATUS[item.status] || { label: item.status || "未知", cls: "badge-unknown", note: "" };
+}
+
+function growthItemHtml(item) {
+  const status = growthStatusOf(item);
+  const scope = growthScopeText(item);
+  const meta = [
+    "来源时间 " + fmtTime(item.created_at),
+    "最近变更 " + fmtTime(item.updated_at),
+    scope,
+    "revision " + item.revision,
+    "支持 " + (item.evidence_count || 0) + " · 反例 " + (item.counter_count || 0),
+  ];
+  const notes = [];
+  if (item.condition) notes.push("仅当：" + item.condition);
+  if (item.retired_reason) notes.push("变化原因：" + item.retired_reason);
+  const open = growthOpenId === item.id;
+  const canCorrect = item.status !== "retired" && Boolean(item.person_id);
+  return '' +
+    '<article class="growth-item" data-id="' + esc(item.id) + '" data-status="' + esc(item.status) + '">' +
+      '<div class="growth-head">' +
+        '<span class="badge ' + status.cls + '">' + esc(status.label) + "</span>" +
+        '<span class="growth-status-note">' + esc(status.note) + "</span>" +
+        '<span class="growth-scope">' + esc(scope) + "</span>" +
+      "</div>" +
+      '<p class="growth-content">' + esc(item.content || "") + "</p>" +
+      '<p class="growth-meta">' + esc(meta.join(" ｜ ")) + "</p>" +
+      (notes.length ? '<p class="growth-reason">' + esc(notes.join(" ｜ ")) + "</p>" : "") +
+      '<div class="growth-actions row">' +
+        '<button class="btn btn-sm" type="button" data-growth-act="evidence">' +
+          (open ? "收起证据与变更" : "查看证据与变更") + "</button>" +
+        (canCorrect
+          ? '<button class="btn btn-sm btn-danger" type="button" data-growth-act="correct">撤销 / 纠正</button>'
+          : '<span class="hint">' +
+              esc(!item.person_id ? "历史群级条目不生效，仅可查看" : "已退役，不可再次纠正") +
+            "</span>") +
+      "</div>" +
+      '<div class="growth-detail"' + (open ? "" : " hidden") + "></div>" +
+    "</article>";
+}
+
+function growthEvidenceHtml(evidence) {
+  if (!evidence.length) return '<p class="hint">没有登记证据。</p>';
+  return evidence.map((ev) => {
+    const role = ev.role === "counter" ? "反例" : "支持";
+    return '<li class="growth-evidence">' +
+      '<span class="badge ' + (ev.role === "counter" ? "badge-err" : "badge-ok") + '">' + role + "</span>" +
+      '<span class="growth-evidence-time">' + esc(ev.at || "-") + "</span>" +
+      (ev.valid ? "" : '<span class="badge badge-unknown">来源已失效</span>') +
+      '<p>' + esc(ev.content || "（来源已删除）") + "</p>" +
+      "</li>";
+  }).join("");
+}
+
+function growthEventHtml(events) {
+  if (!events.length) return '<p class="hint">没有变更事件。</p>';
+  return events.map((ev) => {
+    const label = GROWTH_EVENT_LABELS[ev.kind] || ev.kind;
+    const parts = [];
+    const detail = ev.detail || {};
+    if (detail.from_status && detail.to_status) parts.push(detail.from_status + " → " + detail.to_status);
+    if (detail.reason) parts.push(detail.reason);
+    if (detail.condition) parts.push("条件：" + detail.condition);
+    if (detail.replacement_id) parts.push("替代候选：" + detail.replacement_id);
+    if (detail.role) parts.push(detail.role === "counter" ? "记为反例" : "记为支持");
+    return '<li class="growth-event">' +
+      '<span class="growth-event-rev">r' + esc(ev.revision) + "</span>" +
+      '<span class="growth-event-kind">' + esc(label) + "</span>" +
+      '<span class="growth-event-time">' + esc(ev.at || "-") + "</span>" +
+      (parts.length ? '<span class="growth-event-detail">' + esc(parts.join(" ｜ ")) + "</span>" : "") +
+      "</li>";
+  }).join("");
+}
+
+function growthCorrectHtml(item) {
+  return '<form class="growth-correct" data-id="' + esc(item.id) + '">' +
+    '<p class="hint">纠正会立即退役该条（不再进入对话）。替代认识只落为待检验的候选，不会直接生效；这里不能修改人格根基。</p>' +
+    '<label>纠正理由（必填）<input type="text" name="reason" maxlength="200" placeholder="例如：那只是那几天，不是长期兴趣"></label>' +
+    '<label>替代认识（可选，成为新候选）<input type="text" name="replacement" maxlength="400" placeholder="留空表示只撤销，不提出替代"></label>' +
+    '<div class="row"><button class="btn btn-primary btn-sm" type="submit">提交纠正</button></div>' +
+  "</form>";
+}
+
+async function fillGrowthDetail(item) {
+  const node = $$("#growthList .growth-item").find((el) => el.dataset.id === item.id);
+  if (!node) return;
+  const box = node.querySelector(".growth-detail");
+  if (!box) return;
+  const key = item.id + "@" + item.revision + "@" + item.status;
+  box.innerHTML = '<p class="hint">正在读取证据…</p>';
+  try {
+    let data = growthDetailCache.get(key);
+    if (!data) {
+      data = await api("/api/growth/" + encodeURIComponent(item.id));
+      growthDetailCache.set(key, data);
+    }
+    const detailItem = data.item || item;
+    box.innerHTML =
+      "<h4>证据（仅管理端可见，不进入对话与提示词）</h4>" +
+      '<ul class="growth-evidence-list">' + growthEvidenceHtml(data.evidence || []) + "</ul>" +
+      "<h4>变更事件</h4>" +
+      '<ol class="growth-event-list">' + growthEventHtml(data.events || []) + "</ol>" +
+      (detailItem.status !== "retired" ? growthCorrectHtml(detailItem) : "");
+  } catch (e) {
+    box.innerHTML = readErrorHtml(reasonOf(e));
+  }
+}
+
+async function toggleGrowthDetail(itemId) {
+  const node = $$("#growthList .growth-item").find((el) => el.dataset.id === itemId);
+  if (!node) return;
+  const box = node.querySelector(".growth-detail");
+  const button = node.querySelector('[data-growth-act="evidence"]');
+  if (growthOpenId === itemId && box && !box.hidden) {
+    box.hidden = true;
+    growthOpenId = "";
+    if (button) button.textContent = "查看证据与变更";
+    return;
+  }
+  const item = growthItems.find((x) => x.id === itemId);
+  if (!item || !box) return;
+  if (growthOpenId && growthOpenId !== itemId) {
+    const prev = $$("#growthList .growth-item").find((el) => el.dataset.id === growthOpenId);
+    if (prev) {
+      const prevBox = prev.querySelector(".growth-detail");
+      if (prevBox) prevBox.hidden = true;
+      const prevBtn = prev.querySelector('[data-growth-act="evidence"]');
+      if (prevBtn) prevBtn.textContent = "查看证据与变更";
+    }
+  }
+  growthOpenId = itemId;
+  box.hidden = false;
+  if (button) button.textContent = "收起证据与变更";
+  if (!box.innerHTML.trim()) await fillGrowthDetail(item);
+}
+
+function renderGrowthList() {
+  const list = $("#growthList");
+  growthOpenId = "";
+  if (!growthItems.length) {
+    list.innerHTML = '<p class="hint">还没有成长记录。候选会在真实互动积累后出现；只有经过审查的条目才会生效。</p>';
+    $("#btnGrowthMore").classList.add("hidden");
+    return;
+  }
+  list.innerHTML = growthItems.map(growthItemHtml).join("");
+  $("#btnGrowthMore").classList.toggle("hidden", !growthCursor);
+}
+
+async function loadGrowth({ reset = false } = {}) {
+  const list = $("#growthList");
+  const params = new URLSearchParams({ limit: "20" });
+  const status = $("#growthStatus").value;
+  if (status) params.set("status", status);
+  const personId = $("#growthPersonId").value.trim();
+  if (personId) params.set("person_id", personId);
+  if (reset) {
+    growthCursor = null;
+    growthItems = [];
+    growthDetailCache.clear();
+    list.innerHTML = "<p class='hint'>正在读取成长记录…</p>";
+  }
+  if (!reset && growthCursor) params.set("cursor", growthCursor);
+  try {
+    const data = await api("/api/growth?" + params.toString());
+    growthItems = reset ? data.items : growthItems.concat(data.items);
+    growthCursor = data.next_cursor || null;
+    renderGrowthList();
+  } catch (e) {
+    list.innerHTML = readErrorHtml(reasonOf(e));
+    $("#btnGrowthMore").classList.add("hidden");
+  }
+}
+
+async function submitGrowthCorrection(form) {
+  const itemId = form.dataset.id;
+  const item = growthItems.find((x) => x.id === itemId);
+  const reasonInput = form.querySelector('[name="reason"]');
+  const replacementInput = form.querySelector('[name="replacement"]');
+  const button = form.querySelector('button[type="submit"]');
+  const reason = String(reasonInput && reasonInput.value || "").trim();
+  if (!reason) {
+    toast("请先填写纠正理由", true);
+    if (reasonInput) reasonInput.focus();
+    return;
+  }
+  if (!item) {
+    toast("条目已不在当前列表，正在刷新", true);
+    await loadGrowth({ reset: true });
+    return;
+  }
+  const replacement = String(replacementInput && replacementInput.value || "").trim();
+  if (button) button.disabled = true;
+  try {
+    await api("/api/growth/" + encodeURIComponent(itemId) + "/correct", {
+      method: "POST",
+      body: {
+        expected_revision: item.revision,
+        reason,
+        replacement: replacement || null,
+      },
+    });
+    toast("已纠正并退役该条");
+    await loadGrowth({ reset: true });
+  } catch (e) {
+    if (e.status === 409) {
+      toast("这条已被更新，正在读取最新状态", true);
+      await loadGrowth({ reset: true });
+      return;
+    }
+    if (e.status === 404) {
+      toast("这条已不存在，正在刷新", true);
+      await loadGrowth({ reset: true });
+      return;
+    }
+    toast("纠正失败：" + e.message, true);
+    if (button) button.disabled = false;
+  }
+}
+
+$("#btnGrowthQuery").addEventListener("click", () => loadGrowth({ reset: true }));
+$("#btnGrowthRefresh").addEventListener("click", async () => {
+  try {
+    renderPersonaLayers(await api("/api/persona"));
+  } catch (e) {
+    toast("读取人设失败：" + reasonOf(e), true);
+  }
+  await loadGrowth({ reset: true });
+});
+$("#btnGrowthMore").addEventListener("click", () => loadGrowth());
+$("#growthStatus").addEventListener("change", () => loadGrowth({ reset: true }));
+$("#growthList").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-growth-act]");
+  if (!button) return;
+  const card = button.closest(".growth-item");
+  if (!card) return;
+  if (button.dataset.growthAct === "evidence") toggleGrowthDetail(card.dataset.id);
+});
+$("#growthList").addEventListener("submit", (event) => {
+  const form = event.target.closest(".growth-correct");
+  if (!form) return;
+  event.preventDefault();
+  submitGrowthCorrection(form);
 });
 
 /* ---------------- 记忆页 ---------------- */

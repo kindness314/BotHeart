@@ -440,3 +440,10 @@
 - 补强连续状态、共享元素、快速连续操作、稳定终态、嵌套滚动、回退/重访、悬停关闭、正文重排和减少动态规则；明确稳定、安静、不打扰也是情感设计。
 - 验收升级为行为/几何/数据/视觉四类证据，要求生产状态与生产几何、负控、反向路径和失败路径；禁止用任意像素阈值替代用户可见行为，要求旧测试与冲突条款随新证据退役。
 - 同步清理总纲中的 BotHeart 专属时长、光尘和示例，项目实现继续只留在 `BOTHEART_UI.md`；统一向后翻回顶部、前进重访保留位置的滚动契约。已检查无 BotHeart/13 屏/六层/红蓝光点等项目专属残留，`git diff --check` 通过。
+
+## 2026-10-29 人格面板查看与纠正成长
+- 成长管理接口接入既有 Bearer 鉴权：`GET /api/growth`（status/person_id/cursor/limit，默认20、上限100，`(created_at,id)` 稳定游标，只给证据条数）、`GET /api/growth/{id}`（状态/scope/revision/条件/退役理由/证据原文与变更事件）、`POST /api/growth/{id}/correct`（expected_revision/reason/replacement；409 冲突、404 不存在、422 空理由）。列表与详情只读，不推进 revision 或追加事件；证据原文只在已鉴权详情出现，不进对话/提示词。
+- WebDeps 新增 `growth`，main 装配 `ctx.growth`；服务层新增 `list_items`/`detail`/`evidence_counts`，沿用 select/correct 的既有语义（纠正立即退役，替代认识只落为无证据候选）。
+- 人设页新增“成长记录”卡片：根基（只读）/初始气质/经历形成的认识三层；条目标注候选/生效/已退役，显示来源时间、适用范围、条件、退役理由、revision、支持与反例条数；展开证据与变更事件；非退役条目可填理由纠正（409/404 自动刷新并提示）。历史群级条目（person_id 空）标“历史群级 · 不生效”，不显示纠正按钮；页面无任何改根基入口。
+- 新增 tests/test_growth_api.py 8 项（未认证读写 401 且不泄露证据、游标分页无遗漏重复、过滤/上限/非法参数、列表不含证据原文、详情含证据与事件、纠正后立即不再注入、旧 revision 409 不覆盖、失效证据保留审计），pytest 8 passed in 1.94s 正常退出；回归 test_growth/test_experience/test_persona/test_pipeline 133 passed in 29.56s。
+- node --check app.js 通过；panel_ui_check `--suite all --viewport 1266x803 --fresh-data` 211 PASS / 0 FAIL / 1 SKIP（该 skip 非本任务新增）。真实临时数据服务实机验证：候选/生效/退役与历史群级标注、展开证据、填写理由纠正生效条目（revision 4→5、出现“用户纠正：”与替代候选）、刷新后状态保持、纠正后 `select_context` 返回空串；420×860 减少动态窄屏无横向溢出。截图存 `.tmp/growth-ui/`。

@@ -512,6 +512,7 @@ def create_app() -> FastAPI:
         tasks=ctx.tasks,
         guardrails=ctx.guardrails,
         guardrail_recover_fn=ctx.recover_guarded_services,
+        growth=ctx.growth,
     )
     app = create_web_app(deps)
 

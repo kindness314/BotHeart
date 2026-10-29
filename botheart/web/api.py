@@ -19,6 +19,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime
+from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -27,6 +28,7 @@ from pydantic import BaseModel, ValidationError
 
 from botheart.core.bus import EVENT_PERSONA_CHANGED
 from botheart.core.db import loads_json
+from botheart.agent.growth import GrowthItemNotFound, GrowthRevisionConflict
 from botheart.config import settings
 from botheart.logging import get_logger
 from botheart.schemas import MemoryKind, Person, PersonaCard, Platform, PlatformBinding
@@ -117,6 +119,7 @@ class WebDeps:
     # EVENT_PERSONA_CHANGED 事件，见交付说明「需要主开发确认的变更」。
     bus: Any = None  # botheart.core.bus.EventBus
     napcat_manager: Any = None  # botheart.napcat.NapCatManager（native 模式）
+    growth: Any = None  # botheart.agent.growth.GrowthService（成长记录查看与纠正）
 
     sandbox: Any = None  # SandboxManager：执行统计
 
@@ -626,6 +629,13 @@ class BindBody(BaseModel):
     name: str = ""
 
 
+class GrowthCorrectBody(BaseModel):
+    """纠正请求：必须带界面读到的 revision，旧界面不能静默覆盖新状态。"""
+
+    expected_revision: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=200)
+    replacement: str | None = Field(default=None, max_length=400)
+
 def _make_require_auth(deps: WebDeps):
     """构造 Bearer token 鉴权依赖。
 
@@ -789,6 +799,75 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 log.exception("广播人设变更事件失败")
         log.info("人设已通过 Web 面板更新")
         return merged
+
+    # ------------------------------------------------------------ 成长记录
+
+    def growth_service():
+        service = getattr(deps, "growth", None)
+        if service is None:
+            raise HTTPException(status_code=503, detail="成长模块未就绪")
+        return service
+
+    @api.get("/growth")
+    async def list_growth(
+        status: Literal["", "candidate", "active", "retired"] = "",
+        person_id: str = "",
+        cursor: str = "",
+        limit: int = Query(20, ge=1),
+    ) -> dict:
+        """成长条目分页列表（管理端）。
+
+        只给条目本身与证据**条数**：证据原文只在单条详情里出现。列表按
+        `created_at, id` 稳定倒序，游标翻页不重复、不遗漏；limit 超过 100 按 100 截断。
+        """
+        try:
+            items, next_cursor = await growth_service().list_items(
+                status=status, person_id=person_id, cursor=cursor, limit=limit
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        counts = await growth_service().evidence_counts([item.id for item in items])
+        payload = []
+        for item in items:
+            row = item.model_dump(mode="json")
+            bucket = counts.get(item.id, {"support": 0, "counter": 0})
+            row["evidence_count"] = bucket["support"]
+            row["counter_count"] = bucket["counter"]
+            payload.append(row)
+        return {"items": payload, "next_cursor": next_cursor}
+
+    @api.get("/growth/{item_id}")
+    async def get_growth(item_id: str) -> dict:
+        """单条详情：状态、适用关系、revision、证据（原文/来源时间）与变更事件。
+
+        该路由整体挂在 Bearer 鉴权下，未认证请求在进入这里之前就被拒绝（401），
+        因此证据原文不会流到未授权方；它也不会出现在对话/提示词里。
+        """
+        try:
+            result = await growth_service().detail(item_id)
+        except GrowthItemNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        result["item"] = result["item"].model_dump(mode="json")
+        return result
+
+    @api.post("/growth/{item_id}/correct")
+    async def correct_growth(item_id: str, body: GrowthCorrectBody) -> dict:
+        """用户纠正：把条目显式退役，可附一条待检验的替代认识（candidate）。"""
+        try:
+            item = await growth_service().correct(
+                item_id,
+                body.expected_revision,
+                reason=body.reason,
+                replacement=body.replacement,
+            )
+        except GrowthItemNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GrowthRevisionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        log.info("成长条目已由管理端纠正: %s", item_id)
+        return {"item": item.model_dump(mode="json")}
 
     # ------------------------------------------------------------ 设置
 

@@ -1583,3 +1583,64 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
   .kpi b { font-size: 22px; }
   .kpi span { font-size: 11.5px; }
 }
+
+/* ---------- 成长记录（人格页第三层：经历形成的认识） ---------- */
+.growth-layers { display: grid; gap: var(--s3); margin: var(--s3) 0; }
+.growth-layer {
+  padding: var(--s3) var(--s4);
+  background: var(--bg-input);
+  border-left: 2px solid var(--ink);
+}
+.growth-layer-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s3); margin-bottom: var(--s2); }
+.growth-layer-name { font: 700 13px var(--serif-cn); color: var(--fg-hi); letter-spacing: .1em; }
+.growth-layer-note { font: 400 11.5px var(--sans); color: var(--muted); }
+.growth-layer-body {
+  font: 400 12.5px var(--sans);
+  line-height: 1.75;
+  color: var(--fg-dim);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.growth-layer-body.is-empty { color: var(--mute-deep); }
+.growth-filters { margin-top: var(--s4); }
+.growth-list { display: grid; gap: var(--s3); margin: var(--s3) 0; }
+.growth-item {
+  padding: var(--s3) var(--s4);
+  background: var(--bg-input);
+  border: 1px solid var(--line-deep);
+}
+.growth-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.growth-status-note { font: 400 11.5px var(--sans); color: var(--muted); }
+.growth-scope { margin-left: auto; font: 400 11.5px var(--mono); color: var(--fg-dim); }
+.growth-content {
+  margin: var(--s2) 0 var(--s1);
+  font: 500 14.5px var(--serif-cn);
+  line-height: 1.7;
+  color: var(--fg-hi);
+  overflow-wrap: anywhere;
+}
+.growth-meta { margin: 0; font: 400 11.5px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.growth-reason { margin: var(--s1) 0 0; font: 400 12px var(--sans); color: var(--warn); overflow-wrap: anywhere; }
+.growth-actions { margin-top: var(--s2); justify-content: flex-start; }
+.growth-detail {
+  margin-top: var(--s3);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--line-deep);
+}
+.growth-detail h4 { margin: var(--s2) 0; font: 700 12px var(--sans); color: var(--fg-dim); letter-spacing: .08em; }
+.growth-evidence-list, .growth-event-list { list-style: none; margin: 0 0 var(--s2); padding: 0; display: grid; gap: var(--s2); }
+.growth-evidence { display: grid; grid-template-columns: auto auto 1fr; align-items: baseline; gap: var(--s2); }
+.growth-evidence p { grid-column: 1 / -1; margin: 0; font: 400 12.5px var(--sans); color: var(--fg); overflow-wrap: anywhere; }
+.growth-evidence-time, .growth-event-time { font: 400 11px var(--mono); color: var(--muted); }
+.growth-event { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); font: 400 12px var(--sans); color: var(--fg-dim); }
+.growth-event-rev { font: 500 11px var(--mono); color: var(--theme); }
+.growth-event-kind { color: var(--fg-hi); }
+.growth-event-detail { overflow-wrap: anywhere; }
+.growth-correct { margin-top: var(--s3); display: grid; gap: var(--s2); }
+.growth-correct label { margin-top: 0; }
+@media (max-width: 640px) {
+  .growth-head { align-items: flex-start; }
+  .growth-scope { margin-left: 0; flex-basis: 100%; }
+  .growth-evidence { grid-template-columns: auto 1fr; }
+  .growth-evidence p { grid-column: 1 / -1; }
+}

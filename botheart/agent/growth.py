@@ -62,6 +62,8 @@ MIN_SUPPORT_EPISODES = 2
 MIN_SUPPORT_DATES = 2
 MAX_REVIEW_TARGETS = 10  # 单轮审查条目上限（每条只带最多 3 条支持 + 3 条反例摘要）
 MAX_SELECTED = 6  # 单次 prompt 的选取限额；不入选不退役，也不增加支持
+PAGE_DEFAULT = 20  # 管理端列表默认页大小
+MAX_PAGE_ITEMS = 100  # 管理端列表单页上限（超过按 100 截断，不报错）
 
 _EVIDENCE_VALID = valid_experience_sql("e")
 
@@ -141,6 +143,37 @@ def _content_key(text: str) -> str:
 
 def _utc(ts: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts or 0.0)))
+
+
+def _encode_cursor(row: dict[str, Any]) -> str:
+    """分页游标：`created_at:id`（id 为十六进制，不含分隔符）。"""
+    return f"{float(row['created_at']):.6f}:{row['id']}"
+
+
+def _decode_cursor(cursor: str) -> tuple[float, str]:
+    """解析游标；格式非法抛 ValueError（由接口层转成 400，不静默从头开始）。"""
+    created, _, item_id = str(cursor).partition(":")
+    try:
+        created_at = float(created)
+    except ValueError as exc:
+        raise ValueError("游标无效") from exc
+    if not item_id:
+        raise ValueError("游标无效")
+    return created_at, item_id
+
+
+def _parse_detail(raw: Any) -> dict[str, Any]:
+    """事件 detail 是 JSON 对象；旧行/异常行退回原文，不因一条坏数据整页失败。"""
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw or "")
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return {"text": text}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
 
 
 def _is_user_directive(experience: Experience) -> bool:
@@ -374,6 +407,118 @@ class GrowthService:
             condition = _WHITESPACE.sub(" ", item.condition or "").strip()
             lines.append(f"{content}（适用条件：{condition}）" if condition else content)
         return "\n".join(lines)
+
+    # ---- 管理端读取（只读：查看不改变状态、不增加支持） ----
+    async def list_items(
+        self,
+        *,
+        status: str | None = None,
+        person_id: str | None = None,
+        cursor: str | None = None,
+        limit: int = PAGE_DEFAULT,
+    ) -> tuple[list[GrowthItem], str | None]:
+        """按创建时间倒序分页列出条目（管理端）。
+
+        游标是 `(created_at, id)`：同一时间戳的并列条目也按 id 稳定排序，翻页
+        既不重复也不遗漏。`person_id` 为空串表示不过滤（历史群级条目 person_id
+        为空，前端据此标注“不生效/历史群级”）。返回本页条目与下一页游标（无更多
+        时为 None）。只读：不改变 revision、不追加事件。
+        """
+        try:
+            size = int(limit)
+        except (TypeError, ValueError):
+            size = PAGE_DEFAULT
+        size = min(max(size, 1), MAX_PAGE_ITEMS)
+        where: list[str] = []
+        params: list[Any] = []
+        if status:
+            where.append("status = ?")
+            params.append(status)
+        if person_id:
+            where.append("person_id = ?")
+            params.append(person_id)
+        if cursor:
+            created_at, item_id = _decode_cursor(cursor)
+            where.append("(created_at < ? OR (created_at = ? AND id < ?))")
+            params.extend([created_at, created_at, item_id])
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        rows = await self.db.query(
+            f"SELECT id, created_at FROM growth_items{clause}"
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*params, size + 1),
+        )
+        page = rows[:size]
+        items = [await self._item(row["id"]) for row in page]
+        next_cursor = _encode_cursor(page[-1]) if len(rows) > size and page else None
+        return items, next_cursor
+
+    async def detail(self, item_id: str) -> dict[str, Any]:
+        """单条详情：条目、证据原文与变更事件（管理端审计用）。
+
+        - 证据保留来源时间、角色与是否仍有效（撤回/来源删除的仍可回看，只是不再
+          参与注入判定）；
+        - 事件保留每版变更前的内容/状态与理由，内容本身不被改写；
+        - 条目不存在抛 `GrowthItemNotFound`。
+        """
+        row = await self.db.query_one("SELECT id FROM growth_items WHERE id=?", (item_id,))
+        if row is None:
+            raise GrowthItemNotFound(item_id)
+        item = await self._item(item_id)
+        valid = await self._valid_evidence_ids(item_id)
+        evidence_rows = await self.db.query(
+            "SELECT ev.experience_id, ev.role, ev.revision, ev.added_at,"
+            " e.episode_id, e.actor, e.occurred_at, e.content"
+            " FROM growth_evidence ev LEFT JOIN experiences e ON e.id = ev.experience_id"
+            " WHERE ev.item_id=?"
+            " ORDER BY COALESCE(e.occurred_at, 0) DESC, ev.experience_id DESC",
+            (item_id,),
+        )
+        evidence = [
+            {
+                "experience_id": ev["experience_id"],
+                "role": ev["role"],
+                "revision": int(ev["revision"] or 0),
+                "added_at": float(ev["added_at"] or 0.0),
+                "episode": ev["episode_id"] or "",
+                "actor": ev["actor"] or "",
+                "at": _utc(ev["occurred_at"] or 0.0),
+                "content": _WHITESPACE.sub(" ", ev["content"] or "").strip(),
+                "valid": ev["experience_id"] in valid,
+            }
+            for ev in evidence_rows
+        ]
+        event_rows = await self.db.query(
+            "SELECT revision, kind, detail, created_at FROM growth_events"
+            " WHERE item_id=? ORDER BY id",
+            (item_id,),
+        )
+        events = [
+            {
+                "revision": int(ev["revision"] or 0),
+                "kind": ev["kind"],
+                "detail": _parse_detail(ev["detail"]),
+                "at": _utc(ev["created_at"] or 0.0),
+            }
+            for ev in event_rows
+        ]
+        return {"item": item, "evidence": evidence, "events": events}
+
+    async def evidence_counts(self, item_ids: list[str]) -> dict[str, dict[str, int]]:
+        """按条目统计支持/反例条数（列表页用；不含任何证据原文）。"""
+        if not item_ids:
+            return {}
+        placeholders = ",".join("?" for _ in item_ids)
+        rows = await self.db.query(
+            "SELECT item_id, role, COUNT(*) AS c FROM growth_evidence"
+            f" WHERE item_id IN ({placeholders}) GROUP BY item_id, role",
+            tuple(item_ids),
+        )
+        counts = {item_id: {"support": 0, "counter": 0} for item_id in item_ids}
+        for row in rows:
+            bucket = counts.get(row["item_id"])
+            if bucket is not None and row["role"] in bucket:
+                bucket[row["role"]] = int(row["c"])
+        return counts
 
     # ---- 纠正与证据失效 ----
     async def correct(

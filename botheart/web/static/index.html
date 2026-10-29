@@ -381,6 +381,41 @@
         </div>
         <div id="exampleList"></div>
       </div>
+      <div class="card growth-card">
+        <div class="page-head">
+          <h3>成长记录</h3>
+          <button id="btnGrowthRefresh" class="btn" type="button">刷新成长</button>
+        </div>
+        <p class="hint">三层：根基（不变，只能人工编辑人设文件）、初始气质（成长起点）、经历形成的认识（可检验、可纠正）。面板只能查看与纠正第三层，不提供任何改根基的入口。</p>
+        <div class="growth-layers">
+          <div class="growth-layer">
+            <div class="growth-layer-head"><span class="growth-layer-name">根基</span><span class="growth-layer-note">只读 · 面板不可修改</span></div>
+            <div id="growthRoot" class="growth-layer-body">读取中…</div>
+          </div>
+          <div class="growth-layer">
+            <div class="growth-layer-head"><span class="growth-layer-name">初始气质</span><span class="growth-layer-note">成长起点 · 不是最终自我</span></div>
+            <div id="growthBase" class="growth-layer-body">读取中…</div>
+          </div>
+          <div class="growth-layer">
+            <div class="growth-layer-head"><span class="growth-layer-name">经历形成的认识</span><span class="growth-layer-note">候选不注入 · 生效才进入对话 · 退役保留历史</span></div>
+            <div class="growth-layer-body">下面每一条都来自真实互动；查看证据只在这里进行，不会进入对话或提示词。</div>
+          </div>
+        </div>
+        <div class="filters growth-filters">
+          <label>状态
+            <select id="growthStatus">
+              <option value="">全部状态</option>
+              <option value="candidate">候选（未生效）</option>
+              <option value="active">生效</option>
+              <option value="retired">已退役</option>
+            </select>
+          </label>
+          <label>人物 ID <input type="text" id="growthPersonId" placeholder="留空看全部（含历史群级）"></label>
+          <button id="btnGrowthQuery" class="btn btn-primary" type="button">查询</button>
+        </div>
+        <div id="growthList" class="growth-list"><p class="hint">正在读取成长记录…</p></div>
+        <button id="btnGrowthMore" class="btn hidden" type="button">加载更多</button>
+      </div>
     </div></section>
 
     <!-- 记忆 -->
