@@ -562,3 +562,164 @@ async def test_correct_rejects_already_retired_item(api):
         "用户纠正：早先",
     )
     assert await db.query("SELECT COUNT(*) AS c FROM growth_events WHERE item_id='i1'") == [{"c": 0}]
+
+
+# ---- 面板设置开关（N1）与多来源记忆清理（N2） ----
+
+
+@pytest.fixture
+async def api_with_env(db, monkeypatch, tmp_path, vector_offline):
+    """真实 Settings + .env 重定向到 tmp：面板开关必须真的写进配置与 .env。"""
+    from botheart.memory import MemoryStore
+    from botheart.web import api as web_api
+
+    monkeypatch.setattr(settings, "admin_token", "testtoken")
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "growth_enabled", True)
+    env_path = tmp_path / ".env"
+    env_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(web_api, "ENV_PATH", env_path)
+    growth = GrowthService(db, ScriptedLLM())
+    app = FastAPI()
+    app.include_router(
+        create_api_router(
+            WebDeps(
+                db=db,
+                llm=None,
+                settings=settings,
+                growth=growth,
+                memory=MemoryStore(db, vector_offline),
+            )
+        )
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": "Bearer testtoken"},
+    ) as client:
+        yield client, db, env_path
+
+
+async def seed_binding(db, person_id="p1", external_id="u1", platform="qq"):
+    await db.execute(
+        "INSERT INTO bindings(platform, external_id, person_id, name, is_owner) VALUES (?,?,?,?,0)",
+        (platform, external_id, person_id, "小明"),
+    )
+
+
+class SwitchLLM:
+    """确定性替身：反思给出有证据的候选，其它请求（记忆总结/审查）给空数组。"""
+
+    mock = False
+    base_url = "http://fake.local/v1"
+    api_key = "test-key"
+
+    def __init__(self, db):
+        self.db = db
+        self.calls: list[str] = []
+
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
+        prompt = messages[-1]["content"]
+        self.calls.append(prompt)
+        if "反思助手" not in prompt:
+            return "[]"
+        row = await self.db.query_one(
+            "SELECT id FROM experiences ORDER BY occurred_at ASC LIMIT 1"
+        )
+        if row is None:
+            return "[]"
+        return json.dumps(
+            [
+                {
+                    "content": "我好像越来越喜欢爵士乐",
+                    "evidence_ids": [row["id"]],
+                    "subject": "self",
+                    "scope": "relation",
+                    "counterevidence_ids": [],
+                }
+            ],
+            ensure_ascii=False,
+        )
+
+
+async def test_settings_put_persists_growth_switch(api_with_env, vector_offline):
+    """PUT /api/settings 真的保存 growth_enabled：快照回读 false/true、写入 .env、并生效。
+
+    这是面板开关的唯一写路径；字段若没声明在 SettingsUpdate 里会被静默丢弃，
+    面板复选框下次刷新就弹回，所以必须在 API 层断言（而不是只改 settings 属性）。
+    """
+    from botheart.memory import MemoryConsolidator, MemoryStore
+
+    client, db, env_path = api_with_env
+
+    off = await client.put("/api/settings", json={"growth_enabled": False})
+    assert off.status_code == 200, off.text
+    assert off.json()["growth_enabled"] is False
+    assert settings.growth_enabled is False
+    assert "BOTHEART_GROWTH_ENABLED=false" in env_path.read_text(encoding="utf-8")
+    assert (await client.get("/api/settings")).json()["growth_enabled"] is False
+
+    # 关闭期间固化：不反思、不产生条目（经历照常入账）
+    await seed_binding(db)
+    await seed_message(db, "m1", ts=1000.0)
+    llm = SwitchLLM(db)
+    consolidator = MemoryConsolidator(
+        db, MemoryStore(db, vector_offline), llm, growth=GrowthService(db, llm)
+    )
+    stats = await consolidator.run_consolidation()
+    assert stats["reviewed"] == 0
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_items") == [{"c": 0}]
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_reflections") == [{"c": 0}]
+    assert not [c for c in llm.calls if "反思助手" in c]
+    assert (await db.query("SELECT COUNT(*) AS c FROM experiences"))[0]["c"] == 1
+
+    # 打开：同一进程内立即恢复（不需要重启）
+    on = await client.put("/api/settings", json={"growth_enabled": True})
+    assert on.status_code == 200, on.text
+    assert on.json()["growth_enabled"] is True
+    assert settings.growth_enabled is True
+    assert "BOTHEART_GROWTH_ENABLED=true" in env_path.read_text(encoding="utf-8")
+
+    await seed_message(db, "m2", ts=1000.0 + DAY)
+    await consolidator.run_consolidation()
+    assert [c for c in llm.calls if "反思助手" in c]
+    rows = await db.query("SELECT status FROM growth_items")
+    assert [r["status"] for r in rows] == ["candidate"]
+
+
+async def test_forget_matches_multi_source_memories_by_token(api_with_memory):
+    """多来源记忆（source_message_id='m1,m2'）按词元命中：删 m1 时一并消失，m10 不受影响。"""
+    client, db, _ = api_with_memory
+    await seed_message(db, "m1")
+    await seed_memory(db, "multi", message_id="m1,m2")
+    await seed_memory(db, "single", message_id="m1")
+    await seed_memory(db, "other", message_id="m10")
+    await seed_memory(db, "sub", message_id="sm1")
+
+    resp = await client.post("/api/forget", json={"channel_key": PRIVATE, "message_ids": ["m1"]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["memories"] == 2  # multi + single，而 m10/sm1 不被误删
+    remaining = [r["id"] for r in await db.query("SELECT id FROM memories ORDER BY id")]
+    assert remaining == ["other", "sub"]
+
+
+def test_panel_forget_splits_multi_source_ids_and_reports_zero():
+    """面板一键入口把 'm1,m2' 拆成两个 id；全 0 计数不再提示“已删除”。"""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 不可用，跳过前端逻辑断言")
+    src = (Path(__file__).resolve().parent.parent / "botheart/web/static/app.js").read_text(
+        encoding="utf-8"
+    )
+    assert "parseIdList(m.source_message_id)" in src
+    assert "没有匹配到需要删除的内容" in src
+    start = src.index("function parseIdList(")
+    end = src.index("\n}\n", start) + 3
+    script = src[start:end] + "\nconsole.log(JSON.stringify(parseIdList('m1,m2，m3 m1;m4')));"
+    out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == ["m1", "m2", "m3", "m4"]

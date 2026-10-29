@@ -226,6 +226,32 @@ def _deep_merge(target: dict, extra: dict) -> None:
             target[key] = value
 
 
+async def _memory_ids_by_source_messages(db: Any, message_ids: list[str]) -> list[str]:
+    """按来源消息找记忆：`source_message_id` 可能是逗号拼接的多来源（总结记忆）。
+
+    记忆总结把多条消息 id 用逗号拼进 `source_message_id`（见 `_summarize_channel`），
+    所以这里必须按**词元**匹配而不是等值比较，否则删除 m1 时 `m1,m2` 的记忆会漏，
+    仍会被召回。词元边界与 `recall_messages` 的 `instr` 口径一致：`m10` 不会被 `m1`
+    命中。递归 CTE 在 SQLite 内拆分，不经字符串拼接，参数全部绑定。
+    """
+    ids = [str(m) for m in dict.fromkeys(message_ids or []) if m]
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    rows = await db.query(
+        "WITH RECURSIVE split(id, tok, rest) AS ("
+        "  SELECT id, '', source_message_id || ',' FROM memories"
+        "   WHERE COALESCE(source_message_id, '') <> ''"
+        "  UNION ALL"
+        "  SELECT id, SUBSTR(rest, 1, INSTR(rest, ',') - 1), SUBSTR(rest, INSTR(rest, ',') + 1)"
+        "   FROM split WHERE rest <> ''"
+        ")"
+        f" SELECT DISTINCT id FROM split WHERE TRIM(tok) IN ({placeholders})",
+        tuple(ids),
+    )
+    return [row["id"] for row in rows]
+
+
 def _read_log_tail(path: Path, lines: int) -> str:
     """读取日志文件尾部若干行（文件不存在或读取失败返回空串）。"""
     if not path.exists():
@@ -589,6 +615,8 @@ class SettingsUpdate(BaseModel):
     memory_delete_importance: float | None = None
     memory_delete_age_days: float | None = None
     memory_content_max_chars: int | None = None
+    # 人格成长运行时开关（前端 SET_FIELD_IDS 有此键；缺声明会被 Pydantic 静默丢弃）
+    growth_enabled: bool | None = None
     sandbox_timeout: int | None = None
     sandbox_retry_attempts: int | None = None
     initiator_channel_cooldown_s: int | None = None
@@ -1403,9 +1431,11 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         """删除原文并清理：消息、来源经历、关联记忆，以及失去全部支持的成长条目。
 
         与记忆衰减不同，这里是物理删除。只处理 `channel_key` 内被点名的消息：
-        id 是局部标识，不核对通道就可能删到别人的内容。返回各类计数；
-        空输入 422。仍存在的边界：压缩摘要与人物画像需要另行重建（它们由原文派生，
-        不会被这次删除回溯），见 docs/PERSONA_GROWTH.md。
+        id 是局部标识，不核对通道就可能删到别人的内容。记忆按**词元**匹配
+        `source_message_id`（总结记忆可能是 `m1,m2` 多来源），删除时连同向量一起清。
+        返回各类计数；空输入 422。仍存在的边界：压缩摘要、人物画像与插件派生数据
+        （如任务板里存的平台消息 id）需要另行重建/清理，不会被这次删除回溯，
+        见 docs/PERSONA_GROWTH.md。
         """
         channel_key = (body.channel_key or "").strip()
         ids = [m for m in dict.fromkeys(body.message_ids or []) if m]
@@ -1423,12 +1453,10 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         if not scoped:
             return {"messages": 0, "memories": 0, "experiences": 0, "growth_items": 0}
 
-        scoped_ph = ",".join("?" for _ in scoped)
-        memory_rows = await deps.db.query(
-            f"SELECT id FROM memories WHERE source_message_id IN ({scoped_ph})", tuple(scoped)
-        )
-        for row in memory_rows:
-            await deps.memory.delete(row["id"])  # 记忆：SQLite + 向量一起删
+        memory_ids = await _memory_ids_by_source_messages(deps.db, scoped)
+        for memory_id in memory_ids:
+            await deps.memory.delete(memory_id)  # 记忆：SQLite + 向量一起删
+        memory_count = len(memory_ids)
 
         store = getattr(deps, "experience", None) or ExperienceStore(deps.db)
         experience_ids = await store.forget_messages(scoped)
@@ -1439,13 +1467,13 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             "删除原文（%s）：消息 %d、记忆 %d、经历 %d、成长条目 %d",
             channel_key,
             len(scoped),
-            len(memory_rows),
+            memory_count,
             len(experience_ids),
             len(retired),
         )
         return {
             "messages": len(scoped),
-            "memories": len(memory_rows),
+            "memories": memory_count,
             "experiences": len(experience_ids),
             "growth_items": len(retired),
         }

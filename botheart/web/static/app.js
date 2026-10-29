@@ -1844,6 +1844,17 @@ async function runForget(channelKey, messageIds) {
     body: { channel_key: channelKey, message_ids: ids },
   });
   const fb = $("#forgetFeedback");
+  const total =
+    (result.messages || 0) + (result.memories || 0) +
+    (result.experiences || 0) + (result.growth_items || 0);
+  if (!total) {
+    /* 全 0 说明没匹配到任何原文（已删过 / 通道或 id 不对）：不能提示"已删除" */
+    if (fb) {
+      fb.textContent = "没有匹配到需要删除的内容：请检查通道与消息 ID（可能已经删除过）。";
+    }
+    toast("没有匹配到需要删除的内容", true);
+    return result;
+  }
   if (fb) {
     fb.textContent =
       "已删除：消息 " + result.messages + " 条，记忆 " + result.memories + " 条，经历 " +
@@ -1856,17 +1867,20 @@ async function runForget(channelKey, messageIds) {
 
 async function forgetFromMemory(m) {
   const key = (m.source_channel || "").trim();
+  /* source_message_id 可能是逗号拼接的多来源记忆，必须拆成多个 id 提交 */
+  const ids = parseIdList(m.source_message_id);
+  if (!ids.length) return;
   if (!key) {
     $("#forgetChannelKey").value = "";
-    $("#forgetMessageIds").value = m.source_message_id || "";
+    $("#forgetMessageIds").value = ids.join(", ");
     $("#forgetFeedback").textContent = "这条记忆没有记录来源通道，请先填写会话通道再提交。";
     toast("请先填写会话通道", true);
     return;
   }
   $("#forgetChannelKey").value = key;
-  $("#forgetMessageIds").value = m.source_message_id || "";
+  $("#forgetMessageIds").value = ids.join(", ");
   try {
-    await runForget(key, [m.source_message_id]);
+    await runForget(key, ids);
   } catch (e) {
     $("#forgetFeedback").textContent = "删除失败：" + e.message;
     toast("删除失败：" + e.message, true);
