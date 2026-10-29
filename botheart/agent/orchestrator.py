@@ -436,15 +436,17 @@ class AgentOrchestrator:
 
         与 `select` 同口径：只取该 (channel_key, person_id) 仍有效证据的 active
         trait；candidate/retired、其他人、群聊互不串。读取失败只记日志。
-        未装配时只提示一次：接线回归不应静默，也不该每轮刷屏。
+        未装配时只提示一次：接线回归不应静默，也不该每轮刷屏。用手工构造
+        （`object.__new__`、未跑 __init__）的实例也安全：缺少 `growth` 属性按未装配处理。
         """
-        if self.growth is None:
-            if not self._growth_missing_warned:
+        growth = getattr(self, "growth", None)
+        if growth is None:
+            if not getattr(self, "_growth_missing_warned", False):
                 self._growth_missing_warned = True
                 log.warning("成长服务未装配：对话不会注入成长倾向（后续轮次不再提示）")
             return ""
         try:
-            return await self.growth.select_context(
+            return await growth.select_context(
                 GrowthContext(person_id=person_id or "", channel_key=channel_key)
             )
         except Exception:

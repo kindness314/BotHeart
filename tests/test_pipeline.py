@@ -1,6 +1,8 @@
 """端到端流水线测试：编排器在 mock LLM 下的行为。"""
 import logging
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from botheart.adapters.base import Adapter, AdapterRegistry
 from botheart.agent.emotion import EmotionEngine
@@ -654,6 +656,38 @@ async def test_missing_growth_service_warns_once(db, tmp_path, llm_mock, vector_
     assert len(qq.sent) == 2
     misses = [r for r in caplog.records if "成长服务未装配" in r.getMessage()]
     assert len(misses) == 1, f"只应提示一次，实际 {len(misses)} 次"
+
+
+async def test_bare_orchestrator_without_growth_attribute_still_replies(caplog):
+    """object.__new__ 手工装配、根本没有 growth 属性：回复路径不抛异常，成长段为空。"""
+    orch = object.__new__(AgentOrchestrator)  # 不跑 __init__，只装回复所需依赖
+    orch._load_history = AsyncMock(return_value=[])
+    orch._get_compacted = AsyncMock(return_value=None)
+    orch._quoted = {}
+    orch.db = SimpleNamespace(query_one=AsyncMock(return_value=None))
+    orch.recall_svc = SimpleNamespace(
+        embed_query=AsyncMock(return_value=[]), recall=AsyncMock(return_value=[])
+    )
+    orch.persona = SimpleNamespace(
+        get=Mock(return_value=None), build_system_prompt=Mock(return_value="system")
+    )
+    orch.emotion = SimpleNamespace(get_state=Mock(return_value=None))
+    orch.plugins = SimpleNamespace(get_tools=lambda: [])
+    orch.sandbox = SimpleNamespace(available=False)
+
+    async def stream(messages, **kwargs):
+        yield "完成"
+
+    orch.llm = SimpleNamespace(mock=True, stream_chat=stream)
+
+    with caplog.at_level(logging.WARNING, logger="botheart.agent.orchestrator"):
+        result = await orch._generate_reply_inner(_private_msg("10001", "在吗"), SimpleNamespace(id="p1"))
+        await orch._generate_reply_inner(_private_msg("10001", "还在吗"), SimpleNamespace(id="p1"))
+
+    assert result.text == "完成"
+    assert orch.persona.build_system_prompt.call_args.kwargs["growth_context"] == ""
+    misses = [r for r in caplog.records if "成长服务未装配" in r.getMessage()]
+    assert len(misses) == 1, f"缺少 growth 属性只应提示一次，实际 {len(misses)} 次"
 
 
 class RecAdapter(FakeQQAdapter):
