@@ -1,7 +1,12 @@
-"""候选反思测试：证据来源校验、去重、失败可观测与不注入。
+"""成长测试：反思/审查状态机、纠正与证据失效、选取与提示词格式化。
 
-这些测试只验证「形成候选认识」这一层：条目一律是 candidate，不写 memories，
-不改人格提示词。模型判断质量本身不在测试范围内（用确定性替身，不调用付费模型）。
+覆盖范围：
+- 反思只写 candidate，证据必须来自本次装入的可见经历；用户命令不能单独证明心自己的喜好；
+- 审查按资格（不同 episode/UTC 日期）+ 明确判断晋升、退役或收窄；mock 模式不反思；
+- 用户纠正、撤回、删除让条目显式退役或立即不注入，事件不复制来源原文；
+- `select`/`select_context` 的范围、有效性与提示词格式（只注入 active trait 的抽象认识）。
+
+模型判断质量本身不在测试范围内（用确定性替身，不调用付费模型）。
 """
 import asyncio
 import json
@@ -856,6 +861,43 @@ async def test_consolidation_reviews_and_promotes_eligible_candidate(db, vector_
     assert sum(1 for c in llm.calls if "成长审查" in c) == 1
 
 
+async def test_group_context_records_experience_but_forms_no_growth(db, vector_offline):
+    """群聊经历照常入账，但不反思/不产生成长条目：成长以一对一关系为粒度。"""
+    from botheart.memory import MemoryConsolidator, MemoryStore
+
+    await bind(db)
+    await add_message(db, "g1", channel_key=GROUP, sender_id="u1", content="群里聊了很多爵士乐", ts=1000.0)
+    await add_message(
+        db, "g2", channel_key=GROUP, sender_id="u1", content="今天又在群里聊爵士乐", ts=1000.0 + DAY
+    )
+
+    class RecordingLLM:
+        mock = False
+        base_url = "http://fake.local/v1"
+        api_key = "test-key"
+
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def chat(self, messages, model=None, temperature=None, session_id=None):
+            self.calls.append(messages[-1]["content"])
+            return "[]"
+
+    llm = RecordingLLM()
+    consolidator = MemoryConsolidator(
+        db, MemoryStore(db, vector_offline), llm, growth=GrowthService(db, llm)
+    )
+    stats = await consolidator.run_consolidation()
+
+    assert stats["reviewed"] == 0
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_items") == [{"c": 0}]
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_reflections") == [{"c": 0}]
+    assert not [c for c in llm.calls if "反思助手" in c or "成长审查" in c], "群聊不应请求反思"
+    # 经历账本仍完整记录群聊互动
+    visible = await ExperienceStore(db).visible(GrowthContext(person_id="", channel_key=GROUP))
+    assert len(visible) == 2
+
+
 async def test_active_trait_survives_restart(tmp_path):
     """重启持久化：active trait 重开数据库后仍是 active，候选/退役不会被带成 active。"""
     from botheart.core.db import DB
@@ -1335,7 +1377,7 @@ async def test_select_context_drops_newlines_from_trait_content(db):
 
 
 async def test_select_context_is_scoped_by_channel_and_person(db):
-    """pA 私聊 / pB 私聊 / 群聊互不串；同人不同通道也不串。"""
+    """pA 私聊 / pB 私聊互不串；同人不同通道也不串；群级条目不参与注入。"""
     await bind(db)
     await add_item(db, "a", content="在 A 的关系里更爱聊音乐", exp_id="ea")
     await add_item(db, "b", content="在 B 的关系里更安静", person_id="p2",
@@ -1345,7 +1387,8 @@ async def test_select_context_is_scoped_by_channel_and_person(db):
 
     assert await svc.select_context(GrowthContext(person_id="p1", channel_key=PRIVATE)) == "在 A 的关系里更爱聊音乐"
     assert await svc.select_context(GrowthContext(person_id="p2", channel_key=OTHER_PRIVATE)) == "在 B 的关系里更安静"
-    assert await svc.select_context(GrowthContext(person_id="", channel_key=GROUP)) == "群里更爱接梗"
+    # 群级历史条目（person_id=""）永不注入：成长以一对一关系为粒度，群聊不是一个人
+    assert await svc.select_context(GrowthContext(person_id="", channel_key=GROUP)) == ""
     # 其他人物 / 同人换通道 / 未知人物都不加载
     assert await svc.select_context(GrowthContext(person_id="p2", channel_key=PRIVATE)) == ""
     assert await svc.select_context(GrowthContext(person_id="p1", channel_key=OTHER_PRIVATE)) == ""

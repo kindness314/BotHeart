@@ -93,6 +93,7 @@ class AgentOrchestrator:
         self.experience = experience or ExperienceStore(db)
         # 成长联动（撤回/删除使失效证据对应的条目显式退役）；可为空（测试/精简装配）
         self.growth = growth
+        self._growth_missing_warned = False  # 未装配只提示一次，避免每轮刷屏
         self._self_ids: dict[str, str] = {}  # platform -> bot id
         self._started = False
         self._quoted: dict[str, dict] = {}  # msg_id -> 引用消息信息（含 is_bot），防重复查询
@@ -435,8 +436,12 @@ class AgentOrchestrator:
 
         与 `select` 同口径：只取该 (channel_key, person_id) 仍有效证据的 active
         trait；candidate/retired、其他人、群聊互不串。读取失败只记日志。
+        未装配时只提示一次：接线回归不应静默，也不该每轮刷屏。
         """
         if self.growth is None:
+            if not self._growth_missing_warned:
+                self._growth_missing_warned = True
+                log.warning("成长服务未装配：对话不会注入成长倾向（后续轮次不再提示）")
             return ""
         try:
             return await self.growth.select_context(

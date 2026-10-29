@@ -380,16 +380,17 @@ class MemoryConsolidator:
         episode 取自该上下文自上次固化以来新摄取的经历；没有新经历就不调用。
         反思形成/追加候选证据，审查决定 candidate → active(trait) → retired；
         没有够资格或带反例的条目时不会产生额外的审查请求。失败只记日志，不影响
-        记忆固化本身。
+        记忆固化本身。只处理私聊上下文：群聊没有一对一关系，不形成成长条目。
         """
         touched = 0
         seen: set[tuple[str, str]] = set()
         for channel_key, sender in by_group:
-            person_id = await self._resolve_person(channel_key, sender)
-            # 群聊经历不归到某个人名下：成长上下文用空人物，只覆盖本群可见的经历，
-            # 也避免同一群按每个发言者重复处理同一批经历。
+            # 成长以一对一关系为粒度：群聊不是一个人，person_id 为空，条目永远没有
+            # 注入对象（注入总带发言人 person.id），只会白花反思/审查费用，因此不反思。
+            # 群聊经历仍照常摄进经历账本，只是不形成成长条目。
             if not _is_private_channel(channel_key):
-                person_id = ""
+                continue
+            person_id = await self._resolve_person(channel_key, sender)
             key = (channel_key, person_id)
             if key in seen:
                 continue

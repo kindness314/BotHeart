@@ -1,4 +1,5 @@
 """端到端流水线测试：编排器在 mock LLM 下的行为。"""
+import logging
 import time
 
 from botheart.adapters.base import Adapter, AdapterRegistry
@@ -620,6 +621,39 @@ async def test_tool_round_keeps_growth_section(db, tmp_path, vector_offline, mon
     for call in llm.calls:
         assert "# 成长倾向" in call[0]["content"]
         assert "- 我好像越来越喜欢爵士乐" in call[0]["content"]
+
+
+class FailingGrowth:
+    """select_context 直接抛错：验证成长故障不阻断回复。"""
+
+    async def select_context(self, context, limit=6):
+        raise RuntimeError("growth db down")
+
+
+async def test_growth_select_failure_keeps_reply_and_warns(db, tmp_path, llm_mock, vector_offline, caplog, monkeypatch):
+    """成长读取失败：当轮不注入，但回复照常完成并留下 warning。"""
+    _no_wait(monkeypatch)
+    orch, qq = await make_orch(
+        db, tmp_path, llm_mock, vector_offline, growth=FailingGrowth()
+    )
+    await db.kv_set("qq:private:10001", "0")
+    with caplog.at_level(logging.WARNING, logger="botheart.agent.orchestrator"):
+        await orch.handle_message(_private_msg("10001", "在吗"))
+    assert len(qq.sent) == 1, "成长故障不应阻断回复"
+    assert any("成长倾向读取失败" in r.getMessage() for r in caplog.records)
+
+
+async def test_missing_growth_service_warns_once(db, tmp_path, llm_mock, vector_offline, caplog, monkeypatch):
+    """未装配 GrowthService：首次使用提示一次，避免每轮刷屏，回复不受影响。"""
+    _no_wait(monkeypatch)
+    orch, qq = await make_orch(db, tmp_path, llm_mock, vector_offline)  # growth=None
+    await db.kv_set("qq:private:10001", "0")
+    with caplog.at_level(logging.WARNING, logger="botheart.agent.orchestrator"):
+        await orch.handle_message(_private_msg("10001", "在吗"))
+        await orch.handle_message(_private_msg("10001", "还在吗"))
+    assert len(qq.sent) == 2
+    misses = [r for r in caplog.records if "成长服务未装配" in r.getMessage()]
+    assert len(misses) == 1, f"只应提示一次，实际 {len(misses)} 次"
 
 
 class RecAdapter(FakeQQAdapter):

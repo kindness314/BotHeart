@@ -361,7 +361,11 @@ class GrowthService:
         - 每条压成单行，防止内容里的换行伪造新的提示词章节；
         - `condition` 非空时附在行尾，让收窄后的认识按边界生效。
         不返回条目 id、证据原文、人物或通道信息；persona 层只负责加标题与说明。
+        person_id 为空（群级历史条目）时直接返回空：成长以一对一关系为粒度，
+        群聊不是一个人，这类条目永不注入。
         """
+        if not (context.person_id or "").strip():
+            return ""
         lines: list[str] = []
         for item in await self.select(context, limit):
             content = _WHITESPACE.sub(" ", item.content or "").strip()
