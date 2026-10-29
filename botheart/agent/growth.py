@@ -1065,6 +1065,9 @@ class GrowthService:
         if row is None:
             raise RuntimeError(f"成长条目不存在：{item_id}")
         evidence = await self._evidence(item_id)
+        # 只输出当前仍有效的证据 id（撤回/来源删除/经历缺失都过滤掉），
+        # 与 select 的判定同口径：下游（提示词注入）不会引用已失效证据
+        valid = await self._valid_evidence_ids(item_id)
         return GrowthItem(
             id=row["id"],
             person_id=row["person_id"],
@@ -1079,9 +1082,27 @@ class GrowthService:
             revision=int(row["revision"]),
             created_at=float(row["created_at"] or 0.0),
             updated_at=float(row["updated_at"] or 0.0),
-            evidence_ids=[e["experience_id"] for e in evidence if e["role"] == "support"],
-            counterevidence_ids=[e["experience_id"] for e in evidence if e["role"] == "counter"],
+            evidence_ids=[
+                e["experience_id"]
+                for e in evidence
+                if e["role"] == "support" and e["experience_id"] in valid
+            ],
+            counterevidence_ids=[
+                e["experience_id"]
+                for e in evidence
+                if e["role"] == "counter" and e["experience_id"] in valid
+            ],
         )
+
+    async def _valid_evidence_ids(self, item_id: str) -> set[str]:
+        rows = await self.db.query(
+            "SELECT ev.experience_id FROM growth_evidence ev"
+            " JOIN experiences e ON e.id = ev.experience_id"
+            " WHERE ev.item_id=?"
+            f" AND{_EVIDENCE_VALID}",
+            (item_id,),
+        )
+        return {r["experience_id"] for r in rows}
 
     async def _items_by_fingerprint(self, context: GrowthContext, fingerprint: str) -> list[GrowthItem]:
         rows = await self.db.query(

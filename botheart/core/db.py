@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -219,15 +220,17 @@ class DB:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
-        # 事务深度：>0 时 execute* 不再自行提交，由 transaction() 统一提交/回滚
-        self._tx_depth = 0
+        # 事务连接（ContextVar：只对发起事务的任务可见）。事务走独立连接，其他协程
+        # 的读写仍在主连接上，不会被事务吸收，也看不到未提交的行。
+        self._tx_conn: ContextVar[aiosqlite.Connection | None] = ContextVar(
+            "db_tx_conn", default=None
+        )
     async def init(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         if self._conn is not None:
             # 重复初始化（迁移验证/热重启）不能泄漏旧连接：aiosqlite 工作线程会残留
             await self._conn.close()
             self._conn = None
-        self._tx_depth = 0
         self._conn = await aiosqlite.connect(self.path)
         self._conn.row_factory = aiosqlite.Row
         # WAL：读写并发不互锁（聊天写入频繁，默认 journal 模式高并发会锁库）；
@@ -312,50 +315,68 @@ class DB:
     async def transaction(self) -> AsyncIterator["DB"]:
         """把多条写语句合成一个事务：要么全部生效，要么全部回滚。
 
-        事务内的 execute* 不再自行提交；嵌套调用复用最外层事务。BEGIN IMMEDIATE
-        立即拿写锁，避免读到半途状态后再被别处提交打断。事务体应只做短小的数据库
-        操作（不要在里面调模型/网络），否则会长时间独占写锁。
+        事务在**独立连接**上执行（WAL + busy_timeout），本任务内的 execute/query
+        自动路由到该连接；其他协程仍走主连接，既不会被事务吸收提交/回滚，也读不到
+        未提交的行。事务期间其他协程的写会在写锁上等待（busy_timeout），因此事务体
+        必须短小，不要在里面调模型/网络。
+
+        嵌套调用复用最外层事务（不再 BEGIN/COMMIT），回滚责任归最外层。
+        注意：不要在事务内 create_task（子任务会继承本任务的 ContextVar，从而共享
+        同一事务连接）。
         """
-        if self._tx_depth:
-            self._tx_depth += 1
+        if self._tx_conn.get() is not None:
+            yield self
+            return
+        conn = await aiosqlite.connect(self.path)
+        conn.row_factory = aiosqlite.Row
+        token = self._tx_conn.set(conn)
+        try:
+            await conn.execute("PRAGMA busy_timeout=5000")
+            await conn.execute("PRAGMA synchronous=NORMAL")
+            await conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self
-            finally:
-                self._tx_depth -= 1
-            return
-        await self.conn.execute("BEGIN IMMEDIATE")
-        self._tx_depth = 1
-        try:
-            yield self
-        except BaseException:
-            self._tx_depth = 0
-            await self.conn.rollback()
-            raise
-        else:
-            self._tx_depth = 0
-            await self.conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+            else:
+                await conn.commit()
+        finally:
+            self._tx_conn.reset(token)
+            await conn.close()
+
+    def _writer(self) -> aiosqlite.Connection:
+        """当前任务应使用的连接：事务内用独立连接，其余用主连接。"""
+        tx = self._tx_conn.get()
+        return tx if tx is not None else self.conn
 
     async def execute(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回 lastrowid。"""
-        cur = await self.conn.execute(sql, params)
-        if not self._tx_depth:
-            await self.conn.commit()
+        tx = self._tx_conn.get()
+        conn = tx if tx is not None else self.conn
+        cur = await conn.execute(sql, params)
+        if tx is None:
+            await conn.commit()
         return cur.lastrowid or 0
 
     async def execute_mod(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回受影响行数（条件更新判成败用）。"""
-        cur = await self.conn.execute(sql, params)
-        if not self._tx_depth:
-            await self.conn.commit()
+        tx = self._tx_conn.get()
+        conn = tx if tx is not None else self.conn
+        cur = await conn.execute(sql, params)
+        if tx is None:
+            await conn.commit()
         return cur.rowcount
 
     async def execute_many(self, sql: str, seq: list[tuple]) -> None:
-        await self.conn.executemany(sql, seq)
-        if not self._tx_depth:
-            await self.conn.commit()
+        tx = self._tx_conn.get()
+        conn = tx if tx is not None else self.conn
+        await conn.executemany(sql, seq)
+        if tx is None:
+            await conn.commit()
 
     async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(sql, params)
+        cur = await self._writer().execute(sql, params)
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
 

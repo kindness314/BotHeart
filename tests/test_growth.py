@@ -1138,3 +1138,111 @@ async def test_forget_messages_retires_items_and_keeps_events_content_free(db):
     assert detail["from_status"] == "active"
     assert "content" not in detail
     assert "爵士乐" not in event["detail"]
+
+
+# ---- 事务隔离与有效证据过滤（修复轮 1） ----
+
+
+async def test_transaction_rollback_keeps_concurrent_other_writes(db):
+    """事务 A 回滚只回滚自己的写入；事务外协程同时提交的行必须保留。"""
+    started = asyncio.Event()
+    attempted = asyncio.Event()
+
+    async def transactional():
+        with pytest.raises(RuntimeError):
+            async with db.transaction():
+                await db.execute("INSERT INTO kv(key,value) VALUES('inside','tx')")
+                started.set()
+                await attempted.wait()
+                await asyncio.sleep(0.05)  # 让事务外写入先撞上写锁
+                raise RuntimeError("rollback")
+
+    async def outside():
+        await started.wait()
+        attempted.set()
+        await db.execute("INSERT INTO kv(key,value) VALUES('outside','committed')")
+
+    await asyncio.gather(transactional(), outside())
+    rows = {
+        r["key"]: r["value"]
+        for r in await db.query(
+            "SELECT key,value FROM kv WHERE key IN ('inside','outside')"
+        )
+    }
+    assert rows == {"outside": "committed"}
+
+
+async def test_transaction_commit_keeps_concurrent_other_writes(db):
+    """事务 A 提交时，事务外协程插入的行不能被并入事务、也不能丢失。"""
+    started = asyncio.Event()
+    attempted = asyncio.Event()
+
+    async def transactional():
+        async with db.transaction():
+            await db.execute("INSERT INTO kv(key,value) VALUES('inside','tx')")
+            started.set()
+            await attempted.wait()
+            await asyncio.sleep(0.05)
+
+    async def outside():
+        await started.wait()
+        attempted.set()
+        await db.execute("INSERT INTO kv(key,value) VALUES('outside','committed')")
+
+    await asyncio.gather(transactional(), outside())
+    rows = {
+        r["key"]: r["value"]
+        for r in await db.query(
+            "SELECT key,value FROM kv WHERE key IN ('inside','outside')"
+        )
+    }
+    assert rows == {"inside": "tx", "outside": "committed"}
+
+
+async def test_nested_transaction_reuses_outer_and_rolls_back_together(db):
+    """嵌套 transaction 不自行提交：最外层回滚时内外层写入一起回滚。"""
+    with pytest.raises(RuntimeError):
+        async with db.transaction():
+            await db.execute("INSERT INTO kv(key,value) VALUES('outer','1')")
+            async with db.transaction():
+                await db.execute("INSERT INTO kv(key,value) VALUES('inner','2')")
+            raise RuntimeError("outer rollback")
+    assert await db.query("SELECT key FROM kv WHERE key IN ('outer','inner')") == []
+
+
+async def test_item_exposes_only_currently_valid_evidence(db):
+    """_item 只输出当前仍有效的支持证据 id（撤回/经历删除都不再带出）。"""
+    await bind(db)
+    item, (pm1, _pm2) = await make_active_tracked(db)
+    ids = {r["source_key"]: r["id"] for r in await db.query("SELECT id, source_key FROM experiences")}
+    svc = GrowthService(db, FakeLLM())
+    before = (await svc._item(item.id)).evidence_ids
+    assert set(before) == {ids["msg:t1"], ids["msg:t2"]}
+
+    await ExperienceStore(db).recall_messages(PRIVATE, pm1)
+    after_recall = (await svc._item(item.id)).evidence_ids
+    assert after_recall == [eid for eid in before if eid != ids["msg:t1"]]
+
+    await db.execute("DELETE FROM experiences WHERE id=?", (after_recall[0],))
+    current = await svc._item(item.id)
+    assert current.evidence_ids == []
+
+
+async def test_item_filters_withdrawn_counterevidence(db):
+    """反例证据被撤回后，counterevidence_ids 也不再带出该经历。"""
+    await bind(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    e1, ep1 = await captured(db, "c1", content="这周我们聊了很多爵士乐", platform_msg_id="cp1")
+    e2, ep2 = await captured(
+        db, "c2", content="不过那天你很快就换了话题", ts=1060.0, platform_msg_id="cp2"
+    )
+    item = (
+        await GrowthService(
+            db,
+            FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e1], counterevidence_ids=[e2]))),
+        ).reflect(ctx, [ep1, ep2])
+    )[0]
+    svc = GrowthService(db, FakeLLM())
+    assert (await svc._item(item.id)).counterevidence_ids == [e2]
+    await ExperienceStore(db).recall_messages(PRIVATE, "cp2")
+    assert (await svc._item(item.id)).counterevidence_ids == []
