@@ -3,8 +3,9 @@
 本文件记录经历账本（experiences）与候选反思（growth）的实际实现语义。P1 第二阶段已把
 账本接入真实链路：固化时先摄取双方完整互动，再按原规则精选长期记忆；编排器在工具/发送
 的真实结局处登记行动经历。P2 增加了**只观察、不注入**的候选反思：从真实经历生成
-`candidate` 条目。成长状态机、纠正与提示词注入仍未实现，因此**不能据此认为成长功能
-已可用**。
+`candidate` 条目。P3 第一部分加入人格三层（根基 / 初始气质 / 成长倾向）与成长状态机：
+`candidate → active(trait) → retired`，晋升有资格门槛与审查判断。提示词注入、纠正入口
+与全局晋升仍未实现，因此**不能据此认为成长功能已在对话中生效**。
 
 ## 与 memories 的分工
 
@@ -156,7 +157,84 @@
 固化 `run_consolidation` 在摄取经历后，对本轮有新经历的上下文各调用一次反思
 （mock 模式不反思）。反思异常只记日志，不影响记忆固化本身。
 
+## 人格三层（P3）
+
+提示词按优先级从高到低组合，`build_system_prompt` 的段落顺序即优先级：
+
+1. **人格根基（不变层）**：`persona.yaml` 的 `principles` 字段，设计附录五段文本。
+   系统永不自动改写；唯一的自动成长接口（`GrowthService`）不接触 `PersonaCard`。
+   五段文本只在**新建默认人设卡**时写入：旧 YAML 缺该字段时读取为空，不擅自覆盖
+   用户已有的自定义卡（要启用，删除/重建人设文件或手动补充 `principles`）。
+2. **初始气质（起点描述）**：身份与 `constitution`。自定义宪法**原文保留**，只在外层
+   标注为「初始描述，不高于人格根基」，不做字符串替换、不改写它的章节；宪法非空时
+   不再重复注入喜好/习惯/相处/底线。
+3. **成长倾向**：`growth_items` 中 active 的 trait。Task 7 才接入提示词，本任务不注入。
+
+## 成长状态机（P3）
+
+`GrowthService.review(context, episode_ids)` 是一轮完整处理：先按 P2 规则反思、
+追加证据（`episode_ids` 可为空 = 只审查现状），再对需要的条目请求一次审查并应用结论。
+
+### 状态与字段
+
+| 状态 | `kind` | 含义 |
+| --- | --- | --- |
+| `candidate` | `insight` | 候选认识，不注入 |
+| `active` | `trait` | 经审查生效的成长倾向（关系内） |
+| `retired` | `trait` | 已退役：反例/纠正/撤回（理由写在 `retired_reason`） |
+
+- 每次状态或条件变更 `revision + 1`，并追加 `growth_events`（`promoted` /
+  `retired` / `conditioned`）；事件 `detail` 里保存变更前的 `status`/`kind`/
+  `condition` 与**完整旧内容**，内容本身从不被改写，历史可由此重建。
+- 状态变更用 `WHERE revision = ?` 条件更新：旧 revision 的审查结果不会覆盖新状态。
+- insight 永远不直接注入；只有 `active` 且 `kind=trait` 的条目会被 `select` 返回。
+
+### 晋升资格（必要条件）与审查（充分条件）
+
+- 支持证据必须来自**至少两个不同 episode**，且这些 episode 的经历发生在**两个不同
+  UTC 日期**。同一 episode 的多条消息/多份摘要只算一组支持；同一天的多个 episode
+  也只算一天。次数不是理由。
+- 满足资格后，仍由模型明确判断（`_REVIEW_PROMPT`）：只有确属「心自己」的认识、
+  适用条件不冲突，才 `promote`；不确定就 `hold`。系统在应用结论前会**再次核对**
+  资格，模型不能越过最低要求。
+- 「用户喜欢 X」「你应该喜欢 X」推不出「心喜欢 X」：命令/转述在反思阶段即被拒绝
+  （`command_only_support`），审查也把对方偏好判为不成立。
+- 关系内限制：`scope=relation`，条目永远留在形成它的 `(channel_key, person_id)`；
+  `scope=global` 在提案阶段即拒绝，本轮不做全局晋升。群聊 `person_id=''` 与私聊
+  彼此隔离。
+
+### 反例与角色翻转
+
+- 同一条经历对同一条目**只能有一个角色**：若后续判断为反例，旧 `support` 关系被
+  替换为 `counter`（不双插）；同一提案里既支持又反例时反例优先
+  （`counter_overrides_support`）。
+- 出现有效反例的条目会被交给审查：`retire`（退役，理由保留）或 `condition`
+  （收窄适用范围，生成带条件的新 revision，内容与状态不变）。
+- 有反例的候选不会被晋升，直到反例被处理。
+
+### 部分有效证据（既定决策，写死）
+
+证据逐条校验：**无效证据丢弃，条目仍可写入**（被拒原因记入 `growth_reflections.reason`）；
+只有支持证据**全部**无效（`no_valid_support`）或全部只是用户命令
+（`command_only_support`）时整条提案才被拒绝。
+
+### 选取（select）
+
+`GrowthService.select(context, limit=6)` 返回本上下文的有效 active trait：
+
+- 只取该 `(channel_key, person_id)`；其他人物、群聊都不会拿到。
+- 至少一条支持经历仍有效（未撤回 / 未失效），否则不返回（失效联动由 Task 6 补齐）。
+- 最多 6 条只是**本次 prompt 的选取限额**：未入选不会被退役，也不会因为被查看而
+  增加支持或改变 revision。
+
+### 可观测
+
+审查请求复用 `memory_generation_attempts`（`kind=growth_review`）：同一输入（同一条目
+状态 + 同一组证据）只付一次，重放记为 `duplicate`；失败/畸形输出记为 `failed` /
+`invalid`（`reason` 以 `review:` 开头），不伪装成功。
+
 ## 尚未完成
 
-成长倾向的晋升/纠正状态机、提示词注入与面板查看（后续任务）。在这些路径完成前，
-`growth_items` 只是可查询、可追溯的候选记录，不改变对话人格，也不参与召回加权。
+- 审查尚未接进固化循环/对话路径（`consolidate` 仍只调用 `reflect`）；提示词注入与
+  面板查看在后续任务，`select` 的结果目前不会被对话使用。
+- 撤回证据的即时排除、用户纠正入口（Task 6）与全局晋升政策（未批准）仍未实现。

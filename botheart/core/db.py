@@ -143,7 +143,10 @@ CREATE TABLE IF NOT EXISTS growth_items (
   content_key TEXT NOT NULL,        -- 归一化内容：同一上下文同一认识不重复建条目
   subject TEXT NOT NULL,            -- self / other
   scope TEXT NOT NULL DEFAULT 'relation',
-  status TEXT NOT NULL DEFAULT 'candidate',
+  kind TEXT NOT NULL DEFAULT 'insight',  -- insight（暂时认识，不注入）/ trait（生效倾向）
+  status TEXT NOT NULL DEFAULT 'candidate',  -- candidate / active / retired
+  condition TEXT DEFAULT '',        -- 反例修正后的适用范围（空=无条件）
+  retired_reason TEXT DEFAULT '',   -- 显式退役理由（反例/撤回/用户纠正，不混为自然遗忘）
   revision INTEGER NOT NULL DEFAULT 1,
   fingerprint TEXT DEFAULT '',      -- 建立该条目的反思输入指纹（同输入重放时回取）
   created_at REAL NOT NULL,
@@ -219,6 +222,9 @@ class DB:
             "ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0",
             "ALTER TABLE messages ADD COLUMN recalled_at REAL DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN experience_skip INTEGER DEFAULT 0",
+            "ALTER TABLE growth_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'insight'",
+            "ALTER TABLE growth_items ADD COLUMN condition TEXT DEFAULT ''",
+            "ALTER TABLE growth_items ADD COLUMN retired_reason TEXT DEFAULT ''",
         ):
             try:
                 await self._conn.execute(alter)

@@ -4,13 +4,14 @@
 """
 from __future__ import annotations
 
-# 系统提示词模板:人格宪法(最高优先级)→ 身份 → {basics}(喜好/习惯/相处/底线,宪法非空时
-# 整段省略避免重复)→ 对话示例 / 情感状态 / 当前时间 / 记忆注入区。
-# `{constitution}` 为人格宪法占位(空时省略);`{memory_context}` 为记忆注入占位,
-# 非空时按格式 `——相关记忆——\n{memory_context}\n——` 呈现,为空时省略。
-SYSTEM_PROMPT_TEMPLATE = """{constitution}你是 {name}{avatar_emoji}，{gender}性，{age} 岁。
-{basics}
-# 对话示例（仅作语气参照，不要照搬句式）
+# 系统提示词模板（三层人格，优先级从高到低）：
+#   人格根基 {foundation}（不变层，永不自动改写）
+#   → 初始气质 {initial}（起点描述；自定义宪法原文保留并标为初始描述）
+#   → 成长倾向段（Task 7 由 active trait 注入，位置在初始气质之后）
+#   → 对话示例 / 情感状态 / 当前时间 / 记忆注入区。
+# `{foundation}`/`{initial}` 为空时整段省略；`{memory_context}` 非空时按格式
+# `——相关记忆——\n{memory_context}\n——` 呈现，为空时省略。
+SYSTEM_PROMPT_TEMPLATE = """{foundation}{initial}# 对话示例（仅作语气参照，不要照搬句式）
 {dialogue_examples}
 
 # 当前状态
@@ -25,7 +26,8 @@ SYSTEM_PROMPT_TEMPLATE = """{constitution}你是 {name}{avatar_emoji}，{gender}
 ——
 """
 
-# 宪法未提供时,{basics} 展开为基础设定段;宪法提供时置空(宪法已涵盖,避免双重表述稀释注意力)。
+# 初始气质的字段版：只在没有自定义宪法时使用；有宪法时宪法原文即初始描述，
+# 不再重复注入喜好/习惯/相处/底线，避免同一信息两种表述稀释注意力。
 BASICS_TEMPLATE = """
 # 喜好
 喜欢：{likes}

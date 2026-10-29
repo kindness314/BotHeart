@@ -1,11 +1,16 @@
-"""候选反思：从真实经历生成可追溯的候选认识（只观察，不注入）。
+"""成长状态机：从真实经历形成可检验的关系内认识，并决定其生效与退役。
 
 三条边界：
-- 只写 candidate：本模块不写 memories、不改人格提示词，也不被召回/对话读取。
+- 反思只写 candidate；审查（review）才改状态：candidate → active(trait) → retired。
+  改状态必须满足资格，并由模型明确判断；次数不是充分条件。
 - 证据必须来自本次实际装入的经历：同一可见上下文（通道 + 人物）、未撤回，
   且不能是心自己的输出；用户的要求/命令不能单凭它推出心自己的喜好。
+  同一条经历只能有一个角色（support/counter）：后判为反例时替换旧角色，不双插。
+- 关系内限制：条目永远留在形成它的 (channel_key, person_id)；本轮拒绝 scope=global，
+  不做全局晋升。select 只返回该上下文的 active trait，且只是 prompt 选取限额，
+  不因查看/未入选改变任何条目的状态或支持。
 - 可观测：每次反思写一行 growth_reflections（completed / invalid / failed /
-  duplicate / skipped + 原因）；请求前复用现有生成尝试登记，同输入不重付。
+  duplicate / skipped + 原因）；状态变更追加 growth_events 并保留变更前的内容。
 """
 from __future__ import annotations
 
@@ -30,6 +35,8 @@ from botheart.schemas.growth import (
     GrowthItem,
     ReflectionProposal,
     ReflectionSubject,
+    ReviewAction,
+    ReviewDecision,
 )
 
 log = get_logger(__name__)
@@ -38,7 +45,27 @@ MAX_BATCH_EXPERIENCES = 100  # 单批最多装入的经历数
 MAX_BATCH_CHARS = 8000  # 单批经历内容上限（逐条装入，超出即停止向前取）
 MAX_PROPOSALS = 2  # 单轮最多 0–2 条候选
 REFLECTION_KIND = "reflection"
+REVIEW_KIND = "growth_review"  # 审查请求的生成指纹类型（同输入不重付）
 ENABLED_SCOPES = frozenset({"relation"})  # 全局晋升未开放，本轮只写关系内认识
+
+KIND_INSIGHT = "insight"  # 暂时认识：不注入
+KIND_TRAIT = "trait"  # 生效的成长倾向（active）
+STATUS_CANDIDATE = "candidate"
+STATUS_ACTIVE = "active"
+STATUS_RETIRED = "retired"
+
+# 晋升资格：至少两个不同 episode、且发生在两个不同 UTC 日期（只是必要条件）。
+MIN_SUPPORT_EPISODES = 2
+MIN_SUPPORT_DATES = 2
+MAX_REVIEW_TARGETS = 10  # 单轮审查条目上限（每条只带最多 3 条支持 + 3 条反例摘要）
+MAX_SELECTED = 6  # 单次 prompt 的选取限额；不入选不退役，也不增加支持
+
+_EVIDENCE_VALID = (
+    " COALESCE(e.invalidated_at, 0) = 0"
+    " AND NOT EXISTS ("
+    "   SELECT 1 FROM experience_sources s JOIN messages m ON m.id = s.message_id"
+    "   WHERE s.experience_id = e.id AND COALESCE(m.recalled_at, 0) > 0)"
+)
 
 # 用户的要求/命令与“你（心）喜欢…”式转述：只能说明对方期待什么，不能单独证明
 # 心自己的喜好已经形成。
@@ -65,6 +92,23 @@ _REFLECTION_PROMPT = """你是 BotHeart 的反思助手。下面是从真实互�
 {experiences}
 """
 
+_REVIEW_PROMPT = """你是 BotHeart 的成长审查助手。下面是同一段关系里由真实经历形成的候选认识与成长倾向，请逐条判断它能否成为「心自己的稳定倾向」。
+
+只输出一个 JSON 数组，不要任何额外文字或解释。数组元素格式：
+{{"item_id": "条目 id", "decision": "promote|retire|condition|hold", "reason": "一句话理由", "condition": "decision=condition 时的适用条件，否则空字符串"}}
+
+判断规则：
+1. 只有确实关于「心自己」的认识才能成为倾向；对方的喜好、对方的期待，或“用户喜欢 X”都推不出“心喜欢 X”。
+2. 同一 episode 或同一天的反复出现只算一组支持，次数不是成立的理由；至少两个不同 episode、不同 UTC 日期的独立经历只是资格，是否成立仍由你判断。
+3. 涉及某个人的事实与相处方式只能留在关系内，不能当成心的全局性格。
+4. 反例若只在特定条件下不成立，用 condition 收窄适用范围；若与认识直接相反，用 retire。
+5. 不确定就 hold：保持候选，不为了晋升而晋升。
+6. 不要输出行动指令、人格原则或自我设定；不要编造条目里没有的经历。
+
+条目（JSON；support/counter 是已核对过的最多各 3 条真实经历摘要）：
+{items}
+"""
+
 
 def _content_key(text: str) -> str:
     """候选内容归一化：全角/半角、多余空白与大小写不影响“同一条认识”。"""
@@ -81,7 +125,17 @@ def _is_user_directive(experience: Experience) -> bool:
     return experience.actor == ExperienceActor.USER and bool(_COMMAND_PATTERN.search(experience.content))
 
 
-def _parse_proposals(raw: str) -> tuple[list[Any] | None, str]:
+def _state_detail(row: dict[str, Any]) -> dict[str, Any]:
+    """事件里保留变更前的状态与内容：历史可由事件重建，内容本身永不被改写。"""
+    return {
+        "from_status": row["status"],
+        "from_kind": row["kind"] or KIND_INSIGHT,
+        "from_condition": row["condition"] or "",
+        "content": row["content"],
+    }
+
+
+def _parse_json_array(raw: str) -> tuple[list[Any] | None, str]:
     """解析模型的 JSON 数组，容忍代码围栏与前后杂文；失败返回 (None, 原因)。"""
     text = (raw or "").strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
@@ -103,8 +157,50 @@ def _parse_proposals(raw: str) -> tuple[list[Any] | None, str]:
     return None, f"unparsable_output:{text[:60]}"
 
 
+def _parse_decisions(
+    raw: str, target_ids: list[str]
+) -> tuple[list[ReviewDecision] | None, str]:
+    """解析审查结论：只能作用于本轮给出的条目，未知字段/条目一律拒绝。"""
+    parsed, reason = _parse_json_array(raw)
+    if parsed is None:
+        return None, reason
+    allowed = set(target_ids)
+    decisions: list[ReviewDecision] = []
+    rejects: list[str] = []
+    for index, entry in enumerate(parsed):
+        if not isinstance(entry, dict):
+            rejects.append(f"invalid_decision:{index + 1}")
+            continue
+        extras = sorted(set(entry) - set(ReviewDecision.model_fields))
+        if extras:
+            rejects.append(f"unknown_field:{index + 1}:" + ",".join(extras))
+            continue
+        item_id = entry.get("item_id")
+        if item_id not in allowed:
+            rejects.append(f"unknown_item:{item_id}")
+            continue
+        if "reason" in entry:
+            entry["reason"] = str(entry.get("reason") or "")[:200]
+        if "condition" in entry:
+            entry["condition"] = str(entry.get("condition") or "")[:200]
+        try:
+            decision = ReviewDecision.model_validate(entry)
+        except Exception:
+            rejects.append(f"invalid_decision:{index + 1}")
+            continue
+        if decision.decision is ReviewAction.CONDITION and not decision.condition.strip():
+            rejects.append(f"missing_condition:{decision.item_id}")
+            continue
+        decisions.append(decision)
+    return decisions, ";".join(rejects)
+
+
 class GrowthService:
-    """反思服务：经验 -> 有证据的候选认识。本轮不改变对话人格。"""
+    """成长服务：经历 -> 候选认识 -> 经审查生效/退役的关系内倾向。
+
+    只写成长四表；不写 memories、不改人格文件与 principles。active trait 的注入
+    由后续任务接入对话路径，本模块只负责状态与可追溯性。
+    """
 
     def __init__(self, db: DB, llm: Any, experience: ExperienceStore | None = None) -> None:
         self.db = db
@@ -163,7 +259,7 @@ class GrowthService:
             log.warning("候选反思生成失败（%s）", context.channel_key, exc_info=True)
             return []
 
-        parsed, parse_reason = _parse_proposals(raw)
+        parsed, parse_reason = _parse_json_array(raw)
         if parsed is None:
             await self._record(context, fingerprint, "invalid", parse_reason, len(batch), 0)
             return []
@@ -188,6 +284,270 @@ class GrowthService:
             status = "completed"  # 模型明确给出空数组：合法结果
         await self._record(context, fingerprint, status, ";".join(reasons)[:500], len(batch), len(items))
         return items
+
+    # ---- 审查与选取 ----
+    async def review(self, context: GrowthContext, episode_ids: list[str]) -> list[GrowthItem]:
+        """反思 + 审查：先为给定 episode 形成/追加证据，再判定条目状态。
+
+        episode_ids 可以为空：只审查现有候选/倾向，不产生新的反思请求。
+        审查可能产生 candidate → active(trait) → retired 的状态变更；每次变更
+        revision+1、追加事件，并在事件里保留变更前的内容/状态。返回本轮新增或
+        被触及的条目（含只追加了证据的候选）。
+        """
+        wanted = [e for e in dict.fromkeys(episode_ids or []) if e]
+        key = (context.channel_key, context.person_id)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            touched = await self._reflect_locked(context, wanted)
+            changed = await self._review_locked(context)
+        merged = {item.id: item for item in touched}
+        for item in changed:
+            merged[item.id] = item
+        return list(merged.values())
+
+    async def select(self, context: GrowthContext, limit: int = MAX_SELECTED) -> list[GrowthItem]:
+        """本次 prompt 可用的有效 active trait（最多 limit 条，硬上限 6）。
+
+        只取本上下文的 active trait，且至少有一条仍有效的支持经历（未撤回/未失效）；
+        insight、candidate、retired 都不返回。只读：未入选的条目不会退役，也不会
+        因为被查看而增加支持。
+        """
+        try:
+            count = int(limit)
+        except (TypeError, ValueError):
+            count = MAX_SELECTED
+        count = min(max(count, 0), MAX_SELECTED)
+        if count == 0:
+            return []
+        rows = await self.db.query(
+            "SELECT i.id FROM growth_items i"
+            " WHERE i.channel_key=? AND i.person_id=? AND i.status=? AND i.kind=?"
+            " AND EXISTS (SELECT 1 FROM growth_evidence ev JOIN experiences e ON e.id = ev.experience_id"
+            "   WHERE ev.item_id = i.id AND ev.role = 'support' AND e.channel_key = i.channel_key"
+            f"   AND{_EVIDENCE_VALID})"
+            " ORDER BY i.updated_at DESC, i.created_at DESC, i.id LIMIT ?",
+            (context.channel_key, context.person_id, STATUS_ACTIVE, KIND_TRAIT, count),
+        )
+        return [await self._item(r["id"]) for r in rows]
+
+    async def _review_locked(self, context: GrowthContext) -> list[GrowthItem]:
+        """对够资格晋升或出现反例的条目请求一次审查；同输入不重付。"""
+        targets = await self._review_targets(context)
+        if not targets:
+            return []
+        prompt = _REVIEW_PROMPT.format(items=json.dumps(targets, ensure_ascii=False))
+        try:
+            fingerprint = generation_fingerprint(self.llm, prompt)
+            claimed = await claim_generation(
+                self.db, self.llm, REVIEW_KIND, self._scope(context), prompt
+            )
+        except GuardrailBlocked as exc:
+            await self._record(context, "", "failed", f"review_guardrail: {exc}", len(targets), 0)
+            raise
+        if not claimed:
+            await self._record(
+                context, fingerprint, "duplicate", "review:same_input_already_attempted", len(targets), 0
+            )
+            return []
+
+        try:
+            raw = await self.llm.chat(
+                [{"role": "user", "content": prompt}],
+                model=settings.llm_think_model,
+                temperature=settings.llm_temperature,
+            )
+        except GuardrailBlocked as exc:
+            await self._record(context, fingerprint, "failed", f"review_guardrail: {exc}", len(targets), 0)
+            raise
+        except Exception as exc:
+            await self._record(
+                context, fingerprint, "failed", f"review_llm_error: {exc}", len(targets), 0
+            )
+            log.warning("成长审查生成失败（%s）", context.channel_key, exc_info=True)
+            return []
+
+        decisions, parse_reason = _parse_decisions(raw, [t["item_id"] for t in targets])
+        if decisions is None:
+            await self._record(context, fingerprint, "invalid", f"review:{parse_reason}", len(targets), 0)
+            return []
+
+        changed: list[GrowthItem] = []
+        reasons = [parse_reason] if parse_reason else []
+        for decision in decisions:
+            if await self._apply_decision(decision, reasons):
+                changed.append(await self._item(decision.item_id))
+        if not reasons and not changed:
+            reasons.append("no_state_change")
+        await self._record(
+            context,
+            fingerprint,
+            "completed",
+            ("review:" + ";".join(reasons))[:500],
+            len(targets),
+            len(changed),
+        )
+        return changed
+
+    async def _review_targets(self, context: GrowthContext) -> list[dict[str, Any]]:
+        """只有「够资格晋升」或「出现有效反例」的条目才交给模型判断，避免无谓付费。"""
+        rows = await self.db.query(
+            "SELECT * FROM growth_items WHERE channel_key=? AND person_id=? AND status IN (?,?)"
+            " ORDER BY created_at ASC, id ASC",
+            (context.channel_key, context.person_id, STATUS_CANDIDATE, STATUS_ACTIVE),
+        )
+        targets: list[dict[str, Any]] = []
+        for row in rows:
+            details = await self._evidence_detail(row["id"])
+            support = [d for d in details if d["role"] == "support"]
+            counter = [d for d in details if d["role"] == "counter"]
+            eligible, why = (
+                await self._promotion_eligibility(row["id"])
+                if row["status"] == STATUS_CANDIDATE
+                else (False, "")
+            )
+            if not eligible and not counter:
+                continue
+            targets.append(
+                {
+                    "item_id": row["id"],
+                    "status": row["status"],
+                    "content": row["content"],
+                    "condition": row["condition"] or "",
+                    "eligibility": "met" if eligible else why,
+                    "support": support,
+                    "counter": counter,
+                }
+            )
+            if len(targets) >= MAX_REVIEW_TARGETS:
+                # 其余条目下一轮再审：不同输入（证据变化）会重新请求，不丢状态
+                log.info("审查条目超过单轮上限，其余留待下一轮（%s）", context.channel_key)
+                break
+        return targets
+
+    async def _promotion_eligibility(self, item_id: str) -> tuple[bool, str]:
+        """晋升资格（必要条件，不是充分条件）：两个不同 episode、两个不同 UTC 日期。
+
+        同一 episode 的多条消息/多份摘要只算一组支持；同一天的多个 episode 也只算
+        一天。次数本身不会让条目晋升。
+        """
+        row = await self.db.query_one("SELECT * FROM growth_items WHERE id=?", (item_id,))
+        if row is None:
+            return False, "missing_item"
+        if row["subject"] != ReflectionSubject.SELF.value:
+            return False, "subject_not_self"  # 关于对方的认识不是心自己的倾向
+        if row["scope"] not in ENABLED_SCOPES:
+            return False, "scope_not_relation"
+        rows = await self.db.query(
+            "SELECT e.episode_id, e.occurred_at FROM growth_evidence ev"
+            " JOIN experiences e ON e.id = ev.experience_id"
+            " WHERE ev.item_id=? AND ev.role = 'support'"
+            f" AND{_EVIDENCE_VALID}",
+            (item_id,),
+        )
+        groups = {(r["episode_id"], _utc(r["occurred_at"])[:10]) for r in rows}
+        episodes = {group[0] for group in groups}
+        dates = {group[1] for group in groups}
+        if len(episodes) < MIN_SUPPORT_EPISODES:
+            return False, f"support_episodes:{len(episodes)}"
+        if len(dates) < MIN_SUPPORT_DATES:
+            return False, f"support_dates:{len(dates)}"
+        if await self._valid_roles(item_id, "counter"):
+            return False, "counterevidence"  # 有反例先处理，不晋升
+        return True, ""
+
+    async def _valid_roles(self, item_id: str, role: str) -> int:
+        row = await self.db.query_one(
+            "SELECT COUNT(*) AS c FROM growth_evidence ev JOIN experiences e ON e.id = ev.experience_id"
+            " WHERE ev.item_id=? AND ev.role=?"
+            f" AND{_EVIDENCE_VALID}",
+            (item_id, role),
+        )
+        return int(row["c"] or 0) if row else 0
+
+    async def _evidence_detail(self, item_id: str, limit: int = 3) -> list[dict[str, Any]]:
+        """审查用证据摘要：只含仍然有效的经历，每类最多 limit 条、内容截断。"""
+        rows = await self.db.query(
+            "SELECT ev.role, e.id, e.episode_id, e.occurred_at, e.content"
+            " FROM growth_evidence ev JOIN experiences e ON e.id = ev.experience_id"
+            " WHERE ev.item_id=? AND e.channel_key = (SELECT channel_key FROM growth_items WHERE id=?)"
+            f" AND{_EVIDENCE_VALID}"
+            " ORDER BY e.occurred_at DESC, e.id DESC",
+            (item_id, item_id),
+        )
+        details: list[dict[str, Any]] = []
+        counts = {"support": 0, "counter": 0}
+        for row in rows:
+            role = row["role"]
+            if role not in counts or counts[role] >= limit:
+                continue
+            counts[role] += 1
+            details.append(
+                {
+                    "role": role,
+                    "experience_id": row["id"],
+                    "episode": row["episode_id"],
+                    "at": _utc(row["occurred_at"]),
+                    "content": _WHITESPACE.sub(" ", row["content"]).strip()[:200],
+                }
+            )
+        return details
+
+    async def _apply_decision(self, decision: ReviewDecision, reasons: list[str]) -> bool:
+        """应用一条审查结论。状态变更用条件更新，旧 revision 不会覆盖新状态。"""
+        row = await self.db.query_one("SELECT * FROM growth_items WHERE id=?", (decision.item_id,))
+        if row is None:
+            reasons.append(f"missing_item:{decision.item_id}")
+            return False
+        status = row["status"]
+        if status not in (STATUS_CANDIDATE, STATUS_ACTIVE):
+            reasons.append(f"not_reviewable:{decision.item_id}:{status}")
+            return False
+        if decision.decision is ReviewAction.HOLD:
+            return False
+        revision = int(row["revision"])
+        now = time.time()
+        detail = _state_detail(row)
+
+        if decision.decision is ReviewAction.PROMOTE:
+            if status != STATUS_CANDIDATE:
+                reasons.append(f"already_active:{decision.item_id}")
+                return False
+            eligible, why = await self._promotion_eligibility(decision.item_id)
+            if not eligible:
+                # 资格由系统核对：模型说晋升也不能越过最低要求
+                reasons.append(f"not_eligible:{decision.item_id}:{why}")
+                return False
+            detail.update(to_status=STATUS_ACTIVE, reason=decision.reason)
+            sets = {"status": STATUS_ACTIVE, "kind": KIND_TRAIT}
+            event = "promoted"
+        elif decision.decision is ReviewAction.RETIRE:
+            detail.update(to_status=STATUS_RETIRED, reason=decision.reason)
+            sets = {"status": STATUS_RETIRED, "retired_reason": decision.reason or "反例"}
+            event = "retired"
+        else:  # CONDITION：只收窄适用范围，状态与内容不变
+            detail.update(condition=decision.condition, reason=decision.reason)
+            sets = {"condition": decision.condition}
+            event = "conditioned"
+
+        if not await self._update_state(decision.item_id, revision, sets, now):
+            reasons.append(f"stale_revision:{decision.item_id}")
+            return False
+        await self._append_event(
+            decision.item_id, revision + 1, event, json.dumps(detail, ensure_ascii=False), now
+        )
+        return True
+
+    async def _update_state(
+        self, item_id: str, expected_revision: int, sets: dict[str, Any], now: float
+    ) -> bool:
+        """条件更新状态字段并推进 revision；只有仍停在 expected 时成功。"""
+        columns = ", ".join(f"{name}=?" for name in sets)
+        affected = await self.db.execute_mod(
+            f"UPDATE growth_items SET {columns}, revision = revision + 1, updated_at = ?"
+            " WHERE id = ? AND revision = ?",
+            (*sets.values(), now, item_id, expected_revision),
+        )
+        return affected == 1
 
     # ---- 输入装载 ----
     async def _load_batch(self, context: GrowthContext, episode_ids: list[str]) -> list[Experience]:
@@ -235,6 +595,12 @@ class GrowthService:
         raw: Any,
         fingerprint: str,
     ) -> tuple[GrowthItem | None, str]:
+        """校验一条提案。部分证据无效时丢弃无效证据，条目仍可写入（既定决策）。
+
+        只有支持的证据全部无效（`no_valid_support`）或全部只是用户命令
+        （`command_only_support`）时才整条拒绝；被拒证据的原因写进反思记录，
+        管理端可查，不伪装成功。
+        """
         if not isinstance(raw, dict):
             return None, "invalid_proposal"
         extras = sorted(set(raw) - set(ReflectionProposal.model_fields))
@@ -258,6 +624,11 @@ class GrowthService:
             reasons.append("rejected_evidence:" + ",".join(support_rejects))
         if counter_rejects:
             reasons.append("rejected_counterevidence:" + ",".join(counter_rejects))
+        # 同一条经历不能同时算支持和反例：反例优先（翻转），只保留一个角色
+        overlap = {exp.id for exp in support} & {exp.id for exp in counter}
+        if overlap:
+            support = [exp for exp in support if exp.id not in overlap]
+            reasons.append("counter_overrides_support:" + ",".join(sorted(overlap)))
         if not support:
             reasons.append("no_valid_support")
             return None, ";".join(reasons)
@@ -400,6 +771,11 @@ class GrowthService:
     ) -> None:
         if not experiences:
             return
+        # 同一经历对同一认识只能有一个角色：翻转时删掉旧角色，不双插
+        await self.db.execute_many(
+            "DELETE FROM growth_evidence WHERE item_id=? AND experience_id=? AND role<>?",
+            [(item_id, exp.id, role) for exp in experiences],
+        )
         await self.db.execute_many(
             "INSERT OR IGNORE INTO growth_evidence"
             "(item_id, experience_id, role, revision, fingerprint, added_at) VALUES(?,?,?,?,?,?)",
@@ -441,7 +817,10 @@ class GrowthService:
             content=row["content"],
             subject=ReflectionSubject(row["subject"]),
             scope=row["scope"],
+            kind=row["kind"] or KIND_INSIGHT,
             status=row["status"],
+            condition=row["condition"] or "",
+            retired_reason=row["retired_reason"] or "",
             revision=int(row["revision"]),
             created_at=float(row["created_at"] or 0.0),
             updated_at=float(row["updated_at"] or 0.0),

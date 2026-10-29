@@ -1,4 +1,6 @@
 """人设管理测试：默认人设（心+宪法）、保存读回、system prompt 组装。"""
+import pytest
+
 from botheart.agent.persona import PersonaManager, default_persona
 from botheart.schemas.persona import EmotionState, PersonaCard
 
@@ -34,8 +36,10 @@ def test_system_prompt_injects_constitution():
     pm = PersonaManager.__new__(PersonaManager)
     card = default_persona()
     sp = pm.build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "")
-    assert sp.startswith("# Persona Constitution")
+    # 根基在前、初始描述在后：宪法原文完整保留，但不再自称最高优先级的全部
+    assert sp.startswith("# 人格根基")
     assert "人格公理" in sp
+    assert card.constitution.strip() in sp
     assert "心" in sp
 
 
@@ -89,3 +93,70 @@ async def test_atomic_write_no_tmp_leftover(tmp_path):
     assert not (tmp_path / "persona.yaml.tmp").exists()
     loaded = PersonaManager(tmp_path / "persona.yaml").get()
     assert loaded.name == "原子芯"
+
+
+# ---- 人格三层：根基 / 初始气质 / 成长倾向 ----
+
+
+def test_default_card_carries_five_foundation_paragraphs():
+    """默认新卡写入设计附录的五段人格根基。"""
+    card = default_persona()
+    assert len(card.principles) == 5
+    assert card.principles[0].startswith("心要做一个善良、正直的人")
+    assert "守住善良、尊重与道德" in card.principles[-1]
+
+
+def test_custom_card_does_not_get_foundation_by_default():
+    """自定义卡不会被自动塞入根基文本（只在默认新卡使用）。"""
+    card = PersonaCard(name="自定义芯")
+    assert card.principles == []
+    pm = PersonaManager.__new__(PersonaManager)
+    sp = pm.build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "")
+    assert "# 人格根基" not in sp
+
+
+def test_prompt_layers_foundation_then_initial_then_identity():
+    """组合顺序：根基 → 初始气质（含身份与初始描述）→ 其余。"""
+    pm = PersonaManager.__new__(PersonaManager)
+    card = default_persona()
+    sp = pm.build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "")
+    i_foundation = sp.index("# 人格根基")
+    i_initial = sp.index("# 初始气质")
+    i_identity = sp.index("你是 心")
+    assert i_foundation < i_initial < i_identity
+    assert card.principles[0] in sp
+    # 宪法原文逐字保留，不被字符串替换章节
+    assert card.constitution.strip() in sp
+
+
+def test_custom_constitution_is_kept_verbatim_as_initial_description():
+    """自定义宪法原文保留，只标为初始描述，不改写它的章节。"""
+    custom = "# 我的宪法\n\n## 价值\n自定义价值。\n\n## 成长\n我要按自己的方式长大。"
+    card = PersonaCard(name="芯", constitution=custom)
+    pm = PersonaManager.__new__(PersonaManager)
+    sp = pm.build_system_prompt(card, EmotionState(), "2026-08-13 12:00", "")
+    assert custom in sp
+    assert "## 成长\n我要按自己的方式长大。" in sp
+    assert sp.index("# 初始气质") < sp.index("# 我的宪法")
+
+
+async def test_old_yaml_without_principles_reads_and_saves_other_fields(tmp_path):
+    """旧 YAML 缺 principles 时读取兼容；保存不覆盖用户其它字段，也不补默认根基。"""
+    yaml = pytest.importorskip("yaml")
+    path = tmp_path / "persona.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {"name": "旧卡", "likes": ["旧爱好"], "constitution": "# 自定义宪法"},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    card = PersonaManager(path).get()
+    assert card.name == "旧卡"
+    assert card.likes == ["旧爱好"]
+    assert card.principles == []
+    await PersonaManager(path).save(card)
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert data["name"] == "旧卡"
+    assert data["likes"] == ["旧爱好"]
+    assert data["principles"] == []  # 用户的真实自定义卡不被默认五段覆盖

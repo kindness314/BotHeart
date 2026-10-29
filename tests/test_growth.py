@@ -485,3 +485,345 @@ async def test_duplicate_claim_returns_existing_candidate(db):
     assert len(await item_rows(db)) == 1
     assert [i.id for i in again] == [i.id for i in first]
     assert (await reflection_rows(db))[-1]["status"] == "duplicate"
+
+
+# ---- 成长状态机：资格、审查、反例、选取 ----
+
+
+DAY = 86400.0
+
+
+class GrowthRoutingLLM:
+    """按提示词类型分派脚本的确定性替身：反思与成长审查各走各的回复队列。"""
+
+    mock = False
+    base_url = "http://fake.local/v1"
+    api_key = "test-key"
+
+    def __init__(self, reflect=(), review=()):
+        self.reflect_replies = list(reflect)
+        self.review_replies = list(review)
+        self.reflect_calls = 0
+        self.review_calls = 0
+
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
+        prompt = messages[-1]["content"]
+        if "成长审查" in prompt:
+            self.review_calls += 1
+            return self.review_replies.pop(0) if self.review_replies else "[]"
+        self.reflect_calls += 1
+        return self.reflect_replies.pop(0) if self.reflect_replies else "[]"
+
+
+def decisions(*entries) -> str:
+    return json.dumps(list(entries), ensure_ascii=False)
+
+
+def decision(item_id, *, action="promote", reason="", condition=""):
+    return {
+        "item_id": item_id,
+        "decision": action,
+        "reason": reason,
+        "condition": condition,
+    }
+
+
+async def add_experience(db, exp_id, *, content="经历", ts=1000.0, episode=None, invalidated=0.0):
+    """直接写一条经历（只用于不关心消息关联的选取/失效测试）。"""
+    await db.execute(
+        "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key,"
+        " content, occurred_at, invalidated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (exp_id, f"ev:{exp_id}", episode or f"ep-{exp_id}", "user", "p1", PRIVATE, content, ts, invalidated),
+    )
+
+
+async def item_row(db, item_id):
+    row = await db.query_one("SELECT * FROM growth_items WHERE id=?", (item_id,))
+    assert row is not None
+    return row
+
+
+async def make_active(db, content="我好像越来越喜欢爵士乐", prefix="m"):
+    """两天两条经历 -> 候选 -> 审查晋升为 active trait，返回 (item, episode ids)。"""
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    e1, ep1 = await captured(db, f"{prefix}1", content="这周我们聊了很多爵士乐", ts=1000.0)
+    e2, ep2 = await captured(db, f"{prefix}2", content="今天又聊了一整晚爵士乐", ts=1000.0 + DAY)
+    item = (
+        await GrowthService(db, FakeLLM(proposals(proposal(content, [e1, e2])))).reflect(ctx, [ep1, ep2])
+    )[0]
+    await GrowthService(db, GrowthRoutingLLM(review=[decisions(decision(item.id))])).review(ctx, [])
+    assert (await item_row(db, item.id))["status"] == "active"
+    return item, (ep1, ep2)
+
+
+async def test_promotion_requires_two_episodes_on_two_utc_dates(db):
+    """同一 episode 的多条消息只算一组支持；不同 episode 但同一天也还不够资格。
+
+    资格只是必要条件：满足后仍要审查明确判断，才晋升为 trait。
+    """
+    await bind(db)
+    e1, ep1 = await captured(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
+    e2, ep2 = await captured(db, "m2", content="你还放了一段现场录音给我", ts=1000.0 + 3600)
+    assert ep1 != ep2  # 相隔一小时：不同 episode，但同一个 UTC 日期
+    svc = GrowthService(db, FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e1, e2]))))
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    item = (await svc.reflect(ctx, [ep1, ep2]))[0]
+    assert (item.status, item.kind) == ("candidate", "insight")
+
+    # 资格不足：不发出审查请求，也不晋升
+    review_llm = GrowthRoutingLLM(review=[decisions(decision(item.id))])
+    assert await GrowthService(db, review_llm).review(ctx, []) == []
+    assert review_llm.review_calls == 0
+    assert (await item_row(db, item.id))["status"] == "candidate"
+
+    # 第二天的新 episode 补上第二个日期
+    e3, ep3 = await captured(db, "m3", content="今天又聊了一整晚爵士乐", ts=1000.0 + DAY)
+    await GrowthService(db, FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e3])))).reflect(ctx, [ep3])
+    review_llm = GrowthRoutingLLM(review=[decisions(decision(item.id, reason="两次独立经历"))])
+    changed = await GrowthService(db, review_llm).review(ctx, [])
+    assert review_llm.review_calls == 1
+    row = await item_row(db, item.id)
+    assert (row["status"], row["kind"]) == ("active", "trait")
+    assert row["scope"] == "relation"  # 关系内晋升不会变成全局
+    assert row["revision"] == 3  # created -> 追加证据 -> 晋升
+    assert [i.id for i in changed] == [item.id]
+
+    events = await db.query("SELECT kind, detail FROM growth_events WHERE item_id=? ORDER BY id", (item.id,))
+    assert [e["kind"] for e in events] == ["created", "evidence", "promoted"]
+    detail = json.loads(events[-1]["detail"])
+    assert detail["from_status"] == "candidate"
+    assert detail["content"] == "我好像越来越喜欢爵士乐"  # 旧内容留在事件里
+    assert row["content"] == "我好像越来越喜欢爵士乐"  # 内容本身不被改写
+
+
+async def test_promotion_requires_explicit_review_judgement(db):
+    """满足资格也不自动晋升：审查判断 hold 时保持候选，次数不是充分条件。"""
+    await bind(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    ids, episodes = [], []
+    for i in range(3):
+        exp, ep = await captured(db, f"m{i}", content="我最近每天都在听音乐", ts=1000.0 + i * DAY)
+        ids.append(exp)
+        episodes.append(ep)
+    item = (
+        await GrowthService(db, FakeLLM(proposals(proposal("我喜欢音乐", ids)))).reflect(ctx, episodes)
+    )[0]
+    review_llm = GrowthRoutingLLM(
+        review=[decisions(decision(item.id, action="hold", reason="这只是对方的偏好，不是心自己的"))]
+    )
+    assert await GrowthService(db, review_llm).review(ctx, []) == []
+    assert review_llm.review_calls == 1
+    row = await item_row(db, item.id)
+    assert (row["status"], row["kind"]) == ("candidate", "insight")
+    # 三条不同日期的支持在建立候选时一次写入；没有审查的明确判断就不晋升
+    assert row["revision"] == 1
+    events = await db.query("SELECT kind FROM growth_events WHERE item_id=? ORDER BY id", (item.id,))
+    assert "promoted" not in [e["kind"] for e in events]
+
+
+async def test_three_directive_episodes_still_do_not_make_a_self_preference(db):
+    """三次“你应该喜欢音乐”仍只是对方的要求，推不出心自己的喜好。"""
+    await bind(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    ids, episodes = [], []
+    for i in range(3):
+        exp, ep = await captured(db, f"m{i}", content="你应该喜欢音乐", ts=1000.0 + i * DAY)
+        ids.append(exp)
+        episodes.append(ep)
+    svc = GrowthService(db, FakeLLM(proposals(proposal("我喜欢音乐", ids))))
+    assert await svc.reflect(ctx, episodes) == []
+    assert await item_rows(db) == []
+    assert "command_only_support" in (await reflection_rows(db))[-1]["reason"]
+
+
+async def test_counterexample_can_retire_an_active_trait(db):
+    """反例可以让已生效的倾向退役；退役保留旧内容与变更事件。"""
+    await bind(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    item, _ = await make_active(db)
+    e3, ep3 = await captured(db, "m3", content="今天放爵士乐时你皱了皱眉", ts=1000.0 + 2 * DAY)
+    e4, _ = await captured(db, "m4", content="你说这音乐太吵了，宁愿安静", ts=1000.0 + 2 * DAY + 60)
+    await GrowthService(
+        db, FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e3], counterevidence_ids=[e4])))
+    ).reflect(ctx, [ep3])
+    review_llm = GrowthRoutingLLM(
+        review=[decisions(decision(item.id, action="retire", reason="反例：实际反应是嫌吵"))]
+    )
+    changed = await GrowthService(db, review_llm).review(ctx, [])
+    assert review_llm.review_calls == 1
+    row = await item_row(db, item.id)
+    assert row["status"] == "retired"
+    assert row["retired_reason"] == "反例：实际反应是嫌吵"
+    assert row["content"] == "我好像越来越喜欢爵士乐"
+    events = await db.query("SELECT kind, detail FROM growth_events WHERE item_id=? ORDER BY id", (item.id,))
+    assert events[-1]["kind"] == "retired"
+    assert json.loads(events[-1]["detail"])["from_status"] == "active"
+    assert [i.id for i in changed] == [item.id]
+    assert await GrowthService(db, FakeLLM()).select(ctx) == []
+
+
+async def test_counterexample_can_narrow_an_active_trait_with_a_condition(db):
+    """反例也可以只收窄适用范围：生成带条件的新 revision，内容与状态不被覆盖。"""
+    await bind(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    item, _ = await make_active(db, content="我喜欢在夜里聊音乐")
+    e3, ep3 = await captured(db, "m3", content="今天放音乐时你很快换了话题", ts=1000.0 + 2 * DAY)
+    e4, _ = await captured(db, "m4", content="你说今天不想听音乐，只想安静", ts=1000.0 + 2 * DAY + 60)
+    await GrowthService(
+        db, FakeLLM(proposals(proposal("我喜欢在夜里聊音乐", [e3], counterevidence_ids=[e4])))
+    ).reflect(ctx, [ep3])
+    review_llm = GrowthRoutingLLM(
+        review=[decisions(decision(item.id, action="condition", condition="只在双方都想放松的夜里"))]
+    )
+    await GrowthService(db, review_llm).review(ctx, [])
+    row = await item_row(db, item.id)
+    assert (row["status"], row["kind"]) == ("active", "trait")
+    assert row["condition"] == "只在双方都想放松的夜里"
+    assert row["content"] == "我喜欢在夜里聊音乐"
+    events = await db.query("SELECT kind, detail FROM growth_events WHERE item_id=? ORDER BY id", (item.id,))
+    assert events[-1]["kind"] == "conditioned"
+    detail = json.loads(events[-1]["detail"])
+    assert detail["condition"] == "只在双方都想放松的夜里"
+    assert detail["from_condition"] == ""  # 上一版的适用条件留在事件里
+    selected = await GrowthService(db, FakeLLM()).select(ctx)
+    assert [i.id for i in selected] == [item.id]
+    assert selected[0].condition == "只在双方都想放松的夜里"
+
+
+async def test_same_experience_cannot_be_both_support_and_counter(db):
+    """同一经历只能有一个角色：后判为反例时替换旧的支持关系，不双插。"""
+    await bind(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    e1, ep1 = await captured(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
+    item = (
+        await GrowthService(db, FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e1])))).reflect(
+            ctx, [ep1]
+        )
+    )[0]
+    e2, ep2 = await captured(db, "m2", content="不过那天你其实很快就换了话题", ts=1000.0 + 60)
+    await GrowthService(
+        db,
+        FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e2], counterevidence_ids=[e1]))),
+    ).reflect(ctx, [ep1, ep2])
+    rows = await db.query(
+        "SELECT role FROM growth_evidence WHERE item_id=? AND experience_id=?", (item.id, e1)
+    )
+    assert [r["role"] for r in rows] == ["counter"]
+    current = await GrowthService(db, FakeLLM())._item(item.id)
+    assert current.evidence_ids == [e2]
+    assert current.counterevidence_ids == [e1]
+    assert current.status == "candidate"
+
+
+async def test_overlapping_support_and_counter_in_one_proposal_keeps_one_role(db):
+    """同一提案里既支持又反例时，反例优先，且只留一条角色关系。"""
+    await bind(db)
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    e1, ep1 = await captured(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
+    e2, _ = await captured(db, "m2", content="今天又聊了一整晚爵士乐", ts=1000.0 + 60)
+    svc = GrowthService(
+        db, FakeLLM(proposals(proposal("我好像越来越喜欢爵士乐", [e1, e2], counterevidence_ids=[e1])))
+    )
+    item = (await svc.reflect(ctx, [ep1]))[0]
+    assert "counter_overrides_support" in (await reflection_rows(db))[-1]["reason"]
+    assert item.evidence_ids == [e2]
+    assert item.counterevidence_ids == [e1]
+
+
+async def test_select_returns_valid_active_traits_only(db):
+    """select 只返回有效 active trait；candidate/retired/证据失效的都不返回，且不改状态。"""
+    await bind(db)
+    now = time.time()
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+
+    async def insert_item(item_id, *, status="active", kind="trait", exp_id=None, invalidated=0.0, ts=1000.0):
+        if exp_id is not None:
+            await add_experience(db, exp_id, ts=ts, invalidated=invalidated)
+        await db.execute(
+            "INSERT INTO growth_items(id, person_id, channel_key, content, content_key, subject, scope,"
+            " kind, status, revision, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                item_id,
+                "p1",
+                PRIVATE,
+                f"内容{item_id}",
+                _content_key(f"内容{item_id}"),
+                "self",
+                "relation",
+                kind,
+                status,
+                2,
+                now,
+                now,
+            ),
+        )
+        if exp_id is not None:
+            await db.execute(
+                "INSERT INTO growth_evidence(item_id, experience_id, role, revision, fingerprint, added_at)"
+                " VALUES(?,?,?,?,?,?)",
+                (item_id, exp_id, "support", 2, "f", now),
+            )
+
+    for i in range(8):
+        await insert_item(f"good{i}", exp_id=f"exp{i}", ts=1000.0 + i)
+    await insert_item("candidate", status="candidate", kind="insight", exp_id="expc")
+    await insert_item("retired", status="retired", exp_id="expr")
+    await insert_item("broken", exp_id="expb", invalidated=now)
+
+    svc = GrowthService(db, FakeLLM())
+    selected = await svc.select(ctx)
+    assert len(selected) == 6  # 本次 prompt 选取上限
+    assert all(i.status == "active" and i.kind == "trait" for i in selected)
+    ids = {i.id for i in selected}
+    assert "broken" not in ids and "candidate" not in ids and "retired" not in ids
+    assert len(await svc.select(ctx, 2)) == 2
+    assert await svc.select(ctx, 0) == []
+    # 关系隔离：其他人、群聊都看不到
+    assert await svc.select(GrowthContext(person_id="p2", channel_key=OTHER_PRIVATE)) == []
+    assert await svc.select(GrowthContext(person_id="", channel_key=GROUP)) == []
+    # 未入选的条目不会退役，也不会因为被查看而增加支持
+    rows = await item_rows(db)
+    assert sum(1 for r in rows if r["status"] == "active") == 9
+    untouched = await item_row(db, "good0")
+    assert untouched["revision"] == 2 and untouched["updated_at"] == now
+    evidence = await db.query("SELECT COUNT(*) AS c FROM growth_evidence WHERE item_id='good0'")
+    assert evidence[0]["c"] == 1
+
+
+async def test_review_never_touches_persona_card(db, tmp_path):
+    """自动成长接口只写成长表：不写 principles，也不改初始人设卡。"""
+    from botheart.agent.persona import PersonaManager
+
+    path = tmp_path / "persona.yaml"
+    PersonaManager(path).get()  # 写默认新卡（含五段根基）
+    before = path.read_bytes()
+    await bind(db)
+    item, _ = await make_active(db)
+    assert (await item_row(db, item.id))["status"] == "active"
+    assert path.read_bytes() == before
+    card = PersonaManager(path).get()
+    assert len(card.principles) == 5
+
+
+async def test_active_trait_survives_restart(tmp_path):
+    """重启持久化：active trait 重开数据库后仍是 active，候选/退役不会被带成 active。"""
+    from botheart.core.db import DB
+
+    path = tmp_path / "growth.db"
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    db = DB(path)
+    await db.init()
+    try:
+        await bind(db)
+        item, _ = await make_active(db)
+        assert (await item_row(db, item.id))["status"] == "active"
+    finally:
+        await db.close()
+
+    reopened = DB(path)
+    await reopened.init()
+    try:
+        selected = await GrowthService(reopened, FakeLLM()).select(ctx)
+        assert [(i.id, i.status, i.kind) for i in selected] == [(item.id, "active", "trait")]
+    finally:
+        await reopened.close()

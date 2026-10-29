@@ -60,8 +60,32 @@ class ReflectionProposal(BaseModel):
     counterevidence_ids: list[str] = Field(default_factory=list)
 
 
+class ReviewAction(str, Enum):
+    """审查结论：晋升 / 退役 / 收窄适用条件 / 保持候选。"""
+
+    PROMOTE = "promote"  # candidate -> active，kind 变为 trait
+    RETIRE = "retire"  # candidate/active -> retired（保留历史，不复用旧反思复活）
+    CONDITION = "condition"  # 生成带适用条件的新 revision，状态不变
+    HOLD = "hold"  # 保持现状（不确认就不晋升）
+
+
+class ReviewDecision(BaseModel):
+    """模型对单条候选/倾向的审查结论（只能作用于给定条目，不能越权改原则）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str
+    decision: ReviewAction
+    reason: str = ""
+    condition: str = ""  # decision=condition 时的适用条件
+
+
 class GrowthItem(BaseModel):
-    """成长条目：本轮只会是 candidate；revision 随证据/状态变更单调递增。"""
+    """成长条目：candidate（candidate/insight）→ active（trait）→ retired。
+
+    revision 随证据/状态变更单调递增；每次变更追加 `growth_events` 并在其中保留
+    变更前的内容/状态，历史可重建。active 的 kind 为 trait；insight 不直接注入。
+    """
 
     id: str
     person_id: str = ""
@@ -69,7 +93,10 @@ class GrowthItem(BaseModel):
     content: str
     subject: ReflectionSubject = ReflectionSubject.SELF
     scope: str = "relation"
-    status: str = "candidate"  # 本轮只写 candidate
+    kind: str = "insight"  # insight=暂时认识（不注入）；trait=生效的成长倾向
+    status: str = "candidate"  # candidate / active / retired
+    condition: str = ""  # 反例修正后的适用范围（空表示无条件）
+    retired_reason: str = ""
     revision: int = 1
     created_at: float = 0.0
     updated_at: float = 0.0

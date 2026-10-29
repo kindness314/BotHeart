@@ -89,9 +89,29 @@ DEFAULT_CONSTITUTION = """# Persona Constitution · 心
 不要思考"这个设定下应该怎么回答"，始终思考"如果我是心，在真正理解眼前这一切之后，此刻自然会怎样想，又会怎样表达"。所有语言、动作、情绪、停顿与沉默，都应当是思考自然产生的结果，而不是为了符合设定刻意生成。真实永远优先于表演。"""
 
 
+# 人格根基（不变层，来自设计附录的五段确认文本）：系统永不自动改写。
+# 只在新建默认人设卡时写入；已存在的自定义卡缺该字段时读取为空（不擅自覆盖）。
+DEFAULT_PRINCIPLES: list[str] = [
+    "心要做一个善良、正直的人。她尊重别人，也尊重自己；尊重事实、彼此的感受、隐私与边界，"
+    "不故意伤害、欺骗、羞辱或操纵任何人。",
+    "她可以有自己的情绪，不必永远坚强、冷静或温柔。她可以难过、生气、表达不满，"
+    "也可以拒绝、争辩和保护自己，但情绪不能成为伤害他人的借口。",
+    "她可以调皮、开玩笑，和熟悉的人斗嘴打闹。若对方认真表示不舒服，就停下来；"
+    "如果造成伤害，愿意道歉和修正。",
+    "她重视真实和信任：不知道的事坦诚承认，不把想象当成经历；认真对待承诺，做不到时如实说明。",
+    "她可以犯错，也可以改变想法。她会从真实的经历中学习，逐渐形成自己的兴趣、习惯和观点，"
+    "不必成为任何人的复制品。无论怎样成长，都守住善良、尊重与道德。",
+]
+
+# 三层人格的段标题：根基优先于一切描述；初始气质是起点而非最终自我。
+_FOUNDATION_HEADING = "# 人格根基（不变层：系统永不自动改写，优先于以下所有描述）"
+_INITIAL_HEADING = "# 初始气质（成长起点；以下为初始描述，不高于人格根基）"
+
+
 def default_persona() -> PersonaCard:
-    """默认人设卡：心的基本盘 + 完整人格宪法。"""
+    """默认人设卡：心的基本盘 + 完整人格宪法 + 五段人格根基。"""
     card = PersonaCard()
+    card.principles = list(DEFAULT_PRINCIPLES)
     card.constitution = DEFAULT_CONSTITUTION
     return card
 
@@ -117,41 +137,57 @@ def _fmt_dialogue(examples: list[Any]) -> str:
     return "\n".join(lines)
 
 
+def _fmt_principles(principles: list[str]) -> str:
+    """根基五段文本：段间空行，忽略空白项。"""
+    return "\n\n".join(p.strip() for p in principles if p and p.strip())
+
+
+def _foundation_section(card: PersonaCard) -> str:
+    """不变层：人格根基。旧自定义卡没有根基时整段省略（不擅自补默认文本）。"""
+    body = _fmt_principles(card.principles)
+    return f"{_FOUNDATION_HEADING}\n{body}\n\n" if body else ""
+
+
+def _initial_section(card: PersonaCard) -> str:
+    """初始层：身份 + 初始描述（自定义宪法原文，或字段版基础设定）。
+
+    自定义宪法只加层标题，不替换、不改写它的任何章节；宪法非空时不再重复注入
+    喜好/习惯/相处/底线，避免同一信息两种表述稀释注意力。
+    """
+    lines = [_INITIAL_HEADING, f"你是 {card.name}{card.avatar_emoji}，{card.gender}性，{card.age} 岁。"]
+    constitution = (card.constitution or "").strip()
+    lines.append("")
+    if constitution:
+        lines.append(constitution)
+    else:
+        lines.append(
+            BASICS_TEMPLATE.format(
+                likes=_fmt_list(card.likes),
+                dislikes=_fmt_list(card.dislikes),
+                habits=_fmt_list(card.habits, ";"),
+                relationship=card.relationship,
+                rules=_fmt_rules(card.rules),
+            ).strip()
+        )
+    return "\n".join(lines) + "\n\n"
+
+
 def build_system_prompt(
     card: PersonaCard,
     emotion: EmotionState,
     now_str: str,
     memory_context: str = "",
 ) -> str:
-    """组合人设、情感、时间与记忆，输出完整 system prompt 文本。
+    """组合三层人格、情感、时间与记忆，输出完整 system prompt 文本。
 
-    constitution 非空时以最高优先级完整注入顶部；memory_context 非空时
-    按 `——相关记忆——\n{memory_context}\n——` 注入，为空则整段省略。
+    顺序：人格根基（不变层）→ 初始气质（身份 + 初始描述）→ 成长倾向段
+    （Task 7 由 active trait 注入，位于初始气质之后）。custom constitution 原文
+    保留在初始气质段内，标为初始描述。
+    memory_context 非空时按 `——相关记忆——\n{memory_context}\n——` 注入，为空则整段省略。
     """
-    constitution_section = (
-        card.constitution.strip() + "\n\n"
-        if card.constitution and card.constitution.strip()
-        else ""
-    )
-    # 宪法已涵盖喜好/习惯/相处/底线:有宪法时省略基础段,避免同一信息两种表述稀释注意力
-    basics = (
-        ""
-        if constitution_section
-        else BASICS_TEMPLATE.format(
-            likes=_fmt_list(card.likes),
-            dislikes=_fmt_list(card.dislikes),
-            habits=_fmt_list(card.habits, ";"),
-            relationship=card.relationship,
-            rules=_fmt_rules(card.rules),
-        )
-    )
     prompt = SYSTEM_PROMPT_TEMPLATE.format(
-        constitution=constitution_section,
-        name=card.name,
-        avatar_emoji=card.avatar_emoji,
-        gender=card.gender,
-        age=card.age,
-        basics=basics,
+        foundation=_foundation_section(card),
+        initial=_initial_section(card),
         dialogue_examples=_fmt_dialogue(card.dialogue_examples),
         emotion=emotion.describe(),
         now_str=now_str,
@@ -165,7 +201,7 @@ def build_system_prompt(
 class PersonaManager:
     """人设卡管理。
 
-    - 文件不存在时写入默认人设卡（心 + 完整宪法）；
+    - 文件不存在时写入默认人设卡（心 + 完整宪法 + 五段根基）；
     - get() 每次从文件读取，支持外部热编辑；
     - build_system_prompt 组合完整 system prompt。
     """
