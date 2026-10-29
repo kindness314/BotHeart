@@ -330,8 +330,8 @@ async def test_concurrent_same_source_yields_single_candidate(db):
     assert results[0][0].id == results[1][0].id
 
 
-async def test_consolidation_reflects_new_experiences_once(db, vector_offline):
-    """固化把新经历送入反思：每上下文每轮一次；没有新消息的下一轮不重复请求。"""
+async def test_consolidation_reviews_new_experiences_once(db, vector_offline):
+    """固化把新经历送入反思+审查：每上下文每轮一次；没有新消息的下一轮不重复请求。"""
     from botheart.memory import MemoryConsolidator, MemoryStore
 
     await bind(db)
@@ -360,12 +360,12 @@ async def test_consolidation_reflects_new_experiences_once(db, vector_offline):
     growth = GrowthService(db, llm)
     consolidator = MemoryConsolidator(db, MemoryStore(db, vector_offline), llm, growth=growth)
     stats = await consolidator.run_consolidation()
-    assert stats["reflected"] == 1
+    assert stats["reviewed"] == 1
     rows = await item_rows(db)
     assert len(rows) == 1
     assert rows[0]["status"] == "candidate"
     # 没有新消息：下一轮不再反思（也没有可重付的请求）
-    assert (await consolidator.run_consolidation())["reflected"] == 0
+    assert (await consolidator.run_consolidation())["reviewed"] == 0
     assert len(await item_rows(db)) == 1
 
 
@@ -803,6 +803,52 @@ async def test_review_never_touches_persona_card(db, tmp_path):
     assert path.read_bytes() == before
     card = PersonaManager(path).get()
     assert len(card.principles) == 5
+
+
+async def test_consolidation_reviews_and_promotes_eligible_candidate(db, vector_offline):
+    """真实固化一轮就走完反思+审查：两条不同 episode/日期的经历晋升为 active trait。"""
+    from botheart.memory import MemoryConsolidator, MemoryStore
+
+    await bind(db)
+    await add_message(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
+    await add_message(db, "m2", content="今天又聊了一整晚爵士乐", ts=1000.0 + DAY)
+    ctx = {"db": db}
+
+    class ReviewingLLM:
+        mock = False
+        base_url = "http://fake.local/v1"
+        api_key = "test-key"
+
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def chat(self, messages, model=None, temperature=None, session_id=None):
+            prompt = messages[-1]["content"]
+            self.calls.append(prompt)
+            if "反思助手" in prompt:
+                rows = await ctx["db"].query("SELECT id FROM experiences ORDER BY occurred_at ASC")
+                return proposals(proposal("我好像越来越喜欢爵士乐", [r["id"] for r in rows]))
+            if "成长审查" in prompt:
+                item = await ctx["db"].query_one("SELECT id FROM growth_items LIMIT 1")
+                return decisions(decision(item["id"], reason="两次独立经历"))
+            return "[]"
+
+    llm = ReviewingLLM()
+    growth = GrowthService(db, llm)
+    consolidator = MemoryConsolidator(db, MemoryStore(db, vector_offline), llm, growth=growth)
+    stats = await consolidator.run_consolidation()
+
+    rows = await item_rows(db)
+    assert len(rows) == 1
+    assert (rows[0]["status"], rows[0]["kind"]) == ("active", "trait")
+    events = await db.query("SELECT kind FROM growth_events WHERE item_id=? ORDER BY id", (rows[0]["id"],))
+    assert "promoted" in [e["kind"] for e in events]
+    assert stats["reviewed"] == 1
+    selected = await growth.select(GrowthContext(person_id="p1", channel_key=PRIVATE))
+    assert [i.id for i in selected] == [rows[0]["id"]]
+    # 同输入不重付：下一轮没有新经历，不再请求反思/审查
+    assert (await consolidator.run_consolidation())["reviewed"] == 0
+    assert sum(1 for c in llm.calls if "成长审查" in c) == 1
 
 
 async def test_active_trait_survives_restart(tmp_path):

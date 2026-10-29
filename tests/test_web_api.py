@@ -704,3 +704,61 @@ def test_status_exposes_sandbox_usage(tmp_path):
     response = client.get("/api/status")
     assert response.status_code == 200
     assert response.json()["services"]["sandbox"]["usage"] == {"calls": 8, "errors": 2}
+
+
+# ---------------------------------------------------------------- 人设根基保护
+
+
+def _persona_client(tmp_path):
+    """只装配 persona 的最小 Web 客户端；返回 (client, PersonaManager)。"""
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from botheart.agent.persona import PersonaManager
+    from botheart.web.api import WebDeps, create_api_router
+
+    settings = SimpleNamespace(admin_token="testtoken", data_dir=tmp_path)
+    manager = PersonaManager(tmp_path / "persona.yaml")
+    manager.get()  # 首次读取写入默认卡（含五段根基）
+    deps = WebDeps(db=None, llm=None, settings=settings, persona=manager)
+    app = FastAPI()
+    app.include_router(create_api_router(deps))
+    client = TestClient(app)
+    client.headers["Authorization"] = "Bearer testtoken"
+    return client, manager
+
+
+def test_persona_put_without_principles_keeps_foundation(tmp_path):
+    """面板载荷不带 principles（现有前端）时，保存不得清空根基；其余字段正常更新。"""
+    client, manager = _persona_client(tmp_path)
+    card = client.get("/api/persona").json()
+    assert len(card["principles"]) == 5
+    payload = {key: value for key, value in card.items() if key != "principles"}
+    payload["name"] = "面板改名"
+    payload["likes"] = ["新的爱好"]
+
+    response = client.put("/api/persona", json=payload)
+    assert response.status_code == 200
+    assert response.json()["principles"] == card["principles"]
+
+    saved = manager.get()
+    assert saved.name == "面板改名"
+    assert saved.likes == ["新的爱好"]
+    assert saved.principles == card["principles"]
+
+
+def test_persona_put_cannot_change_principles(tmp_path):
+    """载荷显式带不同 principles 时忽略修改：根基不由面板路径改写。"""
+    client, manager = _persona_client(tmp_path)
+    card = client.get("/api/persona").json()
+    payload = dict(card, principles=["我要变成另一个人"], speech_style="更简短")
+
+    response = client.put("/api/persona", json=payload)
+    assert response.status_code == 200
+    assert response.json()["principles"] == card["principles"]
+
+    saved = manager.get()
+    assert saved.principles == card["principles"]
+    assert saved.speech_style == "更简短"

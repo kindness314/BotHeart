@@ -764,17 +764,31 @@ def create_api_router(deps: WebDeps) -> APIRouter:
 
     @api.put("/persona", response_model=PersonaCard)
     async def put_persona(card: PersonaCard) -> PersonaCard:
-        """保存人设卡并广播变更事件。"""
+        """部分更新人设卡并广播变更事件。
+
+        面板是部分字段更新：只应用载荷里**显式提供**的字段（`model_fields_set`），
+        未提供的字段沿用当前卡，避免把未发送的字段清空。
+
+        `principles` 是人格根基：本接口忽略载荷对它的任何修改（显式带不同值也保持
+        当前值并告警），根基只能由人工直接编辑人设文件。
+        """
         if deps.persona is None:
             raise HTTPException(status_code=503, detail="人设模块未就绪")
-        await deps.persona.save(card)
+        current = deps.persona.get()
+        provided = card.model_fields_set
+        if "principles" in provided and card.principles != current.principles:
+            log.warning("忽略面板对人格根基 principles 的修改请求")
+        merged = current.model_copy(
+            update={name: getattr(card, name) for name in provided if name != "principles"}
+        )
+        await deps.persona.save(merged)
         if deps.bus is not None:
             try:
-                await deps.bus.emit(EVENT_PERSONA_CHANGED, card)
+                await deps.bus.emit(EVENT_PERSONA_CHANGED, merged)
             except Exception:
                 log.exception("广播人设变更事件失败")
         log.info("人设已通过 Web 面板更新")
-        return card
+        return merged
 
     # ------------------------------------------------------------ 设置
 

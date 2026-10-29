@@ -126,7 +126,7 @@ class AppContext:
         self.recall_svc = MemoryRecallService(self.db, self.memory_store, self.vector)
         # 经历账本：固化时摄取完整互动，编排器登记真实行动结局
         self.experience = ExperienceStore(self.db)
-        # 候选反思：只观察、只写 candidate，不进提示词与普通记忆召回
+        # 成长：反思形成候选，审查决定 candidate → active(trait) → retired（均为关系内）
         self.growth = GrowthService(self.db, self.llm, experience=self.experience)
         self.consolidator = MemoryConsolidator(
             self.db, self.memory_store, self.llm, experience=self.experience, growth=self.growth

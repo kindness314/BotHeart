@@ -264,7 +264,7 @@ class MemoryConsolidator:
             "decayed": 0,
             "deleted": 0,
             "profiles": 0,
-            "reflected": 0,
+            "reviewed": 0,
         }
 
         # 先在锁内把完整互动（双方原话）摄进经历账本，再做面向长期记忆的阈值精选：
@@ -310,10 +310,11 @@ class MemoryConsolidator:
                     stats["summarized"] += len(created)
             await self.db.kv_set("last_consolidated_ts", str(max_ts))
 
-        # 只观察的反思：每个可见上下文每轮最多一次；只对本次真正装入的经历建立指纹。
-        # mock 模式不反思（模拟回复不是判断），也避免写入无意义的候选。
+        # 反思 + 审查：每个可见上下文每轮最多一次；只对本次真正装入的经历建立指纹。
+        # review 先形成/追加候选证据，再对够资格或出现反例的条目做状态判定
+        # （无目标时不产生额外的审查请求）。mock 模式不做（模拟回复不是判断）。
         if self.growth is not None and not self.llm.mock:
-            stats["reflected"] = await self._reflect_contexts(by_group, last_ts)
+            stats["reviewed"] = await self._review_contexts(by_group, last_ts)
 
         # 衰减与清理（CORE 不衰减）
         now = time.time()
@@ -363,28 +364,30 @@ class MemoryConsolidator:
                 log.warning("画像卡更新失败", exc_info=True)
 
         log.info(
-            "记忆固化完成：摄取 %d 条，总结 %d 条，衰减 %d 条，删除 %d 条，画像 %d 张，候选 %d 条",
+            "记忆固化完成：摄取 %d 条，总结 %d 条，衰减 %d 条，删除 %d 条，画像 %d 张，反思/审查 %d 条",
             stats["ingested"],
             stats["summarized"],
             stats["decayed"],
             stats["deleted"],
             stats["profiles"],
-            stats["reflected"],
+            stats["reviewed"],
         )
         return stats
 
-    async def _reflect_contexts(self, by_group: dict[tuple[str, str], list[dict]], since: float) -> int:
-        """对本轮有互动的上下文各反思一次，返回到候选条数。
+    async def _review_contexts(self, by_group: dict[tuple[str, str], list[dict]], since: float) -> int:
+        """对本轮有互动的上下文各做一轮「反思 + 审查」，返回触及的条目数。
 
-        episode 取自该上下文自上次固化以来新摄取的经历；没有新经历就不反思。
-        反思失败只记日志，不影响记忆固化本身。
+        episode 取自该上下文自上次固化以来新摄取的经历；没有新经历就不调用。
+        反思形成/追加候选证据，审查决定 candidate → active(trait) → retired；
+        没有够资格或带反例的条目时不会产生额外的审查请求。失败只记日志，不影响
+        记忆固化本身。
         """
-        written = 0
+        touched = 0
         seen: set[tuple[str, str]] = set()
         for channel_key, sender in by_group:
             person_id = await self._resolve_person(channel_key, sender)
-            # 群聊经历不归到某个人名下：反思上下文用空人物，只覆盖本群可见的经历，
-            # 也避免同一群按每个发言者重复反思同一批经历。
+            # 群聊经历不归到某个人名下：成长上下文用空人物，只覆盖本群可见的经历，
+            # 也避免同一群按每个发言者重复处理同一批经历。
             if not _is_private_channel(channel_key):
                 person_id = ""
             key = (channel_key, person_id)
@@ -401,16 +404,16 @@ class MemoryConsolidator:
             if not episodes:
                 continue
             try:
-                items = await self.growth.reflect(
+                items = await self.growth.review(
                     GrowthContext(person_id=person_id, channel_key=channel_key), episodes
                 )
             except GuardrailBlocked:
                 raise
             except Exception:
-                log.warning("候选反思失败（%s）", channel_key, exc_info=True)
+                log.warning("成长反思/审查失败（%s）", channel_key, exc_info=True)
                 continue
-            written += len(items)
-        return written
+            touched += len(items)
+        return touched
 
     async def _resolve_person(self, channel_key: str, sender_id: str) -> str:
         """把平台账号解析为 person_id；解析不到时用平台 id 兜底（绝不回退 global）。"""
