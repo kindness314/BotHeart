@@ -748,3 +748,47 @@ async def test_record_action_rejects_unknown_outcome(db):
             content="x",
             source_message_ids=[],
         )
+
+
+async def test_approval_with_lost_capability_records_denied(db):
+    """审批通过时沙箱能力已缺失：沙箱从未执行，结局必须是 denied 而不是成功。"""
+    await bind(db)
+    adapter = _IdAdapter(with_id=True)
+    plugins = _Plugins()
+    sandbox = SimpleNamespace(available=True, network_enabled=False)
+    orch = _action_orchestrator(db, adapter=adapter, plugins=plugins, sandbox=sandbox)
+    sandbox.available = False  # 审批单创建后环境变化
+    await orch._on_approval_decided(
+        {
+            "id": "ap-cap",
+            "status": "approved",
+            "tool_name": "sandbox_exec",
+            "channel_key": PRIVATE,
+            "args": {"code": "print(1)"},
+        }
+    )
+    row = await db.query_one("SELECT outcome, content FROM experiences WHERE actor='tool'")
+    assert row["outcome"] == "denied"
+    assert "沙箱不可用" in row["content"]
+    assert plugins.calls == [], "能力缺失时插件不能被当作工具执行"
+
+
+async def test_text_reported_failure_keeps_raw_content(db):
+    """真实 calculate 缺表达式：账本无法判定文本失败，但原文必须完整保留。"""
+    from botheart.core.bus import EventBus
+    from botheart.plugins import PluginContext, PluginLoader
+
+    await bind(db)
+    bus = EventBus()
+    loader = PluginLoader(
+        db,
+        lambda: PluginContext(
+            bus=bus, db=db, llm=SimpleNamespace(mock=False), adapters={}, memory_store=None
+        ),
+    )
+    await loader.load_all()
+    orch = _action_orchestrator(db, plugins=loader)
+    result = await orch._exec_tool("calculate", '{"expression": ""}', _private_msg())
+    assert "缺少表达式" in result
+    row = await db.query_one("SELECT content FROM experiences WHERE actor='tool'")
+    assert "缺少表达式" in row["content"], "反思路径要能读到失败原文，不能只信 outcome"

@@ -982,12 +982,24 @@ class AgentOrchestrator:
         adapter = self.adapters.get(channel.platform)
         if not adapter:
             return
+        if tool_name in ("sandbox_exec", "sandbox_shell"):
+            # 能力缺失时沙箱没有执行：结局是 denied，不能进入“执行成功/失败”判定
+            capability_error = self._sandbox_capability_error(tool_name)
+            if capability_error:
+                await self._log_action(
+                    source_key=action_key,
+                    name=tool_name,
+                    outcome="denied",
+                    detail=capability_error,
+                    channel_key=channel_key,
+                )
+                await adapter.send(
+                    channel, [text_segment(f"主人批准了，但这个操作执行不了：{capability_error}")]
+                )
+                return
         try:
             if tool_name in ("sandbox_exec", "sandbox_shell"):
-                capability_error = self._sandbox_capability_error(tool_name)
-                if capability_error:
-                    result, files = capability_error, []
-                elif tool_name == "sandbox_shell":
+                if tool_name == "sandbox_shell":
                     result, files = await self.sandbox.run_shell_with_files(args.get("commands", ""))
                 else:
                     result, files = await self.sandbox.run_with_files(args.get("code", ""))

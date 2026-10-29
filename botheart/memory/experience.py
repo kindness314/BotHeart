@@ -191,10 +191,11 @@ class ExperienceStore:
     ) -> Experience | None:
         """登记一次真实发生的行动（工具调用/发送失败等）。
 
-        只接受 succeeded / failed / denied：待审批、未执行、只生成未发送的调用没有
-        结局，不能登记成已完成行动。source_key 唯一的语义是同一调用重复登记不产生
-        第二份证据（重复登记返回首次那条）。内容截断并抹掉凭据，可见范围仍由
-        GrowthContext 决定，不会变成全局公开事实。
+        actor 恒为 tool：工具调用与对话发送结果共用该主体，靠 name 区分（如
+        send_message）。只接受 succeeded / failed / denied：待审批、未执行、只生成
+        未发送的调用没有结局，不能登记成已完成行动。source_key 唯一的语义是同一调用
+        重复登记不产生第二份证据（重复登记返回首次那条）。内容截断并抹掉凭据，可见
+        范围仍由 GrowthContext 决定，不会变成全局公开事实。
         """
         if outcome not in ACTION_OUTCOMES:
             raise ValueError(f"非法的行动结局：{outcome}")
