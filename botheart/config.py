@@ -142,6 +142,11 @@ class Settings(BaseSettings):
     # 对话摄取时记忆内容截断上限（字符）
     memory_content_max_chars: int = Field(300, ge=50)
 
+    # ---- 人格成长 ----
+    # 运行时开关：关闭后不再反思/审查，也不向提示词注入成长段。
+    # 运行中切换即时生效；启动时关闭则本轮不装配成长服务（改回开启需重启装配）。
+    growth_enabled: bool = True
+
     # ---- 对话行为 ----
     reply_max_len: int = Field(400, ge=1)
     # 超过该长度的人话回复会被拆成多条发送

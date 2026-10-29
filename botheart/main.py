@@ -126,8 +126,13 @@ class AppContext:
         self.recall_svc = MemoryRecallService(self.db, self.memory_store, self.vector)
         # 经历账本：固化时摄取完整互动，编排器登记真实行动结局
         self.experience = ExperienceStore(self.db)
-        # 成长：反思形成候选，审查决定 candidate → active(trait) → retired（均为关系内）
-        self.growth = GrowthService(self.db, self.llm, experience=self.experience)
+        # 成长：反思形成候选，审查决定 candidate → active(trait) → retired（均为关系内）。
+        # 启动时关闭则完全不装配：不反思、不注入；运行中关闭由消费端读开关短路。
+        self.growth = (
+            GrowthService(self.db, self.llm, experience=self.experience)
+            if settings.growth_enabled
+            else None
+        )
         self.consolidator = MemoryConsolidator(
             self.db, self.memory_store, self.llm, experience=self.experience, growth=self.growth
         )
@@ -513,6 +518,7 @@ def create_app() -> FastAPI:
         guardrails=ctx.guardrails,
         guardrail_recover_fn=ctx.recover_guarded_services,
         growth=ctx.growth,
+        experience=ctx.experience,
     )
     app = create_web_app(deps)
 

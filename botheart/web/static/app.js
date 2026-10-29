@@ -817,6 +817,8 @@ const SET_FIELD_IDS = {
   // 沙箱
   sandbox_timeout: "setSandboxTimeout",
   sandbox_retry_attempts: "setSandboxRetry",
+  // 人格成长
+  growth_enabled: "setGrowthEnabled",
   // 主动对话
   initiator_channel_cooldown_s: "setInitiatorCooldown",
 };
@@ -1774,6 +1776,15 @@ async function loadMemories() {
       "<div class='body'>" + esc(m.content) + "</div>" +
       "<button class='del' type='button'>删除</button>" +
       "</div>";
+    if (m.source_message_id) {
+      /* 记忆有来源消息时给一条真实可达的入口：删除原文（消息/经历/记忆/成长联动） */
+      const forget = document.createElement("button");
+      forget.type = "button";
+      forget.className = "mem-act";
+      forget.textContent = "删除原文并清理";
+      forget.addEventListener("click", () => void forgetFromMemory(m));
+      card.querySelector(".meta").appendChild(forget);
+    }
     card.querySelector(".del").addEventListener("click", async () => {
       try {
         await api("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
@@ -1796,6 +1807,82 @@ $("#btnMemoryQuery").addEventListener("click", () => {
 });
 $("#btnMemoryRefresh").addEventListener("click", () => {
   loadMemories();
+});
+
+/* ---------------- 删除原文并清理（记忆页 → POST /api/forget） ---------------- */
+
+function parseIdList(text) {
+  return Array.from(
+    new Set(
+      String(text || "")
+        .split(/[\s,，、;；]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+/* 执行删除：默认两次确认（物理删除不可撤销）。返回 null 表示用户取消。 */
+async function runForget(channelKey, messageIds) {
+  const ids = Array.from(new Set((messageIds || []).filter(Boolean)));
+  if (!channelKey) {
+    toast("请先填写会话通道（channel key）", true);
+    return null;
+  }
+  if (!ids.length) {
+    toast("请先填写至少一个消息 ID", true);
+    return null;
+  }
+  if (!window.confirm(
+    "将物理删除 " + ids.length + " 条原文，以及由它整理出的经历与记忆，" +
+    "并让只靠这些原文支撑的成长认识退役。\n确定继续？"))
+    return null;
+  if (!window.confirm("再次确认：删除后无法恢复（压缩摘要与人物画像需之后重新生成）。"))
+    return null;
+  const result = await api("/api/forget", {
+    method: "POST",
+    body: { channel_key: channelKey, message_ids: ids },
+  });
+  const fb = $("#forgetFeedback");
+  if (fb) {
+    fb.textContent =
+      "已删除：消息 " + result.messages + " 条，记忆 " + result.memories + " 条，经历 " +
+      result.experiences + " 条，成长条目 " + result.growth_items + " 条。";
+  }
+  toast("已删除原文并清理");
+  loadMemories();
+  return result;
+}
+
+async function forgetFromMemory(m) {
+  const key = (m.source_channel || "").trim();
+  if (!key) {
+    $("#forgetChannelKey").value = "";
+    $("#forgetMessageIds").value = m.source_message_id || "";
+    $("#forgetFeedback").textContent = "这条记忆没有记录来源通道，请先填写会话通道再提交。";
+    toast("请先填写会话通道", true);
+    return;
+  }
+  $("#forgetChannelKey").value = key;
+  $("#forgetMessageIds").value = m.source_message_id || "";
+  try {
+    await runForget(key, [m.source_message_id]);
+  } catch (e) {
+    $("#forgetFeedback").textContent = "删除失败：" + e.message;
+    toast("删除失败：" + e.message, true);
+  }
+}
+
+$("#btnForget").addEventListener("click", async () => {
+  try {
+    await runForget(
+      $("#forgetChannelKey").value.trim(),
+      parseIdList($("#forgetMessageIds").value)
+    );
+  } catch (e) {
+    $("#forgetFeedback").textContent = "删除失败：" + e.message;
+    toast("删除失败：" + e.message, true);
+  }
 });
 
 /* ---------------- 人物页 ---------------- */

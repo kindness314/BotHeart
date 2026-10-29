@@ -33,10 +33,10 @@ class ScriptedLLM:
         raise AssertionError("成长管理接口不应调用模型")
 
 
-def _app(db):
+def _app(db, vector=None):
     growth = GrowthService(db, ScriptedLLM())
     app = FastAPI()
-    app.include_router(create_api_router(WebDeps(db=db, llm=None, growth=growth)))
+    app.include_router(create_api_router(WebDeps(db=db, llm=None, growth=growth, memory=vector)))
     return app, growth
 
 
@@ -45,6 +45,22 @@ async def api(db, monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "admin_token", "testtoken")
     monkeypatch.setattr(settings, "data_dir", str(tmp_path))
     app, growth = _app(db)
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": "Bearer testtoken"},
+    ) as client:
+        yield client, db, growth
+
+
+@pytest.fixture
+async def api_with_memory(db, monkeypatch, tmp_path, vector_offline):
+    """带记忆存取的画布：删除原文要同时清记忆与经历。"""
+    from botheart.memory import MemoryStore
+
+    monkeypatch.setattr(settings, "admin_token", "testtoken")
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    app, growth = _app(db, MemoryStore(db, vector_offline))
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",
@@ -380,3 +396,169 @@ async def test_detail_marks_invalidated_evidence_but_keeps_history(api):
     assert await GrowthService(db, ScriptedLLM()).select_context(
         GrowthContext(person_id="p1", channel_key=PRIVATE)
     ) == ""
+
+
+# ---- 删除原文并清理（/api/forget）、导出与游标边界 ----
+
+
+async def seed_message(db, msg_id, *, channel_key=PRIVATE, content="这周我们聊了很多爵士乐", ts=1000.0):
+    await db.execute(
+        "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name,"
+        " segments_json, ts, platform_msg_id, archived)"
+        " VALUES(?,?,?,?,?,?,?,?,?,0)",
+        (msg_id, channel_key, "user", content, "u1", "小明", "[]", ts, ""),
+    )
+
+
+async def seed_memory(db, memory_id, *, content="喜欢爵士乐", channel_key=PRIVATE, message_id="m1"):
+    await db.execute(
+        "INSERT INTO memories(id, person_id, kind, content, importance, created_at,"
+        " source_channel, source_message_id) VALUES(?,?,?,?,?,?,?,?)",
+        (memory_id, "p1", "semantic", content, 0.8, 1000.0, channel_key, message_id),
+    )
+
+
+async def test_forget_removes_messages_memories_and_retires_growth(api_with_memory):
+    """删除原文：消息/记忆/经历物理清除，只靠它支撑的成长条目退役，计数正确。"""
+    client, db, growth = api_with_memory
+    await seed_message(db, "m1")
+    await db.execute(
+        "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key,"
+        " content, occurred_at, invalidated_at) VALUES(?,?,?,?,?,?,?,?,0)",
+        ("e1", "msg:m1", "ep-e1", "user", "p1", PRIVATE, "这周我们聊了很多爵士乐", 1000.0),
+    )
+    await db.execute(
+        "INSERT INTO experience_sources(experience_id, message_id) VALUES(?,?)", ("e1", "m1")
+    )
+    await seed_item(db, "i1", status="active", kind="trait", revision=2)
+    await seed_evidence(db, "i1", "e1", "support", revision=2)
+    await seed_memory(db, "mem1", message_id="m1")
+
+    ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
+    assert "爵士乐" in await growth.select_context(ctx)
+
+    resp = await client.post(
+        "/api/forget", json={"channel_key": PRIVATE, "message_ids": ["m1"]}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"messages": 1, "memories": 1, "experiences": 1, "growth_items": 1}
+
+    assert await db.query("SELECT COUNT(*) AS c FROM messages") == [{"c": 0}]
+    assert await db.query("SELECT COUNT(*) AS c FROM memories") == [{"c": 0}]
+    assert await db.query("SELECT COUNT(*) AS c FROM experiences") == [{"c": 0}]
+    visible = await db.query_one("SELECT status, retired_reason, revision FROM growth_items WHERE id='i1'")
+    assert visible["status"] == "retired"
+    assert visible["retired_reason"].startswith("删除")
+    assert visible["revision"] == 3
+    assert await growth.select_context(ctx) == ""
+    # 删除事件只记状态，不复述来源原文
+    event = await db.query_one(
+        "SELECT detail FROM growth_events WHERE item_id='i1' ORDER BY id DESC LIMIT 1"
+    )
+    assert "爵士乐" not in (event["detail"] or "")
+
+
+async def test_forget_is_scoped_to_the_given_channel_and_idempotent(api_with_memory):
+    """只删请求通道内的消息：跨通道 id 不会被误删；重复删除幂等且计数为 0。"""
+    client, db, _ = api_with_memory
+    await seed_message(db, "m1", channel_key=PRIVATE)
+    await seed_message(db, "m2", channel_key="qq:private:u2")
+    await seed_memory(db, "mem2", channel_key="qq:private:u2", message_id="m2")
+
+    wrong = await client.post(
+        "/api/forget", json={"channel_key": PRIVATE, "message_ids": ["m2"]}
+    )
+    assert wrong.status_code == 200
+    assert wrong.json() == {"messages": 0, "memories": 0, "experiences": 0, "growth_items": 0}
+    assert await db.query("SELECT COUNT(*) AS c FROM messages") == [{"c": 2}]
+    assert await db.query("SELECT COUNT(*) AS c FROM memories") == [{"c": 1}]
+
+    first = await client.post("/api/forget", json={"channel_key": PRIVATE, "message_ids": ["m1"]})
+    assert first.json()["messages"] == 1
+    again = await client.post("/api/forget", json={"channel_key": PRIVATE, "message_ids": ["m1"]})
+    assert again.status_code == 200
+    assert again.json()["messages"] == 0
+
+
+async def test_forget_rejects_empty_input_and_requires_auth(api_with_memory, anon):
+    """空通道/空消息 422；未认证 401，且没有副作用。"""
+    client, db, _ = api_with_memory
+    assert (
+        await client.post("/api/forget", json={"channel_key": PRIVATE, "message_ids": []})
+    ).status_code == 422
+    assert (
+        await client.post("/api/forget", json={"channel_key": "  ", "message_ids": ["m1"]})
+    ).status_code == 422
+    assert (await client.post("/api/forget", json={})).status_code == 422
+
+    await seed_message(db, "m1")
+    denied = await anon.post("/api/forget", json={"channel_key": PRIVATE, "message_ids": ["m1"]})
+    assert denied.status_code == 401
+    assert await db.query("SELECT COUNT(*) AS c FROM messages") == [{"c": 1}]
+
+
+async def test_export_includes_experience_and_growth_tables(api_with_memory):
+    """导出包含经历与成长四表，且行数与库一致（备份能解释每条认识的来源）。"""
+    client, db, _ = api_with_memory
+    await seed_message(db, "m1")
+    await db.execute(
+        "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key,"
+        " content, occurred_at, invalidated_at) VALUES(?,?,?,?,?,?,?,?,0)",
+        ("e1", "msg:m1", "ep-e1", "user", "p1", PRIVATE, "这周我们聊了很多爵士乐", 1000.0),
+    )
+    await db.execute(
+        "INSERT INTO experience_sources(experience_id, message_id) VALUES(?,?)", ("e1", "m1")
+    )
+    await seed_item(db, "i1", status="active", kind="trait", revision=2)
+    await seed_evidence(db, "i1", "e1", "support", revision=2)
+    await db.execute(
+        "INSERT INTO growth_reflections(id, person_id, channel_key, fingerprint, status, reason,"
+        " input_count, item_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        ("r1", "p1", PRIVATE, "f", "completed", "", 1, 1, 1000.0),
+    )
+
+    resp = await client.get("/api/export")
+    assert resp.status_code == 200
+    body = resp.json()
+    for key in (
+        "experiences",
+        "experience_sources",
+        "growth_items",
+        "growth_evidence",
+        "growth_events",
+        "growth_reflections",
+    ):
+        expected = (await db.query(f"SELECT COUNT(*) AS c FROM {key}"))[0]["c"]
+        assert key in body, f"导出缺表 {key}"
+        assert len(body[key]) == expected, f"{key} 行数不一致"
+    assert body["experiences"][0]["content"] == "这周我们聊了很多爵士乐"
+    assert body["growth_evidence"][0]["experience_id"] == "e1"
+
+
+async def test_cursor_rejects_nan_and_inf(api):
+    """游标里的 nan/inf 是非法值：返回 400，不静默变成空页或从头开始。"""
+    client, db, _ = api
+    await seed_item(db, "i1")
+    for cursor in ("nan:i1", "inf:i1", "-inf:i1", "1e999:i1"):
+        resp = await client.get("/api/growth", params={"cursor": cursor})
+        assert resp.status_code == 400, f"{cursor} 应被拒绝"
+    ok = await client.get("/api/growth")
+    assert ok.status_code == 200 and len(ok.json()["items"]) == 1
+
+
+async def test_correct_rejects_already_retired_item(api):
+    """已退役条目用当前 revision 纠正：422 明确拒绝，状态与事件不变。"""
+    client, db, _ = api
+    await seed_item(db, "i1", status="retired", kind="trait", revision=2, retired_reason="用户纠正：早先")
+    resp = await client.post(
+        "/api/growth/i1/correct", json={"expected_revision": 2, "reason": "再纠正一次"}
+    )
+    assert resp.status_code == 422
+    assert "已退役" in resp.text
+    row = await db.query_one("SELECT status, revision, retired_reason FROM growth_items WHERE id='i1'")
+    assert (row["status"], row["revision"], row["retired_reason"]) == (
+        "retired",
+        2,
+        "用户纠正：早先",
+    )
+    assert await db.query("SELECT COUNT(*) AS c FROM growth_events WHERE item_id='i1'") == [{"c": 0}]

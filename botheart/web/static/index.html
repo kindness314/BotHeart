@@ -261,6 +261,8 @@
           </label>
         </div>
         <p class="hint">冷却：同一会话触发主动消息后，冷却期内不再重复触发。</p>
+        <label class="inline"><input type="checkbox" id="setGrowthEnabled"> 人格成长（从真实经历形成候选认识，经审查后进入对话）</label>
+        <p class="hint">关闭后不再反思/审查，也不再向提示词注入成长段；已有的候选与生效条目原样保留。运行中切换即时生效；若启动时就是关闭状态，改回开启后需重启才装配成长服务。</p>
       </div>
 
       <!-- 开放范围 -->
@@ -447,6 +449,22 @@
         <div id="memEmpty" class="screen-empty hidden">
           <p class="se-main">还没有记忆。随着真实对话积累，这里会留下共同的轨迹。</p>
           <p class="se-next">先在「测试对话」里聊几句；只有真实发生的对话会被记住。</p>
+        </div>
+      </div>
+      <div class="card">
+        <h3>删除原文并清理</h3>
+        <p class="hint">按消息删除：物理清除消息、由它整理出的经历与记忆，并让只靠这些原文支撑的成长认识退役。删除不可恢复；压缩摘要与人物画像由原文派生，需要之后重新生成。</p>
+        <div class="grid-2">
+          <label>会话通道（channel key）
+            <input type="text" id="forgetChannelKey" placeholder="qq:private:10001">
+          </label>
+          <label>消息 ID（逗号或换行分隔）
+            <textarea id="forgetMessageIds" rows="2" placeholder="m_abc123, m_def456"></textarea>
+          </label>
+        </div>
+        <div class="row">
+          <button id="btnForget" class="btn btn-danger" type="button">删除原文并清理</button>
+          <span class="hint" id="forgetFeedback" role="status" aria-live="polite">需要二次确认；记忆列表里带来源的条目可直接填入。</span>
         </div>
       </div>
     </div></section>

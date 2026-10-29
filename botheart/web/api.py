@@ -31,6 +31,7 @@ from botheart.core.db import loads_json
 from botheart.agent.growth import GrowthItemNotFound, GrowthRevisionConflict
 from botheart.config import settings
 from botheart.logging import get_logger
+from botheart.memory.experience import ExperienceStore
 from botheart.schemas import MemoryKind, Person, PersonaCard, Platform, PlatformBinding
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, text_segment
 
@@ -83,6 +84,8 @@ _EDITABLE_KEYS: dict[str, str] = {
     "memory_delete_importance": "BOTHEART_MEMORY_DELETE_IMPORTANCE",
     "memory_delete_age_days": "BOTHEART_MEMORY_DELETE_AGE_DAYS",
     "memory_content_max_chars": "BOTHEART_MEMORY_CONTENT_MAX_CHARS",
+    # 人格成长
+    "growth_enabled": "BOTHEART_GROWTH_ENABLED",
     # 沙箱
     "sandbox_timeout": "BOTHEART_SANDBOX_TIMEOUT",
     "sandbox_retry_attempts": "BOTHEART_SANDBOX_RETRY_ATTEMPTS",
@@ -120,6 +123,7 @@ class WebDeps:
     bus: Any = None  # botheart.core.bus.EventBus
     napcat_manager: Any = None  # botheart.napcat.NapCatManager（native 模式）
     growth: Any = None  # botheart.agent.growth.GrowthService（成长记录查看与纠正）
+    experience: Any = None  # botheart.memory.experience.ExperienceStore（删除原文时清经历）
 
     sandbox: Any = None  # SandboxManager：执行统计
 
@@ -635,6 +639,18 @@ class GrowthCorrectBody(BaseModel):
     expected_revision: int = Field(ge=1)
     reason: str = Field(min_length=1, max_length=200)
     replacement: str | None = Field(default=None, max_length=400)
+
+
+class ForgetBody(BaseModel):
+    """删除原文请求：只处理某个通道内被点名的消息。
+
+    `channel_key` 必填：消息 id 是局部标识，缺了通道语义就没有可核对的删除范围，
+    陈旧/跨通道 id 会被误删别人的内容。
+    """
+
+    channel_key: str = Field(default="", max_length=200)
+    message_ids: list[str] = Field(default_factory=list)
+
 
 def _make_require_auth(deps: WebDeps):
     """构造 Bearer token 鉴权依赖。
@@ -1334,7 +1350,11 @@ def create_api_router(deps: WebDeps) -> APIRouter:
 
     @api.get("/export")
     async def export_data() -> Response:
-        """导出全部数据为 JSON 备份（人物/绑定/记忆/画像/会话/消息，含版本链全量）。"""
+        """导出全部数据为 JSON 备份。
+
+        人物/绑定/记忆/画像/会话/消息（含版本链全量），以及经历账本与成长四表：
+        备份要能还原"为什么会有这条认识"，漏掉经历与证据就只剩不可解释的结论。
+        """
         tables = {
             "persons": await deps.db.query("SELECT * FROM persons"),
             "bindings": await deps.db.query("SELECT * FROM bindings"),
@@ -1342,6 +1362,20 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             "profiles": await deps.db.query("SELECT * FROM person_profiles"),
             "channels": await deps.db.query("SELECT * FROM channels"),
             "messages": await deps.db.query("SELECT * FROM messages ORDER BY ts"),
+            "experiences": await deps.db.query("SELECT * FROM experiences ORDER BY occurred_at"),
+            "experience_sources": await deps.db.query(
+                "SELECT * FROM experience_sources ORDER BY experience_id, message_id"
+            ),
+            "growth_items": await deps.db.query(
+                "SELECT * FROM growth_items ORDER BY created_at, id"
+            ),
+            "growth_evidence": await deps.db.query(
+                "SELECT * FROM growth_evidence ORDER BY added_at, item_id, experience_id"
+            ),
+            "growth_events": await deps.db.query("SELECT * FROM growth_events ORDER BY id"),
+            "growth_reflections": await deps.db.query(
+                "SELECT * FROM growth_reflections ORDER BY created_at, id"
+            ),
             "kv": await deps.db.query("SELECT * FROM kv"),
         }
         payload = {
@@ -1363,6 +1397,58 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=503, detail="记忆模块未就绪")
         await deps.memory.delete(memory_id)
         return {"ok": True}
+
+    @api.post("/forget")
+    async def forget_messages(body: ForgetBody) -> dict:
+        """删除原文并清理：消息、来源经历、关联记忆，以及失去全部支持的成长条目。
+
+        与记忆衰减不同，这里是物理删除。只处理 `channel_key` 内被点名的消息：
+        id 是局部标识，不核对通道就可能删到别人的内容。返回各类计数；
+        空输入 422。仍存在的边界：压缩摘要与人物画像需要另行重建（它们由原文派生，
+        不会被这次删除回溯），见 docs/PERSONA_GROWTH.md。
+        """
+        channel_key = (body.channel_key or "").strip()
+        ids = [m for m in dict.fromkeys(body.message_ids or []) if m]
+        if not channel_key or not ids:
+            raise HTTPException(status_code=422, detail="需要 channel_key 与至少一个 message_id")
+        if deps.memory is None:
+            raise HTTPException(status_code=503, detail="记忆模块未就绪")
+
+        placeholders = ",".join("?" for _ in ids)
+        rows = await deps.db.query(
+            f"SELECT id FROM messages WHERE channel_key=? AND id IN ({placeholders})",
+            (channel_key, *ids),
+        )
+        scoped = [row["id"] for row in rows]
+        if not scoped:
+            return {"messages": 0, "memories": 0, "experiences": 0, "growth_items": 0}
+
+        scoped_ph = ",".join("?" for _ in scoped)
+        memory_rows = await deps.db.query(
+            f"SELECT id FROM memories WHERE source_message_id IN ({scoped_ph})", tuple(scoped)
+        )
+        for row in memory_rows:
+            await deps.memory.delete(row["id"])  # 记忆：SQLite + 向量一起删
+
+        store = getattr(deps, "experience", None) or ExperienceStore(deps.db)
+        experience_ids = await store.forget_messages(scoped)
+        growth = getattr(deps, "growth", None)
+        retired = await growth.retire_for_deleted(experience_ids) if growth is not None else []
+
+        log.info(
+            "删除原文（%s）：消息 %d、记忆 %d、经历 %d、成长条目 %d",
+            channel_key,
+            len(scoped),
+            len(memory_rows),
+            len(experience_ids),
+            len(retired),
+        )
+        return {
+            "messages": len(scoped),
+            "memories": len(memory_rows),
+            "experiences": len(experience_ids),
+            "growth_items": len(retired),
+        }
 
     # ------------------------------------------------------------ 人物
 

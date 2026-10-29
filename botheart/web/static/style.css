@@ -870,6 +870,8 @@ h3 {
 .mem .del { all: unset; cursor: pointer; position: absolute; right: var(--s3); top: 50%; transform: translateY(-50%);
   font: 400 11.5px var(--sans); color: var(--muted); transition: color var(--t-fast) var(--ease); }
 .mem .del:hover { color: var(--danger); }
+.mem .meta .mem-act { all: unset; cursor: pointer; font: inherit; color: var(--theme); }
+.mem .meta .mem-act:hover { color: var(--danger); text-decoration: underline; }
 .cat { display: inline-block; width: 20px; height: 20px; margin-right: var(--s2); vertical-align: -4px;
   background: var(--pink); -webkit-mask: var(--cat-mask) center / contain no-repeat; mask: var(--cat-mask) center / contain no-repeat; }
 /* 记忆空态：卡片里的一块居中提示区（样式走 .screen-empty）
