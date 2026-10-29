@@ -25,11 +25,13 @@
 - `PlatformProfile(platform, bot_id, bot_name, connected)`
 - 工具函数：`text_segment(text)`、`extract_text(segments)`
 - `PersonaCard`、`EmotionState`（见 `botheart.schemas.persona`）
+  - `PersonaCard.principles: list[str]`：人格根基（不变层，五段文本）。系统永不自动改写，
+    只在新建默认卡时写入；旧卡缺该字段时读取为空，不擅自补默认文本。面板也不能改它。
 - `MemoryEntry(id, person_id, kind, content, importance, tags, created_at, last_access_at, access_count, source_channel, embedding)`；`MemoryKind`（CORE/EPISODIC/SEMANTIC）；`MemoryRecall(query, person_id, kinds, limit, min_importance)`
 - `Person(id, name, note, bindings: list[PlatformBinding], created_at, last_active_at)`；`PlatformBinding(platform, external_id, name, is_owner)`
 
 ### config（`botheart.config.settings`）
-关键字段：`data_dir`、`web_port`、`admin_token`、`owner_binding`、`llm_base_url`、`llm_api_key`、`llm_chat_model`、`llm_think_model`、`llm_embed_model`、`llm_temperature`、`llm_mock`、`napcat_ws_url`、`napcat_token`、`qdrant_url`、`qdrant_collection`、`sandbox_enabled`、`sandbox_image`、`sandbox_pool_size`、`sandbox_timeout`、`initiator_enabled`、`initiator_interval_min`、`initiator_max_per_day`、`initiator_wake_hour`、`initiator_sleep_hour`、`reply_max_len`、`reply_split_len`、`reply_min_interval_s`、`history_turns`、`memory_recall_k`、`memory_consolidate_interval_min`、`persona_path`（property，返回人设文件路径）
+关键字段：`data_dir`、`web_port`、`admin_token`、`owner_binding`、`llm_base_url`、`llm_api_key`、`llm_chat_model`、`llm_think_model`、`llm_embed_model`、`llm_temperature`、`llm_mock`、`napcat_ws_url`、`napcat_token`、`qdrant_url`、`qdrant_collection`、`sandbox_enabled`、`sandbox_image`、`sandbox_pool_size`、`sandbox_timeout`、`initiator_enabled`、`initiator_interval_min`、`initiator_max_per_day`、`initiator_wake_hour`、`initiator_sleep_hour`、`reply_max_len`、`reply_split_len`、`reply_min_interval_s`、`history_turns`、`memory_recall_k`、`memory_consolidate_interval_min`、`growth_enabled`（人格成长运行时开关，默认 `True`，环境变量 `BOTHEART_GROWTH_ENABLED`）、`persona_path`（property，返回人设文件路径）
 
 ### core.bus（`botheart.core.bus`）
 - `EventBus.subscribe(event, handler)` / `unsubscribe` / `await emit(event, payload)`
@@ -177,14 +179,17 @@
 1. `persona.py` — `PersonaManager`：
    - `__init__(path: Path)`：文件不存在 → 用默认 `PersonaCard` 序列化写入（yaml.safe_dump，allow_unicode=True）。
    - `get() -> PersonaCard`（每次从文件读，支持热编辑）、`await save(card: PersonaCard)`（写回文件）。
-   - `build_system_prompt(card: PersonaCard, emotion: EmotionState, now_str: str, memory_context: str = "") -> str`：组合模板（见 prompts.py），输出完整 system prompt 文本。
+   - `build_system_prompt(card: PersonaCard, emotion: EmotionState, now_str: str, memory_context: str = "", *, growth_context: str = "") -> str`：组合三层人格（根基 → 初始气质 → 成长倾向）与情感、时间、记忆，输出完整 system prompt 文本。`growth_context` 是 **keyword-only**：旧的位置参数调用语义不变，不传时整段省略。`PersonaManager.build_system_prompt` 同签名（委托该函数）。
 2. `emotion.py` — `EmotionEngine`：
    - `__init__(base_valence=0.2, base_arousal=0.3)`；`state: EmotionState`
    - `await observe(text: str, is_user: bool)`：关键词情感打分（正：开心/哈哈/喜欢/爱/太好了/谢谢/棒/嘿嘿；负：难过/生气/烦/讨厌/伤心/哭/失望/气死；兴奋：哈哈/激动/惊/哇/急/快/天哪），valence/arousal 有界变化（valence ∓0.0~0.25，arousal ±0.0~0.2）；用户负面消息 → bot 情绪也略降（共情）。
    - `decay(now)`：随时间向基线回归（每 10 分钟 *0.95）。observe 前自动 decay。
    - `get_state()`、`describe()`（用 EmotionState.describe）。
 3. `prompts.py`：
-   - `SYSTEM_PROMPT_TEMPLATE`：包含 身份（name/emoji/性别/年龄/背景）、性格、说话风格、喜好、习惯、关系、情感状态、当前时间、规则、`{memory_context}` 占位（记忆注入区，格式：`——相关记忆——\n{memory_context}\n——`，空则省略）。
+   - `SYSTEM_PROMPT_TEMPLATE`：三层结构，段落顺序即优先级。占位符 `{foundation}{initial}{growth}`（依次为 人格根基 / 初始气质 / 成长倾向）+ 对话示例、当前状态（情感）、当前时间、`{memory_context}`（记忆注入区，格式：`——相关记忆——\n{memory_context}\n——`，空则省略）。
+     - 根基段：`PersonaCard.principles` 五段原文，只读；旧卡为空时整段省略。
+     - 初始气质段：身份 + `constitution` 原文（无宪法时退回 性格/喜好/习惯/相处/底线 字段版）；宪法非空时不重复注入字段版内容。
+     - 成长倾向段：`GrowthService.select_context` 的 active trait，逐行一条，`condition` 非空时以「（适用条件：…）」附在行尾；措辞明确为“可修正的经历认识，不高于根基”，空时整段省略。
    - `CONSOLIDATION_PROMPT`：把一组消息总结为记忆条目 JSON 列表 `[{"content": "...", "importance": 0.6}, ...]`（中文，2-4 条）。
    - `INITIATOR_PROMPT`：生成一条主动消息（问候/关心/话题），要求口语化、简短（≤40 字）、符合人设。
 4. `initiator.py` — `Initiator`：
@@ -252,13 +257,16 @@ rules:
 
 要求：
 1. `api.py`：
-   - `WebDeps` dataclass 字段：`db`、`llm`、`settings`、`persona: PersonaManager`、`memory: MemoryStore`、`plugins: PluginLoader`、`identity`、`adapters: AdapterRegistry`、`orchestrator`（类型宽松，用 Any）、`status_fn: Callable[[], dict] | None = None`
+   - `WebDeps` dataclass 字段：`db`、`llm`、`settings`、`persona: PersonaManager`、`memory: MemoryStore`、`plugins: PluginLoader`、`identity`、`adapters: AdapterRegistry`、`orchestrator`（类型宽松，用 Any）、`status_fn: Callable[[], dict] | None = None`；扩展字段 `bus`、`napcat_manager`、`tasks`、`sandbox`、`guardrails`、`guardrail_recover_fn`、`growth`（`GrowthService`，未装配时为 None → 成长端点 503）、`experience`（`ExperienceStore`，`/api/forget` 用它清经历；缺省时按 `db` 现建）。
    - `create_api_router(deps) -> APIRouter`，prefix `/api`，端点：
      - `GET /api/status`：`{services: {llm: {mock, model, base_url}, napcat: {connected, ws_url}, qdrant: {available}, sandbox: {enabled, available}, initiator: {enabled}}, version: "0.1.0", persona_name}`
-     - `GET /api/persona` → PersonaCard；`PUT /api/persona`（body PersonaCard，保存并 emit EVENT_PERSONA_CHANGED）
+     - `GET /api/persona` → PersonaCard；`PUT /api/persona`（body PersonaCard，保存并 emit EVENT_PERSONA_CHANGED）。PUT 是**部分更新**：只应用 `model_fields_set` 里显式提供的字段（未提供的沿用当前卡）；`principles` 是人格根基，本接口忽略载荷对它的任何修改（显式改也保持当前值并告警），根基只能人工编辑人设文件。
      - `GET /api/settings`（api_key 打码为 `sk-***`）；`PUT /api/settings`（body 部分字段：llm_base_url/llm_api_key/llm_chat_model/llm_think_model/llm_embed_model/napcat_ws_url/napcat_token/initiator_enabled 等；保存到 `.env` 文件——读写项目根 `.env`，已存在键则更新；LLM 变更即时 `llm.reconfigure`）
      - `GET /api/logs?lines=200`：读 `data/logs/botheart.log` 尾部；`GET /api/logs/chat?lines=200`：读 `data/logs/chat.log` 尾部（聊天记录）
      - `GET /api/memories?person_id=&kind=&limit=`（默认 global/all/50）；`DELETE /api/memories/{id}`
+     - `POST /api/forget`（body `{channel_key: str, message_ids: list[str]}`）：删除原文并清理。只处理 `channel_key` 内被点名的消息（id 是局部标识，不核对通道会误删别人的内容）；物理删除消息、来源经历、`source_message_id` 命中的记忆（含向量），并让失去全部支持的成长条目显式退役。返回 `{messages, memories, experiences, growth_items}` 计数；空 `channel_key`/空 `message_ids` → 422。压缩摘要与人物画像不回溯重建。
+     - `GET /api/export`：全量 JSON 备份，除人物/绑定/记忆/画像/会话/消息/kv 外，还包含经历账本（`experiences`、`experience_sources`）与成长四表（`growth_items`、`growth_evidence`、`growth_events`、`growth_reflections`），行数与库一致。
+     - 成长记录三个端点（都挂同一 Bearer 鉴权）：`GET /api/growth?status=&person_id=&cursor=&limit=`（游标分页 `(created_at, id)`，只给证据条数；`nan`/`inf` 等非有限游标 400）、`GET /api/growth/{id}`（详情含证据原文与事件，404 不存在）、`POST /api/growth/{id}/correct`（`{expected_revision, reason, replacement?}`；旧 revision 409、不存在 404、空理由或**已退役条目** 422）。语义见 `docs/PERSONA_GROWTH.md`。
      - `GET /api/persons`（含 bindings、记忆条数）；`POST /api/persons`（{name, note}）；`POST /api/persons/{id}/bind`（{platform, external_id, name}）；`DELETE /api/persons/{id}/bindings/{platform}/{external_id}`
      - `GET /api/plugins`；`POST /api/plugins/{name}/toggle`
      - `GET /api/logs?lines=200`：读 `data/logs/botheart.log` 尾部
@@ -273,6 +281,8 @@ rules:
    - 插件页：列表 + 启用开关
    - 测试对话页：聊天窗口（用户消息 + bot 回复），POST /api/chat/test
    - 日志页：tail 自动刷新（5s）
+   - 设置页：行为卡片含「人格成长」开关（`growth_enabled`，保存即写 `.env` 并即时生效）；人设页含「成长记录」三层卡片（根基只读 / 初始气质 / 经历形成的认识，可查看证据与纠正，已退役条目不提供纠正）。
+   - 记忆页：除筛选、列表、单条删除外，提供「删除原文并清理」入口（通道 key + 消息 ID，两次确认后 POST `/api/forget`）；列表里带 `source_message_id` 的记忆可直接一键填入。
    - token 存在 localStorage，请求带 `Authorization` 头。
 3. 全部使用 fetch、无外部 CDN 依赖（离线可用）。
 

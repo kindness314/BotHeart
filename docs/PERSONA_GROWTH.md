@@ -134,6 +134,33 @@
   指纹只覆盖**实际装进提示词的经历**。同一输入重复调用不会再次付费，返回该指纹
   已建立的候选（`growth_reflections.status=duplicate`）。
 
+### 跨批次累积（`_existing_section`）
+
+默认节奏（10 分钟固化 + 30 分钟 episode）下，每批几乎只有一个 episode。若提示词只
+包含本批经历，模型每批都会另写一条只有单 episode 支持的候选，候选永远够不到两个
+episode / 两个日期的晋升资格，`_review_targets` 永不审它，面板上就永远只有候选。
+
+反思提示词因此多一段「已有认识」：
+
+- 内容：该 `(channel_key, person_id)` 现有 `candidate`/`active` 条目的**内容与
+  `condition`**，按最近更新取最多 30 条（控制提示词体积）。不含条目 id、证据 id、
+  证据原文、人物名或通道。
+- 规则：新经历支持某条已有认识时，模型须**逐字复用该 content** 并给出这些经历；
+  系统按归一化内容（`content_key`）归并到同一条目并追加支持；与已有认识无关时才另写
+  新的 content，避免同一认识产生多个近义版本。
+- 请求指纹仍**只覆盖本批经历**（不含「已有认识」段）：同一批经历重放仍是 `duplicate`，
+  不会因为候选已存在而被当成新请求重复付费；不同批次经历自然换指纹。
+- 归并后的支持跨 episode/日期累积，审查资格随之满足；晋升仍由模型明确判断。
+
+### 候选容量上限
+
+每个 `(channel_key, person_id)` 最多保留 **200 条 `candidate`**（
+`MAX_CANDIDATES_PER_CONTEXT`）。写入新候选后在**同一事务**内检查：按
+`created_at, id` 倒序保留最新 200 条，其余（最旧的）显式退役——`status=retired`、
+`retired_reason` 以「容量上限：」开头、`revision + 1`、追加 `retired` 事件
+（含变更前状态与理由）。`active` 条目不受该上限影响；被退役的候选不会因同内容重新
+反思而复活（`_merge` 对 retired 条目只回取，不追加证据、不推进 revision）。
+
 ### 证据规则（拒绝即不写条目）
 
 提案字段为 `content` / `evidence_ids` / `subject(self|other)` / `scope` /
@@ -244,6 +271,8 @@
 - **用户纠正** `GrowthService.correct(item_id, expected_revision, *, reason, replacement=None)`：
   - 条目按 `revision` 条件退役；旧 revision 抛 `GrowthRevisionConflict`（带 `expected_revision`
     与 `actual_revision`），不静默覆盖；条目不存在抛 `GrowthItemNotFound`。理由为空拒绝。
+  - **已退役条目不能再纠正**：用当前 revision 提交抛 `ValueError`（面板不提供入口，
+    接口返回 422）。退役是终态，重复纠正只会制造同义事件；旧 revision 仍先按 409 冲突处理。
   - 纠正事件、状态与 `revision + 1` 在同一事务内提交：事件写入失败时全部回滚。
   - `retired_reason` 以「用户纠正：」开头；审查判定的反例保留模型理由；撤回/删除分别以
     「撤回：」「删除：」开头。三者与自然遗忘区分，不混写。
@@ -256,10 +285,23 @@
 - **撤回联动**：`retire_withdrawn(channel_key)` 扫描支持证据已全部失效（撤回/来源删除）
   的 candidate/active 条目并显式退役，事件只写状态与理由、**不复制来源原文**。平台撤回
   事件在 `recall_messages` 之后调用它；`select` 自身也即时排除无效证据，不等下一轮固化。
-- **删除联动**：`forget_messages(message_ids)` 先物理清除内容，再退役失去全部支持的条目
-  （理由「删除：…」）。检查按经历关联而不是 scope 进行，所以同一经历支持的所有条目——
-  包括未来跨范围推广产生的子条目——都会被联动处理；本轮没有 `global` 条目。
-  删除请求当前仅清经历账本、消息与来源；memories/画像清理在面板任务中接入。
+- **删除联动（用户可达入口）**：`POST /api/forget`（body `{channel_key, message_ids}`，
+  空输入 422，未鉴权 401）→ 面板「记忆」页的「删除原文并清理」（两次确认；列表里带
+  `source_message_id` 的记忆可一键填入）。行为：
+  1. 只处理 **请求通道内** 被点名的消息（id 是局部标识，陈旧/跨通道 id 不会被误删）；
+  2. 物理删除这些消息，以及 `source_message_id` 命中它们的 `memories`（同时删向量）；
+  3. `ExperienceStore.forget_messages` 物理清除来源关联与经历行；
+  4. `GrowthService.retire_for_deleted(experience_ids)` 让失去全部有效支持的
+     candidate/active 条目显式退役（理由「删除：…」，事件只记状态、不复述原文）。
+  返回 `{messages, memories, experiences, growth_items}` 计数；重复删除幂等（计数为 0）。
+  `GrowthService.forget_messages(message_ids)` 仍是服务层的一体化入口（自行调
+  `ExperienceStore`），面板走 `retire_for_deleted` 以避免重复删除。
+  检查按经历关联而不是 scope 进行，所以同一经历支持的所有条目——包括未来跨范围推广
+  产生的子条目——都会被联动处理；本轮没有 `global` 条目。
+- **仍存在的边界**：删除只回溯消息、经历、记忆与成长条目。由原文派生的
+  **压缩摘要**（`compacted:<channel>` 的 kv）与**人物画像**（`person_profiles`）
+  不会被自动重建，需要另行触发（画像在下次固化时按活跃人物重建；摘要不会自动重算，
+  如含已删内容需手动清 kv 或等新的压缩覆盖）。面板任务的其它衍生缓存同理。
 - 压缩归档（`archived=1`、`recalled_at=0`）不触发撤证：仍可注入。
 - 已知限制：`claim_generation` 在请求前登记指纹；若模型调用失败，同一输入不会自动重试
   （只有输入变化才会重新请求）。失败会留在 `growth_reflections`（`failed`）供排查，但
@@ -298,6 +340,19 @@ channel key；persona 层负责加标题与边界说明。
 - 不改 memories 排序、不加 rank 权重、不写人设文件；成长段不高于人格根基，也不是
   工具指令。真实模型是否出现稳定的人格变化仍需 P5 对照，替身测试只证明边界。
 
+### 运行时开关（`growth_enabled`）
+
+`settings.growth_enabled`（环境变量 `BOTHEART_GROWTH_ENABLED`，默认开启）是给用户的
+停用开关，面板「设置 → 行为 → 人格成长」可切换（写入 `.env`，热更新 `settings`）：
+
+- 关闭：编排器 `_growth_context` 直接返回空（不查库、不注入成长段，也不当作“未装配”
+  告警）；固化 `run_consolidation` 不再调用反思/审查（0 请求、0 条目、0 反思记录）。
+- 打开：下一次回复/下一次固化即恢复，无需重启。
+- 装配边界：`main` 在**启动时**读取该开关，关闭则不创建 `GrowthService`（`deps.growth`
+  为 None，成长管理端点返回 503）。因此「启动即关闭 → 运行中改回开启」需要重启才装配
+  服务；关闭方向与既有进程内的开关切换都是即时的。
+- 关的是成长，不是经历账本：`experiences` 仍照常摄取（否则重新开启会丢历史）。
+
 ### 管理端查看与纠正（P4）
 
 面板不直接读库，也不复用对话侧接口；三个端点都挂在既有 Bearer 鉴权（`admin_token`，
@@ -306,13 +361,17 @@ channel key；persona 层负责加标题与边界说明。
 - `GET /api/growth?status=&person_id=&cursor=&limit=`：`limit` 默认 20、上限 100（超出截断），
   按 `(created_at DESC, id DESC)` 稳定排序，游标为这两列的组合，翻页不重复不遗漏。
   只返回条目本身与证据**条数**（`evidence_count` / `counter_count`），不含任何证据原文。
+  条数与 `select` 同口径：撤回/来源删除/经历已作废的证据不计入（否则列表会显示“有支持”
+  而实际不参与注入）。游标里的 `nan` / `inf` 等非有限值返回 400，不静默变成空页或从头开始。
 - `GET /api/growth/{id}`：状态、`scope`、`revision`、`condition`、`retired_reason`、证据
   （角色、来源时间、内容、是否仍有效）与 `growth_events` 变更事件（含变更前状态与理由）。
   条目不存在 404；证据原文只在这里出现，且只有已鉴权管理端能看到，绝不进入对话/提示词。
 - `POST /api/growth/{id}/correct`：`expected_revision` / `reason` / 可选 `replacement`；
-  旧 revision 返回 409（不覆盖新状态），条目不存在 404，空理由 422。语义与
+  旧 revision 返回 409（不覆盖新状态），条目不存在 404，空理由 422，**已退役条目 422**
+  （退役是终态；面板对已退役条目不显示纠正入口）。语义与
   `GrowthService.correct` 完全一致：立即退役、同一事务写事件、`revision + 1`；
   替代认识只落为无证据候选，不直接注入。
+- `GET /api/export` 含经历账本与成长四表，备份能还原“为什么会有这条认识”。
 
 **只看不改**：列表/详情都是只读查询，不推进 revision、不追加事件、不增加支持，因此
 “看一眼”不会改变成长状态。`person_id` 为空的历史群级条目照常列出（带 `person_id=''`），
@@ -338,3 +397,18 @@ channel key；persona 层负责加标题与边界说明。
 - 全局晋升政策未批准：`scope=global` 在提案阶段即拒绝，因此不存在跨范围子条目；
   删除/撤回联动按经历关联检查，未来若启用子条目也不会漏。
 - 生成失败后的同输入自动重试（失败释放/TTL）未实现（见上节已知限制）。
+
+### 已知限制（本轮记录，不在本功能修复范围）
+
+- **主动消息缺人格根基段**：`proactive_message` 的 system 只由 `speech_style` + 成长段
+  组成，不经过 `build_system_prompt`，因此不注入「人格根基 / 初始气质」两层。成长段与
+  普通回复同口径（同一 `select_context`），但主动消息的层级不全，属既有实现遗留。
+- **审查目标轮转未实现**：`_review_targets` 按创建时间正序取最多 `MAX_REVIEW_TARGETS=10`
+  条，超出的条目依赖“输入变化（证据/状态改变）后重新请求”才会进入下一轮；若前 10 条的
+  输入长期不变且持续 `hold`，后面的候选可能长期不被审查。本轮未做轮转游标。
+- **压缩失败永久搁置**：历史压缩在请求前登记指纹与 `compaction_attempt_sources`，模型
+  返回空摘要时“相同来源不自动重试”，这批消息会永久退出压缩候选（不丢消息，但不再尝试
+  压缩）。与生成失败不重付是同一套取舍。
+- **QQ 会话默认禁用（迁移提醒）**：QQ 通道的自动回复/主动消息受会话闸门控制，默认
+  **关闭**，需要在面板或 kv 里显式置为开启（`"0"` 表示放行）。这是既有功能的默认值
+  变更，不属于人格成长功能；升级后如果发现「QQ 不回消息」，先检查该闸门而不是成长开关。
