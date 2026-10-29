@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ExperienceActor(str, Enum):
@@ -38,3 +38,40 @@ class Experience(BaseModel):
     outcome: str = ""  # 行动结果（succeeded/failed/denied），对话经历为空
     occurred_at: float = Field(default=0.0)
     invalidated_at: float = 0.0  # >0 表示来源已撤回，不再作为有效证据
+
+
+class ReflectionSubject(str, Enum):
+    SELF = "self"  # 关于心自己的认识
+    OTHER = "other"  # 关于对方的认识
+
+
+class ReflectionProposal(BaseModel):
+    """模型返回的一条候选认识（只描述观察，不携带任何人格/原则更新指令）。
+
+    未知字段一律拒绝：模型不能借多出来的字段要求“写原则”“改人设”。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=400)
+    evidence_ids: list[str] = Field(min_length=1)
+    subject: ReflectionSubject
+    scope: str = "relation"
+    counterevidence_ids: list[str] = Field(default_factory=list)
+
+
+class GrowthItem(BaseModel):
+    """成长条目：本轮只会是 candidate；revision 随证据/状态变更单调递增。"""
+
+    id: str
+    person_id: str = ""
+    channel_key: str
+    content: str
+    subject: ReflectionSubject = ReflectionSubject.SELF
+    scope: str = "relation"
+    status: str = "candidate"  # 本轮只写 candidate
+    revision: int = 1
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    evidence_ids: list[str] = Field(default_factory=list)  # 支持证据
+    counterevidence_ids: list[str] = Field(default_factory=list)  # 反例

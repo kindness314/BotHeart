@@ -14,6 +14,7 @@ from botheart.core.llm import LLMClient
 from botheart.logging import get_logger
 from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.schemas.memory import MemoryEntry, MemoryKind
+from botheart.schemas.growth import GrowthContext
 
 from botheart.memory.store import MemoryStore
 from botheart.memory.experience import ExperienceStore
@@ -108,17 +109,81 @@ def _parse_summary(raw: str) -> list[dict]:
     return []
 
 
+def _is_private_channel(channel_key: str) -> bool:
+    """channel_key 形如 platform:type:id；只有 private 通道归属到某个人的关系范围。"""
+    parts = channel_key.split(":", 2)
+    return len(parts) == 3 and parts[1] == "private"
+
+
+def generation_fingerprint(llm: Any, prompt: str, model: str | None = None) -> str:
+    """生成请求指纹：供应商、模型、价格快照与完整输入都参与。
+
+    同指纹 = 同一次可计费请求；调用方据此在请求前登记，避免崩溃/无效输出/供应商
+    异常后无限重付同一输入。反思与记忆总结共用这一套判定。
+    """
+    think_model = model or settings.llm_think_model
+    pricing = None
+    if isinstance(llm, LLMClient):
+        guards = get_guardrails()
+        guards.check_open()
+        guards.check_model(think_model)
+        snapshot = guards.snapshot()
+        pricing = [
+            snapshot["cost_enabled"],
+            [
+                p
+                for p in snapshot["prices"]
+                if p["provider"].rstrip("/") == llm.base_url.rstrip("/")
+                and p["model"] == think_model
+                and p["operation"] == "chat"
+            ],
+        ]
+    identity = json.dumps(
+        [
+            getattr(llm, "base_url", ""),
+            getattr(llm, "api_key", ""),
+            think_model,
+            settings.llm_temperature,
+            prompt,
+            pricing,
+        ],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+async def claim_generation(
+    db: DB, llm: Any, kind: str, scope: str, prompt: str, model: str | None = None
+) -> bool:
+    """请求前原子登记一次生成尝试；同一 (kind, scope, 指纹) 只付第一次。"""
+    fingerprint = generation_fingerprint(llm, prompt, model)
+    return bool(
+        await db.execute_mod(
+            "INSERT OR IGNORE INTO memory_generation_attempts(kind,scope,fingerprint,attempted_at)"
+            " VALUES(?,?,?,?)",
+            (kind, scope, fingerprint, time.time()),
+        )
+    )
+
+
 class MemoryConsolidator:
     """对话摄取（启发式评分落库）+ 定期固化（LLM 总结 + 记忆衰减）。"""
 
     def __init__(
-        self, db: DB, store: MemoryStore, llm: Any, experience: ExperienceStore | None = None
+        self,
+        db: DB,
+        store: MemoryStore,
+        llm: Any,
+        experience: ExperienceStore | None = None,
+        growth: Any = None,
     ) -> None:
         self.db = db
         self.store = store
         self.llm = llm
         # 经历账本与记忆同库：完整互动先进 experiences，再按阈值精选长期记忆
         self.experience = experience or ExperienceStore(db)
+        # 反思服务：只产生 candidate，不进 memories/提示词（main 注入共享实例）
+        self.growth = growth
         self._lock = asyncio.Lock()  # 防定时循环与 /梦境 并发固化导致重复摄取
 
     # ---- 对话摄取 ----
@@ -193,7 +258,14 @@ class MemoryConsolidator:
             return await self._run_consolidation_locked()
 
     async def _run_consolidation_locked(self) -> dict[str, int]:
-        stats = {"ingested": 0, "summarized": 0, "decayed": 0, "deleted": 0, "profiles": 0}
+        stats = {
+            "ingested": 0,
+            "summarized": 0,
+            "decayed": 0,
+            "deleted": 0,
+            "profiles": 0,
+            "reflected": 0,
+        }
 
         # 先在锁内把完整互动（双方原话）摄进经历账本，再做面向长期记忆的阈值精选：
         # 经历不设重要性门槛（“嗯”与“我在”都在），长期记忆仍按原规则只挑高价值用户消息。
@@ -213,10 +285,10 @@ class MemoryConsolidator:
             (last_ts,),
         )
 
+        by_group: dict[tuple[str, str], list[dict]] = {}
         if rows:
             max_ts = last_ts
             # 按 (通道, 说话人) 分组：记忆归属说话人，私聊内容绝不写 global（防跨人泄露）
-            by_group: dict[tuple[str, str], list[dict]] = {}
             for row in rows:
                 max_ts = max(max_ts, row["ts"])
                 if str(row.get("role") or "").lower() not in ("user", "human"):
@@ -237,6 +309,11 @@ class MemoryConsolidator:
                     created = await self._summarize_channel(channel_key, msgs, person_id)
                     stats["summarized"] += len(created)
             await self.db.kv_set("last_consolidated_ts", str(max_ts))
+
+        # 只观察的反思：每个可见上下文每轮最多一次；只对本次真正装入的经历建立指纹。
+        # mock 模式不反思（模拟回复不是判断），也避免写入无意义的候选。
+        if self.growth is not None and not self.llm.mock:
+            stats["reflected"] = await self._reflect_contexts(by_group, last_ts)
 
         # 衰减与清理（CORE 不衰减）
         now = time.time()
@@ -286,14 +363,54 @@ class MemoryConsolidator:
                 log.warning("画像卡更新失败", exc_info=True)
 
         log.info(
-            "记忆固化完成：摄取 %d 条，总结 %d 条，衰减 %d 条，删除 %d 条，画像 %d 张",
+            "记忆固化完成：摄取 %d 条，总结 %d 条，衰减 %d 条，删除 %d 条，画像 %d 张，候选 %d 条",
             stats["ingested"],
             stats["summarized"],
             stats["decayed"],
             stats["deleted"],
             stats["profiles"],
+            stats["reflected"],
         )
         return stats
+
+    async def _reflect_contexts(self, by_group: dict[tuple[str, str], list[dict]], since: float) -> int:
+        """对本轮有互动的上下文各反思一次，返回到候选条数。
+
+        episode 取自该上下文自上次固化以来新摄取的经历；没有新经历就不反思。
+        反思失败只记日志，不影响记忆固化本身。
+        """
+        written = 0
+        seen: set[tuple[str, str]] = set()
+        for channel_key, sender in by_group:
+            person_id = await self._resolve_person(channel_key, sender)
+            # 群聊经历不归到某个人名下：反思上下文用空人物，只覆盖本群可见的经历，
+            # 也避免同一群按每个发言者重复反思同一批经历。
+            if not _is_private_channel(channel_key):
+                person_id = ""
+            key = (channel_key, person_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows = await self.db.query(
+                "SELECT DISTINCT episode_id FROM experiences"
+                " WHERE channel_key=? AND (person_id=? OR person_id='') AND occurred_at >= ?"
+                " ORDER BY occurred_at ASC",
+                (channel_key, person_id, since),
+            )
+            episodes = [r["episode_id"] for r in rows]
+            if not episodes:
+                continue
+            try:
+                items = await self.growth.reflect(
+                    GrowthContext(person_id=person_id, channel_key=channel_key), episodes
+                )
+            except GuardrailBlocked:
+                raise
+            except Exception:
+                log.warning("候选反思失败（%s）", channel_key, exc_info=True)
+                continue
+            written += len(items)
+        return written
 
     async def _resolve_person(self, channel_key: str, sender_id: str) -> str:
         """把平台账号解析为 person_id；解析不到时用平台 id 兜底（绝不回退 global）。"""
@@ -335,28 +452,11 @@ class MemoryConsolidator:
         return ids[0]
 
     def _generation_fingerprint(self, prompt: str) -> str:
-        pricing = None
-        if isinstance(self.llm, LLMClient):
-            guards = get_guardrails()
-            guards.check_open()
-            guards.check_model(settings.llm_think_model)
-            snapshot = guards.snapshot()
-            pricing = [snapshot["cost_enabled"], [p for p in snapshot["prices"]
-                if p["provider"].rstrip("/") == self.llm.base_url.rstrip("/")
-                and p["model"] == settings.llm_think_model and p["operation"] == "chat"]]
-        identity = json.dumps([
-            getattr(self.llm, "base_url", ""), getattr(self.llm, "api_key", ""),
-            settings.llm_think_model, settings.llm_temperature, prompt, pricing,
-        ], ensure_ascii=False)
-        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        return generation_fingerprint(self.llm, prompt)
 
     async def _claim_generation(self, kind: str, scope: str, prompt: str) -> bool:
         # 请求前原子登记：崩溃、无效输出和供应商异常都不能无限重付同一输入。
-        fingerprint = self._generation_fingerprint(prompt)
-        return bool(await self.db.execute_mod(
-            "INSERT OR IGNORE INTO memory_generation_attempts(kind,scope,fingerprint,attempted_at) VALUES(?,?,?,?)",
-            (kind, scope, fingerprint, time.time()),
-        ))
+        return await claim_generation(self.db, self.llm, kind, scope, prompt)
 
     async def _summarize_channel(
         self, channel_key: str, msgs: list[dict], person_id: str

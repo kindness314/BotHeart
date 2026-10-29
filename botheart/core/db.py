@@ -135,6 +135,49 @@ CREATE TABLE IF NOT EXISTS experience_sources (
   message_id TEXT NOT NULL,
   PRIMARY KEY (experience_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS growth_items (
+  id TEXT PRIMARY KEY,
+  person_id TEXT NOT NULL DEFAULT '',
+  channel_key TEXT NOT NULL,
+  content TEXT NOT NULL,
+  content_key TEXT NOT NULL,        -- 归一化内容：同一上下文同一认识不重复建条目
+  subject TEXT NOT NULL,            -- self / other
+  scope TEXT NOT NULL DEFAULT 'relation',
+  status TEXT NOT NULL DEFAULT 'candidate',
+  revision INTEGER NOT NULL DEFAULT 1,
+  fingerprint TEXT DEFAULT '',      -- 建立该条目的反思输入指纹（同输入重放时回取）
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE(channel_key, person_id, subject, scope, content_key)
+);
+CREATE TABLE IF NOT EXISTS growth_evidence (
+  item_id TEXT NOT NULL,
+  experience_id TEXT NOT NULL,
+  role TEXT NOT NULL,               -- support / counter：支持还是反例
+  revision INTEGER NOT NULL DEFAULT 1,
+  fingerprint TEXT DEFAULT '',      -- 该证据由哪次反思装入（防止重复累计支持）
+  added_at REAL NOT NULL,
+  PRIMARY KEY (item_id, experience_id, role)
+);
+CREATE TABLE IF NOT EXISTS growth_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  kind TEXT NOT NULL,               -- created / evidence / 状态变更（后续任务）
+  detail TEXT DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS growth_reflections (
+  id TEXT PRIMARY KEY,
+  person_id TEXT NOT NULL DEFAULT '',
+  channel_key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL,             -- completed / invalid / failed / duplicate / skipped
+  reason TEXT DEFAULT '',
+  input_count INTEGER DEFAULT 0,
+  item_count INTEGER DEFAULT 0,
+  created_at REAL NOT NULL
+);
 -- 高频查询索引（IF NOT EXISTS：旧库启动时自动补齐）
 CREATE INDEX IF NOT EXISTS idx_messages_channel_ts ON messages(channel_key, ts);
 CREATE INDEX IF NOT EXISTS idx_experiences_channel_ts ON experiences(channel_key, occurred_at);
@@ -143,6 +186,9 @@ CREATE INDEX IF NOT EXISTS idx_experience_sources_message ON experience_sources(
 CREATE INDEX IF NOT EXISTS idx_memories_person_status ON memories(person_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_bindings_person ON bindings(person_id);
+CREATE INDEX IF NOT EXISTS idx_growth_items_context ON growth_items(channel_key, person_id, status);
+CREATE INDEX IF NOT EXISTS idx_growth_evidence_experience ON growth_evidence(experience_id);
+CREATE INDEX IF NOT EXISTS idx_growth_reflections_fingerprint ON growth_reflections(fingerprint);
 """
 class DB:
 

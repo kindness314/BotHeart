@@ -23,6 +23,7 @@ from botheart.schemas.growth import Experience, ExperienceActor, GrowthContext
 log = get_logger(__name__)
 
 EPISODE_GAP_SECONDS = 30 * 60  # 同一通道相邻互动间隔 ≤30 分钟属同一 episode
+MAX_EPISODE_IDS = 500  # 单次按 episode 读取的上限（SQLite 变量上限内）
 
 # 行动结局只有这三种：未执行、待审批、只生成未发生的一律不登记。
 ACTION_OUTCOMES = frozenset({"succeeded", "failed", "denied"})
@@ -257,6 +258,33 @@ class ExperienceStore:
             " ORDER BY e.occurred_at ASC, e.id ASC LIMIT ?",
             (context.channel_key, context.person_id, limit),
         )
+        return [experience_from_row(r) for r in rows]
+
+    async def visible_episodes(
+        self, context: GrowthContext, episode_ids: list[str], limit: int = 100
+    ) -> list[Experience]:
+        """指定 episode 内可见且未撤回的经历：取最近 limit 条，按时间正序返回。
+
+        与 visible() 共用同一可见性判定（通道 + 人物），只是限定 episode 并取最近部分；
+        批次上限之外、未被装入的经历不会因此被标成已处理。
+        """
+        ids = [e for e in dict.fromkeys(episode_ids) if e][:MAX_EPISODE_IDS]
+        if not ids or limit <= 0:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        rows = await self.db.query(
+            "SELECT e.* FROM experiences e"
+            f" WHERE e.episode_id IN ({placeholders})"
+            " AND e.channel_key = ?"
+            " AND (e.person_id = ? OR e.person_id = '')"
+            " AND COALESCE(e.invalidated_at, 0) = 0"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM experience_sources s JOIN messages m ON m.id = s.message_id"
+            "   WHERE s.experience_id = e.id AND COALESCE(m.recalled_at, 0) > 0)"
+            " ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?",
+            (*ids, context.channel_key, context.person_id, limit),
+        )
+        rows.reverse()
         return [experience_from_row(r) for r in rows]
 
     # ---- 撤回 ----
