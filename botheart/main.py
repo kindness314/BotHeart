@@ -26,12 +26,14 @@ from botheart.core.bus import EVENT_MESSAGE_RECEIVED, EVENT_MESSAGE_SENT, EventB
 from botheart.core.db import DB
 from botheart.core.llm import LLMClient
 from botheart.core.scheduler import SchedulerService
+from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.identity import IdentityResolver
 from botheart.logging import get_logger, setup_chat_log, setup_logging
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore, VectorStore
 from botheart.plugins import PluginLoader
 from botheart.sandbox import SandboxManager
 from botheart.schemas.message import Platform
+from botheart.tasks import TaskStore
 from botheart.web import WebDeps, create_web_app
 
 setup_logging(settings.data_dir)
@@ -101,6 +103,7 @@ class AppContext:
         self.status = ServiceStatus()
         self.bus = EventBus()
         self.db = DB(settings.data_dir / "botheart.db")
+        self.guardrails = get_guardrails()
         self.llm = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_mock, session_id=_ensure_llm_session())
         self.persona = PersonaManager(settings.persona_path)
         self.emotion = EmotionEngine(db=self.db)
@@ -131,9 +134,18 @@ class AppContext:
             timeout=settings.sandbox_timeout,
         )
         self.scheduler = SchedulerService(self.db, self.adapters)
+        self.tasks = TaskStore(self.db, settings.data_dir / "tasks" / "BOARD.md")
         self.orchestrator: AgentOrchestrator | None = None
         self.initiator: Initiator | None = None
         self._tasks: list[asyncio.Task] = []
+
+    async def recover_guarded_services(self) -> None:
+        """人工恢复或补齐价格后重试受阻初始化，不重放业务请求。"""
+        try:
+            await self.vector.init()
+        except GuardrailBlocked as exc:
+            log.warning("向量初始化仍被禁令阻止: %s", exc)
+
 
     def make_plugin_ctx(self):
         from botheart.plugins.base import PluginContext
@@ -148,6 +160,7 @@ class AppContext:
             approval=self.approval,
             consolidator=self.consolidator,
             scheduler=self.scheduler,
+            tasks=self.tasks,
         )
 
     async def _status_watcher(self) -> None:
@@ -254,10 +267,14 @@ async def _build(ctx: AppContext) -> None:
     except OSError:
         pass
     await ctx.db.init()
+    await ctx.tasks.init()
     await ctx._restore_usage()
     _ensure_admin_token()
     await ctx.identity.init()
-    await ctx.vector.init()
+    try:
+        await ctx.vector.init()
+    except GuardrailBlocked as exc:
+        log.warning("向量初始化被禁令暂停，管理面板仍可人工处理: %s", exc)
     ctx.plugins.ctx_builder = ctx.make_plugin_ctx
     await ctx.plugins.load_all()
     ctx.orchestrator = AgentOrchestrator(
@@ -390,6 +407,9 @@ async def _probe_models(ctx: AppContext) -> None:
         report = await probe_and_apply(settings)
     except asyncio.CancelledError:
         raise
+    except GuardrailBlocked as exc:
+        log.warning("模型自检已被禁令阻止: %s", exc)
+        return
     except Exception:
         log.warning("模型自检失败（不影响运行）", exc_info=True)
         return
@@ -479,6 +499,9 @@ def create_app() -> FastAPI:
         bus=ctx.bus,
         napcat_manager=_NapCatManagerRef(ctx),
         sandbox=ctx.sandbox,
+        tasks=ctx.tasks,
+        guardrails=ctx.guardrails,
+        guardrail_recover_fn=ctx.recover_guarded_services,
     )
     app = create_web_app(deps)
 

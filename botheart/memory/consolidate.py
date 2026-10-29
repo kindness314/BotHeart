@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -9,7 +10,9 @@ from typing import Any
 
 from botheart.config import settings
 from botheart.core.db import DB
+from botheart.core.llm import LLMClient
 from botheart.logging import get_logger
+from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.schemas.memory import MemoryEntry, MemoryKind
 
 from botheart.memory.store import MemoryStore
@@ -143,6 +146,11 @@ class MemoryConsolidator:
                 speaker = next(iter(person_ids))
             person_id = speaker or "global"
             source_msg_id = str(turn.get("id") or "")
+            if source_msg_id and await self.db.query_one(
+                "SELECT id FROM memories WHERE source_channel=? AND source_message_id=? AND person_id=? LIMIT 1",
+                (channel_key, source_msg_id, person_id),
+            ):
+                continue
             if is_instruction:
                 entry = MemoryEntry(
                     person_id=person_id,
@@ -263,6 +271,8 @@ class MemoryConsolidator:
         if active_ids:
             try:
                 stats["profiles"] = await self.update_profiles(active_ids)
+            except GuardrailBlocked:
+                raise
             except Exception:
                 log.warning("画像卡更新失败", exc_info=True)
 
@@ -315,6 +325,30 @@ class MemoryConsolidator:
         )
         return ids[0]
 
+    def _generation_fingerprint(self, prompt: str) -> str:
+        pricing = None
+        if isinstance(self.llm, LLMClient):
+            guards = get_guardrails()
+            guards.check_open()
+            guards.check_model(settings.llm_think_model)
+            snapshot = guards.snapshot()
+            pricing = [snapshot["cost_enabled"], [p for p in snapshot["prices"]
+                if p["provider"].rstrip("/") == self.llm.base_url.rstrip("/")
+                and p["model"] == settings.llm_think_model and p["operation"] == "chat"]]
+        identity = json.dumps([
+            getattr(self.llm, "base_url", ""), getattr(self.llm, "api_key", ""),
+            settings.llm_think_model, settings.llm_temperature, prompt, pricing,
+        ], ensure_ascii=False)
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    async def _claim_generation(self, kind: str, scope: str, prompt: str) -> bool:
+        # 请求前原子登记：崩溃、无效输出和供应商异常都不能无限重付同一输入。
+        fingerprint = self._generation_fingerprint(prompt)
+        return bool(await self.db.execute_mod(
+            "INSERT OR IGNORE INTO memory_generation_attempts(kind,scope,fingerprint,attempted_at) VALUES(?,?,?,?)",
+            (kind, scope, fingerprint, time.time()),
+        ))
+
     async def _summarize_channel(
         self, channel_key: str, msgs: list[dict], person_id: str
     ) -> list[MemoryEntry]:
@@ -322,12 +356,16 @@ class MemoryConsolidator:
         transcript = "\n".join(f"{m['role']}: {m['content']}" for m in msgs)
         source_ids = ",".join(str(m["id"]) for m in msgs if m.get("id"))
         prompt = _CONSOLIDATION_PROMPT.format(transcript=transcript[:8000])
+        if not msgs or not await self._claim_generation("summary", channel_key + ":" + person_id, prompt):
+            return []
         try:
             raw = await self.llm.chat(
                 [{"role": "user", "content": prompt}],
                 model=settings.llm_think_model,
                 temperature=settings.llm_temperature,
             )
+        except GuardrailBlocked:
+            raise
         except Exception:
             log.warning("LLM 总结失败（通道 %s），本次跳过", channel_key, exc_info=True)
             return []
@@ -372,35 +410,60 @@ class MemoryConsolidator:
                 continue
             mem_rows = await self.db.query(
                 "SELECT content, created_at FROM memories WHERE person_id=? AND status='active' "
-                "ORDER BY created_at DESC LIMIT 40",
+                "ORDER BY created_at DESC, id DESC LIMIT 40",
                 (pid,),
             )
             memories = "\n".join(f"- {r['content']}" for r in mem_rows)
             if not memories.strip():
+                await self.db.execute("DELETE FROM person_profiles WHERE person_id=?", (pid,))
+                continue
+            prompt = _PROFILE_PROMPT.format(name=person["name"], memories=memories[:6000])
+            fingerprint = self._generation_fingerprint(prompt)
+            cached = await self.db.query_one(
+                "SELECT profile_json,generated_at,source_ts FROM profile_generation_cache WHERE person_id=? AND fingerprint=?",
+                (pid, fingerprint),
+            )
+            if cached:
+                current = await self.db.query_one("SELECT profile_json FROM person_profiles WHERE person_id=?", (pid,))
+                if not current or current["profile_json"] != cached["profile_json"]:
+                    await self._save_profile(pid, cached["profile_json"], cached["generated_at"], cached["source_ts"])
+                    updated += 1
+                continue
+            if not await self._claim_generation("profile", pid, prompt):
                 continue
             try:
                 raw = await self.llm.chat(
-                    [{"role": "user", "content": _PROFILE_PROMPT.format(name=person["name"], memories=memories[:6000])}],
+                    [{"role": "user", "content": prompt}],
                     model=settings.llm_think_model,
                     temperature=settings.llm_temperature,
                 )
+            except GuardrailBlocked:
+                raise
             except Exception:
                 log.warning("画像生成失败（person %s）", pid, exc_info=True)
                 continue
             profile = self._parse_profile(raw)
             if not profile:
                 continue
-            summary = str(profile.get("summary") or "")
+            generated_at = time.time()
             source_ts = float(mem_rows[0].get("created_at") or 0.0)
+            profile_json = json.dumps(profile, ensure_ascii=False)
             await self.db.execute(
-                "INSERT INTO person_profiles(person_id, profile_json, summary, generated_at, source_ts)"
-                " VALUES(?,?,?,?,?) ON CONFLICT(person_id) DO UPDATE SET"
-                " profile_json=excluded.profile_json, summary=excluded.summary,"
-                " generated_at=excluded.generated_at, source_ts=excluded.source_ts",
-                (pid, json.dumps(profile, ensure_ascii=False), summary, time.time(), source_ts),
+                "INSERT INTO profile_generation_cache(person_id,fingerprint,profile_json,generated_at,source_ts) VALUES(?,?,?,?,?)",
+                (pid, fingerprint, profile_json, generated_at, source_ts),
             )
+            await self._save_profile(pid, profile_json, generated_at, source_ts)
             updated += 1
         return updated
+
+    async def _save_profile(self, pid: str, profile_json: str, generated_at: float, source_ts: float) -> None:
+        summary = str(json.loads(profile_json).get("summary") or "")
+        await self.db.execute(
+            "INSERT INTO person_profiles(person_id,profile_json,summary,generated_at,source_ts) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(person_id) DO UPDATE SET profile_json=excluded.profile_json,summary=excluded.summary,"
+            "generated_at=excluded.generated_at,source_ts=excluded.source_ts",
+            (pid, profile_json, summary, generated_at, source_ts),
+        )
 
     @staticmethod
     def _parse_profile(raw: str) -> dict:
