@@ -13,7 +13,7 @@ from botheart.core.approval import ApprovalService
 from botheart.core.bus import EVENT_APPROVAL_REQUESTED, EventBus
 from botheart.core.db import DB
 from botheart.plugins.builtin.approval import allow, pending, plugin, reject
-from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform, Segment, SegmentType
+from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, OutgoingMessage, Platform, Segment, SegmentType, text_segment
 
 
 def group(channel_id, platform=Platform.QQBOT):
@@ -256,3 +256,154 @@ async def test_semantic_consent_never_switches_to_new_pending_item(approval):
     await rule.fn(ctx, msg)
     second, = await approval.list(status='pending')
     assert second['tool_name'] == 'second'
+
+
+class ApprovalAdapter:
+    connected = True
+
+    def __init__(self):
+        self.outcome = 'sent'
+        self.delivered = []
+
+    async def send(self, channel, segments):
+        if self.outcome in ('sent', 'partial'):
+            text = segments[0].data['text']
+            if self.outcome == 'partial':
+                text = text.split('\n', 1)[0]
+                segments = [text_segment(text)]
+            self.delivered.append((channel.key(), text))
+            return OutgoingMessage(channel=channel, segments=segments, group_msg_id=str(len(self.delivered)))
+        return OutgoingMessage(channel=channel, delivery_uncertain=self.outcome == 'unknown',
+                               delivery_offline=self.outcome == 'offline')
+
+
+@pytest.fixture
+async def approval_dispatch(approval, monkeypatch):
+    adapter = ApprovalAdapter()
+    executed = []
+
+    async def invoke_tool(name, args, *, msg, channel_key):
+        executed.append((name, channel_key))
+        return '结果：42'
+
+    monkeypatch.setattr(type(settings), 'owner_bindings', lambda self: [('qqbot', 'owner')])
+    orch = AgentOrchestrator(
+        bus=approval.bus, db=approval.db, llm=None, persona_mgr=None, emotion=None,
+        memory_store=None, recall_svc=None, consolidator=None, plugins=SimpleNamespace(invoke_tool=invoke_tool),
+        sandbox=None, identity=None, adapters={Platform.QQBOT: adapter}, approval=approval,
+    )
+    await orch.start()
+    try:
+        yield approval, adapter, executed
+    finally:
+        await orch.stop()
+
+
+@pytest.mark.parametrize('outcome', ['sent', 'partial', 'unknown'])
+async def test_approval_request_reports_only_confirmed_owner_notifications(approval_dispatch, outcome):
+    approval, adapter, _ = approval_dispatch
+    adapter.outcome = outcome
+    text = await approval.request('tool', {}, group('source'), 'member', '成员')
+    assert ('已通知主人' in text) == (outcome == 'sent')
+    if outcome != 'sent':
+        assert '面板' in text
+    assert len(await approval.list('pending')) == 1
+
+
+async def test_approval_from_disabled_source_leaves_a_denial_and_recovers_only_notice(approval_dispatch):
+    approval, adapter, executed = approval_dispatch
+    source = group('source')
+    await approval.db.kv_set(source.key(), '1')
+    await approval.request('tool', {}, source, 'member', '成员')
+    item, = await approval.list('pending')
+    assert await approval.decide(item['id'], 'approve', 'owner')
+    item = await approval.get(item['id'])
+    assert item['dispatch_state'] == 'blocked' and item['result_state'] == 'queued'
+    owner = SimpleNamespace(channel=ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE,
+                                                channel_id='owner'))
+    status = await pending(SimpleNamespace(approval=approval), owner, item['id'])
+    assert '停用' in status and '未执行' in status
+    assert not executed
+    assert all(key != source.key() for key, _ in adapter.delivered)
+
+    await approval.db.kv_set(source.key(), '0')
+    restarted = ApprovalService(approval.db, approval.bus)
+    await restarted.resume_queued(lambda platform: True, wait=False)
+    await restarted.resume_queued(lambda platform: True, wait=False)
+    assert not executed
+    notice, = [text for key, text in adapter.delivered if key == source.key()]
+    assert '停用' in notice and '未执行' in notice
+    assert (await restarted.get(item['id']))['result_state'] == 'sent'
+
+
+@pytest.mark.parametrize('outcome', ['already_offline', 'offline', 'unknown', 'partial'])
+async def test_approval_result_recovery_does_not_reexecute_tool(approval_dispatch, outcome):
+    approval, adapter, executed = approval_dispatch
+    source = group('source')
+    await approval.db.kv_set(source.key(), '0')
+    await approval.request('tool', {}, source, 'member', '成员')
+    item, = await approval.list('pending')
+    if outcome == 'already_offline':
+        adapter.connected = False
+    else:
+        adapter.outcome = outcome
+    assert await approval.decide(item['id'], 'approve', 'owner')
+    saved = await approval.get(item['id'])
+    assert saved['dispatch_state'] == 'processed'
+    assert saved['result_state'] == ('unknown' if outcome in ('unknown', 'partial') else 'queued')
+    if outcome != 'partial':
+        assert await approval.db.query("SELECT content FROM messages WHERE origin='approval'") == []
+
+    restarted = ApprovalService(approval.db, approval.bus)
+    adapter.connected = True
+    adapter.outcome = 'sent'
+    await asyncio.gather(*(restarted.resume_queued(lambda platform: True, wait=False) for _ in range(2)))
+    assert executed == [('tool', source.key())]
+    delivered = [text for key, text in adapter.delivered if key == source.key()]
+    history = await approval.db.query("SELECT content FROM messages WHERE origin='approval'")
+    if outcome == 'unknown':
+        assert delivered == history == []
+    elif outcome == 'partial':
+        message, = delivered
+        assert '结果：42' not in message and history == [{'content': message}]
+    else:
+        message, = delivered
+        assert '结果：42' in message and history == [{'content': message}]
+
+
+async def test_upgrade_retains_legacy_approval_dispatch_states(tmp_path, monkeypatch):
+    from botheart.core import db as db_module
+    from botheart.core.bus import EVENT_APPROVAL_DECIDED
+
+    db = DB(tmp_path / 'installed.db')
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(db_module, '_MIGRATIONS', db_module._MIGRATIONS[:4])
+            await db.init()
+            await db.execute(
+                "INSERT INTO approvals(id,tool_name,status,platform,channel_key,dispatch_state) VALUES"
+                " ('old_done','legacy','approved','qqbot','qqbot:group:source','processed'),"
+                " ('old_claimed','legacy','approved','qqbot','qqbot:group:source','claimed'),"
+                " ('old_queued','legacy','approved','qqbot','qqbot:group:source','queued')",
+            )
+        await db.init()
+        bus = EventBus()
+        service = ApprovalService(db, bus)
+        executions = []
+
+        async def complete(payload):
+            executions.append(payload['id'])
+            await service.complete_decision(payload['id'], payload['channel_key'], '旧队列的执行结果')
+
+        bus.subscribe(EVENT_APPROVAL_DECIDED, complete)
+        await service.resume_queued(lambda platform: True, wait=False)
+        assert executions == ['old_queued']
+        for approval_id, dispatch_state in [('old_done', 'processed'), ('old_claimed', 'claimed')]:
+            item = await service.get(approval_id)
+            assert item['dispatch_state'] == dispatch_state
+            assert item['result_state'] is None and item['result_text'] == ''
+        item = await service.get('old_queued')
+        assert item['dispatch_state'] == 'processed' and item['result_text'] == '旧队列的执行结果'
+        assert item['result_state'] == 'queued'
+    finally:
+        await db.close()

@@ -381,7 +381,7 @@ class OneBot11Adapter(Adapter):
     async def send(self, channel: ChatChannel, segments: list[Segment]) -> OutgoingMessage:
         if not self.client.connected:
             log.warning("NapCat 未连接，消息丢弃: %s", channel.key())
-            return OutgoingMessage(channel=channel, segments=[])
+            return OutgoingMessage(channel=channel, delivery_offline=True)
         message = self._to_onebot(segments)
         try:
             if channel.channel_type == ChannelType.GROUP:

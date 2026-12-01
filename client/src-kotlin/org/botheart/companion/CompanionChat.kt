@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -69,10 +70,16 @@ import androidx.compose.ui.unit.dp
 
 internal data class CompanionChatState(
     val connection: ChatConnection? = null,
+    val scope: String? = null,
     val rows: List<ChatSession.Line> = emptyList(),
     val pending: ChatSession.Pending? = null,
     val staged: List<ChatAttachment> = emptyList(),
     val supportsAttachments: Boolean = false,
+    val supportsAttachmentStorage: Boolean = false,
+    val supportsVoiceTranscription: Boolean? = null,
+    val maxTextChars: Int = ChatSession.DEFAULT_TEXT_LIMIT,
+    val hasOlder: Boolean = false,
+    val storage: ChatSession.AttachmentStorage? = null,
     val checking: Boolean = false,
     val busy: Boolean = false,
     val sending: Boolean = false,
@@ -94,11 +101,13 @@ internal fun CompanionChatPage(
     voice: ChatVoicePlayback,
     toggleVoice: (ChatAttachment) -> Unit,
     removeAttachment: (ChatAttachment) -> Unit,
+    deleteSentAttachment: (ChatAttachment) -> Unit,
     pairCode: String,
     onPairCodeChange: (String) -> Unit,
     pair: () -> Unit,
     openSettings: () -> Unit,
     refresh: () -> Unit,
+    loadOlder: () -> Unit,
     retryCredential: () -> Unit,
 ) {
     if (state.restoring) {
@@ -108,8 +117,8 @@ internal fun CompanionChatPage(
     } else if (state.connection == null) {
         CompanionPairingPage(state, pairCode, onPairCodeChange, pair, openSettings, retryCredential)
     } else {
-        CompanionConversation(state, draft, onDraftChange, send, refresh, recordingControls, pickAttachment,
-            record, openAttachment, voice, toggleVoice, removeAttachment)
+        CompanionConversation(state, draft, onDraftChange, send, refresh, loadOlder, recordingControls, pickAttachment,
+            record, openAttachment, voice, toggleVoice, removeAttachment, deleteSentAttachment)
     }
 }
 
@@ -202,6 +211,7 @@ private fun CompanionConversation(
     onDraftChange: (String) -> Unit,
     send: () -> Unit,
     refresh: () -> Unit,
+    loadOlder: () -> Unit,
     recordingControls: (@Composable () -> Unit)?,
     pickAttachment: (String) -> Unit,
     record: () -> Unit,
@@ -209,27 +219,29 @@ private fun CompanionConversation(
     voice: ChatVoicePlayback,
     toggleVoice: (ChatAttachment) -> Unit,
     removeAttachment: (ChatAttachment) -> Unit,
+    deleteSentAttachment: (ChatAttachment) -> Unit,
 ) {
     val focus = LocalFocusManager.current
     var showAttachments by remember { mutableStateOf(false) }
+    var deleting by remember(state.scope) { mutableStateOf<ChatAttachment?>(null) }
     val editing = !state.busy && state.pending == null && recordingControls == null
     val canAdd = editing && state.supportsAttachments && state.staged.size < ChatAttachment.MAX_COUNT
     BackHandler(enabled = showAttachments && canAdd) { showAttachments = false }
     val pending = state.pending?.takeIf { state.checking }
-    val count = state.rows.size + if (pending == null) 0 else 1
+    val count = state.rows.size + (if (pending == null) 0 else 1) + (if (state.hasOlder) 1 else 0)
     val list = rememberLazyListState()
-    var viewedCount by rememberSaveable { mutableIntStateOf(0) }
-    var viewedTail by rememberSaveable { mutableIntStateOf(0) }
-    val tail = 31 * (state.rows.lastOrNull()?.hashCode() ?: 0) + (pending?.id()?.hashCode() ?: 0)
+    var viewedCount by rememberSaveable(state.scope) { mutableIntStateOf(0) }
+    var viewedTail by rememberSaveable(state.scope) { mutableStateOf<String?>(null) }
+    val tail = pending?.let { "pending-${it.id()}" } ?: state.rows.lastOrNull()?.id()
     LaunchedEffect(count, tail) {
-        if (count != viewedCount || tail != viewedTail) {
+        if (tail != viewedTail) {
             val latestVisible = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             if (count > 0 && (viewedCount == 0 || latestVisible >= viewedCount - 1 || pending != null)) {
                 list.scrollToItem(count - 1)
             }
-            viewedCount = count
             viewedTail = tail
         }
+        viewedCount = count
     }
     Column(Modifier.fillMaxSize()) {
         if (state.status.isNotEmpty()) {
@@ -274,14 +286,25 @@ private fun CompanionConversation(
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(15.dp),
             ) {
-                items(state.rows) { row ->
+                if (state.hasOlder) {
+                    item(key = "older") {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = loadOlder, enabled = !state.busy && recordingControls == null) {
+                                Text("加载更早的消息")
+                            }
+                        }
+                    }
+                }
+                items(state.rows, key = { "message-${it.id()}" }) { row ->
                     ChatBubble(row.mine(), if (row.mine()) "我" else CHAT_ASSISTANT_NAME, row.text(),
-                        row.attachments(), !state.busy && recordingControls == null, openAttachment, voice, toggleVoice)
+                        row.attachments(), !state.busy && recordingControls == null, openAttachment, voice, toggleVoice,
+                        removed = row.attachmentRemoved(), delete = if (state.supportsAttachmentStorage) ({ deleting = it }) else null)
                 }
                 if (pending != null) {
                     item(key = "待核对") {
                         ChatBubble(true, if (state.sending) "正在发送" else "发送结果待确认", pending.text(),
-                            pending.attachments(), !state.busy && recordingControls == null, openAttachment, voice, toggleVoice)
+                            pending.attachments(), !state.busy && recordingControls == null, openAttachment, voice, toggleVoice,
+                            scope = state.scope)
                     }
                 }
             }
@@ -296,7 +319,7 @@ private fun CompanionConversation(
                 state.staged.forEach { item ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         if (item.mime().startsWith("audio/")) {
-                            ChatVoiceControl(item, voice, editing, toggleVoice, Modifier.weight(1f))
+                            ChatVoiceControl(item, voice, editing, toggleVoice, Modifier.weight(1f), scope = state.scope)
                         } else {
                             TextButton(onClick = { openAttachment(item) }, enabled = editing, modifier = Modifier.weight(1f)) {
                                 Text(attachmentLabel(item), maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -312,7 +335,7 @@ private fun CompanionConversation(
             }
         }
         ChatComposer(
-            draft, onDraftChange, editing, state.staged.isNotEmpty(), state.supportsAttachments, canAdd,
+            draft, onDraftChange, state.maxTextChars, editing, state.staged.isNotEmpty(), state.supportsAttachments, canAdd,
             attachmentsExpanded = showAttachments && canAdd,
             toggleAttachments = {
                 focus.clearFocus()
@@ -328,6 +351,7 @@ private fun CompanionConversation(
             recordingControls()
         } else if (showAttachments && canAdd) {
             ChatAttachmentTray(
+                transcription = state.supportsVoiceTranscription,
                 pick = { mime ->
                     showAttachments = false
                     pickAttachment(mime)
@@ -339,6 +363,20 @@ private fun CompanionConversation(
             )
         }
     }
+    deleting?.let { attachment ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("删除附件原件？") },
+            text = { Text("将从当前对话的服务端存储删除「${attachment.name()}」，其他配对设备也将无法下载。") },
+            confirmButton = {
+                TextButton(enabled = !state.busy, onClick = {
+                    deleting = null
+                    deleteSentAttachment(attachment)
+                }) { Text("删除原件", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
+        )
+    }
 }
 
 @Composable
@@ -346,6 +384,8 @@ private fun ChatBubble(
     mine: Boolean, sender: String, text: String, attachments: List<ChatAttachment>,
     canOpen: Boolean, openAttachment: (ChatAttachment) -> Unit,
     voice: ChatVoicePlayback, toggleVoice: (ChatAttachment) -> Unit,
+    removed: Boolean = false, delete: ((ChatAttachment) -> Unit)? = null,
+    scope: String? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -379,10 +419,14 @@ private fun ChatBubble(
                                 color = colors.onSurface,
                             )
                         }
+                        if (removed) Text("附件原件已删除", Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                         attachments.forEach { item ->
                             if (item.mime().startsWith("audio/")) {
                                 ChatVoiceControl(item, voice, canOpen, toggleVoice,
-                                    Modifier.widthIn(max = 256.dp).fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp))
+                                    Modifier.widthIn(max = 256.dp).fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                                    scope = scope)
+                                if (delete != null) DeleteAttachmentButton(item, canOpen, delete)
                                 return@forEach
                             }
                             val thumbnail = remember(item.thumbnail()) {
@@ -403,6 +447,7 @@ private fun ChatBubble(
                                     style = MaterialTheme.typography.labelLarge, maxLines = 2,
                                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                             }
+                            if (delete != null) DeleteAttachmentButton(item, canOpen, delete)
                         }
                     }
                 }
@@ -410,6 +455,52 @@ private fun ChatBubble(
         }
     }
 }
+
+@Composable
+private fun DeleteAttachmentButton(item: ChatAttachment, enabled: Boolean, delete: (ChatAttachment) -> Unit) {
+    TextButton(onClick = { delete(item) }, enabled = enabled,
+        modifier = Modifier.padding(horizontal = 5.dp).semantics { contentDescription = "删除 ${item.name()} 的原件" }) {
+        Text("删除原件")
+    }
+}
+
+@Composable
+internal fun ChatAttachmentStorageDialog(
+    usage: ChatSession.AttachmentStorage?, busy: Boolean, status: String, confirming: Boolean,
+    dismiss: () -> Unit, refresh: () -> Unit, clear: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(if (confirming) "清理已发送的附件？" else "附件存储") },
+        text = {
+            if (confirming) {
+                Text("将删除当前对话中已发送的附件原件，释放服务端空间。消息文字会保留。")
+            } else Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (usage != null) {
+                    Text("已用 ${formatAttachmentSize(usage.usedBytes())} / ${formatAttachmentSize(usage.limitBytes())}")
+                    Text("已发送的附件占用 ${formatAttachmentSize(usage.sentBytes())}")
+                }
+                if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = clear, enabled = !busy && usage != null && usage.sentBytes() > 0) {
+                Text(if (confirming) "清理原件" else "清理已发送附件")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (!confirming) TextButton(onClick = refresh, enabled = !busy) { Text("刷新") }
+                TextButton(onClick = dismiss) { Text(if (confirming) "取消" else "关闭") }
+            }
+        },
+    )
+}
+
+private fun formatAttachmentSize(bytes: Long): String =
+    if (bytes == 0L) "0 MiB" else if (bytes < 1024) "$bytes B"
+    else if (bytes < 1024 * 1024) "%.1f KiB".format(bytes / 1024.0)
+    else "%.1f MiB".format(bytes / (1024.0 * 1024.0))
 
 @Composable
 internal fun CompanionStatus(text: String, busy: Boolean, modifier: Modifier = Modifier) {
@@ -440,12 +531,20 @@ private fun attachmentLabel(item: ChatAttachment): String {
 }
 
 @Composable
-private fun ChatAttachmentTray(pick: (String) -> Unit, record: () -> Unit) {
+private fun ChatAttachmentTray(transcription: Boolean?, pick: (String) -> Unit, record: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ChatAttachmentButton("相册", CompanionSymbol.Photo, { pick("image/*") }, Modifier.weight(1f))
-            ChatAttachmentButton("文件", CompanionSymbol.File, { pick("*/*") }, Modifier.weight(1f))
-            ChatAttachmentButton("录音", CompanionSymbol.Microphone, record, Modifier.weight(1f))
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChatAttachmentButton("相册", CompanionSymbol.Photo, { pick("image/*") }, Modifier.weight(1f))
+                ChatAttachmentButton("文件", CompanionSymbol.File, { pick("*/*") }, Modifier.weight(1f))
+                ChatAttachmentButton("录音", CompanionSymbol.Microphone, record, Modifier.weight(1f))
+            }
+            val voiceCapability = when (transcription) {
+                true -> "服务端已配置语音转写。"
+                false -> "可以发送录音。服务端未启用语音转写。"
+                null -> "此服务未报告语音转写能力。"
+            }
+            Text(voiceCapability, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -460,16 +559,20 @@ private fun ChatAttachmentButton(label: String, icon: CompanionSymbol, activate:
     }
 }
 
-private const val MAX_CHAT_LENGTH = 4000
-
 @Composable
 private fun ChatComposer(
-    draft: String, changeDraft: (String) -> Unit, enabled: Boolean, hasAttachments: Boolean,
+    draft: String, changeDraft: (String) -> Unit, maxTextChars: Int, enabled: Boolean, hasAttachments: Boolean,
     supportsAttachments: Boolean, canAdd: Boolean, attachmentsExpanded: Boolean,
     toggleAttachments: () -> Unit, onInputFocus: () -> Unit, send: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val canSend = enabled && (draft.isNotBlank() || hasAttachments) && (!hasAttachments || supportsAttachments)
+    val tooLong = Character.codePointCount(draft, 0, draft.length) > maxTextChars
+    val canSend = enabled && !tooLong && (ChatSession.textOf(draft).isNotEmpty() || hasAttachments) &&
+        (!hasAttachments || supportsAttachments)
+    if (tooLong) {
+        Text("消息不得超过 $maxTextChars 个字符。", Modifier.padding(horizontal = 20.dp),
+            style = MaterialTheme.typography.bodySmall, color = colors.error)
+    }
     var focused by remember { mutableStateOf(false) }
     Surface(
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 12.dp).fillMaxWidth(),
@@ -491,11 +594,7 @@ private fun ChatComposer(
             }
             BasicTextField(
                 value = draft,
-                onValueChange = { value ->
-                    val limit = if (value.length > MAX_CHAT_LENGTH && value[MAX_CHAT_LENGTH - 1].isHighSurrogate())
-                        MAX_CHAT_LENGTH - 1 else MAX_CHAT_LENGTH
-                    changeDraft(value.take(limit))
-                },
+                onValueChange = changeDraft,
                 enabled = enabled,
                 modifier = Modifier.weight(1f).onFocusChanged {
                     focused = it.isFocused

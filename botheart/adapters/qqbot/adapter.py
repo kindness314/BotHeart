@@ -3,10 +3,9 @@
 入站：C2C 私聊与群 @ 归一化为 ChatMessage 交给编排器（闸门/记忆/人格/审批全部复用
 现有链路，适配器不自行放行任何通道）。
 
-出站：同一通道最近入站 msg_id 在 ``qqbot_passive_window_s`` 内且该 msg_id 未超回复
-上限（私聊 ``qqbot_passive_max_c2c`` / 群 ``qqbot_passive_max_group``）→ 被动回复
-（带 ``msg_id`` + 递增 ``msg_seq``，同一 ``msg_id+msg_seq`` 重复发送会被平台去重），
-否则改发主动消息（不带两者）。用户在资料卡关闭「主动消息」推送
+出站：显式回复使用原消息的 msg_id，普通发送使用同一通道最近入站消息。被动窗口内
+有额度时带 ``msg_id`` 和递增 ``msg_seq`` 发送，否则按主动开关投递。主动发送入口
+不使用被动额度。用户在资料卡关闭「主动消息」推送
 （``C2C_MSG_REJECT`` / ``GROUP_MSG_REJECT``）后主动消息不发并记日志，kv 持久化开关；
 ``*_MSG_RECEIVE`` 恢复。kv 值 ``"0"``=允许（与通道闸门同极性），无记录=允许。
 
@@ -19,9 +18,12 @@ import asyncio
 import base64
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
+from sqlite3 import Error as SQLiteError
 from typing import Any
 
 from botheart.adapters.base import Adapter
@@ -30,9 +32,10 @@ from botheart.adapters.qqbot.gateway import QQBotGateway
 from botheart.config import settings
 from botheart.core.bus import EVENT_ADAPTER_CONNECTED, EventBus
 from botheart.core.chat_attachments import describe_attachment
-from botheart.core.db import DB
+from botheart.core.db import DB, dumps_json, loads_json
 from botheart.logging import get_logger
 from botheart.media.images import _attachment_url
+from botheart.memory.experience import PLATFORM_ID_MATCH
 from botheart.schemas.message import (
     ChannelType,
     ChatChannel,
@@ -52,6 +55,7 @@ log = get_logger(__name__)
 _PROACTIVE_PREFIX = "qqbot:proactive:"
 _PROACTIVE_ALLOWED = "0"
 _PROACTIVE_BLOCKED = "1"
+_OUTBOUND_REFERENCE_PREFIX = "qqbot:outbound-reference:"
 
 # 入站配额/通道指针跟踪上限（防无界增长）
 _MAX_TRACKED_INBOUND = 2048
@@ -73,10 +77,9 @@ _ReplyMode = tuple[str, str, int]
 class _InboundQuota:
     """一条入站消息的被动回复配额（按 msg_id 跟踪，重复推送不重置）。"""
 
-    received_at: float
+    sent_at: float
     used: int = 0
     reference_id: str = ""
-    sender_id: str = ""
 
 
 def _is_png_or_jpeg(data: bytes) -> bool:
@@ -96,9 +99,12 @@ class QQBotAdapter(Adapter):
         self._bot_id = ""
         self._bot_name = ""
         self._last_error = ""
-        self._quota: dict[str, _InboundQuota] = {}  # msg_id → 配额
-        self._latest_inbound: dict[str, str] = {}  # channel_id → 最近 msg_id
-        self._reference_messages: dict[tuple[str, str], dict[str, str]] = {}
+        self._quota: dict[tuple[str, str], _InboundQuota] = {}  # (channel_key, msg_id) → 配额
+        self._latest_inbound: dict[str, str] = {}  # channel_key → 最近 msg_id
+        self._reference_messages: dict[tuple[str, str], str] = {}
+        self._reply_target: ContextVar[tuple[asyncio.Task | None, str, str] | None] = ContextVar(
+            "qqbot_reply_target", default=None,
+        )
         self._lifecycle_lock = asyncio.Lock()  # start/stop/reload 串行化
 
     # ---------------------------------------------------------------- 装配
@@ -134,17 +140,23 @@ class QQBotAdapter(Adapter):
                     log.debug("关闭 QQ 官方 bot kv 连接异常", exc_info=True)
 
     async def reload(self) -> None:
-        """按最新配置重建客户端与网关（面板保存 qqbot_* 配置后调用），旧任务先取消。"""
+        """Drain accepted events before replacing the gateway and HTTP client."""
         async with self._lifecycle_lock:
-            await self._stop_runtime()
+            old_gateway = self.gateway
+            old_account = (self.client.app_id, self.client.api_base)
+            await self._stop_runtime(drain_events=True)
             self.client = self._make_client()
             self.gateway = self._make_gateway()
-            self._bot_id = ""
-            self._bot_name = ""
+            if old_account == (self.client.app_id, self.client.api_base):
+                self.gateway.session_id = old_gateway.session_id
+                self.gateway.last_seq = old_gateway.last_seq
+            else:
+                self._bot_id = ""
+                self._bot_name = ""
+                self._quota.clear()
+                self._latest_inbound.clear()
+                self._reference_messages.clear()
             self._last_error = ""
-            self._quota.clear()
-            self._latest_inbound.clear()
-            self._reference_messages.clear()
             await self._start_if_ready()
             log.info("QQ 官方 bot 已按新配置重建（state=%s）", self.state)
 
@@ -159,9 +171,9 @@ class QQBotAdapter(Adapter):
             return
         await self.gateway.start()
 
-    async def _stop_runtime(self) -> None:
+    async def _stop_runtime(self, *, drain_events: bool = False) -> None:
         try:
-            await self.gateway.stop()
+            await self.gateway.stop(drain_events=drain_events)
         except Exception:
             log.exception("停止 QQ 官方 bot 网关失败")
         try:
@@ -224,9 +236,11 @@ class QQBotAdapter(Adapter):
         elif event_type in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
             await self._on_group_message(event_type, data)
         elif event_type in ("C2C_MSG_REJECT", "C2C_MSG_RECEIVE"):
-            await self._on_proactive_switch(data.get("openid"), rejected=event_type.endswith("REJECT"))
+            await self._on_proactive_switch(ChannelType.PRIVATE, data.get("openid"),
+                                            rejected=event_type.endswith("REJECT"))
         elif event_type in ("GROUP_MSG_REJECT", "GROUP_MSG_RECEIVE"):
-            await self._on_proactive_switch(data.get("group_openid"), rejected=event_type.endswith("REJECT"))
+            await self._on_proactive_switch(ChannelType.GROUP, data.get("group_openid"),
+                                            rejected=event_type.endswith("REJECT"))
 
     async def _on_c2c_message(self, data: dict) -> None:
         author = data.get("author") or {}
@@ -263,6 +277,14 @@ class QQBotAdapter(Adapter):
 
     async def _dispatch_inbound(self, channel: ChatChannel, data: dict, *,
                                 sender_id: str, sender_name: str, mentioned: bool) -> None:
+        received_at = data.get("_received_at")
+        if received_at is None:
+            received_at = self._now()
+        timestamp = self._parse_timestamp(data.get("timestamp"), received_at)
+        msg_id = str(data.get("id") or "")
+        reference_id = self._scene_index(data, 'msg_idx')
+        if msg_id:
+            self._track_inbound(channel.key(), msg_id, min(timestamp, received_at), reference_id)
         segments: list[Segment] = []
         reference = await self._inbound_reference(channel, data)
         if reference is not None:
@@ -278,14 +300,8 @@ class QQBotAdapter(Adapter):
             if forwarded:
                 segment.data['forwarded_record'] = '1'
             segments.append(segment)
-        msg_id = str(data.get("id") or "")
         if msg_id:
-            reference_id = self._scene_index(data, 'msg_idx')
-            self._track_inbound(channel.channel_id, msg_id, self._now(),
-                                reference_id=reference_id, sender_id=sender_id)
-            self._remember_reference(channel, reference_id or msg_id, {
-                "id": msg_id, "text": content, "sender_id": sender_id, "sender_name": sender_name,
-            })
+            self._remember_reference(channel, reference_id or msg_id, msg_id)
         segments.extend(await self._attachment_segments(data.get("attachments"), analyze=analyze_attachments))
         segments.extend(nested)
         if msg_id and reference_id and segments:
@@ -298,7 +314,7 @@ class QQBotAdapter(Adapter):
             segments=segments,
             raw_text=extract_text(segments)[: settings.max_message_chars],
             msg_id=msg_id,
-            timestamp=self._parse_timestamp(data.get("timestamp")),
+            timestamp=timestamp,
             mentioned=mentioned,
         )
         await self._dispatch(msg)
@@ -371,13 +387,30 @@ class QQBotAdapter(Adapter):
         return next((value.partition("=")[2] for value in scene.get("ext", [])
                      if isinstance(value, str) and value.startswith(f"{name}=")), "")
 
-    def _remember_reference(self, channel: ChatChannel, index: str, data: dict[str, str]) -> None:
+    def _remember_reference(self, channel: ChatChannel, index: str, message_id: str) -> None:
         if not index:
             return
         key = (channel.key(), index)
-        self._reference_messages[key] = data
+        self._reference_messages[key] = message_id
         if len(self._reference_messages) > _MAX_TRACKED_INBOUND:
             self._reference_messages.pop(next(iter(self._reference_messages)))
+
+    @staticmethod
+    def _outbound_reference_key(app_id: str, channel: ChatChannel, index: str) -> str:
+        return _OUTBOUND_REFERENCE_PREFIX + dumps_json((app_id, channel.key(), index))
+
+    @staticmethod
+    def _history_reference(row: dict, index: str, message_id: str) -> dict[str, str]:
+        text = row['content'] or ''
+        segments = loads_json(row['segments_json'])
+        for segment in segments if isinstance(segments, list) else ():
+            data = segment.get('data') if isinstance(segment, dict) else None
+            if isinstance(data, dict) and data.get('qq_message_index') == index and data.get('qq_platform_msg_id'):
+                message_id = data['qq_platform_msg_id']
+                text = data.get('text', text)
+                break
+        return {"id": message_id, "text": text, "sender_id": row['sender_id'] or '',
+                "sender_name": row['sender_name'] or ''}
 
     async def _inbound_reference(self, channel: ChatChannel, data: dict) -> Segment | None:
         # 官方 MsgElement.msg_idx 对应 MessageScene.ext 的 ref_msg_idx；
@@ -399,12 +432,25 @@ class QQBotAdapter(Adapter):
             element = elements[0]
             if isinstance(element, dict) and not element.get("msg_idx"):
                 match = element
-        cached = self._reference_messages.get((channel.key(), index))
-        if cached is not None:
-            result.update(cached)
-        elif not match or not match.get('content'):
-            row = await (await self._ensure_db()).query_one(
-                "SELECT platform_msg_id, content, sender_id, sender_name FROM messages "
+        db = await self._ensure_db()
+        message_id = self._reference_messages.get((channel.key(), index))
+        if message_id is None:
+            message_id = await db.kv_get(self._outbound_reference_key(self.client.app_id, channel, index))
+        if message_id is not None:
+            platform_match = PLATFORM_ID_MATCH.format(column='platform_msg_id')
+            row = await db.query_one(
+                f"SELECT content, sender_id, sender_name, segments_json FROM messages "
+                f"WHERE channel_key=? AND (platform_msg_id=? OR {platform_match}) "
+                "AND COALESCE(recalled_at, 0)=0 AND restored_at=0 ORDER BY ts DESC LIMIT 1",
+                (channel.key(), message_id, message_id),
+            )
+            # An alias can outlive history. Do not recover deleted or history-free bodies from the cache.
+            return Segment(type=SegmentType.REPLY, data=(
+                self._history_reference(row, index, message_id) if row is not None else {"id": message_id}
+            ))
+        if not match or not match.get('content'):
+            row = await db.query_one(
+                "SELECT platform_msg_id, content, sender_id, sender_name, segments_json FROM messages "
                 "WHERE channel_key=? AND (platform_msg_id=? OR "
                 "instr(',' || platform_msg_id || ',', ',' || ? || ',') > 0 OR EXISTS ("
                 "SELECT 1 FROM json_each(CASE WHEN json_valid(segments_json) THEN segments_json ELSE '[]' END) AS segment "
@@ -413,8 +459,7 @@ class QQBotAdapter(Adapter):
                 (channel.key(), index, index, index),
             )
             if row is not None:
-                result.update({"id": row["platform_msg_id"] or index, "text": row["content"] or "",
-                               "sender_id": row["sender_id"] or "", "sender_name": row["sender_name"] or ""})
+                result.update(self._history_reference(row, index, row['platform_msg_id'] or index))
         if match is not None:
             if isinstance(match.get("content"), str) and match["content"].strip():
                 result["text"] = match["content"]
@@ -438,10 +483,9 @@ class QQBotAdapter(Adapter):
             url = raw_url if isinstance(raw_url, str) else ""
             if url.startswith("//"):
                 url = f"https:{url}"
-            if mime.startswith("video/") or not analyze:
-                if url and mime.startswith(("image/", "video/")):
-                    kind = SegmentType.VIDEO if mime.startswith("video/") else SegmentType.IMAGE
-                    segments.append(Segment(type=kind, data={"url": url}))
+            if mime.startswith("video/"):
+                if url:
+                    segments.append(Segment(type=SegmentType.VIDEO, data={"url": url}))
                 continue
             if mime.startswith("image/"):
                 kind = SegmentType.IMAGE
@@ -460,6 +504,12 @@ class QQBotAdapter(Adapter):
                 SegmentType.IMAGE: "图片", SegmentType.VOICE: "语音", SegmentType.FILE: "文件",
             }[kind]
             metadata = {"name": name, "mime": mime}
+            if not analyze:
+                if kind == SegmentType.IMAGE and url:
+                    metadata['url'] = url
+                if kind != SegmentType.IMAGE or url:
+                    segments.append(Segment(type=kind, data=metadata))
+                continue
             approved_url = _attachment_url(url)
             size = item.get("size")
             size = size if type(size) is int else None
@@ -497,48 +547,68 @@ class QQBotAdapter(Adapter):
         return segments
 
     @staticmethod
-    def _parse_timestamp(value) -> float:
-        """RFC3339/ISO8601 → epoch；解析失败退回当前时间。"""
-        text = str(value or "").strip()
-        if not text:
-            return time.time()
-        try:
-            return datetime.fromisoformat(text).timestamp()
-        except ValueError:
-            return time.time()
+    def _parse_timestamp(value, received_at: float) -> float:
+        """RFC3339/ISO8601 → epoch；字段缺失时使用网关收到帧的时间。"""
+        if isinstance(value, str) and value.strip():
+            try:
+                timestamp = datetime.fromisoformat(value.strip())
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                return timestamp.timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        return received_at
 
     @staticmethod
     def _now() -> float:
         """当前时间（秒）：单点封装，测试可替换以验证被动窗口过期。"""
         return time.time()
 
-    def _track_inbound(self, channel_id: str, msg_id: str, now: float, *,
-                       reference_id: str = "", sender_id: str = "") -> None:
-        if msg_id in self._quota:
-            return  # 平台重推同一 msg_id：不重置计数，也不把「最近入站」指回旧消息
+    def _track_inbound(self, channel_key: str, msg_id: str, sent_at: float, reference_id: str) -> None:
+        key = channel_key, msg_id
+        now = self._now()
+        window = settings.qqbot_passive_window_s
+        if key in self._quota or now - sent_at > window:
+            return
         if len(self._quota) >= _MAX_TRACKED_INBOUND:
-            self._quota.pop(next(iter(self._quota)))
-        self._quota[msg_id] = _InboundQuota(received_at=now, reference_id=reference_id, sender_id=sender_id)
-        self._latest_inbound[channel_id] = msg_id
-        if len(self._latest_inbound) > _MAX_TRACKED_INBOUND:
-            self._latest_inbound.pop(next(iter(self._latest_inbound)))
+            for old_key, quota in tuple(self._quota.items()):
+                if now - quota.sent_at > window:
+                    del self._quota[old_key]
+                    if self._latest_inbound.get(old_key[0]) == old_key[1]:
+                        del self._latest_inbound[old_key[0]]
+        previous = self._quota.get((channel_key, self._latest_inbound.get(channel_key, "")))
+        if len(self._quota) >= _MAX_TRACKED_INBOUND:
+            # Keep active sequence numbers intact when the tracking table fills up.
+            if previous is not None and previous.sent_at <= sent_at:
+                self._latest_inbound.pop(channel_key)
+            return
+        self._quota[key] = _InboundQuota(sent_at=sent_at, reference_id=reference_id)
+        if previous is None or previous.sent_at <= sent_at:
+            self._latest_inbound[channel_key] = msg_id
 
     # ---------------------------------------------------------------- 主动开关（kv）
 
-    async def _on_proactive_switch(self, target_id, *, rejected: bool) -> None:
+    async def _on_proactive_switch(self, channel_type: ChannelType, target_id, *, rejected: bool) -> None:
         """用户资料卡「主动消息」开关：REJECT 关闭（kv=1），RECEIVE 恢复（kv=0）。"""
         target = str(target_id or "")
         if not target:
             log.warning("QQ 主动消息开关事件缺少目标 id，已忽略")
             return
         value = _PROACTIVE_BLOCKED if rejected else _PROACTIVE_ALLOWED
-        await (await self._ensure_db()).kv_set(f"{_PROACTIVE_PREFIX}{target}", value)
+        channel = ChatChannel(platform=self.platform, channel_type=channel_type, channel_id=target)
+        await (await self._ensure_db()).kv_set(f"{_PROACTIVE_PREFIX}{channel.key()}", value)
         log.info("QQ 主动消息开关更新（%s）: %s", "已关闭" if rejected else "已恢复", target)
 
     async def _proactive_blocked(self, channel: ChatChannel) -> bool:
         """主动消息开关：kv 无记录或 "0" → 允许；其他值（REJECT 写的 "1"）→ 禁止。"""
-        value = await (await self._ensure_db()).kv_get(f"{_PROACTIVE_PREFIX}{channel.channel_id}")
+        db = await self._ensure_db()
+        value = await db.kv_get(f"{_PROACTIVE_PREFIX}{channel.key()}")
+        if value is None:
+            value = await db.kv_get(f"{_PROACTIVE_PREFIX}{channel.channel_id}")
         return value not in (None, _PROACTIVE_ALLOWED)
+
+    async def proactive_allowed(self, channel: ChatChannel) -> bool:
+        return not await self._proactive_blocked(channel)
 
     async def _ensure_db(self) -> DB:
         """懒连接应用数据库（kv 表）：开关状态要跨重启持久化，而构造只拿 bus。"""
@@ -556,30 +626,46 @@ class QQBotAdapter(Adapter):
     def _scope(channel: ChatChannel) -> str:
         return "c2c" if channel.channel_type == ChannelType.PRIVATE else "group"
 
-    async def _next_reply_mode(self, channel: ChatChannel) -> _ReplyMode | None:
-        """决定一条平台消息怎么发；返回 None 表示主动消息被用户开关禁止（不发）。
+    def _passive_quota(self, channel: ChatChannel, msg_id: str) -> _InboundQuota | None:
+        quota = self._quota.get((channel.key(), msg_id)) if msg_id else None
+        limit = (settings.qqbot_passive_max_c2c if channel.channel_type == ChannelType.PRIVATE
+                 else settings.qqbot_passive_max_group)
+        if quota is not None and quota.used < limit and self._now() - quota.sent_at <= settings.qqbot_passive_window_s:
+            return quota
+        return None
 
-        被动名额在取用时即消耗（即使随后的发送失败）：msg_seq 不复用，避免被平台按
-        「相同 msg_id + msg_seq」去重拒绝（官方错误码 40054005）。
-        """
-        msg_id = self._latest_inbound.get(channel.channel_id)
-        quota = self._quota.get(msg_id) if msg_id else None
-        if quota is not None and self._now() - quota.received_at <= settings.qqbot_passive_window_s:
-            limit = (settings.qqbot_passive_max_c2c
-                     if channel.channel_type == ChannelType.PRIVATE
-                     else settings.qqbot_passive_max_group)
-            if quota.used < limit:
-                quota.used += 1
-                return ("passive", msg_id, quota.used)
+    async def _next_reply_mode(self, channel: ChatChannel, msg_id: str) -> _ReplyMode | None:
+        quota = self._passive_quota(channel, msg_id)
+        if quota is not None:
+            # Consume the sequence only for a send attempt. A failed POST can still have reached QQ.
+            quota.used += 1
+            return ("passive", msg_id, quota.used)
         if await self._proactive_blocked(channel):
             return None
         return ("proactive", "", 0)
 
+    @contextmanager
+    def replying_to(self, message: ChatMessage):
+        """Bind synchronous sends in the current turn to its triggering message."""
+        token = self._reply_target.set((asyncio.current_task(), message.channel.key(), message.msg_id))
+        try:
+            yield
+        finally:
+            self._reply_target.reset(token)
+
+    def _reply_message_id(self, channel: ChatChannel) -> str:
+        target = self._reply_target.get()
+        key = channel.key()
+        if target is not None and target[0] is asyncio.current_task() and target[1] == key:
+            return target[2]
+        return self._latest_inbound.get(key, "")
+
     async def send(self, channel: ChatChannel, segments: list[Segment]) -> OutgoingMessage:
-        if not self.gateway.connected:
-            log.warning("QQ 官方 bot 未连接，消息丢弃（channel=%s）", channel.key())
-            return OutgoingMessage(channel=channel, segments=[])
-        return await self._emit(channel, self._outbound_parts(segments))
+        return await self._emit(channel, self._outbound_parts(segments), proactive_only=False)
+
+    async def send_proactive(self, channel: ChatChannel, segments: list[Segment]) -> OutgoingMessage:
+        """Send only a proactive message, subject to the recipient's QQ switch."""
+        return await self._emit(channel, self._outbound_parts(segments), proactive_only=True)
 
     @staticmethod
     def _outbound_parts(segments: list[Segment]) -> list[str | Segment]:
@@ -600,9 +686,16 @@ class QQBotAdapter(Adapter):
         parts.extend(seg for seg in segments if seg.type == SegmentType.IMAGE)
         return parts
 
-    async def _emit(self, channel: ChatChannel, parts: list[str | Segment]) -> OutgoingMessage:
-        """只返回平台回执确认的正文前缀和全部回执 ID，拒绝/失败不冒充成功。"""
-        sent: list[Segment] = []
+    async def _emit(self, channel: ChatChannel, parts: list[str | Segment], *,
+                    proactive_only: bool) -> OutgoingMessage:
+        """Return the confirmed prefix and its platform receipt IDs."""
+        gateway = self.gateway
+        client = self.client
+        outgoing = OutgoingMessage(channel=channel)
+        if not gateway.connected:
+            log.warning("QQ 官方 bot 未连接，消息未发送（channel=%s）", channel.key())
+            outgoing.delivery_offline = True
+            return outgoing
         message_ids: list[str] = []
         mention = ""
         if channel.channel_type == ChannelType.GROUP:
@@ -613,11 +706,13 @@ class QQBotAdapter(Adapter):
             )
         reply = next((part for part in parts if isinstance(part, Segment)
                       and part.type == SegmentType.REPLY), None)
-        quota = self._quota.get(reply.data.get("id", "")) if reply is not None else None
-        reference_id = quota.reference_id if quota is not None else ""
-        if channel.channel_type == ChannelType.GROUP:
-            if reply is not None and not reference_id:
-                log.warning("QQ 原消息未提供 msg_idx，无法展示真实引用（channel=%s）", channel.key())
+        if proactive_only:
+            reply_to = ""
+        elif reply is not None:
+            reply_to = reply.data.get('id', '')
+        else:
+            reply_to = self._reply_message_id(channel)
+        attempted = False
         try:
             for part in parts:
                 if isinstance(part, Segment) and part.type in (SegmentType.AT, SegmentType.REPLY):
@@ -628,47 +723,79 @@ class QQBotAdapter(Adapter):
                 else:
                     chunks = [part]
                 for chunk in chunks:
-                    if not self.gateway.connected:
-                        return OutgoingMessage(channel=channel, segments=sent, group_msg_id=",".join(message_ids))
-                    mode = await self._next_reply_mode(channel)
-                    if mode is None:
-                        log.warning("QQ 主动消息开关已关闭，本次主动消息不再发送（channel=%s）", channel.key())
-                        return OutgoingMessage(channel=channel, segments=sent, group_msg_id=",".join(message_ids))
-                    if isinstance(chunk, str):
-                        prefix = mention if reply is None or mode[0] == "proactive" else ""
-                        body: dict = {"msg_type": 2, "markdown": {"content": prefix + chunk}}
-                    else:
+                    if not gateway.connected:
+                        outgoing.delivery_offline = not attempted
+                        break
+                    if isinstance(chunk, Segment):
+                        if self._passive_quota(channel, reply_to) is None and await self._proactive_blocked(channel):
+                            log.warning("QQ 主动消息开关已关闭，图片未发送（channel=%s）", channel.key())
+                            outgoing.delivery_blocked = not attempted
+                            break
+                        if not gateway.connected:
+                            outgoing.delivery_offline = not attempted
+                            break
                         body = {"msg_type": 7, "media": {"file_info": await self._upload_image(channel, chunk)}}
-                    if mode[0] == "passive" and channel.channel_type == ChannelType.GROUP and reference_id:
+                    if not gateway.connected:
+                        outgoing.delivery_offline = not attempted
+                        break
+                    mode = await self._next_reply_mode(channel, reply_to)
+                    if mode is None:
+                        log.warning("QQ 主动消息开关已关闭，消息未发送（channel=%s）", channel.key())
+                        outgoing.delivery_blocked = not attempted
+                        break
+                    if not gateway.connected:
+                        outgoing.delivery_offline = not attempted
+                        break
+                    reference_id = ""
+                    if reply is not None and mode[0] == "passive" and channel.channel_type == ChannelType.GROUP:
+                        reference_id = self._quota[(channel.key(), mode[1])].reference_id
+                        if not reference_id:
+                            log.warning("QQ 原消息未提供 msg_idx，无法展示真实引用（channel=%s）", channel.key())
+                    if isinstance(chunk, str):
+                        body = {"msg_type": 2, "markdown": {"content": ("" if reference_id else mention) + chunk}}
+                    if reference_id:
                         body["message_reference"] = {"message_id": reference_id}
-                    message_id = await self._send_body(channel, body, mode)
+                    attempted = True
+                    response = await self._send_body(channel, body, mode)
+                    message_id = str(response.get("id") or "")
                     if not message_id:
                         log.error("QQ 官方 bot 发送未返回消息 ID，停止后续发送（channel=%s）", channel.key())
-                        return OutgoingMessage(channel=channel, segments=sent, group_msg_id=",".join(message_ids))
+                        outgoing.delivery_uncertain = not message_ids
+                        break
                     message_ids.append(message_id)
-                    sent.append(text_segment(chunk) if isinstance(chunk, str) else chunk)
+                    segment = text_segment(chunk) if isinstance(chunk, str) else chunk
+                    outgoing.segments.append(segment)
+                    if isinstance(chunk, str):
+                        ref_idx = str((response.get("ext_info") or {}).get("ref_idx") or message_id)
+                        if client is self.client:
+                            self._remember_reference(channel, ref_idx, message_id)
+                        if ref_idx != message_id:
+                            segment.data.update(qq_message_index=ref_idx, qq_platform_msg_id=message_id)
+                            try:
+                                key = self._outbound_reference_key(client.app_id, channel, ref_idx)
+                                await (await self._ensure_db()).kv_set(key, message_id)
+                            except (SQLiteError, OSError):
+                                log.exception("QQ 已确认发送，保存引用索引失败（channel=%s）", channel.key())
                     mention = ""
-                    reference_id = ""
+                    reply = None
+                else:
+                    continue
+                break
         except QQBotError as exc:
             log.error("QQ 官方 bot 发送失败（channel=%s, status=%s, code=%s）: %s",
                       channel.key(), exc.status, exc.code, exc)
-        return OutgoingMessage(channel=channel, segments=sent, group_msg_id=",".join(message_ids))
+            if attempted and not message_ids and (exc.status == 0 or exc.status >= 500 or
+                                                  200 <= exc.status < 300 and exc.code is None):
+                outgoing.delivery_uncertain = True
+        outgoing.group_msg_id = ",".join(message_ids)
+        return outgoing
 
-    async def _send_body(self, channel: ChatChannel, body: dict, mode: _ReplyMode) -> str:
-        """被动回复带 msg_id + msg_seq，主动消息两者都不带；返回平台消息 id（可能为空）。"""
+    async def _send_body(self, channel: ChatChannel, body: dict, mode: _ReplyMode) -> dict:
+        """被动回复带 msg_id + msg_seq，主动消息两者都不带。"""
         if mode[0] == "passive":
             body["msg_id"] = mode[1]
             body["msg_seq"] = mode[2]
-        resp = await self.client.send_message(
-            scope=self._scope(channel), target_id=channel.channel_id, body=body
-        )
-        if "markdown" in body or "content" in body:
-            self._remember_reference(channel, str((resp.get("ext_info") or {}).get("ref_idx") or resp.get("id") or ""), {
-                "id": str(resp.get("id") or ""),
-                "text": (body.get("markdown") or {}).get("content", body.get("content", "")),
-                "sender_id": self._bot_id, "sender_name": self._bot_name,
-            })
-        return str(resp.get("id") or "")
+        return await self.client.send_message(scope=self._scope(channel), target_id=channel.channel_id, body=body)
 
     async def _upload(self, channel: ChatChannel, *, file_type: int, data: bytes | None = None,
                       url: str | None = None, file_name: str | None = None) -> str:
@@ -706,7 +833,8 @@ class QQBotAdapter(Adapter):
         未连接 / 解码失败 / 超过 ``qqbot_media_inline_max`` / 主动开关关闭 / 平台拒绝
         一律返回 False（不抛异常、不假报成功），编排器据此只列文件名。
         """
-        if not self.gateway.connected:
+        gateway = self.gateway
+        if not gateway.connected:
             log.warning("QQ 官方 bot 未连接，文件丢弃: %s", name)
             return False
         try:
@@ -715,20 +843,30 @@ class QQBotAdapter(Adapter):
                 log.warning("文件 %s 共 %d 字节，超过内联上限 %d，未发送",
                             name, len(data), int(settings.qqbot_media_inline_max))
                 return False
-            mode = await self._next_reply_mode(channel)
-            if mode is None:
+            reply_to = self._reply_message_id(channel)
+            if self._passive_quota(channel, reply_to) is None and await self._proactive_blocked(channel):
                 log.warning("QQ 主动消息开关已关闭，文件不发送（channel=%s）: %s", channel.key(), name)
+                return False
+            if not gateway.connected:
                 return False
             file_type = 1 if _is_png_or_jpeg(data) else 4
             file_info = await self._upload(
                 channel, file_type=file_type, data=data,
                 file_name=None if file_type == 1 else name,
             )
-            await self._send_body(channel, {"msg_type": 7, "media": {"file_info": file_info}}, mode)
+            if not gateway.connected:
+                return False
+            mode = await self._next_reply_mode(channel, reply_to)
+            if mode is None or not gateway.connected:
+                return False
+            response = await self._send_body(channel, {"msg_type": 7, "media": {"file_info": file_info}}, mode)
+            message_id = str(response.get("id") or "")
+            if not message_id:
+                log.error("QQ 官方 bot 文件发送未返回消息 ID: %s", name)
+            return bool(message_id)
         except QQBotError as exc:
             log.error("文件发送失败（%s, status=%s, code=%s）: %s", name, exc.status, exc.code, exc)
             return False
         except Exception:
             log.exception("文件发送异常: %s", name)
             return False
-        return True

@@ -3,6 +3,8 @@ import asyncio
 import hashlib
 import imaplib
 import json
+import logging
+import math
 import os
 import re
 import time
@@ -13,12 +15,13 @@ from io import BytesIO
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import UUID4, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from PIL import Image, ImageOps
 
 from botheart import mail_alerts
 from botheart.config import settings
+from botheart.core.db import loads_json
 from botheart.identity.companion import CompanionBusy, CompanionDevices, CompanionReceipt, prune_companion_receipts
 from botheart.life import busy_key, store_busy
 from botheart.mail163 import MailError
@@ -28,6 +31,8 @@ from botheart.ysu import agenda, study
 from botheart.ysu.relay import login_remote
 from botheart.ysu.study import StudyConflict, StudyTasks
 
+log = logging.getLogger(__name__)
+
 
 class Pairing(BaseModel):
     code: str = Field(min_length=1, max_length=64)
@@ -36,6 +41,10 @@ class Pairing(BaseModel):
 
 MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
 MAX_UPLOAD_BODY = 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3) + 4096
+MAX_ATTACHMENT_STORAGE_BYTES = 256 * 1024 * 1024
+MAX_CHAT_TEXT_CHARS = 4000
+HISTORY_PAGE_SIZE = 50
+ATTACHMENT_UPLOAD_LIFETIME = 86400
 AttachmentID = Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{32}$')]
 
 
@@ -66,9 +75,35 @@ def _thumbnail(data: bytes) -> str:
 
 
 class ChatInput(BaseModel):
-    text: str = Field(default='', max_length=4000)
+    text: str = Field(default='', max_length=MAX_CHAT_TEXT_CHARS)
     request_id: UUID4 | None = None
     attachments: list[AttachmentID] = Field(default_factory=list, max_length=4)
+
+
+def _max_chat_text_chars() -> int:
+    return min(settings.max_message_chars, MAX_CHAT_TEXT_CHARS)
+
+
+def _chat_identity(device: dict) -> str:
+    return hashlib.sha256(f"{device['person_id']}\0{device['channel_id']}".encode()).hexdigest()
+
+
+def _history_boundary(before: str | None) -> tuple[str, tuple]:
+    if before is None:
+        return '', ()
+    try:
+        stamp, _, index = before.partition(':')
+        rowid = int(index)
+        if not -(2**63) <= rowid < 2**63:
+            raise ValueError()
+        if stamp == 'null':
+            return ' AND ts IS NULL AND rowid<?', (rowid,)
+        timestamp = float(stamp)
+        if not math.isfinite(timestamp):
+            raise ValueError()
+        return ' AND ((ts,rowid)<(?,?) OR ts IS NULL)', (timestamp, rowid)
+    except ValueError:
+        raise HTTPException(422, '聊天历史游标无效。') from None
 
 
 class StudyAcknowledgement(BaseModel):
@@ -95,6 +130,7 @@ class AgendaChange(BaseModel):
     minutes: int | None = Field(default=None, ge=0, le=10080)
     remind_at: str | None = Field(default=None, max_length=40)
     deadline: bool = False
+    clear_reminders: bool = Field(default=False, strict=True)
     metadata: AgendaMetadata | None = None
 
 
@@ -188,31 +224,71 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             raise HTTPException(401, str(exc)) from None
         if attempt in pairing_attempts:
             pairing_attempts.remove(attempt)
+        device = await devices.authenticate(token)
+        if device is None:
+            raise HTTPException(401, '设备授权已撤销。')
         response.headers['Cache-Control'] = 'no-store'
-        return {'token': token}
+        return {'token': token, 'chat_identity': _chat_identity(device)}
 
     @router.get('/messages')
     async def messages(
         response: Response, auth=Depends(current_device),
         request_id: UUID4 | None = Header(default=None, alias='X-BotHeart-Request-Id'),
+        before: str | None = Query(default=None, max_length=64),
     ):
         token, device = auth
         channel_key = channel_of(device).key()
-        result = {'supports_attachments': True}
+        from botheart.core.chat_attachments import voice_transcription_configured
+
+        result = {'supports_attachments': True, 'supports_attachment_storage': True, 'chat_identity': _chat_identity(device),
+                  'max_text_chars': _max_chat_text_chars(),
+                  'supports_voice_transcription': voice_transcription_configured()}
         # Read the receipt first so an accepted receipt is followed by a history read after its commit.
         if request_id is not None:
             receipt = CompanionReceipt(db, channel_key, str(request_id))
             saved = await receipt.read()
-            result.update(receipt.payload(saved['status'] if saved else 'unknown'))
+            status = saved['status'] if saved else 'unknown'
+            if saved is None and await receipt.was_saved():
+                status = 'accepted'
+            result.update(receipt.payload(status))
+        where, args = _history_boundary(before)
         rows = await db.query(
-            "SELECT role,content,ts,segments_json FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 "
-            "AND role IN ('user','assistant') ORDER BY ts DESC,rowid DESC LIMIT 50", (channel_key,))
+            'SELECT rowid,id,role,content,ts,segments_json FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 '
+            f"AND role IN ('user','assistant'){where} ORDER BY ts DESC,rowid DESC LIMIT ?",
+            (channel_key, *args, HISTORY_PAGE_SIZE + 1),
+        )
+        result['next_before'] = None
+        if len(rows) > HISTORY_PAGE_SIZE:
+            rows.pop()
+            last = rows[-1]
+            stamp = last['ts'] if last['ts'] is not None else 'null'
+            result['next_before'] = f"{stamp}:{last['rowid']}"
+        linked = {}
+        for row in rows:
+            row.pop('rowid')
+            segments = loads_json(row.pop('segments_json'), []) or []
+            attachments = [data for segment in segments if (data := segment.get('data', {})).get('companion_attachment_id')]
+            if attachments:
+                linked[row['id']] = attachments
+        available = set()
+        if linked:
+            placeholders = ','.join('?' for _ in linked)
+            items = await db.query(
+                f'SELECT id,message_id FROM companion_attachments WHERE channel_key=? AND message_id IN ({placeholders})',
+                (channel_key, *linked),
+            )
+            available = {(item['id'], item['message_id']) for item in items}
         await require_authorized(token)
         for row in rows:
-            segments = json.loads(row.pop('segments_json') or '[]')
-            attachments = [segment['data'] for segment in segments if segment.get('data', {}).get('companion_attachment_id')]
-            if attachments:
-                row['attachments'] = [_attachment_metadata(item) for item in attachments]
+            attachments = linked.get(row['id'])
+            if not attachments:
+                continue
+            items = [_attachment_metadata(item) for item in attachments
+                     if (item['companion_attachment_id'], row['id']) in available]
+            if items:
+                row['attachments'] = items
+            if len(items) != len(attachments):
+                row['attachment_removed'] = True
         response.headers['Cache-Control'] = 'no-store'
         result['messages'] = list(reversed(rows))
         return result
@@ -314,7 +390,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             campus = await agenda.read(db, owner_channel) if owner_channel is not None else None
             await require_authorized(token)
         response.headers['Cache-Control'] = 'no-store'
-        return {'supports_event_metadata': True,
+        return {'supports_event_metadata': True, 'supports_agenda_patch': True,
                 'personal': [event for event in personal['events'].values() if not event.get('cancelled')],
                 'campus': ({key: campus[key] for key in ('status', 'updated_at', 'events', 'periods') if key in campus}
                            if campus is not None else None)}
@@ -328,11 +404,16 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         try:
             async with db.transaction():
                 await require_authorized(token)
-                event = await change_personal_agenda(db, scheduler, agenda_channel(device), body.action, body.id,
-                                                     body.title, body.starts_at, body.minutes, body.ends_at,
-                                                     preserve_end='ends_at' not in body.model_fields_set,
-                                                     remind_at=body.remind_at, deadline=body.action == 'add' and body.deadline,
-                                                     metadata=body.metadata.model_dump() if body.metadata is not None else None)
+                fields = body.model_fields_set
+                event = await change_personal_agenda(
+                    db, scheduler, agenda_channel(device), body.action, body.id,
+                    body.title if 'title' in fields else None,
+                    body.starts_at if 'starts_at' in fields else None,
+                    body.minutes, body.ends_at, preserve_end='ends_at' not in fields,
+                    preserve_minutes='minutes' not in fields, clear_reminders=body.clear_reminders,
+                    remind_at=body.remind_at, deadline=body.deadline,
+                    metadata=body.metadata.model_dump() if body.metadata is not None else None,
+                )
         except (ValueError, OverflowError) as exc:
             raise HTTPException(422, str(exc)) from None
         response.headers['Cache-Control'] = 'no-store'
@@ -385,6 +466,41 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers['Cache-Control'] = 'no-store'
         return {'study': task}
 
+    async def prune_abandoned_uploads(key: str) -> None:
+        await db.execute('DELETE FROM companion_attachments WHERE channel_key=? AND message_id IS NULL AND created_at<?',
+                         (key, time.time() - ATTACHMENT_UPLOAD_LIFETIME))
+
+    async def attachment_storage(key: str) -> dict:
+        row = await db.query_one(
+            'SELECT COALESCE(SUM(byte_count),0) AS used_bytes, '
+            'COALESCE(SUM(CASE WHEN message_id IS NOT NULL THEN byte_count ELSE 0 END),0) AS sent_bytes '
+            'FROM companion_attachments WHERE channel_key=?', (key,),
+        )
+        return {**row, 'limit_bytes': MAX_ATTACHMENT_STORAGE_BYTES}
+
+    @router.get('/attachments/storage')
+    async def get_attachment_storage(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        key = channel_of(device).key()
+        async with db.transaction():
+            await require_authorized(token)
+            await prune_abandoned_uploads(key)
+            result = await attachment_storage(key)
+        response.headers['Cache-Control'] = 'no-store'
+        return result
+
+    @router.delete('/attachments/storage')
+    async def clear_sent_attachments(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        key = channel_of(device).key()
+        async with db.transaction():
+            await require_authorized(token)
+            await prune_abandoned_uploads(key)
+            await db.execute('DELETE FROM companion_attachments WHERE channel_key=? AND message_id IS NOT NULL', (key,))
+            result = await attachment_storage(key)
+        response.headers['Cache-Control'] = 'no-store'
+        return result
+
     @router.post('/attachments')
     async def upload_attachment(request: Request, response: Response, auth=Depends(current_device)):
         token, device = auth
@@ -410,13 +526,16 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         item = {'id': uuid4().hex, 'name': name, 'mime': mime}
         async with db.transaction():
             await require_authorized(token)
-            await db.execute('DELETE FROM companion_attachments WHERE channel_key=? AND message_id IS NULL AND created_at<?',
-                             (key, time.time() - 86400))
-            used = await db.query_one('SELECT COALESCE(SUM(byte_count),0) AS used FROM companion_attachments WHERE channel_key=?', (key,))
-            if used['used'] + len(data) > 256 * 1024 * 1024:
-                raise HTTPException(413, '附件存储已满。')
-            await db.execute('INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
-                             (item['id'], key, name, mime, data, len(data), time.time()))
+            await prune_abandoned_uploads(key)
+            storage = await attachment_storage(key)
+            full = storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES
+            if not full:
+                await db.execute(
+                    'INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
+                    (item['id'], key, name, mime, data, len(data), time.time()),
+                )
+        if full:
+            raise HTTPException(413, '附件存储已满。', headers={'X-BotHeart-Error': 'attachment_storage_full'})
         response.headers['Cache-Control'] = 'no-store'
         return item
 
@@ -424,8 +543,9 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
     async def download_attachment(attachment_id: AttachmentID, response: Response, auth=Depends(current_device)):
         token, device = auth
         row = await db.query_one(
-            'SELECT a.id,a.name,a.mime,a.body FROM companion_attachments a LEFT JOIN messages m ON a.message_id=m.id '
-            'WHERE a.channel_key=? AND a.id=? AND (a.message_id IS NULL OR (m.id IS NOT NULL AND COALESCE(m.recalled_at,0)=0))',
+            'SELECT a.id,a.name,a.mime,a.body FROM companion_attachments a LEFT JOIN messages m '
+            'ON a.message_id=m.id AND a.channel_key=m.channel_key WHERE a.channel_key=? AND a.id=? '
+            'AND (a.message_id IS NULL OR (m.id IS NOT NULL AND COALESCE(m.recalled_at,0)=0))',
             (channel_of(device).key(), attachment_id),
         )
         await require_authorized(token)
@@ -434,11 +554,27 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers['Cache-Control'] = 'no-store'
         return {**{field: row[field] for field in ('id', 'name', 'mime')}, 'data': b64encode(row['body']).decode('ascii')}
 
+    @router.delete('/attachments/{attachment_id}', status_code=204)
+    async def delete_attachment(attachment_id: AttachmentID, auth=Depends(current_device)):
+        token, device = auth
+        async with db.transaction():
+            await require_authorized(token)
+            removed = await db.execute_mod(
+                'DELETE FROM companion_attachments WHERE channel_key=? AND id=? '
+                'AND (message_id IS NOT NULL OR request_id IS NULL)', (channel_of(device).key(), attachment_id),
+            )
+            if not removed:
+                raise HTTPException(404, '附件不存在或仍在发送。')
+        return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+
     @router.post('/chat')
     async def chat(body: ChatInput, response: Response, auth=Depends(current_device)):
         nonlocal next_receipt_prune
         token, device = auth
         text = body.text.strip()
+        limit = _max_chat_text_chars()
+        if len(body.text) > limit:
+            raise HTTPException(422, f'消息不得超过 {limit} 个字符。')
         ids = body.attachments
         if (not text and not ids) or text.startswith('/'):
             raise HTTPException(422, '请输入私聊正文或添加附件。')
@@ -446,9 +582,11 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             raise HTTPException(422, '附件消息需要请求编号和不重复的附件。')
         response.headers['Cache-Control'] = 'no-store'
         channel = channel_of(device)
+        paired_qq = ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
+                                channel_id=device['account'])
         if body.request_id is None:
             try:
-                reply = await orchestrator.handle_companion(channel, device['person_id'], text)
+                reply = await orchestrator.handle_companion(channel, device['person_id'], text, paired_qq=paired_qq)
             except CompanionBusy:
                 raise HTTPException(429, '上一条消息仍在处理，请稍后刷新对话。') from None
             await require_authorized(token)
@@ -469,6 +607,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 if previous['text_hash'] != text_hash:
                     raise HTTPException(409, '此请求编号已用于其他消息。')
                 return receipt.payload(previous['status'])
+            if await receipt.was_saved():
+                raise HTTPException(409, '此请求编号的历史消息已保存。请刷新确认。')
             for attachment_id in ids:
                 changed = await db.execute_mod(
                     'UPDATE companion_attachments SET request_id=?,created_at=? '
@@ -476,7 +616,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     (receipt.request_id, time.time(), channel.key(), attachment_id),
                 )
                 if not changed:
-                    raise HTTPException(404, '附件不存在或已发送。')
+                    raise HTTPException(404, '附件不存在或已发送。', headers={'X-BotHeart-Error': 'attachment_unavailable'})
 
         # The claim commits before the turn starts. A cancellation or restart must leave it in place.
         try:
@@ -488,7 +628,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     item = await db.query_one('SELECT name,mime,body FROM companion_attachments WHERE channel_key=? AND id=? AND request_id=?',
                                               (channel.key(), attachment_id, receipt.request_id))
                     if item is None:
-                        raise HTTPException(404, '附件已过期。')
+                        raise CompanionBusy('Companion attachment expired before processing')
                     mime, name = item['mime'], item['name']
                     try:
                         context = await describe_attachment(name, mime, item['body'])
@@ -501,17 +641,25 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     if kind == SegmentType.IMAGE:
                         metadata['thumbnail'] = await asyncio.to_thread(_thumbnail, item['body'])
                     attachments.append(Segment(type=kind, data=metadata))
-                reply = await orchestrator.handle_companion(channel, device['person_id'], text, receipt=receipt,
-                                                             attachments=attachments)
-            else:
-                reply = await orchestrator.handle_companion(channel, device['person_id'], text, receipt=receipt)
-        except CompanionBusy:
-            async with db.transaction():
-                await db.execute('UPDATE companion_attachments SET request_id=NULL WHERE channel_key=? AND request_id=? AND message_id IS NULL',
-                                 (channel.key(), receipt.request_id))
-                await receipt.record('rejected')
             await require_authorized(token)
-            return receipt.payload('rejected')
+            kwargs = {'receipt': receipt, 'paired_qq': paired_qq}
+            if attachments:
+                kwargs['attachments'] = attachments
+            reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
+        except Exception as error:
+            if not isinstance(error, (CompanionBusy, HTTPException)):
+                log.exception('Companion chat failed: request_id=%s', receipt.request_id)
+            async with db.transaction():
+                saved = await receipt.read()
+                status = saved['status']
+                # Saving the user message, linking attachments and accepting its receipt share one transaction.
+                if status == 'pending':
+                    await db.execute('UPDATE companion_attachments SET request_id=NULL '
+                                     'WHERE channel_key=? AND request_id=? AND message_id IS NULL', receipt.key)
+                    await receipt.record('rejected')
+                    status = 'rejected'
+            await require_authorized(token)
+            return receipt.payload(status)
         await receipt.record('completed')
         result = {'reply': reply, **receipt.payload('completed')}
         if attachments:

@@ -586,8 +586,16 @@ def _normalize_audio(data: bytes, is_silk: bool, *, wav: bool = False) -> tuple[
     return result.stdout, elapsed_us >= (_MAX_AUDIO_SECONDS - 1) * 1_000_000
 
 
+def _remote_asr_enabled() -> bool:
+    return asr.settings.asr_enabled and bool(asr.settings.asr_model)
+
+
+def voice_transcription_configured() -> bool:
+    return _remote_asr_enabled() or bool(asr.settings.video_asr_model)
+
+
 async def _describe_audio(name: str, mime: str, data: bytes) -> str:
-    remote = asr.settings.asr_enabled and bool(asr.settings.asr_model)
+    remote = _remote_asr_enabled()
     local_model = asr.settings.video_asr_model
     if not remote and not local_model:
         raise ValueError('服务器未启用语音转写。')

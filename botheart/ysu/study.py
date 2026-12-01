@@ -120,6 +120,8 @@ class StudyTasks:
         task = await self.current(person_id, owner_channel)
         if not task or task['id'] != task_id:
             return None
+        if status == 'started' and task['ends_at'] <= time.time() * 1000:
+            return None
         if task['status'] == status:
             return task
         if (task['status'], status) not in {('pending', 'started'), ('pending', 'stopped'), ('started', 'stopped')}:

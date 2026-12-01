@@ -37,7 +37,8 @@ async def test_pairing_uses_same_person_without_management_authority(tmp_path):
         channel = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id=device['channel_id'])
         source, = await resolve_sources(db, device['person_id'], channel.key(), ['message:source'])
         assert source['content'] == '线上课'
-        async def reply(actual_channel, person, text):
+        async def reply(actual_channel, person, text, *, paired_qq):
+            assert paired_qq.key() == 'qqbot:private:owner'
             assert person == 'person' and actual_channel.key() == channel.key() and text == '回看线上课'
             return '读到了线上课'
         app = FastAPI()
@@ -45,7 +46,9 @@ async def test_pairing_uses_same_person_without_management_authority(tmp_path):
         headers = {'Authorization': 'Bearer '+token}
         async with AsyncClient(transport=ASGITransport(app=app), base_url='https://example.invalid') as client:
             assert (await client.get('/companion/v1/messages')).status_code == 401
-            assert (await client.get('/companion/v1/messages', headers=headers)).json() == {'messages': [], 'supports_attachments': True}
+            history = (await client.get('/companion/v1/messages', headers=headers)).json()
+            assert history['messages'] == [] and history['supports_attachments'] is True
+            assert len(history['chat_identity']) == 64
             assert (await client.post('/companion/v1/chat', headers=headers, json={'text':'回看线上课'})).json() == {'reply':'读到了线上课'}
             assert (await client.get('/api/settings', headers=headers)).status_code == 404
             assert (await client.delete('/companion/v1/device', headers=headers)).status_code == 204
@@ -127,7 +130,11 @@ async def test_pair_persists_optional_device_label(tmp_path):
             assert oversized.status_code == 422
             response = await client.post('/companion/v1/pair', json={'code': code, 'label': '  我的手机  '})
             assert response.status_code == 200
-            assert set(response.json()) == {'token'}
+            active = (await client.get('/companion/v1/messages', headers={
+                'Authorization': 'Bearer ' + response.json()['token'],
+            })).json()
+            assert active['chat_identity'] == response.json()['chat_identity']
+            assert set(response.json()) == {'token', 'chat_identity'}
             assert await devices.authenticate(response.json()['token']) is not None
         assert {item['label'] for item in await devices.list_devices()} == {'', '我的手机'}
     finally:
@@ -158,7 +165,7 @@ async def test_chat_prunes_old_terminal_receipts_without_replaying_active_claims
     await db.init()
     calls = []
 
-    async def reply(channel, person, text, *, receipt=None):
+    async def reply(channel, person, text, *, receipt=None, paired_qq=None):
         calls.append(text)
         return '收到'
 
@@ -186,6 +193,10 @@ async def test_chat_prunes_old_terminal_receipts_without_replaying_active_claims
                 response = await client.post('/companion/v1/chat', headers=headers,
                                              json={'text': 'old', 'request_id': request_id})
                 assert response.json() == {'receipt': {'request_id': request_id, 'status': status}}
+            expired = await client.get('/companion/v1/messages', headers={
+                **headers, 'X-BotHeart-Request-Id': aged_ids['completed'],
+            })
+            assert expired.json()['receipt']['status'] == 'unknown'
         assert calls == ['new']
         rows = {row['request_id']: row['created_at'] for row in await db.query('SELECT request_id,created_at FROM companion_receipts')}
         assert set(rows) == {aged_ids['pending'], aged_ids['accepted'], recent_id, new_id}
@@ -205,7 +216,7 @@ async def test_companion_claim_is_atomic_and_receipt_is_scoped_and_durable(tmp_p
     entered, finish = asyncio.Event(), asyncio.Event()
     calls = []
 
-    async def reply(channel, person, text, *, receipt=None):
+    async def reply(channel, person, text, *, receipt=None, paired_qq=None):
         calls.append((person, text))
         entered.set()
         await finish.wait()
@@ -232,6 +243,10 @@ async def test_companion_claim_is_atomic_and_receipt_is_scoped_and_durable(tmp_p
                 assert own.json()['receipt'] == {'request_id': request_id, 'status': 'pending'}
                 foreign = await second.get('/companion/v1/messages', headers={**check, **other})
                 assert foreign.json()['receipt'] == {'request_id': request_id, 'status': 'unknown'}
+                original = (await second.get('/companion/v1/messages', headers=headers)).json()
+                assert own.json()['chat_identity'] == original['chat_identity']
+                assert foreign.json()['chat_identity'] != original['chat_identity']
+                assert foreign.json()['messages'] == []
                 assert (await second.get('/companion/v1/messages', headers={'X-BotHeart-Request-Id': request_id})).status_code == 401
             finally:
                 finish.set()
@@ -266,7 +281,7 @@ async def test_chat_attachments_are_private_and_bound_to_receipts(tmp_path):
     await db.init()
     calls = []
 
-    async def reply(channel, person, text, *, receipt, attachments):
+    async def reply(channel, person, text, *, receipt, attachments, paired_qq):
         calls.append((text, attachments[0].data['attachment_context']))
         return '读到了'
 
@@ -302,7 +317,7 @@ async def test_companion_never_replays_a_claim_after_interruption(tmp_path):
     body = {'text': '可能正在处理', 'request_id': request_id}
     calls = 0
 
-    async def interrupted(channel, person, text, *, receipt=None):
+    async def interrupted(channel, person, text, *, receipt=None, paired_qq=None):
         nonlocal calls
         calls += 1
         raise asyncio.CancelledError
@@ -326,6 +341,144 @@ async def test_companion_never_replays_a_claim_after_interruption(tmp_path):
             assert (await client.get('/companion/v1/messages', headers=request_headers)).json()['receipt'] == receipt
             assert (await client.post('/companion/v1/chat', headers=headers, json=body)).json() == {'receipt': receipt}
             assert calls == 1
+    finally:
+        await db.close()
+
+
+async def test_companion_rejects_failed_claim_before_message_commit(tmp_path, monkeypatch):
+    from base64 import b64encode
+    from botheart.core import chat_attachments
+
+    db = DB(tmp_path / 'failed-claim.db')
+    await db.init()
+    calls = []
+
+    async def fails(*args):
+        raise RuntimeError('extractor unavailable')
+
+    async def reply(*args, **kwargs):
+        calls.append(kwargs)
+        return '收到'
+
+    try:
+        owner = await owner_headers(db, 'owner')
+        root = '/companion/v1'
+        async with companion_client(db, reply) as client:
+            upload = await client.post(root + '/attachments', headers=owner, json={
+                'name': 'notes.txt', 'mime': 'text/plain', 'data': b64encode(b'draft').decode(),
+            })
+            attachment = upload.json()['id']
+            body = {'request_id': str(uuid4()), 'attachments': [attachment]}
+            with monkeypatch.context() as patch:
+                patch.setattr(chat_attachments, 'describe_attachment', fails)
+                rejected = await client.post(root + '/chat', headers=owner, json=body)
+                assert rejected.json()['receipt']['status'] == 'rejected'
+            history = await client.get(root + '/messages', headers={**owner, 'X-BotHeart-Request-Id': body['request_id']})
+            assert history.json()['receipt'] == rejected.json()['receipt']
+            assert history.json()['messages'] == []
+            assert (await client.post(root + '/chat', headers=owner, json=body)).json() == rejected.json()
+            assert calls == []
+            retried = await client.post(root + '/chat', headers=owner, json={**body, 'request_id': str(uuid4())})
+            assert retried.json()['receipt']['status'] == 'completed'
+            assert len(calls) == 1
+    finally:
+        await db.close()
+
+
+async def test_companion_history_paginates_and_scopes_attachment_storage(tmp_path, monkeypatch):
+    from base64 import b64encode
+    from botheart.core import chat_attachments
+    from botheart.web import companion
+
+    db = DB(tmp_path / 'storage.db')
+    await db.init()
+    monkeypatch.setattr(companion, 'MAX_ATTACHMENT_STORAGE_BYTES', 8)
+    monkeypatch.setattr(chat_attachments.asr.settings, 'asr_enabled', False)
+    monkeypatch.setattr(chat_attachments.asr.settings, 'video_asr_model', '')
+    try:
+        owner, other = await owner_headers(db, 'owner'), await owner_headers(db, 'other')
+        owner_token = owner['Authorization'].split()[1]
+        key = 'companion:private:' + (await CompanionDevices(db).authenticate(owner_token))['channel_id']
+        await db.execute_many('INSERT INTO messages(id,channel_key,role,content,ts) VALUES(?,?,?,?,?)',
+                              [(str(i), key, 'user', str(i), 100) for i in range(53)])
+        root = '/companion/v1'
+        async with companion_client(db, None) as client:
+            payload = {'name': 'test.txt', 'mime': 'text/plain', 'data': b64encode(b'12345678').decode()}
+            upload = await client.post(root + '/attachments', headers=owner, json=payload)
+            item = upload.json()
+            await db.execute('UPDATE companion_attachments SET message_id=? WHERE id=?', ('1', item['id']))
+            await db.execute('UPDATE messages SET segments_json=? WHERE id=?',
+                             ('[{"type":"file","data":{"companion_attachment_id":"' + item['id'] +
+                              '","name":"test.txt","mime":"text/plain"}}]', '1'))
+            first = (await client.get(root + '/messages', headers=owner)).json()
+            assert first['supports_voice_transcription'] is False
+            monkeypatch.setattr(chat_attachments.asr.settings, 'asr_enabled', True)
+            monkeypatch.setattr(chat_attachments.asr.settings, 'asr_model', 'whisper-1')
+            assert (await client.get(root + '/messages', headers=owner)).json()['supports_voice_transcription'] is True
+            assert [row['content'] for row in first['messages']] == [str(i) for i in range(3, 53)]
+            await db.execute('INSERT INTO messages(id,channel_key,role,content,ts) VALUES(?,?,?,?,?)',
+                             ('new', key, 'assistant', 'new', 100))
+            older = (await client.get(root + '/messages', headers=owner, params={'before': first['next_before']})).json()
+            assert [row['content'] for row in older['messages']] == ['0', '1', '2']
+            assert older['next_before'] is None and older['messages'][1]['attachments'] == [item]
+            storage = root + '/attachments/storage'
+            download = root + '/attachments/' + item['id']
+            assert (await client.get(storage, headers=owner)).json()['used_bytes'] == 8
+            assert (await client.get(storage, headers=other)).json()['used_bytes'] == 0
+            assert (await client.delete(download, headers=other)).status_code == 404
+            full = await client.post(root + '/attachments', headers=owner, json=payload)
+            assert full.status_code == 413 and full.headers['X-BotHeart-Error'] == 'attachment_storage_full'
+            assert (await client.delete(download, headers=owner)).status_code == 204
+            assert (await client.get(download, headers=owner)).status_code == 404
+            updated = (await client.get(root + '/messages', headers=owner, params={'before': first['next_before']})).json()
+            assert updated['messages'][1]['attachment_removed'] is True
+            assert 'attachments' not in updated['messages'][1]
+            assert (await client.get(storage, headers=owner)).json()['used_bytes'] == 0
+            again = (await client.post(root + '/attachments', headers=owner, json=payload)).json()
+            await db.execute('UPDATE companion_attachments SET message_id=? WHERE id=?', ('1', again['id']))
+            await db.execute('DELETE FROM messages WHERE id=?', ('1',))
+            assert await db.query_one('SELECT 1 FROM companion_attachments WHERE id=?', (again['id'],)) is None
+            monkeypatch.setattr(companion, 'MAX_ATTACHMENT_STORAGE_BYTES', 24)
+            sent = (await client.post(root + '/attachments', headers=owner, json=payload)).json()
+            await db.execute('UPDATE companion_attachments SET message_id=? WHERE id=?', ('2', sent['id']))
+            active = (await client.post(root + '/attachments', headers=owner, json=payload)).json()
+            await db.execute('UPDATE companion_attachments SET request_id=? WHERE id=?', (str(uuid4()), active['id']))
+            abandoned = (await client.post(root + '/attachments', headers=owner, json=payload)).json()
+            await db.execute('UPDATE companion_attachments SET created_at=0 WHERE id=?', (abandoned['id'],))
+            assert (await client.delete(root + '/attachments/' + active['id'], headers=owner)).status_code == 404
+            assert (await client.delete(storage, headers=owner)).json() == {
+                'used_bytes': 8, 'sent_bytes': 0, 'limit_bytes': 24,
+            }
+            assert (await client.get(root + '/attachments/' + active['id'], headers=owner)).status_code == 200
+            assert await db.query_one('SELECT content FROM messages WHERE id=?', ('2',)) == {'content': '2'}
+    finally:
+        await db.close()
+
+
+async def test_legacy_attachment_cleanup_preserves_restorable_messages(tmp_path, monkeypatch):
+    from botheart.core import db as db_module
+
+    path = tmp_path / 'legacy-attachment-storage.db'
+    db = DB(path)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(db_module, '_MIGRATIONS', db_module._MIGRATIONS[:4])
+            await db.init()
+        key = 'companion:private:old'
+        await db.execute('INSERT INTO messages(id,channel_key,role) VALUES(?,?,?)', ('visible', key, 'user'))
+        await db.execute('INSERT INTO message_trash(id,channel_key,role,deleted_at,snapshot) VALUES(?,?,?,?,?)',
+                         ('restorable', key, 'user', 10, '{}'))
+        await db.execute_many('INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at,message_id) '
+                              'VALUES(?,?,?,?,?,?,?,?)', [
+                                  (message, key, 'name', 'text/plain', b'x', 1, time.time(), message)
+                                  for message in ('visible', 'restorable', 'orphan')
+                              ])
+        await db.init()
+        remaining = await db.query('SELECT id FROM companion_attachments ORDER BY id')
+        assert remaining == [{'id': 'restorable'}, {'id': 'visible'}]
+        await db.execute('UPDATE message_trash SET snapshot=NULL WHERE id=?', ('restorable',))
+        await db.execute('UPDATE messages SET recalled_at=10 WHERE id=?', ('visible',))
+        assert await db.query('SELECT id FROM companion_attachments') == []
     finally:
         await db.close()
 
@@ -382,7 +535,7 @@ async def test_study_chat_preserves_old_client_and_dedupes_receipt(tmp_path, mon
     try:
         headers = await owner_headers(db, 'owner')
 
-        async def handler(channel, person_id, text, *, receipt=None):
+        async def handler(channel, person_id, text, *, receipt=None, paired_qq=None):
             msg = ChatMessage(platform=channel.platform, channel=channel, sender_id=channel.channel_id,
                               sender_name='本人', raw_text=text, msg_id=receipt.request_id if receipt else '')
             return await study.study_reply(db, msg, person_id) or '普通回复'
@@ -482,10 +635,10 @@ async def test_calendar_reads_bot_agenda_for_the_paired_owner(tmp_path, monkeypa
             assert (await client.get(path)).status_code == 401
             response = await client.get(path, headers=owner)
             assert response.status_code == 200 and response.headers['Cache-Control'] == 'no-store'
-            assert response.json() == {'supports_event_metadata': True, 'personal': [personal],
+            assert response.json() == {'supports_event_metadata': True, 'supports_agenda_patch': True, 'personal': [personal],
                                        'campus': {'status': 'failed', 'updated_at': 42, 'events': [campus]}}
             assert (await client.get(path, headers=other)).json() == {
-                'supports_event_metadata': True, 'personal': [], 'campus': None,
+                'supports_event_metadata': True, 'supports_agenda_patch': True, 'personal': [], 'campus': None,
             }
             personal['title'] = '写作业'
             await db.kv_set(f'agenda:personal:{channel}', json.dumps({'events': {'p': personal}, 'pending': {}}))
@@ -565,9 +718,130 @@ async def test_calendar_mobile_writes_are_visible_to_bot_and_update_reminders(tm
             assert '已完成' in await personal_reminder_message(ctx, msg)
             assert (await client.get(path, headers=owner)).json()['personal'][-1]['completed_at']
             assert await scheduler.list_active(channel.key()) == []
+            rejected = await client.post(path, json={'action': 'update', 'id': second['id'], 'title': '不应改名'}, headers=owner)
+            assert rejected.status_code == 422
+            assert (await client.get(path, headers=owner)).json()['personal'][-1]['title'] == second['title']
             assert (await client.post(path, json={'action': 'cancel', 'id': body['id']}, headers=owner)).status_code == 200
             assert (await agenda(ctx, 'list'))['events'] == []
             assert await scheduler.list_active(channel.key()) == []
+    finally:
+        await db.close()
+
+
+async def test_calendar_title_edits_keep_cross_day_times_rules_and_qq_snooze(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from botheart.core.scheduler import SchedulerService
+    from botheart.plugins.builtin.agenda import agenda, personal_reminder_message
+    from botheart.schemas.message import ChatMessage
+
+    db = DB(tmp_path / 'calendar-cross-day.db')
+    await db.init()
+    try:
+        owner = await owner_headers(db, 'owner')
+        channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+        scheduler = SchedulerService(db, None)
+        msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='本人')
+
+        async def is_owner(message):
+            return message.sender_id == 'owner'
+
+        ctx = SimpleNamespace(msg=msg, db=db, scheduler=scheduler, is_owner=is_owner)
+        start = (datetime.now(timezone(timedelta(hours=8))) + timedelta(days=3)).replace(hour=23, minute=0, second=15, microsecond=0)
+        end = start + timedelta(hours=2)
+        event_id = 'c' * 32
+        rules = [{'from_days_before': 1, 'to_days_before': 1, 'clock': '20:00'}]
+        metadata = {'category': '工作', 'important': True, 'urgent': None}
+        add = {'action': 'add', 'id': event_id, 'title': '跨日维护', 'starts_at': start.isoformat(),
+               'ends_at': end.isoformat(), 'minutes': 15, 'metadata': metadata}
+        update = {'action': 'update', 'id': event_id, 'title': '跨日维护（已更新）'}
+        async with companion_client(db, None, scheduler) as client:
+            path = '/companion/v1/agenda'
+            assert (await client.post(path, json=add, headers=owner)).status_code == 200
+            msg.raw_text = '给跨日维护设置提前一天的提醒'
+            proposal = await agenda(ctx, 'rules', event_id=event_id, reminder_rules=rules)
+            msg.raw_text = f"确认日程 {proposal['confirmation']}"
+            assert (await agenda(ctx, 'confirm', event_id=proposal['confirmation']))['changed']
+            msg.raw_text = '延后提醒 跨日维护 30分钟'
+            assert '已延后' in await personal_reminder_message(ctx, msg)
+            before = (await client.get(path, headers=owner)).json()['personal'][0]
+            before_times = {row['run_at'] for row in await scheduler.list_active(channel.key())}
+            assert len(before_times) == 2
+
+            # Released clients send a full form and can retry it while the snooze is live.
+            legacy = await client.post(path, json={**add, **update}, headers=owner)
+            assert legacy.status_code == 200
+            assert legacy.json()['event']['remind_at'] == before['remind_at']
+            partial = await client.post(path, json={**update, 'title': '跨日维护（最终）'}, headers=owner)
+            assert partial.status_code == 200
+            assert partial.json()['event'] == {**before, 'title': '跨日维护（最终）'}
+            reminders = await scheduler.list_active(channel.key())
+            assert {row['run_at'] for row in reminders} == before_times
+            assert all('跨日维护（最终）' in row['content'] for row in reminders)
+
+            # Clearing the fixed lead in a legacy form keeps the configured rules.
+            response = await client.post(path, json={**add, **update, 'minutes': None}, headers=owner)
+            fixed_cleared = response.json()['event']
+            assert fixed_cleared['reminder_rules'] == rules and 'remind_at' not in fixed_cleared
+            reminder, = await scheduler.list_active(channel.key())
+            assert reminder['run_at'] == (start - timedelta(days=1)).replace(hour=20, second=0).timestamp()
+
+            invalid = await client.post(path, json={**update, 'starts_at': '', 'deadline': True, 'ends_at': None}, headers=owner)
+            assert invalid.status_code == 422
+            assert (await client.get(path, headers=owner)).json()['personal'] == [fixed_cleared]
+            ambiguous = await client.post(path, json={**update, 'clear_reminders': 'yes'}, headers=owner)
+            assert ambiguous.status_code == 422
+            assert (await client.get(path, headers=owner)).json()['personal'] == [fixed_cleared]
+            restored = await client.post(path, json={**update, 'minutes': 15}, headers=owner)
+            assert restored.status_code == 200
+            msg.raw_text = '延后提醒 跨日维护（已更新） 30分钟'
+            assert '已延后' in await personal_reminder_message(ctx, msg)
+            assert len(await scheduler.list_active(channel.key())) == 2
+            cleared = await client.post(path, json={**update, 'clear_reminders': True}, headers=owner)
+            assert cleared.status_code == 200
+            assert cleared.json()['event']['reminder_rules'] == []
+            assert cleared.json()['event']['minutes'] is None and 'remind_at' not in cleared.json()['event']
+            assert await scheduler.list_active(channel.key()) == []
+            postponed = await client.post(path, json={**update, 'starts_at': '', 'deadline': True, 'ends_at': None}, headers=owner)
+            assert postponed.status_code == 200
+            event = postponed.json()['event']
+            assert event['starts_at'] is None and event['deadline'] is True and 'ends_at' not in event
+    finally:
+        await db.close()
+
+
+async def test_calendar_undated_and_overdue_title_edits_keep_their_existing_schedule(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from botheart.core.scheduler import SchedulerService
+
+    db = DB(tmp_path / 'calendar-undated.db')
+    await db.init()
+    try:
+        owner = await owner_headers(db, 'owner')
+        scheduler = SchedulerService(db, None)
+        task = {'action': 'add', 'id': 'd' * 32, 'title': '洗衣服', 'deadline': True}
+        zone = timezone(timedelta(hours=8))
+        start = datetime.now(zone) + timedelta(hours=1)
+        timed = {'action': 'add', 'id': 'e' * 32, 'title': '已发生的事', 'starts_at': start.isoformat(), 'minutes': 15}
+        async with companion_client(db, None, scheduler) as client:
+            path = '/companion/v1/agenda'
+            assert (await client.post(path, json=task, headers=owner)).status_code == 200
+            renamed = await client.post(path, json={'action': 'update', 'id': task['id'], 'title': '洗衣服和床单'}, headers=owner)
+            assert renamed.status_code == 200
+            assert renamed.json()['event']['starts_at'] is None
+            assert renamed.json()['event']['deadline'] is True
+            assert renamed.json()['event']['minutes'] is None
+            scheduled = await client.post(path, json={'action': 'update', 'id': task['id'], 'starts_at': start.isoformat()}, headers=owner)
+            assert scheduled.status_code == 200
+            assert scheduled.json()['event']['starts_at'] == start.isoformat()
+            assert scheduled.json()['event']['deadline'] is True
+
+            assert (await client.post(path, json=timed, headers=owner)).status_code == 200
+            monkeypatch.setattr('botheart.plugins.builtin.agenda.time', SimpleNamespace(time=lambda: start.timestamp() + 1800))
+            event = await client.post(path, json={'action': 'update', 'id': timed['id'], 'title': '补充事项名称'}, headers=owner)
+            assert event.status_code == 200
+            assert event.json()['event']['starts_at'] == start.isoformat()
+            assert event.json()['event']['minutes'] == 15
+            assert await scheduler.list_active('qqbot:private:owner') == []
     finally:
         await db.close()
 

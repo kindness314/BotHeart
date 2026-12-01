@@ -2,11 +2,11 @@
 
 > 跨平台 · 有记忆 · 有人格 · 会主动关心你
 
-BotHeart 是一个可自托管的 AI 家人机器人：它不只回消息，还会记住你们的日常、拥有稳定的性格与情绪、偶尔主动发起话题关心你。当前支持 QQ（通过 NapCat + OneBot v11 协议接入），架构上为多平台预留了扩展位。
+BotHeart 是一个可自托管的 AI 家人机器人，能记住日常对话、保持稳定的人格，并主动联系你。QQ 可以通过开放平台的官方机器人或 NapCat 的 OneBot v11 接入。
 
 ## 功能特性
 
-- **跨平台接入**：基于 OneBot v11 协议，通过 NapCat 接入 QQ 私聊与群聊；适配器架构为 Discord / Telegram 等平台预留扩展位。
+- **QQ 接入**。官方机器人支持私聊和群内 @；NapCat 可通过 OneBot v11 接入 QQ 私聊和群聊。
 - **长期记忆**：结构化记忆（主题 / 状态 / 版本链 / 置信度，同主题新代旧保证不错乱）+ **用户画像卡**（LLM 把人物记忆聚合为喜好 / 关系 / 重要事实 / 近况，注入对话上下文）+ SQLite 为主、Qdrant 向量为辅（本地嵌入可选）；历史压缩归档保留原文（摘要可回溯），记忆带来源证据链接
 - **人格系统**：YAML 人设卡片 + 情感引擎，回复风格、语气、情绪随人设与对话内容变化，支持热编辑。
 - **主动对话**：在设定的时间段内主动发起问候 / 关心，自带每日次数与冷却限制。
@@ -65,7 +65,9 @@ flowchart LR
 前置条件：安装 [Docker Desktop](https://www.docker.com/products/docker-desktop/)。
 
 1. 双击 **`start.bat`**（或右键 → 使用 PowerShell 运行）：自动检查 Docker、创建 `.env`、构建启动三件套、打开管理面板。
-2. 首次使用：到 NapCat WebUI（<http://localhost:6099/webui>）**扫码登录你的 QQ**——登录态自动保存，以后重启/重建容器无需重新扫码；OneBot v11 WebSocket（3001 端口）已由预置配置自动开启，无需手动设置。
+2. 接入 QQ 时可选以下方式。
+   - **QQ 官方机器人**：在 QQ 开放平台取得 AppID、AppSecret，事件订阅选择 WebSocket。在 BotHeart 面板「QQ 接入 → QQ 官方 bot」填写凭据，勾选启用，点击「保存并重载」。状态就绪后，在 QQ 私聊机器人或在群中 @ 它，再到面板「会话」页放行该会话。
+   - **NapCat**：在 [NapCat WebUI](http://localhost:6099/webui) 扫码登录。预置配置已开启 3001 端口的 OneBot v11 WebSocket，登录态会保存。
 3. 在面板「设置」页选择你的 LLM 供应商、填入 API Key，点「测试连接」确认，然后到「测试对话」页跟你的 AI 家人聊两句。
 
 > 想要一个**独立的桌面程序**（不再每次开浏览器 + 输 token）？运行 `desktop/build.ps1` 打包出 `BotHeart.exe`，双击即用：自动拉起后端、免登录打开面板。
@@ -198,6 +200,8 @@ async def goodnight(ctx, msg):
 ## 常见问题（FAQ）
 
 **Q：QQ 消息收不到 / 发不出？**
+官方机器人请查看面板「QQ 接入 → QQ 官方 bot」的连接状态和错误原因，再检查「会话」页是否已放行目标私聊或群聊。
+
 先看 NapCat WebUI（<http://localhost:6099>）是否登录成功、OneBot v11 WebSocket 服务器是否已开启；再检查面板「状态」页 NapCat 连接是否正常，确认 `BOTHEART_NAPCAT_WS_URL` 与 NapCat 配置的端口 / token 一致。
 
 **Q：面板端口 8080 被占用？**

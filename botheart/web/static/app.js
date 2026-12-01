@@ -4321,15 +4321,18 @@ async function loadApprovals() {
     const tr = document.createElement("tr");
     const when = new Date(it.created_at * 1000).toLocaleString("zh-CN");
     const args = JSON.stringify(it.args || {});
-    const dispatchText = { queued: "已批准，等待执行", claimed: "已认领，结果待确认", processed: "已批准，派发结束", unknown: "结果未知" };
+    const dispatchText = { queued: "已批准，等待执行", claimed: "执行结果待确认", processed: it.result_text ? "已批准，执行结束" : "已批准，执行结果无法确认", blocked: "来源会话不可用，未执行", unknown: "执行结果未知" };
+    const resultDelivery = { queued: "等待投递到来源会话", claimed: "结果投递待确认", sent: "结果已投递", unknown: "结果投递未获确认" };
     const statusText = (it.status === "approved" && dispatchText[it.dispatch_state]) ||
       { pending: "待审批", approved: "已批准", rejected: "已拒绝", timeout: "已超时" }[it.status] || it.status;
+    const result = it.result_text ? "<details><summary>" + esc(resultDelivery[it.result_state]) + "</summary>" +
+      "<pre style='white-space:pre-wrap;word-break:break-word;margin:4px 0'>" + esc(it.result_text) + "</pre></details>" : "";
     tr.innerHTML =
       "<td>" + esc(it.id) + "</td><td>" + esc(it.tool_name || "-") + (it.reason ? "<br><span class='muted'>" + esc(it.reason) + "</span>" : "") + "</td>" +
       "<td class='muted'><details><summary>" + esc(args.length > 60 ? args.slice(0, 60) + "…" : args) + "</summary><pre style='white-space:pre-wrap;word-break:break-all;margin:4px 0'>" + esc(JSON.stringify(it.args || {}, null, 2)) + "</pre></details></td>" +
       "<td class='muted'>" + esc(it.channel_key || "-") + "</td>" +
       "<td>" + esc(it.requester_name || it.requester_id || "-") + "</td>" +
-      "<td class='muted'>" + esc(when) + "</td><td>" + esc(statusText) + "</td><td>";
+      "<td class='muted'>" + esc(when) + "</td><td>" + esc(statusText) + result + "</td><td>";
     if (it.status === "pending") {
       const ok = document.createElement("button");
       ok.className = "btn btn-primary btn-sm";

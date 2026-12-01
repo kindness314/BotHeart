@@ -33,7 +33,7 @@ async def proactive_contact(orch, person, channel) -> bool:
     profile = await adapter.get_profile()
     if not profile.connected:
         return False
-    if channel.platform == Platform.QQBOT and await orch.db.kv_get("qqbot:proactive:" + channel.channel_id) not in (None, "0"):
+    if channel.platform == Platform.QQBOT and not await adapter.proactive_allowed(channel):
         return False
     if not await orch._private_allowed(ChatMessage(platform=channel.platform, channel=channel,
                                                    sender_id=channel.channel_id, sender_name=person.name)):
@@ -94,7 +94,8 @@ async def proactive_contact(orch, person, channel) -> bool:
         if thread_id and thread is None:
             raise ValueError("联系决定引用了不可见或未到期的事项")
         segments = [text_segment(text)]
-        response = await adapter.send(channel, segments)
+        deliver = adapter.send_proactive if channel.platform == Platform.QQBOT else adapter.send
+        response = await deliver(channel, segments)
         receipt = getattr(response, "group_msg_id", "")
         if not receipt:
             await orch.db.execute("UPDATE contact_attempts SET state='failed',reason=? WHERE id=?", ("没有平台发送回执", attempt))
@@ -102,7 +103,8 @@ async def proactive_contact(orch, person, channel) -> bool:
                                    detail="主动联系没有取得平台回执，未登记为已发送", channel_key=channel.key())
             return False
         async with orch.db.transaction():
-            await record_feature_message(orch.db, channel, text, segments, receipt, origin='proactive')
+            await record_feature_message(orch.db, channel, text, getattr(response, 'segments', segments),
+                                         receipt, origin='proactive')
             await orch.db.execute("UPDATE contact_attempts SET state='sent',reason=?,text=? WHERE id=?",
                                   (redact_secrets(reason), redact_secrets(text), attempt))
         if thread is not None:

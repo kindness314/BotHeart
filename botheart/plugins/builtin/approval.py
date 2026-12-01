@@ -55,7 +55,7 @@ async def _approve(ctx, msg, aid: str, *, only_pending: bool = False) -> str:
     ok = await ctx.approval.decide(aid, 'approve', msg.sender_name or msg.sender_id, defer=True,
                                    only_pending=only_pending)
     if ok:
-        return f'已批准 {aid}，等待执行结果'
+        return f'已批准 {aid}。可发送 /审批 {aid} 查看执行和投递结果。'
     if only_pending:
         return '待审批列表已变化，请用「审核通过 审批号」确认。'
     return f'审批单 {aid} 不存在或已处理'
@@ -115,10 +115,25 @@ async def reject(ctx, msg, args: str) -> str:
     return f"已拒绝 {aid}" if ok else f"审批单 {aid} 不存在或已处理"
 
 
-@plugin.command("审批", aliases=("pending",), description="查看待审批列表", permission="owner")
+@plugin.command("审批", aliases=("pending",), description="查看待审批列表或指定审批单的结果", permission="owner")
 async def pending(ctx, msg, args: str) -> str:
     if msg.channel.channel_type != ChannelType.PRIVATE:
         return "审批操作请在私聊里进行哦"
+    if aid := args.strip():
+        item = await ctx.approval.get(aid)
+        if item is None:
+            return f'审批单 {aid} 不存在'
+        if item['result_text']:
+            deliveries = {
+                'queued': '结果等待投递到来源会话', 'sent': '结果已投递到来源会话',
+                'claimed': '结果投递待确认', 'unknown': '结果投递未获确认',
+            }
+            return f"{item['result_text']}\n{deliveries[item['result_state']]}"
+        dispatch = item['dispatch_state']
+        if item['status'] == 'approved':
+            return {'queued': '已批准，等待执行', 'claimed': '执行结果待确认',
+                    'blocked': '来源会话不可用，未执行'}.get(dispatch, '执行结果无法确认')
+        return {'pending': '待审批', 'timeout': '审批已超时，未执行', 'rejected': '已拒绝，未执行'}[item['status']]
     items = await ctx.approval.list(status="pending", limit=10)
     if not items:
         return "目前没有待审批的操作"

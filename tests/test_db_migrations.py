@@ -27,7 +27,7 @@ async def test_fresh_db_reaches_latest_version(tmp_path):
     db = DB(tmp_path / 'fresh.db')
     try:
         await db.init()
-        assert await db.query_one('PRAGMA user_version') == {'user_version': 4}
+        assert await db.query_one('PRAGMA user_version') == {'user_version': 6}
         assert await db.query_one("SELECT name FROM sqlite_schema WHERE name='companion_attachments'")
         indexes = {row['name'] for row in await db.query('PRAGMA index_list(messages)')}
         assert {'idx_messages_chan_pmid', 'idx_messages_pmid', 'idx_messages_unconsolidated'} <= indexes
@@ -42,7 +42,7 @@ async def test_legacy_db_migrates_with_backfill_and_pre_upgrade_snapshot(tmp_pat
     db = DB(path)
     try:
         await db.init()
-        assert await db.query_one('PRAGMA user_version') == {'user_version': 4}
+        assert await db.query_one('PRAGMA user_version') == {'user_version': 6}
         assert await db.query('SELECT content, consolidated_at, experience_skip FROM messages ORDER BY ts') == [
             {'content': 'history', 'consolidated_at': 1.0, 'experience_skip': 1},
             {'content': 'pending', 'consolidated_at': 0.0, 'experience_skip': 1},
@@ -103,7 +103,7 @@ async def test_failed_migration_rolls_back_schema_and_can_retry(tmp_path, monkey
             await db.close()
     await db.init()
     try:
-        assert await db.query_one('PRAGMA user_version') == {'user_version': 4}
+        assert await db.query_one('PRAGMA user_version') == {'user_version': 6}
     finally:
         await db.close()
 
@@ -136,7 +136,7 @@ async def test_failed_second_migration_keeps_committed_first_version(tmp_path, m
 
     try:
         await db.init()
-        assert await db.query_one('PRAGMA user_version') == {'user_version': 4}
+        assert await db.query_one('PRAGMA user_version') == {'user_version': 6}
         assert await db.kv_get('fixture') == 'saved'
     finally:
         await db.close()
@@ -149,7 +149,7 @@ async def test_concurrent_fresh_starts_enter_wal(tmp_path):
         await asyncio.wait_for(asyncio.gather(*(db.init() for db in instances)), timeout=4)
         for db in instances:
             assert await db.query_one('PRAGMA journal_mode') == {'journal_mode': 'wal'}
-            assert await db.query_one('PRAGMA user_version') == {'user_version': 4}
+        assert await db.query_one('PRAGMA user_version') == {'user_version': 6}
     finally:
         await asyncio.gather(*(db.close() for db in instances))
 
@@ -165,7 +165,7 @@ async def test_concurrent_initializers_preserve_committed_wal_data(tmp_path):
         try:
             await asyncio.wait_for(asyncio.gather(first.init(), second.init()), timeout=4)
             assert await first.kv_get('fixture') == 'in WAL'
-            assert await second.query_one('PRAGMA user_version') == {'user_version': 4}
+            assert await second.query_one('PRAGMA user_version') == {'user_version': 6}
         finally:
             await first.close()
             await second.close()

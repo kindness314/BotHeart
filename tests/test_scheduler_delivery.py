@@ -11,7 +11,7 @@ from botheart.core.clock import from_ts
 from botheart.core.db import DB
 from botheart.core.scheduler import SchedulerService, _next_at
 from botheart.plugins.builtin import reminder
-from botheart.schemas.message import ChannelType, ChatChannel, Platform
+from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
 
 
 CHANNEL = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id='reminder-test')
@@ -228,3 +228,135 @@ async def test_group_reminder_policy_observes_without_blocking(scheduler, caplog
     use_member('owner')
     assert '已取消' in await reminder._cancel(ctx, rows[2]['id'])
     assert 'would_deny' not in caplog.text
+
+
+async def test_companion_reminders_manage_the_calling_devices_paired_qq_channel(scheduler):
+    service, adapter = scheduler
+    companion = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id='person')
+    paired = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='paired')
+    other = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id='other')
+    await service.db.kv_set(paired.key(), '0')
+    ctx = SimpleNamespace(scheduler=service, person_id_of=None,
+                          msg=ChatMessage(platform=companion.platform, channel=companion, sender_id='person',
+                                          sender_name='owner', paired_qq=paired))
+    now = time.time()
+    other_id = await service.add_once(other.key(), now + 60, '另一配对的提醒', 'owner')
+    legacy_id = await service.add_once(companion.key(), now + 60, '旧版 App 提醒', 'owner')
+    answer = await reminder._schedule(ctx, content='新的 App 提醒', delay_minutes=1)
+    assert '配对的 QQ 私聊' in answer
+    scheduled, = await service.list_active(paired.key())
+    rid = scheduled['id']
+    listing = await reminder._list(ctx)
+    assert rid in listing and legacy_id in listing and '配对的 QQ 私聊' in listing
+    assert other_id not in listing
+    assert '未取消' in await reminder._cancel(ctx, other_id)
+    assert '已取消' in await reminder._cancel(ctx, legacy_id)
+    assert '已修改' in await reminder._manage(ctx, rid, 'update', content='修改后的提醒')
+    await service.db.execute('UPDATE scheduled_tasks SET run_at=? WHERE id=?', (now - 1, rid))
+    adapter.release.set()
+    await service._fire_due()
+    (destination, segments), = adapter.calls
+    assert destination == paired and '修改后的提醒' in segments[0].data['text']
+    assert rid in await reminder._history(ctx, from_ts(now).date().isoformat())
+    second = await reminder._schedule(ctx, content='另一条 App 提醒', delay_minutes=1)
+    assert '已登记' in second
+    pending, = await service.list_active(paired.key())
+    assert '已取消' in await reminder._cancel(ctx, pending['id'])
+
+
+@pytest.mark.parametrize('first_outcome', ['already_offline', 'went_offline', 'unknown', 'blocked', 'window_expired'])
+async def test_qq_source_reminder_retries_only_known_offline_within_window(scheduler, monkeypatch, first_outcome):
+    service, adapter = scheduler
+    at = time.time() + 10
+    clock = [at + 1]
+    monkeypatch.setattr('botheart.core.scheduler.time.time', lambda: clock[0])
+    now = at - 10
+    sent = []
+
+    async def allowed(key):
+        return key == KEY
+
+    async def send_proactive(channel, segments):
+        sent.append((channel, segments))
+        if len(sent) == 1 and first_outcome in ('went_offline', 'unknown', 'blocked'):
+            return SimpleNamespace(channel=channel, segments=[], group_msg_id='',
+                                   delivery_offline=first_outcome == 'went_offline',
+                                   delivery_blocked=first_outcome == 'blocked')
+        return SimpleNamespace(channel=channel, segments=segments, group_msg_id='confirmed')
+
+    adapter.send_proactive = send_proactive
+    adapter.release.set()
+    adapter.connected = first_outcome not in ('already_offline', 'window_expired')
+    service.source_permissions['personal-agenda'] = allowed
+    await service.replace_source(KEY, 'personal-agenda', {'event': (at, '交作业')}, at + 90, now=now)
+    await service._fire_due()
+    if first_outcome in ('already_offline', 'went_offline', 'window_expired'):
+        assert await service.delivery_history(KEY, now, at + 120) == []
+        assert len(await service.list_active(KEY)) == 1
+
+    clock[0] = at + (91 if first_outcome == 'window_expired' else 40)
+    adapter.connected = True
+    restarted = SchedulerService(service.db, service.adapters)
+    restarted.source_permissions['personal-agenda'] = allowed
+    await restarted._fire_due()
+    await restarted._fire_due()
+    assert not adapter.calls
+    records = await restarted.delivery_history(KEY, now, at + 120)
+    assert [(record['state'], record['receipt']) for record in records] == {
+        'already_offline': [('sent', 'confirmed')], 'went_offline': [('sent', 'confirmed')],
+        'unknown': [('unknown', '')], 'blocked': [('blocked', '')], 'window_expired': [('stale', '')],
+    }[first_outcome]
+    attempts = {'already_offline': 1, 'went_offline': 2, 'unknown': 1, 'blocked': 1, 'window_expired': 0}
+    assert len(sent) == attempts[first_outcome]
+
+
+async def test_manual_reminder_uses_proactive_api_when_available(scheduler):
+    service, adapter = scheduler
+    adapter.release.set()
+
+    async def send_proactive(channel, segments):
+        return SimpleNamespace(channel=channel, segments=segments, group_msg_id='proactive-receipt')
+
+    adapter.send_proactive = send_proactive
+    at = time.time() - 1
+    await service.add_once(KEY, at, '主动投递', 'owner')
+    await service._fire_due()
+    delivery, = await service.delivery_history(KEY, at - 1, time.time() + 1)
+    assert delivery['state'] == 'sent' and delivery['receipt'] == 'proactive-receipt'
+    assert not adapter.calls
+
+
+@pytest.mark.parametrize('retimed', [False, True])
+async def test_source_changed_during_known_offline_send_keeps_latest_schedule(scheduler, retimed):
+    service, adapter = scheduler
+    now = time.time()
+    at = now - 1
+    replacement = {'event': (now + 60, '修改后日程')} if retimed else {}
+
+    async def allowed(key):
+        return key == KEY
+
+    async def send_proactive(channel, segments):
+        adapter.calls.append((channel, segments))
+        adapter.entered.set()
+        await adapter.release.wait()
+        return SimpleNamespace(channel=channel, segments=[], group_msg_id='', delivery_offline=True)
+
+    adapter.send_proactive = send_proactive
+    service.source_permissions['personal-agenda'] = allowed
+    async with service.db.transaction():
+        await service.replace_source(KEY, 'personal-agenda', {'event': (at, '已删除日程')}, now + 90, now=at - 1)
+    dispatch = asyncio.create_task(service._fire_due())
+    try:
+        await asyncio.wait_for(adapter.entered.wait(), 2)
+        async with service.db.transaction():
+            await service.replace_source(KEY, 'personal-agenda', replacement, now + 90, now=now)
+    finally:
+        adapter.release.set()
+        await dispatch
+    await service._fire_due()
+    assert len(adapter.calls) == 1
+    assert [(row['run_at'], row['content']) for row in await service.list_active(KEY)] == (
+        [(now + 60, '修改后日程')] if retimed else []
+    )
+    assert await service.delivery_history(KEY, at - 1, now + 90) == []

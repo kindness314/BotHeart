@@ -16,7 +16,7 @@ from botheart.core.db import DB
 from botheart.core.llm import LLMClient
 from botheart.core.scheduler import SchedulerService
 from botheart.identity import IdentityResolver
-from botheart.identity.companion import CompanionDevices
+from botheart.identity.companion import CompanionDevices, prune_companion_receipts
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore, VectorStore
 from botheart.plugins import PluginContext, PluginLoader
 from botheart.sandbox import SandboxManager
@@ -57,6 +57,12 @@ class RecordingQQ(Adapter):
     async def send(self, channel, segments):
         self.sent.append((channel, segments))
         return OutgoingMessage(channel=channel, segments=segments, group_msg_id=f'test-{len(self.sent)}')
+
+    async def proactive_allowed(self, channel):
+        return True
+
+    async def send_proactive(self, channel, segments):
+        return await self.send(channel, segments)
 
     async def get_profile(self):
         return PlatformProfile(platform=Platform.QQBOT, bot_id='test', bot_name='BotHeart', connected=True)
@@ -242,7 +248,9 @@ async def test_companion_recovers_delivery_when_reply_generation_fails(pipeline,
     app.include_router(companion_router(db, orch))
     transport = ASGITransport(app=app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url='https://example.invalid') as client:
-        assert (await client.post('/companion/v1/chat', headers=headers, json=body)).status_code == 500
+        response = await client.post('/companion/v1/chat', headers=headers, json=body)
+        assert response.status_code == 200
+        assert response.json() == {'receipt': {'request_id': request_id, 'status': 'accepted'}}
         history = (await client.get('/companion/v1/messages', headers=headers)).json()
         assert history['receipt'] == {'request_id': request_id, 'status': 'accepted'}
         assert [(row['role'], row['content']) for row in history['messages']] == [('user', '收到就好')]
@@ -301,13 +309,15 @@ async def test_only_configured_qq_private_owner_can_queue_study(pipeline, monkey
                         'status': 'pending', 'ends_at': 4099338000000}
 
 
-@pytest.mark.parametrize('with_receipt', [False, True])
-async def test_create_app_routes_companion_chat(pipeline, monkeypatch, with_receipt):
+@pytest.mark.parametrize('mode', ['legacy', 'receipt', 'attachment'])
+async def test_create_app_routes_companion_chat(pipeline, monkeypatch, mode):
+    from base64 import b64encode
     from uuid import uuid4
 
     from botheart import main
 
-    db, orch, _, _ = pipeline
+    db, orch, llm, _ = pipeline
+    monkeypatch.setattr(settings, 'max_message_chars', 3500)
     await orch.identity.resolve(Platform.QQBOT, 'owner', '本人')
     await db.execute("UPDATE bindings SET is_owner=1 WHERE platform='qqbot' AND external_id='owner'")
     context = main.AppContext()
@@ -330,15 +340,38 @@ async def test_create_app_routes_companion_chat(pipeline, monkeypatch, with_rece
         pair = await client.post('/companion/v1/pair', json={'code': code})
         assert pair.status_code == 200
         client.headers['Authorization'] = 'Bearer ' + pair.json()['token']
-        body = {'text': '你好'}
-        if with_receipt:
+        assert pair.json()['chat_identity']
+        text = '🐱' * 3490 + '尾部保留'
+        body = {'text': text}
+        if mode != 'legacy':
             body['request_id'] = str(uuid4())
+        if mode == 'attachment':
+            item = (await client.post('/companion/v1/attachments', json={
+                'name': 'notes.txt', 'mime': 'text/plain', 'data': b64encode(b'actual entry attachment').decode(),
+            })).json()
+            body['attachments'] = [item['id']]
+        assert (await client.post('/companion/v1/chat', json={**body, 'text': text + '越' * 10})).status_code == 422
         reply = await client.post('/companion/v1/chat', json=body)
         assert reply.status_code == 200
         assert reply.json()['reply'] == '自然回复'
-        if with_receipt:
-            receipt = await db.query_one('SELECT status FROM companion_receipts WHERE request_id=?', (body['request_id'],))
-            assert receipt['status'] == 'completed'
+        headers = {} if mode == 'legacy' else {'X-BotHeart-Request-Id': body['request_id']}
+        history = (await client.get('/companion/v1/messages', headers=headers)).json()
+        assert history['chat_identity'] == pair.json()['chat_identity']
+        assert history['max_text_chars'] == 3500
+        assert history['messages'][0]['content'] == text
+        assert any(text in row['content'] for row in llm.requests[-1] if row['role'] == 'user')
+        if mode != 'legacy':
+            assert history['receipt'] == {'request_id': body['request_id'], 'status': 'completed'}
+            await db.execute('UPDATE companion_receipts SET created_at=1 WHERE request_id=?', (body['request_id'],))
+            await prune_companion_receipts(db)
+            recovered = (await client.get('/companion/v1/messages', headers=headers)).json()
+            assert recovered['receipt'] == {'request_id': body['request_id'], 'status': 'accepted'}
+            count = len(llm.requests)
+            assert (await client.post('/companion/v1/chat', json=body)).status_code == 409
+            assert len(llm.requests) == count
+        if mode == 'attachment':
+            assert history['messages'][0]['attachments'] == [item]
+            assert any('actual entry attachment' in row['content'] for row in llm.requests[-1] if row['role'] == 'user')
 
 
 async def test_delivered_reminder_is_visible_in_conversation(pipeline):
@@ -367,10 +400,9 @@ async def test_approved_tool_result_is_visible_in_conversation(pipeline):
     db, orch, _, _ = pipeline
     channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
     await db.kv_set(channel.key(), '0')
-    await orch._on_approval_decided({
-        'id': 'fixture-approval', 'status': 'approved', 'channel_key': channel.key(),
-        'tool_name': 'calculate', 'args': {'expression': '21*2'},
-    })
+    await orch.approval.request('calculate', {'expression': '21*2'}, channel, 'owner', '本人')
+    item, = await orch.approval.list('pending')
+    assert await orch.approval.decide(item['id'], 'approve', 'owner')
     history = await orch._load_history(channel.key())
     assert len(history) == 1 and '42' in history[0].content
     row = await db.query_one('SELECT plugin_derived, origin FROM messages WHERE channel_key=?', (channel.key(),))
@@ -751,3 +783,43 @@ async def test_tool_retries_only_when_safe(pipeline, monkeypatch, case):
     assert executions == (1 if case == 'repeat-write' else 2)
     assert rounds == (2 if case == 'repeat-error' else 3)
     assert ('读取成功' if case == 'transient' else '没有新进展') in str(qq.sent)
+
+
+async def test_companion_chat_tool_routes_to_authenticated_devices_qq_account(pipeline, monkeypatch):
+    import time
+
+    from botheart.agent.types import AgentResult
+
+    monkeypatch.setattr(settings, 'rate_cool_down_s', 0)
+
+    db, orch, _, qq = pipeline
+    owner = await orch.identity.resolve(Platform.QQBOT, 'first-account', '本人')
+    await db.execute("UPDATE bindings SET is_owner=1 WHERE platform='qqbot' AND external_id='first-account'")
+    await db.execute(
+        "INSERT INTO bindings(platform,external_id,person_id,is_owner) VALUES('qqbot','second-account',?,1)", (owner.id,),
+    )
+    devices = CompanionDevices(db)
+    first = await devices.redeem(await devices.issue('qqbot', 'first-account'))
+    second = await devices.redeem(await devices.issue('qqbot', 'second-account'))
+    first_key, second_key = 'qqbot:private:first-account', 'qqbot:private:second-account'
+    await db.kv_set(first_key, '0')
+    await db.kv_set(second_key, '0')
+
+    async def generate(msg, person):
+        arguments = json.dumps({'content': msg.raw_text, 'delay_minutes': 1}, ensure_ascii=False)
+        return AgentResult(text=await orch.plugins.invoke_tool('schedule_reminder', arguments, msg=msg), tool_calls=1)
+
+    monkeypatch.setattr(orch, '_generate_reply', generate)
+    app = FastAPI()
+    app.include_router(companion_router(db, orch))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='https://example.invalid') as client:
+        for token, content in ((first, '第一部设备的提醒'), (second, '第二部设备的提醒')):
+            response = await client.post('/companion/v1/chat', headers={'Authorization': 'Bearer ' + token},
+                                         json={'text': content})
+            assert response.status_code == 200 and '配对的 QQ 私聊' in response.json()['reply']
+    await db.execute('UPDATE scheduled_tasks SET run_at=? WHERE channel_key IN (?,?)', (time.time() - 1, first_key, second_key))
+    await SchedulerService(db, orch.adapters)._fire_due()
+    assert {(channel.key(), segments[0].data['text']) for channel, segments in qq.sent} == {
+        (first_key, '⏰ 提醒：第一部设备的提醒'), (second_key, '⏰ 提醒：第二部设备的提醒'),
+    }
+    assert len(qq.sent) == 2

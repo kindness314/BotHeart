@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -73,9 +74,32 @@ import java.time.format.DateTimeFormatter
 private val calendarZone = ZoneId.of("Asia/Shanghai")
 private val calendarTime = DateTimeFormatter.ofPattern("HH:mm")
 private val calendarDateTime = DateTimeFormatter.ofPattern("M月d日 HH:mm")
+private val calendarFullDateTime = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
 private val weekdays = listOf("一", "二", "三", "四", "五", "六", "日")
 
-private data class CalendarEvent(
+internal data class CalendarReminderRule(val fromDays: Int, val toDays: Int, val clock: String) {
+    fun label(): String = when {
+        fromDays == 0 -> "当天 $clock 提醒"
+        fromDays == toDays -> "提前 $fromDays 天 $clock 提醒"
+        toDays == 0 -> "提前 $fromDays 天至当天，每天 $clock 提醒"
+        else -> "提前 $fromDays–$toDays 天每天 $clock 提醒"
+    }
+}
+
+internal data class CalendarReminders(val minutes: Int?, val snoozedUntil: OffsetDateTime?, val rules: List<CalendarReminderRule>) {
+    val configured: Boolean get() = minutes != null || snoozedUntil != null || rules.isNotEmpty()
+
+    fun labels(deadline: Boolean): List<String> = buildList {
+        when {
+            snoozedUntil != null -> add("固定提醒已延后至 ${snoozedUntil.format(calendarDateTime)}")
+            minutes == 0 -> add(if (deadline) "截止时提醒" else "开始时提醒")
+            minutes != null -> add("提前 $minutes 分钟提醒")
+        }
+        rules.forEach { add(it.label()) }
+    }
+}
+
+internal data class CalendarEvent(
     val id: String?,
     val title: String,
     val day: LocalDate?,
@@ -86,8 +110,12 @@ private data class CalendarEvent(
     val personal: Boolean,
     val online: Boolean,
     val cancelled: Boolean,
-    val reminder: Int?,
+    val completedAt: OffsetDateTime?,
+    val deadline: Boolean,
+    val reminders: CalendarReminders,
 ) {
+    val active: Boolean get() = !cancelled && completedAt == null
+    val editable: Boolean get() = personal && id != null && active
     val timeLabel: String get() = start?.let { begins ->
         val from = begins.format(calendarTime)
         end?.let { "$from–${if (it.toLocalDate() == begins.toLocalDate()) it.format(calendarTime) else it.format(calendarDateTime)}" } ?: from
@@ -96,7 +124,7 @@ private data class CalendarEvent(
 }
 
 private data class BotCalendar(val events: List<CalendarEvent>, val status: String?, val updated: Instant?,
-                               val periods: List<TimetableBand>, val supportsMetadata: Boolean)
+                               val periods: List<TimetableBand>, val supportsMetadata: Boolean, val supportsPatch: Boolean)
 
 private fun JSONObject.valueOrNull(key: String): String? = if (isNull(key)) null else getString(key)
 
@@ -117,6 +145,12 @@ private fun JSONArray.calendarEvents(personal: Boolean): List<CalendarEvent> = L
         "exam" -> "考试"
         else -> "教务日程"
     }
+    val rules = row.optJSONArray("reminder_rules")?.let { items ->
+        List(items.length()) { i ->
+            val rule = items.getJSONObject(i)
+            CalendarReminderRule(rule.getInt("from_days_before"), rule.getInt("to_days_before"), rule.getString("clock"))
+        }
+    }.orEmpty()
     CalendarEvent(
         id = row.valueOrNull("id"),
         title = row.getString("title"),
@@ -128,7 +162,9 @@ private fun JSONArray.calendarEvents(personal: Boolean): List<CalendarEvent> = L
         personal = personal,
         online = row.optString("attendance") == "online",
         cancelled = row.optBoolean("cancelled"),
-        reminder = if (row.isNull("minutes")) null else row.getInt("minutes"),
+        completedAt = stamp("completed_at"),
+        deadline = row.optBoolean("deadline"),
+        reminders = CalendarReminders(if (row.isNull("minutes")) null else row.getInt("minutes"), stamp("remind_at"), rules),
     )
 }
 
@@ -145,7 +181,7 @@ private fun readCalendar(connection: ChatConnection): BotCalendar {
                 TimetableBand(period.getInt("number").toString(), timetableMinute(period.getString("start")),
                     timetableMinute(period.getString("end")))
             }
-        }.orEmpty(), response.optBoolean("supports_event_metadata"))
+        }.orEmpty(), response.optBoolean("supports_event_metadata"), response.optBoolean("supports_agenda_patch"))
 }
 
 @Composable
@@ -192,7 +228,7 @@ internal fun CompanionCalendarPage(connection: ChatConnection?) {
 
     fun CalendarEvent.occursOn(date: LocalDate): Boolean = day == date ||
         (day?.isBefore(date) == true && end?.isAfter(date.atStartOfDay(calendarZone).toOffsetDateTime()) == true)
-    fun activeCount(date: LocalDate): Int? = snapshot?.events?.count { !it.cancelled && it.occursOn(date) }
+    fun activeCount(date: LocalDate): Int? = snapshot?.events?.count { it.active && it.occursOn(date) }
     val byDay = remember(snapshot) { snapshot?.events.orEmpty().groupBy { it.day } }
     val days = remember(snapshot, selected) { snapshot?.events.orEmpty().filter { it.occursOn(selected) } }
     val inlineAgenda = !monthView && !timetableView
@@ -201,7 +237,7 @@ internal fun CompanionCalendarPage(connection: ChatConnection?) {
     fun moveMonth(offset: Long) { selectedDate = selected.plusMonths(offset).toString() }
     val nextDay = remember(selected, byDay) {
         byDay.entries.asSequence()
-            .filter { (date, events) -> date != null && date.isAfter(selected) && events.any { !it.cancelled } }
+            .filter { (date, events) -> date != null && date.isAfter(selected) && events.any { it.active } }
             .mapNotNull { it.key }.minOrNull()
     }
     val weekStart = selected.minusDays((selected.dayOfWeek.value - 1).toLong())
@@ -219,6 +255,7 @@ internal fun CompanionCalendarPage(connection: ChatConnection?) {
     val weekItems = remember(snapshot, weekStart, showGrid) {
         if (!showGrid) return@remember emptyList<TimetableItem>()
         snapshot?.events.orEmpty().flatMap { event ->
+            if (event.completedAt != null) return@flatMap emptyList()
             val start = event.start ?: return@flatMap emptyList()
             (0L..6L).mapNotNull { offset ->
                 val date = weekStart.plusDays(offset)
@@ -381,30 +418,34 @@ internal fun CompanionCalendarPage(connection: ChatConnection?) {
                         else undated.forEach { event -> CalendarEventRow(event) { detail = event } }
                     }
                 }
+                if (inlineAgenda && !dayView && connection != null) CalendarBusySection(connection)
             }
         }
     }
     detail?.let { event ->
         AlertDialog(onDismissRequest = { detail = null }, title = { Text(event.title) }, text = {
             val date = event.day?.toString() ?: "日期待定"
-            val reminder = when (event.reminder) { null -> "无提醒"; 0 -> "开始时提醒"; else -> "提前 ${event.reminder} 分钟提醒" }
+            val reminder = when {
+                event.cancelled -> listOf("已跳过")
+                event.completedAt != null -> listOf("已完成 · ${event.completedAt.format(calendarFullDateTime)}")
+                else -> event.reminders.labels(event.deadline).ifEmpty { listOf("无提醒") }
+            }
             val metadata = event.metadata
-            Text(listOfNotNull(metadata.category, "$date · ${event.timeLabel}", event.placeLabel.ifBlank { null },
+            val labels = listOfNotNull(metadata.category, "$date · ${event.timeLabel}", event.placeLabel.ifBlank { null },
                 metadata.important?.let { if (it) "重要" else "不重要" },
-                metadata.urgent?.let { if (it) "紧急" else "不紧急" },
-                if (event.cancelled) "已跳过" else reminder).joinToString("\n"))
+                metadata.urgent?.let { if (it) "紧急" else "不紧急" }) + reminder
+            Text(labels.joinToString("\n"), Modifier.verticalScroll(rememberScrollState()))
         }, confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } },
             dismissButton = {
-                if (event.personal && event.id != null) {
+                if (event.editable && connection != null) {
                     TextButton(onClick = { detail = null; editingEvent = event; editing = true }) { Text("编辑") }
                 }
             })
     }
     if (editing && connection != null) {
-        val event = editingEvent
-        CalendarEditDialog(connection, event?.id, event?.title.orEmpty(), event?.start,
-            event?.reminder, selected, event?.end, event?.metadata ?: AgendaEventMetadata(),
-            supportsMetadata = snapshot?.supportsMetadata == true, onDismiss = { editing = false }, onSaved = { date ->
+        CalendarEditDialog(connection, editingEvent, selected,
+            supportsMetadata = snapshot?.supportsMetadata == true, supportsPatch = snapshot?.supportsPatch == true,
+            onDismiss = { editing = false }, onSaved = { date ->
                 editing = false
                 selectedDate = date.toString()
                 revision++
@@ -529,7 +570,12 @@ private fun CalendarEventRow(event: CalendarEvent, date: LocalDate? = event.day,
                              showCategory: Boolean = true, onOpen: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val continuing = event.start != null && date != null && event.start.toLocalDate().isBefore(date)
-    val secondary = listOf(if (showCategory) event.metadata.category else "", event.placeLabel, if (event.cancelled) "已跳过" else "")
+    val state = when {
+        event.cancelled -> "已跳过"
+        event.completedAt != null -> "已完成"
+        else -> ""
+    }
+    val secondary = listOf(if (showCategory) event.metadata.category else "", event.placeLabel, state)
         .filter(String::isNotBlank).joinToString(" · ")
     Row(Modifier.fillMaxWidth().heightIn(min = 64.dp)
         .clickable(role = Role.Button, onClickLabel = "查看日程详情", onClick = onOpen)
@@ -544,13 +590,13 @@ private fun CalendarEventRow(event: CalendarEvent, date: LocalDate? = event.day,
                         else -> null
                     }
                 }
-                Text(start, style = MaterialTheme.typography.labelLarge, color = if (event.cancelled) colors.onSurfaceVariant else colors.primary)
+                Text(start, style = MaterialTheme.typography.labelLarge, color = if (event.active) colors.primary else colors.onSurfaceVariant)
                 if (end != null) Text(end, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(event.title, style = MaterialTheme.typography.bodyLarge,
-                color = if (event.cancelled) colors.onSurfaceVariant else colors.onSurface)
+                color = if (event.active) colors.onSurface else colors.onSurfaceVariant)
             if (secondary.isNotBlank()) Text(secondary, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
     }

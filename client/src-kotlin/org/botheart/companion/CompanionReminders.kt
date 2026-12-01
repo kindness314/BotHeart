@@ -5,7 +5,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -20,12 +22,11 @@ internal fun CompanionRemindersPage(
     val store = remember(activity) { FocusStore(activity) }
     var bedtimeEnabled by remember(store) { mutableStateOf(store.bedtimeEnabled()) }
     var bedtimeStatus by remember(store) { mutableStateOf(store.bedtimeStatus()) }
-    var mailEnabled by remember(activity) { mutableStateOf(MailAlertJob.enabled(activity)) }
+    val mailEnabled by rememberMailAlertEnabled(activity)
     var mailPermission by remember(activity) { mutableStateOf(MailAlertJob.notificationsAllowed(activity)) }
     MonitorOnResume(activity) {
         bedtimeEnabled = store.bedtimeEnabled()
         bedtimeStatus = store.bedtimeStatus()
-        mailEnabled = MailAlertJob.enabled(activity)
         mailPermission = MailAlertJob.notificationsAllowed(activity)
     }
     MonitorPage {
@@ -52,11 +53,10 @@ internal fun CompanionRemindersPage(
 
 @Composable
 internal fun CompanionMailAlertsPage(activity: ComponentActivity, paired: Boolean, openNotifications: () -> Unit) {
-    var enabled by remember(activity) { mutableStateOf(MailAlertJob.enabled(activity)) }
+    val enabled by rememberMailAlertEnabled(activity)
     var canNotify by remember(activity) { mutableStateOf(MailAlertJob.notificationsAllowed(activity)) }
     var scheduleFailed by remember(activity) { mutableStateOf(false) }
     MonitorOnResume(activity) {
-        enabled = MailAlertJob.enabled(activity)
         canNotify = MailAlertJob.notificationsAllowed(activity)
     }
     MonitorPage {
@@ -79,14 +79,22 @@ internal fun CompanionMailAlertsPage(activity: ComponentActivity, paired: Boolea
                         scheduleFailed = false
                         if (enabled) {
                             MailAlertJob.disable(activity)
-                            enabled = false
                         } else {
-                            enabled = MailAlertJob.enable(activity)
-                            scheduleFailed = !enabled
+                            scheduleFailed = !MailAlertJob.enable(activity)
                         }
                     },
                 ) { Text(if (enabled) "关闭邮件提醒" else "开启邮件提醒") }
             }
         }
     }
+}
+
+@Composable
+private fun rememberMailAlertEnabled(activity: ComponentActivity): State<Boolean> {
+    val enabled = remember(activity) { mutableStateOf(MailAlertJob.enabled(activity)) }
+    DisposableEffect(activity) {
+        val unsubscribe = MailAlertJob.observeEnabled(MailAlertJob.prefs(activity)) { enabled.value = it }
+        onDispose { unsubscribe.run() }
+    }
+    return enabled
 }

@@ -15,19 +15,30 @@ import android.content.SharedPreferences;
 import android.net.Uri;
 
 import java.util.UUID;
+import java.util.function.Consumer;
 
 public final class MailAlertJob extends JobService {
     private static final String CHANNEL = "mail_alerts";
     private static final int PERIODIC = 731, INITIAL = 732, NOTICE = 733;
+    private static final String ENABLED = "enabled";
     private Thread worker;
     private JobParameters running;
 
-    private static SharedPreferences prefs(Context context) {
+    static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(CHANNEL, MODE_PRIVATE);
     }
 
     static boolean enabled(Context context) {
-        return prefs(context).getBoolean("enabled", false);
+        return prefs(context).getBoolean(ENABLED, false);
+    }
+
+    static Runnable observeEnabled(SharedPreferences settings, Consumer<Boolean> observer) {
+        SharedPreferences.OnSharedPreferenceChangeListener listener = (prefs, key) -> {
+            if (key == null || ENABLED.equals(key)) observer.accept(prefs.getBoolean(ENABLED, false));
+        };
+        settings.registerOnSharedPreferenceChangeListener(listener);
+        observer.accept(settings.getBoolean(ENABLED, false));
+        return () -> settings.unregisterOnSharedPreferenceChangeListener(listener);
     }
 
     static boolean notificationsAllowed(Context context) {
@@ -45,7 +56,7 @@ public final class MailAlertJob extends JobService {
         if (scheduler.schedule(periodic) != JobScheduler.RESULT_SUCCESS) return false;
         var initial = new JobInfo.Builder(INITIAL, component).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build();
         if (scheduler.schedule(initial) != JobScheduler.RESULT_SUCCESS || !prefs(context).edit().clear()
-                .putBoolean("enabled", true).putString("generation", UUID.randomUUID().toString()).commit()) {
+                .putBoolean(ENABLED, true).putString("generation", UUID.randomUUID().toString()).commit()) {
             disable(context);
             return false;
         }

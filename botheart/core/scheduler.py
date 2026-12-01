@@ -36,6 +36,7 @@ _ACTIVE_TASKS = "SELECT * FROM scheduled_tasks WHERE status='active'"
 
 _SOURCE_LABELS = {'personal-agenda': '个人日程', 'ysu-agenda': '校园日程',
                   'ysu-personal-agenda': '个人日程调整', 'ysu': '课程提醒'}
+_QQ_CALENDAR_ORIGINS = frozenset({'personal-agenda', 'ysu-agenda', 'ysu-personal-agenda', 'ysu'})
 
 
 def reminder_source_label(origin: str) -> str:
@@ -116,8 +117,8 @@ class SchedulerService:
             if run_at <= now:
                 if now - run_at <= 120:
                     unchanged = await self.db.execute_mod(
-                        "UPDATE scheduled_tasks SET valid_until=? WHERE id=? AND status='active' AND run_at=?",
-                        (valid_until, task_id, run_at),
+                        "UPDATE scheduled_tasks SET valid_until=?,content=? WHERE id=? AND status IN ('active','claimed') AND run_at=?",
+                        (valid_until, content, task_id, run_at),
                     )
                     if unchanged:
                         retained.add(task_id)
@@ -127,11 +128,12 @@ class SchedulerService:
                 "INSERT INTO scheduled_tasks(id,channel_key,kind,run_at,content,created_at,origin,valid_until)"
                 " VALUES(?,?,'source',?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET"
                 " run_at=excluded.run_at,content=excluded.content,valid_until=excluded.valid_until,status='active'"
-                " WHERE scheduled_tasks.status!='done'",
+                " WHERE scheduled_tasks.status!='done' AND (scheduled_tasks.status!='claimed' OR scheduled_tasks.run_at!=excluded.run_at)",
                 (task_id, channel_key, run_at, content, now, origin, valid_until),
             )
         active = await self.db.query(
-            _ACTIVE_TASKS + " AND origin=? AND channel_key=?", (origin, channel_key),
+            "SELECT id FROM scheduled_tasks WHERE status IN ('active','claimed') AND origin=? AND channel_key=?",
+            (origin, channel_key),
         )
         for row in active:
             if row['id'] not in retained:
@@ -314,13 +316,16 @@ class SchedulerService:
             await asyncio.sleep(_TICK_SECONDS)
 
     async def _record_occurrence(self, row: dict, at: float, now: float, state: str,
-                                 following: float | None) -> bool:
+                                 following: float | None, *, defer_finish: bool = False) -> bool:
         claimed = await self.db.execute_mod(
             "INSERT OR IGNORE INTO reminder_deliveries(reminder_id,channel_key,scheduled_at,recorded_at,content,state)"
             " VALUES(?,?,?,?,?,?)", (row["id"], row["channel_key"], at, now, row["content"], state),
         )
         if not claimed:
             return False
+        if defer_finish:
+            await self.db.execute("UPDATE scheduled_tasks SET status='claimed' WHERE id=?", (row["id"],))
+            return True
         day = from_ts(at).date().isoformat()
         if row["kind"] == "daily" and state != "skipped":
             await self.db.execute("UPDATE scheduled_tasks SET last_fired_date=? WHERE id=?", (day, row["id"]))
@@ -358,47 +363,68 @@ class SchedulerService:
                     return
                 origin = row['origin']
                 channel_key = row['channel_key']
+                retry_offline = origin in _QQ_CALENDAR_ORIGINS and channel_key.startswith(('qq:', 'qqbot:'))
+                if retry_offline:
+                    now = time.time()
                 stale = (now > row['valid_until'] or now - at > 120) if origin else (
                     now - at >= _DELIVERY_RETRY_SECONDS
                 )
                 expired = row['until_date'] and today > row['until_date']
                 claim_state = 'stale' if stale else 'expired' if expired else 'unknown'
-                if not origin and claim_state == 'unknown':
-                    state, channel, adapter = await self._delivery_target(channel_key)
-                    if state:
+                if claim_state == 'unknown':
+                    permission = self.source_permissions.get(origin) if origin else None
+                    if origin and (permission is None or not await permission(channel_key)):
+                        state, channel, adapter = 'blocked', None, None
+                    else:
+                        state, channel, adapter = await self._delivery_target(channel_key)
+                    if not origin and state:
                         return
-                    # Production network adapters expose their live connection state locally.
-                    connected = getattr(adapter, 'connected', None)
-                    if connected is None:
-                        connected = (await adapter.get_profile()).connected
-                    if not connected:
+                    if retry_offline and channel is not None and adapter is None:
                         return
-                    # Keep this target for dispatch. The gate and durable claim share the write lock.
+                    if (retry_offline or not origin) and adapter is not None:
+                        # Network adapters expose live connection state without sending a request.
+                        connected = getattr(adapter, 'connected', None)
+                        if connected is None:
+                            connected = (await adapter.get_profile()).connected
+                        if not connected:
+                            return
+                    claim_state = state or claim_state
                 following = None
                 if row['kind'] == 'recurring' and not expired:
                     following = _next_at(row['time_of_day'], row['weekdays'], row['until_date'], now)
-                if not await self._record_occurrence(row, at, now, claim_state, following) or claim_state != 'unknown':
+                defer_finish = retry_offline and claim_state == 'unknown'
+                if not await self._record_occurrence(row, at, now, claim_state, following, defer_finish=defer_finish):
+                    return
+                if claim_state != 'unknown':
                     return
                 # The claim advances a recurring rule, so its active status alone cannot exclude cancellation.
                 self._in_flight.add(task_id)
                 dispatch = True
 
-            if origin:
-                permission = self.source_permissions.get(origin)
-                if permission is None or not await permission(channel_key):
-                    state, channel, adapter = 'blocked', None, None
-                else:
-                    state, channel, adapter = await self._delivery_target(channel_key)
-            receipt = ''
-            if not state:
-                content = row['content']
-                if not origin and now - at > 300:
-                    content = f'（原定 {from_ts(at):%H:%M}，迟到）{content}'
-                state, receipt = await self._deliver(adapter, channel, content)
-            await self.db.execute(
-                'UPDATE reminder_deliveries SET state=?,receipt=?,recorded_at=? WHERE reminder_id=? AND scheduled_at=?',
-                (state, receipt, time.time(), task_id, at),
-            )
+            content = row['content']
+            if not origin and now - at > 300:
+                content = f'（原定 {from_ts(at):%H:%M}，迟到）{content}'
+            state, receipt = await self._deliver(adapter, channel, content)
+            async with self.db.transaction():
+                if defer_finish and state == 'offline':
+                    # No send was attempted. Release only this claim; a concurrent source edit
+                    # can cancel the occurrence while the adapter is selecting how to send.
+                    await self.db.execute(
+                        'DELETE FROM reminder_deliveries WHERE reminder_id=? AND scheduled_at=?', (task_id, at),
+                    )
+                    await self.db.execute(
+                        "UPDATE scheduled_tasks SET status='active' WHERE id=? AND status='claimed'", (task_id,),
+                    )
+                    return
+                await self.db.execute(
+                    'UPDATE reminder_deliveries SET state=?,receipt=?,recorded_at=? WHERE reminder_id=? AND scheduled_at=?',
+                    ('failed' if state == 'offline' else state, receipt, time.time(), task_id, at),
+                )
+                if defer_finish:
+                    await self.db.execute(
+                        "UPDATE scheduled_tasks SET status='done' WHERE id=? AND run_at=? AND status IN ('claimed','cancelled','active')",
+                        (task_id, at),
+                    )
         finally:
             if dispatch:
                 self._in_flight.remove(task_id)
@@ -413,18 +439,26 @@ class SchedulerService:
             return 'blocked', None, None
         adapter = self.adapters.get(channel.platform) if self.adapters else None
         if adapter is None:
-            return 'failed', None, None
+            return 'failed', channel, None
         return '', channel, adapter
 
     async def _deliver(self, adapter, channel: ChatChannel, content: str) -> tuple[str, str]:
         text = f"⏰ 提醒：{content}"
+        segments = [text_segment(text)]
+        send = getattr(adapter, 'send_proactive', None) or adapter.send
         try:
-            response = await adapter.send(channel, [text_segment(text)])
+            response = await send(channel, segments)
         except Exception:
             log.warning('提醒发送结果未知: %s', channel.key(), exc_info=True)
             return "unknown", ""
+        if getattr(response, 'delivery_offline', False):
+            return 'offline', ''
+        if getattr(response, 'delivery_blocked', False):
+            return 'blocked', ''
         receipt = getattr(response, "group_msg_id", "") or ""
-        if extract_text(getattr(response, "segments", [])) == text.strip() and (receipt or channel.platform == Platform.CONSOLE):
-            await record_feature_message(self.db, channel, text, [text_segment(text)], str(receipt), origin='reminder')
+        if (getattr(response, 'channel', None) == channel and not getattr(response, 'delivery_uncertain', False)
+                and extract_text(getattr(response, 'segments', [])) == text.strip()
+                and (receipt or channel.platform == Platform.CONSOLE)):
+            await record_feature_message(self.db, channel, text, response.segments, str(receipt), origin='reminder')
             return "sent", receipt
         return "unknown", receipt

@@ -47,7 +47,37 @@ public class FocusRuleTest {
             throw new AssertionError("threshold at exam start must be rejected");
         } catch (IllegalArgumentException expected) { }
         bedtimeRepeatsAfterAnAlert();
-        System.out.println("12 focus rule assertions passed");
+        manualClockChangeRetainsDeliveredThreshold();
+        finalSampleMeasuresTheFullWindow();
+        System.out.println("Focus rule assertions passed");
+    }
+
+    private static void manualClockChangeRetainsDeliveredThreshold() {
+        var rule = new FocusRule(100, 400, 60, Set.of("game"));
+        var tracker = new FocusRule.Tracker(rule);
+        var initial = List.of(event(100, RESUME, "game"), event(160, PAUSE, "game"));
+        check(tracker.measure(initial, 175), "first interval is reported");
+        tracker.target = 120;
+
+        var rebuilt = tracker.replay();
+        check(!rebuilt.measure(initial, 200), "replaying history after a clock change must not repeat the first alert");
+        check(rebuilt.measure(List.of(event(200, RESUME, "game")), 260), "another interval still triggers the next alert");
+    }
+
+    private static void finalSampleMeasuresTheFullWindow() {
+        var manual = new FocusRule.Tracker(new FocusRule(100, 200, 60, Set.of("game")));
+        check(!manual.measure(List.of(event(140, RESUME, "game")), 199), "manual threshold not yet reached");
+        check(!manual.finalSample(199), "the preceding manual result must leave the session running");
+        check(manual.measure(List.of(), 250), "the final manual sample includes the last millisecond");
+        check(manual.finalSample(250), "manual mode can finish after its final result");
+        check(manual.meter.usedMillis() == 60, "usage after the deadline does not contribute");
+
+        var study = new FocusRule.Tracker(FocusRule.study(100, 60_102, Set.of("notes"), 1));
+        check(!study.measure(List.of(event(101, RESUME, "game")), 60_101), "study threshold not yet reached");
+        check(!study.finalSample(60_101), "the preceding study result must leave the session running");
+        check(study.measure(List.of(), 70_000), "the final study sample reaches the threshold at the deadline");
+        check(study.finalSample(70_000), "study mode can finish after its final result");
+        check(study.meter.usedMillis() == 60_001, "the study sample also stops at the deadline");
     }
 
     private static void bedtimeRepeatsAfterAnAlert() {

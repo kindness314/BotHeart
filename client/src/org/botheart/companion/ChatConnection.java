@@ -8,8 +8,12 @@ import android.util.Base64;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Locale;
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -18,9 +22,27 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
-record ChatConnection(String origin, String token) {
+record ChatConnection(String origin, String token, String identity) {
     private static final String KEY = "botheart-device-key";
     private static final String AES = "AES/GCM/NoPadding";
+
+    ChatConnection(String origin, String token) { this(origin, token, ""); }
+
+    ChatConnection {
+        if (identity.length() > 128 || identity.contains("\n")) throw new IllegalArgumentException("Invalid chat identity");
+    }
+
+    String scope() {
+        var uri = URI.create(origin);
+        String service = uri.getHost().toLowerCase(Locale.ROOT) + ":" + (uri.getPort() < 0 ? 443 : uri.getPort());
+        String binding = identity.isEmpty() ? "token:" + token : "chat:" + identity;
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest((service + "\n" + binding).getBytes(StandardCharsets.UTF_8));
+            return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new AssertionError(unavailable);
+        }
+    }
 
     static String validateOrigin(String input) {
         URI uri = URI.create(input.strip());
@@ -40,6 +62,11 @@ record ChatConnection(String origin, String token) {
         return call(method, route, body, requestId, null);
     }
 
+    JSONObject messages(String requestId, String before) throws Exception {
+        String route = before == null ? "messages" : "messages?before=" + URLEncoder.encode(before, StandardCharsets.UTF_8);
+        return call("GET", route, null, requestId);
+    }
+
     JSONObject mailAlerts(String cursor) throws Exception {
         return call("GET", "mail-alerts", null, null, cursor);
     }
@@ -50,8 +77,9 @@ record ChatConnection(String origin, String token) {
         catch (IOException failure) { throw new NotSent(failure); }
         connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(10_000);
-        connection.setReadTimeout(switch (route) {
+        connection.setReadTimeout(method.equals("DELETE") && route.startsWith("attachments/") ? 10_000 : switch (route) {
             case "study" -> 10_000;
+            case "attachments/storage" -> 10_000;
             case "mail-alerts" -> 30_000;
             default -> 180_000;
         });
@@ -73,9 +101,12 @@ record ChatConnection(String origin, String token) {
             }
             int code = connection.getResponseCode();
             if (code == 204) return new JSONObject();
-            if (code != 200 && !(code == 201 && route.equals("attachments"))) throw new Failure(code);
+            if (code != 200 && !(code == 201 && route.equals("attachments"))) {
+                throw new Failure(code, connection.getHeaderField("X-BotHeart-Error"));
+            }
             try (var in = connection.getInputStream()) {
-                int limit = route.startsWith("attachments/") ? 17_000_000 : route.equals("mail-alerts") ? 512 : 4_000_000;
+                int limit = route.startsWith("attachments/") && !route.equals("attachments/storage")
+                        ? 17_000_000 : route.equals("mail-alerts") ? 512 : 4_000_000;
                 byte[] bytes = in.readNBytes(limit + 1);
                 if (bytes.length > limit) throw new IOException("Response too large");
                 return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
@@ -89,7 +120,8 @@ record ChatConnection(String origin, String token) {
 
     static final class Failure extends IOException {
         final int code;
-        Failure(int code) { this.code = code; }
+        final String reason;
+        Failure(int code, String reason) { this.code = code; this.reason = reason; }
     }
 
     private static SecretKey key(boolean create) throws Exception {
@@ -107,9 +139,10 @@ record ChatConnection(String origin, String token) {
         var cipher = Cipher.getInstance(AES);
         cipher.init(Cipher.ENCRYPT_MODE, key(true));
         cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+        byte[] credential = (identity + "\n" + token).getBytes(StandardCharsets.UTF_8);
         var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
         if (!prefs.edit().putString("origin", origin).putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
-                .putString("token", Base64.encodeToString(cipher.doFinal(token.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP)).commit()) {
+                .putString("token", Base64.encodeToString(cipher.doFinal(credential), Base64.NO_WRAP)).commit()) {
             throw new IOException("Unable to save device credential");
         }
     }
@@ -128,7 +161,10 @@ record ChatConnection(String origin, String token) {
             var cipher = Cipher.getInstance(AES);
             cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
             cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
-            return new ChatConnection(origin, new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8));
+            String credential = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+            int separator = credential.indexOf('\n');
+            return separator < 0 ? new ChatConnection(origin, credential)
+                    : new ChatConnection(origin, credential.substring(separator + 1), credential.substring(0, separator));
         } catch (Exception failure) {
             if (isPermanent(failure)) throw new Corrupt(failure);
             throw failure;

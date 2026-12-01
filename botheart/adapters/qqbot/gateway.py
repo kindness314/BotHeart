@@ -19,6 +19,8 @@ import asyncio
 import contextlib
 import json
 import time
+from collections import deque
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import websockets
@@ -53,6 +55,23 @@ _FATAL_CODES = {
 _SESSION_CLEAR_CODES = {4006, 4007, 4009, *range(4900, 4914)}
 _REFRESH_TOKEN_CODES = {4004, *_SESSION_CLEAR_CODES}
 _RATE_LIMIT_CODES = {4008}
+
+
+@dataclass
+class _EventLane:
+    events: deque[tuple[str, dict, asyncio.Task | None]] = field(default_factory=deque)
+    worker: asyncio.Task | None = None
+
+
+def _event_channel(event_type: str, data: dict) -> tuple[str, str] | None:
+    if event_type.startswith("GROUP_"):
+        return ("group", str(data.get("group_openid") or ""))
+    if event_type == "C2C_MESSAGE_CREATE":
+        author = data.get("author") or {}
+        return ("c2c", str(author.get("user_openid") or author.get("id") or ""))
+    if event_type in ("C2C_MSG_REJECT", "C2C_MSG_RECEIVE"):
+        return ("c2c", str(data.get("openid") or ""))
+    return None
 
 
 def _close_code_of(exc: BaseException) -> int:
@@ -97,8 +116,7 @@ class QQBotGateway:
         self._stop = False
         self._ws: Any = None
         self._run_task: asyncio.Task | None = None
-        self._event_task: asyncio.Task | None = None
-        self._event_queue: asyncio.Queue | None = None
+        self._event_lanes: dict[tuple[str, str] | None, _EventLane] = {}
         self._send_lock = asyncio.Lock()
         self._attempt_established = False
         self._opened_at: float | None = None
@@ -110,27 +128,30 @@ class QQBotGateway:
         if self._run_task is not None and not self._run_task.done():
             return
         self._stop = False
-        self._event_queue = asyncio.Queue()
-        self._event_task = asyncio.create_task(self._event_worker())
         self._run_task = asyncio.create_task(self._run())
 
-    async def stop(self) -> None:
+    async def stop(self, *, drain_events: bool = False) -> None:
+        """Stop receiving frames before draining the accepted events on reload."""
         self._stop = True
-        tasks = [t for t in (self._run_task, self._event_task) if t is not None]
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        self._run_task = None
-        self._event_task = None
+        if self._run_task is not None:
+            self._run_task.cancel()
+            await asyncio.gather(self._run_task, return_exceptions=True)
+            self._run_task = None
         if self._ws is not None:
             try:
                 await self._ws.close()
             except Exception:
                 log.debug("关闭 QQ 网关连接异常", exc_info=True)
             self._ws = None
-        self.connected = False
+        tasks = [lane.worker for lane in self._event_lanes.values() if lane.worker is not None]
+        if not drain_events:
+            for task in tasks:
+                task.cancel()
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._event_lanes.clear()
+            self.connected = False
 
     # ---------------------------------------------------------------- 主循环
 
@@ -236,7 +257,7 @@ class QQBotGateway:
                 continue
             op = msg.get("op", 0)
             seq = msg.get("s")
-            if seq:
+            if seq is not None:
                 self.last_seq = seq
             if op == _OP_HELLO:
                 continue
@@ -259,16 +280,18 @@ class QQBotGateway:
             event_type = str(msg.get("t") or "")
             if not event_type:
                 continue
-            data = msg.get("d") or {}
+            data = msg.get("d")
+            if data is None:
+                data = {}
+            if not isinstance(data, dict):
+                log.warning("QQ 网关事件数据不是对象，已忽略: %s", event_type)
+                continue
             if event_type == "READY":
                 self.session_id = str(data.get("session_id") or "")
                 self._mark_established()
             elif event_type == "RESUMED":
                 self._mark_established()
-            if self._event_queue is not None:
-                await self._event_queue.put((event_type, data))
-            else:
-                await self._on_event(event_type, data)
+            self._queue_event(event_type, data)
         # 迭代正常结束（对端 1000/1001 优雅关闭）
         return int(ws.close_code or 0)
 
@@ -282,14 +305,31 @@ class QQBotGateway:
                 log.debug("QQ 网关心跳发送失败", exc_info=True)
                 return
 
-    async def _event_worker(self) -> None:
-        """独立消费事件队列：on_event（可能跑 LLM）不阻塞读循环与心跳。"""
-        while self._event_queue is not None:
-            event_type, data = await self._event_queue.get()
-            try:
-                await self._on_event(event_type, data)
-            except Exception:
-                log.exception("QQ 网关事件处理失败: %s", event_type)
+    def _queue_event(self, event_type: str, data: dict) -> None:
+        key = _event_channel(event_type, data)
+        if key is not None:
+            data["_received_at"] = time.time()
+        control = self._event_lanes.get(None) if key is not None else None
+        lane = self._event_lanes.get(key)
+        if lane is None:
+            lane = self._event_lanes[key] = _EventLane()
+        lane.events.append((event_type, data, control.worker if control is not None else None))
+        if lane.worker is None:
+            lane.worker = asyncio.create_task(self._event_worker(key, lane))
+
+    async def _event_worker(self, key: tuple[str, str] | None, lane: _EventLane) -> None:
+        """Handle each conversation in receive order without serializing other conversations."""
+        try:
+            while lane.events:
+                event_type, data, control = lane.events.popleft()
+                try:
+                    if control is not None:
+                        await asyncio.shield(control)
+                    await self._on_event(event_type, data)
+                except Exception:
+                    log.exception("QQ 网关事件处理失败: %s", event_type)
+        finally:
+            del self._event_lanes[key]
 
     # ---------------------------------------------------------------- 内部
 

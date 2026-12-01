@@ -42,7 +42,7 @@ from botheart.memory.continuity_lifecycle import drain_growth_retirements
 from botheart.memory.experience import ExperienceStore
 from botheart.plugins import PluginLoader
 from botheart.sandbox import SandboxManager
-from botheart.schemas.message import ChatChannel, ChannelType, Platform, text_segment
+from botheart.schemas.message import ChatChannel, ChannelType, Platform, Segment, text_segment
 from botheart.tasks import TaskStore
 from botheart.web import WebDeps, create_web_app
 from botheart.web.body_limits import BodyLimit
@@ -623,11 +623,13 @@ class _OrchestratorRef:
 
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
+        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
     ) -> str:
         orch = self._ctx.orchestrator
         if orch is None:
             raise CompanionBusy('编排器尚未就绪')
-        return await orch.handle_companion(channel, person_id, text, receipt=receipt)
+        return await orch.handle_companion(channel, person_id, text, receipt=receipt, attachments=attachments,
+                                           paired_qq=paired_qq)
 
     async def compaction_recovery(self, channel_key: str, *, preview_token: str | None = None) -> dict:
         orch = self._ctx.orchestrator

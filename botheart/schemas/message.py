@@ -68,6 +68,7 @@ class ChatMessage(BaseModel):
     is_self: bool = False  # 是否机器人自己发出的消息（回声）
     trigger: str = "message"  # 触发方式："message" 普通消息 | "poke" 戳一戳
     mentioned: bool = False  # 群聊中是否 @ 了机器人（adapter 剥离 @ 段去噪后，供触发判定）
+    paired_qq: ChatChannel | None = None  # App 服务端校验后绑定的 QQ 私聊会话
 
 
 class OutgoingMessage(BaseModel):
@@ -77,6 +78,8 @@ class OutgoingMessage(BaseModel):
     segments: list[Segment] = Field(default_factory=list)
     group_msg_id: str = ""  # 平台回复链 id，用于连续拆分消息保持回复串
     delivery_uncertain: bool = False
+    delivery_offline: bool = False  # 首条平台消息请求发出前已确认离线，可安全重试
+    delivery_blocked: bool = False  # 平台主动开关关闭，整条消息未尝试发送
 
 
 class PlatformProfile(BaseModel):

@@ -55,10 +55,12 @@ record ChatAttachment(String id, String name, String mime, String localName, Str
         return read(new JSONArray(json), true);
     }
 
-    static File draftDirectory(Context context) { return new File(context.getFilesDir(), "chat-drafts"); }
+    static File draftDirectory(Context context, String scope) {
+        return new File(new File(context.getFilesDir(), "chat-drafts"), scope);
+    }
 
-    static File newDraftFile(Context context, String mime) throws IOException {
-        return temporaryFile(draftDirectory(context), mime);
+    static File newDraftFile(Context context, String scope, String mime) throws IOException {
+        return temporaryFile(draftDirectory(context, scope), mime);
     }
 
     private static File temporaryFile(File directory, String mime) throws IOException {
@@ -67,7 +69,7 @@ record ChatAttachment(String id, String name, String mime, String localName, Str
         return File.createTempFile("part-", extension == null ? ".bin" : "." + extension, directory);
     }
 
-    static ChatAttachment pick(Context context, Uri uri) throws IOException {
+    static ChatAttachment pick(Context context, String scope, Uri uri) throws IOException {
         var resolver = context.getContentResolver();
         String name = "附件";
         try (var cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -80,7 +82,7 @@ record ChatAttachment(String id, String name, String mime, String localName, Str
         }
         if (mime == null) mime = "application/octet-stream";
         if (mime.startsWith("video/")) throw new Invalid("暂不支持视频附件。");
-        var file = newDraftFile(context, mime);
+        var file = newDraftFile(context, scope, mime);
         try (var in = resolver.openInputStream(uri); var out = Files.newOutputStream(file.toPath())) {
             if (in == null) throw new Invalid("无法读取此附件。");
             byte[] buffer = new byte[8192];
@@ -98,17 +100,17 @@ record ChatAttachment(String id, String name, String mime, String localName, Str
         return new ChatAttachment("", name.isBlank() ? "附件" : name, mime, file.getName());
     }
 
-    File localFile(Context context) {
-        return localName.isEmpty() ? null : new File(draftDirectory(context), localName);
+    File localFile(Context context, String scope) {
+        return localName.isEmpty() ? null : new File(draftDirectory(context, scope), localName);
     }
 
-    void deleteLocal(Context context) {
-        var file = localFile(context);
+    void deleteLocal(Context context, String scope) {
+        var file = localFile(context, scope);
         if (file != null) file.delete();
     }
 
-    ChatAttachment upload(Context context, ChatConnection connection) throws Exception {
-        var file = localFile(context);
+    ChatAttachment upload(Context context, String scope, ChatConnection connection) throws Exception {
+        var file = localFile(context, scope);
         if (file == null || !file.isFile() || file.length() <= 0 || file.length() > MAX_BYTES) {
             throw new IOException("附件不可用或超过大小限制");
         }
@@ -123,8 +125,8 @@ record ChatAttachment(String id, String name, String mime, String localName, Str
     ChatAttachment remoteOnly() { return new ChatAttachment(id, name, mime, "", thumbnail); }
     ChatAttachment localOnly() { return new ChatAttachment("", name, mime, localName); }
 
-    File viewerFile(Context context, ChatConnection connection) throws Exception {
-        var local = localFile(context);
+    File viewerFile(Context context, String scope, ChatConnection connection) throws Exception {
+        var local = localFile(context, scope);
         if (local != null && local.isFile()) return local;
         if (id.isEmpty()) throw new IOException("Attachment unavailable");
         var downloaded = connection.call("GET", "attachments/" + id, null);

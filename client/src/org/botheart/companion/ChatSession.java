@@ -14,24 +14,27 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Keeps a single chat operation alive while Android recreates the UI. */
 final class ChatSession {
     private static final String DEFAULT_ORIGIN = "";
+    static final int DEFAULT_TEXT_LIMIT = 3000;
     private static final String PAIRED = "已配对 · BotHeart 私聊";
     private static final String UNCONFIRMED = "未收到发送回执。请在「更多」中刷新对话。";
     private static final String CREDENTIAL_UNREADABLE = "暂时无法读取设备凭据，请重试。原授权可能仍有效，可在 QQ 撤销。";
     private static ChatSession instance;
 
-    record Line(boolean mine, String text, List<ChatAttachment> attachments) {}
-    record Pending(String id, String origin, String draft, long sentAt, List<ChatAttachment> attachments) {
-        String text() { return draft.strip(); }
+    record Line(String id, boolean mine, String text, List<ChatAttachment> attachments, boolean attachmentRemoved) {}
+    record Pending(String id, String draft, List<ChatAttachment> attachments) {
+        String text() { return textOf(draft); }
     }
-    private record Restored(Pending pending, List<ChatAttachment> staged, String recoveredDraft, boolean readyToCheck,
-                            String origin, ChatConnection connection, boolean corrupt, boolean unreadable) {}
+    record AttachmentStorage(long usedBytes, long sentBytes, long limitBytes) {}
+    private record SavedChat(String scope, SharedPreferences preferences, Pending pending, List<ChatAttachment> staged,
+                             String draft, boolean postStarted) {}
+    private record Restored(String origin, ChatConnection connection, SavedChat saved, boolean corrupt, boolean unreadable) {}
+    private record History(JSONObject response, ChatConnection identified, SavedChat saved) {}
     private record Posted(JSONObject response, List<ChatAttachment> attachments) {}
     private static final class UploadFailed extends IOException {
         UploadFailed(Exception cause) { super(cause); }
@@ -39,7 +42,8 @@ final class ChatSession {
     private static final class TrackingNotSaved extends IOException {}
 
     private final Context context;
-    private final SharedPreferences local;
+    private final SharedPreferences settings;
+    private SharedPreferences conversation;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Set<Runnable> observers = new HashSet<>();
@@ -48,7 +52,8 @@ final class ChatSession {
     ChatConnection connection;
     StudyTask studyFromSend;
     String pairOrigin;
-    String draft;
+    String draft = "";
+    String scope;
     String pairCode = "";
     String status = "";
     boolean busy, sending;
@@ -57,17 +62,22 @@ final class ChatSession {
     List<Line> rows = new ArrayList<>();
     List<ChatAttachment> staged = List.of();
     boolean supportsAttachments;
+    boolean supportsAttachmentStorage;
+    Boolean supportsVoiceTranscription;
+    int maxTextChars = DEFAULT_TEXT_LIMIT;
+    String nextBefore;
+    AttachmentStorage storage;
 
     // Accessed on the main thread by the chat Activity.
-    static ChatSession get(Context context, String savedDraft) {
-        if (instance == null) instance = new ChatSession(context.getApplicationContext(), savedDraft);
+    static ChatSession get(Context context) {
+        if (instance == null) instance = new ChatSession(context.getApplicationContext());
         return instance;
     }
 
-    private ChatSession(Context context, String savedDraft) {
+    private ChatSession(Context context) {
         this.context = context;
-        local = context.getSharedPreferences("chat_state", Context.MODE_PRIVATE);
-        draft = savedDraft;
+        // Old drafts were keyed only by server address. Leave those files and preferences isolated.
+        settings = context.getSharedPreferences("chat_state", Context.MODE_PRIVATE);
         pairOrigin = DEFAULT_ORIGIN;
     }
 
@@ -76,37 +86,19 @@ final class ChatSession {
         observer.run();
         if (!started) {
             started = true;
-            restoreCredential(true);
+            restoreCredential();
         }
     }
 
     void detach(Runnable observer) { observers.remove(observer); }
 
     void retryCredential() {
-        if (!busy && credentialUnreadable) restoreCredential(false);
+        if (!busy && credentialUnreadable) restoreCredential();
     }
 
-    private void restoreCredential(boolean initial) {
+    private void restoreCredential() {
         restoring = true;
         perform("正在读取设备凭据…", () -> {
-            Pending saved = null;
-            List<ChatAttachment> savedStaged = List.of();
-            String recoveredDraft = "";
-            boolean readyToCheck = true;
-            if (initial) {
-                String requestId = local.getString("request_id", null);
-                if (requestId != null) saved = new Pending(requestId, local.getString("request_origin", ""),
-                        local.getString("request_draft", ""), local.getLong("request_sent_at", 0),
-                        ChatAttachment.readStored(local.getString("request_attachments", "[]")));
-                savedStaged = ChatAttachment.readStored(local.getString("staged_attachments", "[]"));
-                recoveredDraft = local.getString("recovered_draft", "");
-                readyToCheck = local.getBoolean("request_post_started", true);
-                var kept = new HashSet<String>();
-                for (var item : savedStaged) kept.add(item.localName());
-                if (saved != null) for (var item : saved.attachments()) kept.add(item.localName());
-                var files = ChatAttachment.draftDirectory(context).listFiles();
-                if (files != null) for (var file : files) if (!kept.contains(file.getName())) file.delete();
-            }
             ChatConnection loaded = null;
             boolean corrupt = false, unreadable = false;
             try {
@@ -117,27 +109,16 @@ final class ChatSession {
             } catch (Exception unavailable) {
                 unreadable = true;
             }
-            var origin = local.getString("pair_origin", loaded == null ? DEFAULT_ORIGIN : loaded.origin());
-            return new Restored(saved, savedStaged, recoveredDraft, readyToCheck, origin, loaded, corrupt, unreadable);
+            var origin = settings.getString("pair_origin", loaded == null ? DEFAULT_ORIGIN : loaded.origin());
+            return new Restored(origin, loaded, loaded == null ? null : readChat(loaded), corrupt, unreadable);
         }, result -> {
             restoring = false;
             credentialUnreadable = result.unreadable();
             pairOrigin = result.origin();
-            if (initial) {
-                pending = result.pending();
-                staged = result.staged();
-                if (draft.isBlank()) draft = result.recoveredDraft();
-                // An Activity bundle may have been saved before this request was submitted.
-                if (pending != null && draft.equals(pending.draft())) draft = "";
-                if (pending != null && !result.readyToCheck()) {
-                    restorePendingDraft(pending, "附件发送已中断，消息已放回输入框。");
-                }
-            }
-            connection = result.connection();
-            if (connection != null) refresh();
+            if (result.connection() != null) activate(result.connection(), result.saved());
             else if (result.unreadable()) status = CREDENTIAL_UNREADABLE;
             else if (result.corrupt()) status = "设备凭据无法读取，请重新配对。";
-            else status = pending == null ? "" : "上一条消息仍待确认。请重新配对后核对。";
+            else status = "";
         }, failure -> {
             restoring = false;
             credentialUnreadable = true;
@@ -145,9 +126,43 @@ final class ChatSession {
         });
     }
 
+    private SavedChat readChat(ChatConnection current) throws Exception {
+        String owner = current.scope();
+        var prefs = context.getSharedPreferences("chat_conversation_" + owner, Context.MODE_PRIVATE);
+        String requestId = prefs.getString("request_id", null);
+        var saved = requestId == null ? null : new Pending(requestId, prefs.getString("request_draft", ""),
+                ChatAttachment.readStored(prefs.getString("request_attachments", "[]")));
+        var savedStaged = ChatAttachment.readStored(prefs.getString("staged_attachments", "[]"));
+        var kept = new HashSet<String>();
+        for (var item : savedStaged) kept.add(item.localName());
+        if (saved != null) for (var item : saved.attachments()) kept.add(item.localName());
+        var files = ChatAttachment.draftDirectory(context, owner).listFiles();
+        if (files != null) for (var file : files) if (!kept.contains(file.getName())) file.delete();
+        return new SavedChat(owner, prefs, saved, savedStaged, prefs.getString("draft", ""),
+                prefs.getBoolean("request_post_started", true));
+    }
+
+    private void activate(ChatConnection current, SavedChat saved) {
+        refresh(installChat(current, saved, PAIRED));
+    }
+
+    private String installChat(ChatConnection current, SavedChat saved, String readyStatus) {
+        connection = current;
+        scope = saved.scope();
+        conversation = saved.preferences();
+        draft = saved.draft();
+        staged = saved.staged();
+        pending = saved.pending();
+        if (pending != null && !saved.postStarted()) {
+            restorePendingDraft(pending, "附件发送已中断，消息已放回输入框。");
+            return status;
+        }
+        return readyStatus;
+    }
+
     boolean saveOrigin(String origin) {
         if (restoring) return false;
-        if (!local.edit().putString("pair_origin", origin).commit()) return false;
+        if (!settings.edit().putString("pair_origin", origin).commit()) return false;
         pairOrigin = origin;
         return true;
     }
@@ -163,18 +178,19 @@ final class ChatSession {
         var endpoint = new ChatConnection(pairOrigin, "");
         perform("正在配对…", () -> {
             var response = endpoint.call("POST", "pair", new JSONObject().put("code", code));
-            var paired = new ChatConnection(endpoint.origin(), response.getString("token"));
-            try { paired.save(context); }
-            catch (Exception failure) {
+            var paired = new ChatConnection(endpoint.origin(), response.getString("token"), response.optString("chat_identity", ""));
+            try {
+                var saved = readChat(paired);
+                paired.save(context);
+                return new Restored(paired.origin(), paired, saved, false, false);
+            } catch (Exception failure) {
                 try { paired.call("DELETE", "device", null); } catch (Exception ignored) { }
                 throw failure;
             }
-            return paired;
         }, paired -> {
-            connection = paired;
             credentialUnreadable = false;
             pairCode = "";
-            refresh();
+            activate(paired.connection(), paired.saved());
         }, error -> status = switch (codeOf(error)) {
             case 401 -> "配对码无效、已过期或已使用，请在 QQ 重新申请。";
             case 429 -> "配对尝试过多，请稍后再试。";
@@ -183,64 +199,116 @@ final class ChatSession {
     }
 
     boolean canCheckPending() {
-        return pending != null && connection != null && connection.origin().equals(pending.origin());
+        return pending != null && connection != null;
     }
 
-    void refresh() {
+    void refresh() { refresh(PAIRED); }
+
+    private void refresh(String readyStatus) { readHistory(null, readyStatus); }
+
+    void loadOlder() {
+        if (nextBefore != null) readHistory(nextBefore, PAIRED);
+    }
+
+    private void readHistory(String before, String readyStatus) {
         if (busy || connection == null) return;
         var current = connection;
-        var checking = canCheckPending() ? pending : null;
-        perform("正在读取对话…", () -> current.call("GET", "messages", null, checking == null ? null : checking.id()),
-                response -> {
-                    var history = response.optJSONArray("messages");
-                    if (history == null) {
-                        status = pendingStatus("无法读取对话，保留当前内容。");
-                        return;
-                    }
-                    var latest = new ArrayList<Line>(history.length());
-                    for (int index = 0; index < history.length(); index++) {
-                        var row = history.optJSONObject(index);
-                        if (row != null) latest.add(new Line("user".equals(row.optString("role")), row.optString("content"),
-                                ChatAttachment.read(row.optJSONArray("attachments"), false)));
-                    }
-                    rows = latest;
-                    supportsAttachments = response.optBoolean("supports_attachments");
-                    if (checking == null) {
-                        status = pendingStatus(PAIRED);
-                    } else if (resolve(checking, response, false) == ChatReceipt.UNCONFIRMED) {
-                        status = response.has("receipt") ? "服务端暂未确认上一条消息。请稍后刷新对话。"
-                                : "服务未返回该消息的回执，发送结果仍待确认。";
-                    }
-                }, error -> {
-                    if (codeOf(error) == 401) authorizationLost();
-                    else status = pendingStatus("无法刷新对话，保留当前内容。");
-                });
+        var checking = before == null && canCheckPending() ? pending : null;
+        // An old credential can learn its chat identity from an authenticated server response.
+        // Keep existing token-scoped state associated with that credential until it is resolved.
+        boolean identify = before == null && current.identity().isEmpty() && pending == null && staged.isEmpty() && draft.isEmpty();
+        perform(before == null ? "正在读取对话…" : "正在读取更早的消息…", () -> {
+            var response = current.messages(checking == null ? null : checking.id(), before);
+            if (identify && response.opt("chat_identity") instanceof String identity && !identity.isEmpty()
+                    && response.optJSONArray("messages") != null) {
+                var identified = new ChatConnection(current.origin(), current.token(), identity);
+                var saved = readChat(identified);
+                identified.save(context);
+                return new History(response, identified, saved);
+            }
+            return new History(response, null, null);
+        }, result -> {
+            var response = result.response();
+            String identity = response.opt("chat_identity") instanceof String value ? value : "";
+            if (!current.identity().isEmpty() && !identity.isEmpty() && !current.identity().equals(identity)) {
+                authorizationLost();
+                return;
+            }
+            var history = response.optJSONArray("messages");
+            if (history == null) {
+                status = pendingStatus("无法读取对话，保留当前内容。");
+                return;
+            }
+            String updatedStatus = readyStatus;
+            if (result.identified() != null) {
+                updatedStatus = installChat(result.identified(), result.saved(), readyStatus);
+                if (pending != null) {
+                    refresh(updatedStatus);
+                    return;
+                }
+            }
+            var page = new ArrayList<Line>(history.length());
+            for (int index = 0; index < history.length(); index++) {
+                var row = history.optJSONObject(index);
+                if (row != null) page.add(new Line(row.optString("id", "legacy-" + index),
+                        "user".equals(row.optString("role")), row.optString("content"),
+                        ChatAttachment.read(row.optJSONArray("attachments"), false), row.optBoolean("attachment_removed")));
+            }
+            if (before == null) rows = page;
+            else rows.addAll(0, page);
+            nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
+            supportsAttachments = response.optBoolean("supports_attachments");
+            supportsAttachmentStorage = response.optBoolean("supports_attachment_storage");
+            supportsVoiceTranscription = response.opt("supports_voice_transcription") instanceof Boolean enabled ? enabled : null;
+            maxTextChars = Math.max(1, Math.min(4000, response.optInt("max_text_chars", DEFAULT_TEXT_LIMIT)));
+            if (checking == null) {
+                status = pendingStatus(updatedStatus);
+            } else if (resolve(checking, response, false) == ChatReceipt.UNCONFIRMED) {
+                status = response.has("receipt") ? "服务端暂未确认上一条消息。请稍后刷新对话。"
+                        : "服务未返回该消息的回执，发送结果仍待确认。";
+            }
+        }, error -> {
+            if (codeOf(error) == 401) authorizationLost();
+            else status = pendingStatus(before == null ? "无法刷新对话，保留当前内容。" : "无法读取更早的消息，请重试。");
+        });
+    }
+
+    static String textOf(String value) {
+        int start = 0, end = value.length();
+        while (start < end && isChatWhitespace(value.charAt(start))) start++;
+        while (start < end && isChatWhitespace(value.charAt(end - 1))) end--;
+        return value.substring(start, end);
+    }
+
+    private static boolean isChatWhitespace(char value) {
+        return Character.isWhitespace(value) || Character.isSpaceChar(value) || value == '\u0085';
     }
 
     void updateDraft(String value) {
+        if (conversation == null || busy || pending != null) return;
         draft = value;
-        if (local.contains("recovered_draft")) local.edit().putString("recovered_draft", value).apply();
+        conversation.edit().putString("draft", value).apply();
     }
 
     boolean canStageAttachment() {
         return !busy && pending == null && connection != null && supportsAttachments && staged.size() < ChatAttachment.MAX_COUNT;
     }
 
-    void pickAttachment(Uri uri) {
-        if (!canStageAttachment()) return;
-        perform("正在读取附件…", () -> ChatAttachment.pick(context, uri), this::stageAttachment,
+    void pickAttachment(String owner, Uri uri) {
+        if (!canStageAttachment() || !owner.equals(scope)) return;
+        perform("正在读取附件…", () -> ChatAttachment.pick(context, owner, uri), item -> stageAttachment(owner, item),
                 error -> status = error instanceof ChatAttachment.Invalid invalid ? invalid.getMessage() : "无法读取此附件。");
     }
 
-    void stageAttachment(ChatAttachment attachment) {
-        if (!canStageAttachment()) {
-            attachment.deleteLocal(context);
+    void stageAttachment(String owner, ChatAttachment attachment) {
+        if (!canStageAttachment() || !owner.equals(scope)) {
+            attachment.deleteLocal(context, owner);
             return;
         }
         var updated = new ArrayList<>(staged);
         updated.add(attachment);
         if (saveStaged(updated)) status = PAIRED;
-        else attachment.deleteLocal(context);
+        else attachment.deleteLocal(context, owner);
         changed();
     }
 
@@ -248,14 +316,14 @@ final class ChatSession {
         if (busy || pending != null) return;
         var updated = new ArrayList<>(staged);
         if (!updated.remove(attachment)) return;
-        if (saveStaged(updated)) attachment.deleteLocal(context);
+        if (saveStaged(updated)) attachment.deleteLocal(context, scope);
         changed();
     }
 
     private boolean saveStaged(List<ChatAttachment> attachments) {
         try {
-            if (local.edit().putString("staged_attachments", ChatAttachment.serialize(attachments).toString())
-                    .putString("recovered_draft", draft).commit()) {
+            if (conversation.edit().putString("staged_attachments", ChatAttachment.serialize(attachments).toString())
+                    .putString("draft", draft).commit()) {
                 staged = List.copyOf(attachments);
                 return true;
             }
@@ -265,28 +333,91 @@ final class ChatSession {
     }
 
     void openAttachment(ChatAttachment attachment, Consumer<File> open) {
-        if (busy || connection == null) return;
+        boolean sent = rows.stream().anyMatch(line -> line.attachments().contains(attachment));
+        boolean picked = staged.contains(attachment) || (pending != null && pending.attachments().contains(attachment));
+        if (busy || connection == null || (!sent && !picked)) return;
         var current = connection;
-        perform("正在打开附件…", () -> attachment.viewerFile(context, current), file -> {
+        String owner = scope;
+        perform("正在打开附件…", () -> attachment.viewerFile(context, owner, current), file -> {
             status = pendingStatus(PAIRED);
             open.accept(file);
         }, error -> {
             if (codeOf(error) == 401) authorizationLost();
-            else status = error instanceof ChatConnection.Failure failure && failure.code == 404
-                    ? "此附件已无法下载。" : "无法打开附件，请重试。";
+            else if (sent && codeOf(error) == 404) {
+                forgetRemoteAttachment(attachment);
+                status = "此附件已无法下载。";
+            } else status = "无法打开附件，请重试。";
+        });
+    }
+
+    void loadStorage() { changeStorage(false); }
+
+    void clearSentAttachments() { changeStorage(true); }
+
+    private void changeStorage(boolean clear) {
+        if (busy || connection == null || !supportsAttachmentStorage) return;
+        var current = connection;
+        perform(clear ? "正在清理已发送的附件…" : "正在读取附件用量…",
+                () -> current.call(clear ? "DELETE" : "GET", "attachments/storage", null), response -> {
+                    storage = new AttachmentStorage(response.optLong("used_bytes"), response.optLong("sent_bytes"),
+                            response.optLong("limit_bytes"));
+                    if (clear) removeRemoteAttachments(null);
+                    status = pendingStatus(clear ? "已清理已发送的附件原件。" : PAIRED);
+                }, error -> {
+                    if (codeOf(error) == 401) authorizationLost();
+                    else status = clear ? "无法确认是否已清理。请刷新附件用量和对话。" : "无法读取附件用量。";
+                });
+    }
+
+    void deleteSentAttachment(ChatAttachment attachment) {
+        if (busy || connection == null || !supportsAttachmentStorage || attachment.id().isEmpty()
+                || rows.stream().noneMatch(line -> line.attachments().contains(attachment))) return;
+        var current = connection;
+        perform("正在删除附件原件…", () -> current.call("DELETE", "attachments/" + attachment.id(), null), unused -> {
+            forgetRemoteAttachment(attachment);
+            status = pendingStatus("附件原件已删除。");
+        }, error -> {
+            if (codeOf(error) == 401) authorizationLost();
+            else if (codeOf(error) == 404) {
+                forgetRemoteAttachment(attachment);
+                status = pendingStatus("此附件已无法下载。");
+            } else status = "无法确认是否已删除附件，请刷新对话。";
+        });
+    }
+
+    private void forgetRemoteAttachment(ChatAttachment attachment) {
+        storage = null;
+        removeRemoteAttachments(attachment.id());
+    }
+
+    private void removeRemoteAttachments(String id) {
+        rows.replaceAll(line -> {
+            if (line.attachments().isEmpty()) return line;
+            var remaining = id == null ? List.<ChatAttachment>of() : line.attachments().stream()
+                    .filter(item -> !id.equals(item.id())).toList();
+            return remaining.size() == line.attachments().size() ? line
+                    : new Line(line.id(), line.mine(), line.text(), remaining, true);
         });
     }
 
     void send() {
-        if (busy || pending != null || connection == null || (draft.isBlank() && staged.isEmpty())
+        String text = textOf(draft);
+        if (busy || pending != null || connection == null || (text.isEmpty() && staged.isEmpty())
                 || (!staged.isEmpty() && !supportsAttachments)) return;
-        if (draft.strip().startsWith("/")) {
+        if (draft.codePointCount(0, draft.length()) > maxTextChars) {
+            status = "消息不得超过 " + maxTextChars + " 个字符。";
+            changed();
+            return;
+        }
+        if (text.startsWith("/")) {
             status = "请输入私聊正文。App 不执行 QQ 斜杠命令。";
             changed();
             return;
         }
         var current = connection;
-        var sent = new Pending(UUID.randomUUID().toString(), current.origin(), draft, System.currentTimeMillis(), staged);
+        String owner = scope;
+        boolean canDeleteUploads = supportsAttachmentStorage;
+        var sent = new Pending(UUID.randomUUID().toString(), draft, staged);
         pending = sent;
         draft = "";
         staged = List.of();
@@ -294,48 +425,70 @@ final class ChatSession {
         perform("正在等待 BotHeart 回复…", () -> {
             savePending(sent, sent.attachments().isEmpty());
             var uploaded = new ArrayList<ChatAttachment>(sent.attachments().size());
-            var body = new JSONObject().put("text", sent.text()).put("request_id", sent.id());
+            var body = new JSONObject().put("text", sent.draft()).put("request_id", sent.id());
             if (!sent.attachments().isEmpty()) {
                 var ids = new JSONArray();
                 try {
                     for (var attachment : sent.attachments()) {
-                        var item = attachment.upload(context, current);
+                        var item = attachment.upload(context, owner, current);
                         uploaded.add(item);
                         ids.put(item.id());
                     }
+                    body.put("attachments", ids);
+                    savePending(new Pending(sent.id(), sent.draft(), uploaded), true);
                 } catch (Exception failure) {
+                    if (canDeleteUploads) discardUploads(current, uploaded);
+                    if (failure instanceof TrackingNotSaved) throw failure;
                     throw new UploadFailed(failure);
                 }
-                body.put("attachments", ids);
-                savePending(new Pending(sent.id(), sent.origin(), sent.draft(), System.currentTimeMillis(), uploaded), true);
             }
-            return new Posted(current.call("POST", "chat", body), uploaded);
+            JSONObject response;
+            try {
+                response = current.call("POST", "chat", body);
+            } catch (Exception failure) {
+                if (canDeleteUploads && (failure instanceof ChatConnection.NotSent || explicitlyRejected(failure))) {
+                    discardUploads(current, uploaded);
+                }
+                throw failure;
+            }
+            if (canDeleteUploads && !uploaded.isEmpty()) {
+                var receipt = response.optJSONObject("receipt");
+                if (receipt != null && sent.id().equals(receipt.optString("request_id"))
+                        && "rejected".equals(receipt.optString("status"))) discardUploads(current, uploaded);
+            }
+            return new Posted(response, uploaded);
         }, posted -> {
             var response = posted.response();
-            pending = atPostTime(sent);
             var outcome = resolve(pending, response, true);
             if (outcome == ChatReceipt.UNCONFIRMED) status = UNCONFIRMED;
             else if (pending == null && (outcome == ChatReceipt.ACCEPTED || outcome == ChatReceipt.COMPLETED)) {
                 studyFromSend = StudyTask.parse(response.optJSONObject("study"));
                 var attachments = ChatAttachment.read(response.optJSONArray("attachments"), false);
                 if (attachments.isEmpty()) attachments = posted.attachments().stream().map(ChatAttachment::remoteOnly).toList();
-                rows.add(new Line(true, sent.text(), attachments));
-                if (response.opt("reply") instanceof String reply && !reply.isBlank()) rows.add(new Line(false, reply, List.of()));
+                rows.add(new Line("sent-" + sent.id(), true, sent.text(), attachments, false));
+                if (response.opt("reply") instanceof String reply && !reply.isBlank()) {
+                    rows.add(new Line("reply-" + sent.id(), false, reply, List.of(), false));
+                }
             }
         }, error -> {
             int code = codeOf(error);
-            pending = atPostTime(sent);
             if (error instanceof TrackingNotSaved) {
                 restorePendingDraft(sent, "无法保存发送记录，消息尚未发送。请重试。");
             } else if (error instanceof UploadFailed upload) {
-                int uploadCode = codeOf((Exception) upload.getCause());
-                restorePendingDraft(sent, uploadCode == 413 || uploadCode == 415 || uploadCode == 422
-                        ? "服务无法接收此附件。请移除该附件或换一个文件。" : "附件上传失败，消息已放回输入框。请重试。");
+                var cause = (Exception) upload.getCause();
+                int uploadCode = codeOf(cause);
+                String message = switch (uploadCode) {
+                    case 413 -> hasReason(cause, "attachment_storage_full")
+                            ? "附件空间已满，请在「更多操作」中清理附件。" : "单个附件不能超过 12 MiB。";
+                    case 415, 422 -> "服务无法接收此附件。请移除该附件或换一个文件。";
+                    default -> "附件上传失败，消息已放回输入框。请重试。";
+                };
+                restorePendingDraft(sent, message);
                 if (uploadCode == 401) authorizationLost();
             } else if (code == 401) authorizationLost();
             else if (error instanceof ChatConnection.NotSent) {
                 restorePendingDraft(sent, "无法连接服务，消息未发送，已放回输入框。");
-            } else if (ChatReceipt.fromHttpError(code) == ChatReceipt.REJECTED) {
+            } else if (explicitlyRejected(error)) {
                 restorePendingDraft(sent, "服务拒绝了这条消息。请检查正文和附件后再发送。");
             } else {
                 status = UNCONFIRMED;
@@ -343,16 +496,19 @@ final class ChatSession {
         });
     }
 
-    private Pending atPostTime(Pending sent) {
-        return new Pending(sent.id(), sent.origin(), sent.draft(), local.getLong("request_sent_at", sent.sentAt()), sent.attachments());
+    private static void discardUploads(ChatConnection current, List<ChatAttachment> uploads) {
+        // These uploads were never accepted. The server also expires abandoned uploads.
+        for (var item : uploads) {
+            try { current.call("DELETE", "attachments/" + item.id(), null); }
+            catch (Exception error) { if (codeOf(error) != 404) return; }
+        }
     }
 
     private void savePending(Pending sent, boolean postStarted) throws Exception {
         // Save the draft and request ID before any transmission. Record entry into POST separately from uploads.
-        if (!local.edit().putString("request_id", sent.id()).putString("request_origin", sent.origin())
-                .putString("request_draft", sent.draft()).putLong("request_sent_at", sent.sentAt())
+        if (!conversation.edit().putString("request_id", sent.id()).putString("request_draft", sent.draft())
                 .putString("request_attachments", ChatAttachment.serialize(sent.attachments()).toString())
-                .putBoolean("request_post_started", postStarted).remove("staged_attachments").remove("recovered_draft").commit()) {
+                .putBoolean("request_post_started", postStarted).remove("staged_attachments").remove("draft").commit()) {
             throw new TrackingNotSaved();
         }
     }
@@ -365,29 +521,23 @@ final class ChatSession {
         switch (outcome) {
             case ACCEPTED, COMPLETED -> {
                 if (clearPending()) {
-                    for (var attachment : sent.attachments()) attachment.deleteLocal(context);
+                    for (var attachment : sent.attachments()) attachment.deleteLocal(context, scope);
                     status = outcome == ChatReceipt.COMPLETED ? "消息已送达" : "服务端已收到上一条消息，可刷新查看回复。";
                 }
             }
             case REJECTED -> restorePendingDraft(sent, "服务暂未接收这条消息。请稍后再发送。");
-            case ABSENT -> {
-                if (ChatReceipt.absentIsFinal(sent.sentAt(), System.currentTimeMillis())) {
-                    restorePendingDraft(sent, "服务端没有收到这条消息，已放回输入框。");
-                } else {
-                    status = "服务端尚未见到这条消息，请稍后再核对。";
-                }
-            }
+            case UNKNOWN -> status = "找不到这条消息的回执，可能已过期。发送结果仍待确认。";
             case UNCONFIRMED -> { }
         }
         return outcome;
     }
 
     private void restorePendingDraft(Pending sent, String message) {
-        var restored = sent.attachments().stream().map(ChatAttachment::localOnly).collect(Collectors.toList());
+        var restored = sent.attachments().stream().map(ChatAttachment::localOnly).toList();
         try {
             String recovered = draft.isBlank() ? sent.draft() : draft;
             var update = clearPendingFields().putString("staged_attachments", ChatAttachment.serialize(restored).toString())
-                    .putString("recovered_draft", recovered);
+                    .putString("draft", recovered);
             if (update.commit()) {
                 pending = null;
                 draft = recovered;
@@ -409,12 +559,12 @@ final class ChatSession {
     }
 
     private SharedPreferences.Editor clearPendingFields() {
-        return local.edit().remove("request_id").remove("request_origin").remove("request_draft")
-                .remove("request_sent_at").remove("request_attachments").remove("request_post_started");
+        return conversation.edit().remove("request_id").remove("request_draft")
+                .remove("request_attachments").remove("request_post_started");
     }
 
     void dismissPending() {
-        if (busy || pending == null) return;
+        if (busy || !canCheckPending()) return;
         restorePendingDraft(pending, "已结束核对。请确认上一条消息未送达后再发送草稿。");
         changed();
     }
@@ -436,23 +586,41 @@ final class ChatSession {
 
     private void authorizationLost() {
         unpair();
-        status = pending == null ? "设备授权已失效，请重新配对。" : "设备授权已失效。请重新配对后核对上一条消息。";
+        status = "设备授权已失效，请重新配对。";
     }
 
     private void unpair() {
         ChatConnection.clear(context);
         connection = null;
+        conversation = null;
+        scope = null;
+        pending = null;
+        draft = "";
+        staged = List.of();
+        studyFromSend = null;
+        supportsAttachmentStorage = false;
+        supportsVoiceTranscription = null;
+        maxTextChars = DEFAULT_TEXT_LIMIT;
+        nextBefore = null;
+        storage = null;
         supportsAttachments = false;
         rows.clear();
     }
 
     private String pendingStatus(String otherwise) {
-        if (pending == null) return otherwise;
-        return canCheckPending() ? UNCONFIRMED : "上一条消息属于原服务，当前服务无法核对。";
+        return canCheckPending() ? UNCONFIRMED : otherwise;
     }
 
     private static int codeOf(Exception error) {
         return error instanceof ChatConnection.Failure failure ? failure.code : 0;
+    }
+
+    private static boolean explicitlyRejected(Exception error) {
+        return ChatReceipt.fromHttpError(codeOf(error)) == ChatReceipt.REJECTED || hasReason(error, "attachment_unavailable");
+    }
+
+    private static boolean hasReason(Exception error, String reason) {
+        return error instanceof ChatConnection.Failure failure && reason.equals(failure.reason);
     }
 
     private void changed() { observers.forEach(Runnable::run); }

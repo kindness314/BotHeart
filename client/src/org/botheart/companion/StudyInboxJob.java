@@ -15,6 +15,9 @@ public final class StudyInboxJob extends JobService {
     static final String OPEN_STUDY = "org.botheart.companion.OPEN_STUDY";
     private static final String CHANNEL = "study_inbox";
     private static final int JOB = 721, NOTICE = 722;
+    // Job callbacks and the settings switch run on the main thread.
+    private static long generation;
+    enum InboxAction { IGNORE, CANCEL, POST }
     private Thread worker;
 
     static boolean enabled(Context context) {
@@ -24,6 +27,7 @@ public final class StudyInboxJob extends JobService {
     static boolean enable(Context context, boolean enabled) {
         var scheduler = context.getSystemService(JobScheduler.class);
         if (enabled && !schedule(context, scheduler)) return false;
+        generation++;
         prefs(context).edit().putBoolean("enabled", enabled).apply();
         if (!enabled) {
             scheduler.cancel(JOB);
@@ -45,19 +49,25 @@ public final class StudyInboxJob extends JobService {
 
     @Override public boolean onStartJob(JobParameters params) {
         if (!enabled(this)) return false;
+        long startedGeneration = generation;
         worker = new Thread(() -> {
             var completed = Thread.currentThread();
+            StudyTask task;
             try {
                 var connection = ChatConnection.load(this);
-                var task = connection == null ? null : StudyTask.parse(connection.call("GET", "study", null).optJSONObject("study"));
-                if (!Thread.currentThread().isInterrupted() && enabled(this)) announce(task);
+                task = connection == null ? null : StudyTask.parse(connection.call("GET", "study", null).optJSONObject("study"));
             } catch (Exception unavailable) {
                 android.util.Log.d("StudyInbox", "Study inbox unavailable");
+                getMainExecutor().execute(() -> finish(completed, params));
+                return;
             }
             getMainExecutor().execute(() -> {
                 if (worker != completed) return;
-                worker = null;
-                jobFinished(params, false);
+                try {
+                    updateNotice(task, startedGeneration);
+                } finally {
+                    finish(completed, params);
+                }
             });
         }, "study-inbox");
         worker.start();
@@ -70,19 +80,44 @@ public final class StudyInboxJob extends JobService {
         return false;
     }
 
-    private void announce(StudyTask task) {
-        if (task == null || !task.pending() || !task.source().equals("qq")) return;
+    private void finish(Thread completed, JobParameters params) {
+        if (worker != completed) return;
+        worker = null;
+        jobFinished(params, false);
+    }
+
+    static InboxAction inboxAction(long startedGeneration, long currentGeneration, boolean enabled,
+                                  StudyTask task, String notifiedId, long now) {
+        if (!enabled || startedGeneration != currentGeneration) return InboxAction.IGNORE;
+        if (task == null || !task.status().equals("pending") || !task.source().equals("qq") || task.endsAt() <= now) {
+            return InboxAction.CANCEL;
+        }
+        return task.id().equals(notifiedId) ? InboxAction.IGNORE : InboxAction.POST;
+    }
+
+    private void updateNotice(StudyTask task, long startedGeneration) {
         var settings = prefs(this);
-        if (task.id().equals(settings.getString("notified", ""))) return;
+        long now = System.currentTimeMillis();
+        var action = inboxAction(startedGeneration, generation, enabled(this), task, settings.getString("notified", ""), now);
+        if (action == InboxAction.IGNORE) return;
         var manager = getSystemService(NotificationManager.class);
+        if (action == InboxAction.CANCEL) {
+            manager.cancel(NOTICE);
+            return;
+        }
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "QQ 复习任务", NotificationManager.IMPORTANCE_DEFAULT));
         if (!manager.areNotificationsEnabled() || manager.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE) return;
         var open = new Intent(this, ComposeActivity.class).setAction(OPEN_STUDY).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
         var target = PendingIntent.getActivity(this, NOTICE, open, PendingIntent.FLAG_IMMUTABLE);
         var notification = new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.heartbeat)
                 .setContentTitle("有一项复习任务待开启").setContentText("点此确认并开始检测")
-                .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(target).setAutoCancel(true).build();
-        manager.notify(NOTICE, notification);
+                .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(target)
+                .setTimeoutAfter(task.endsAt() - now).setAutoCancel(true).build();
+        try {
+            manager.notify(NOTICE, notification);
+        } catch (SecurityException revoked) {
+            return;
+        }
         settings.edit().putString("notified", task.id()).apply();
     }
 }
