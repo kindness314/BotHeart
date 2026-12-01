@@ -1,0 +1,4 @@
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="chat_drafts" path="chat-drafts/" />
+    <cache-path name="chat_viewers" path="chat-viewers/" />
+</paths>

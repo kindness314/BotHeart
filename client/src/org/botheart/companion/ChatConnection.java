@@ -1,0 +1,151 @@
+package org.botheart.companion;
+
+import android.content.Context;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import javax.crypto.AEADBadTagException;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONObject;
+
+record ChatConnection(String origin, String token) {
+    private static final String KEY = "botheart-device-key";
+    private static final String AES = "AES/GCM/NoPadding";
+
+    static String validateOrigin(String input) {
+        URI uri = URI.create(input.strip());
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null
+                || uri.getRawQuery() != null || uri.getRawFragment() != null
+                || !(uri.getRawPath().isEmpty() || uri.getRawPath().equals("/"))) {
+            throw new IllegalArgumentException("请输入完整的 HTTPS 服务地址，不含路径。");
+        }
+        return "https://" + uri.getRawAuthority();
+    }
+
+    JSONObject call(String method, String route, JSONObject body) throws Exception {
+        return call(method, route, body, null);
+    }
+
+    JSONObject call(String method, String route, JSONObject body, String requestId) throws Exception {
+        return call(method, route, body, requestId, null);
+    }
+
+    JSONObject mailAlerts(String cursor) throws Exception {
+        return call("GET", "mail-alerts", null, null, cursor);
+    }
+
+    private JSONObject call(String method, String route, JSONObject body, String requestId, String mailCursor) throws Exception {
+        HttpsURLConnection connection;
+        try { connection = (HttpsURLConnection) URI.create(origin + "/companion/v1/" + route).toURL().openConnection(); }
+        catch (IOException failure) { throw new NotSent(failure); }
+        connection.setInstanceFollowRedirects(false);
+        connection.setConnectTimeout(10_000);
+        connection.setReadTimeout(switch (route) {
+            case "study" -> 10_000;
+            case "mail-alerts" -> 30_000;
+            default -> 180_000;
+        });
+        connection.setRequestMethod(method);
+        if (!token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);
+        if (requestId != null) connection.setRequestProperty("X-BotHeart-Request-Id", requestId);
+        if (mailCursor != null) connection.setRequestProperty("X-BotHeart-Mail-Cursor", mailCursor);
+        try {
+            if (body != null) {
+                byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+                connection.setRequestProperty("Content-Type", "application/json");
+                connection.setFixedLengthStreamingMode(data.length);
+                connection.setDoOutput(true);
+                OutputStream stream;
+                try { stream = connection.getOutputStream(); }
+                catch (IOException failure) { throw new NotSent(failure); }
+                // A failure from write, close, or the response can leave delivery uncertain.
+                try (var out = stream) { out.write(data); }
+            }
+            int code = connection.getResponseCode();
+            if (code == 204) return new JSONObject();
+            if (code != 200 && !(code == 201 && route.equals("attachments"))) throw new Failure(code);
+            try (var in = connection.getInputStream()) {
+                int limit = route.startsWith("attachments/") ? 17_000_000 : route.equals("mail-alerts") ? 512 : 4_000_000;
+                byte[] bytes = in.readNBytes(limit + 1);
+                if (bytes.length > limit) throw new IOException("Response too large");
+                return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+            }
+        } finally { connection.disconnect(); }
+    }
+
+    static final class NotSent extends IOException {
+        NotSent(IOException cause) { super(cause); }
+    }
+
+    static final class Failure extends IOException {
+        final int code;
+        Failure(int code) { this.code = code; }
+    }
+
+    private static SecretKey key(boolean create) throws Exception {
+        var store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        var existing = (SecretKey) store.getKey(KEY, null);
+        if (existing != null || !create) return existing;
+        var generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder(KEY, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+        return generator.generateKey();
+    }
+
+    void save(Context context) throws Exception {
+        var cipher = Cipher.getInstance(AES);
+        cipher.init(Cipher.ENCRYPT_MODE, key(true));
+        cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+        var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
+        if (!prefs.edit().putString("origin", origin).putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                .putString("token", Base64.encodeToString(cipher.doFinal(token.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP)).commit()) {
+            throw new IOException("Unable to save device credential");
+        }
+    }
+
+    static ChatConnection load(Context context) throws Exception {
+        var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
+        String encrypted = prefs.getString("token", "");
+        if (encrypted.isEmpty()) return null;
+        try {
+            String origin = validateOrigin(prefs.getString("origin", ""));
+            var secret = key(false);
+            if (secret == null) throw new Corrupt(null);
+            var iv = Base64.decode(prefs.getString("iv", ""), Base64.NO_WRAP);
+            var ciphertext = Base64.decode(encrypted, Base64.NO_WRAP);
+            if (iv.length == 0 || ciphertext.length < 16) throw new Corrupt(null);
+            var cipher = Cipher.getInstance(AES);
+            cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
+            cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+            return new ChatConnection(origin, new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8));
+        } catch (Exception failure) {
+            if (isPermanent(failure)) throw new Corrupt(failure);
+            throw failure;
+        }
+    }
+
+    static boolean isPermanent(Throwable failure) {
+        return failure instanceof AEADBadTagException || failure instanceof KeyPermanentlyInvalidatedException
+                || failure instanceof IllegalArgumentException;
+    }
+
+    static final class Corrupt extends IOException {
+        Corrupt(Throwable cause) { super("Stored device credential is invalid", cause); }
+    }
+
+    static void clear(Context context) {
+        MailAlertJob.disable(context);
+        context.getSharedPreferences("chat_device", Context.MODE_PRIVATE).edit().clear().apply();
+    }
+}

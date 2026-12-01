@@ -1,0 +1,9 @@
+/build/
+/.gradle/
+/local.properties
+/.kotlin/
+/signing/
+*.jks
+*.keystore
+*.pem
+*.key

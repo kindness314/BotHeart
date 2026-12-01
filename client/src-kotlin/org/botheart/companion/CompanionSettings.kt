@@ -1,0 +1,254 @@
+package org.botheart.companion
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+
+internal data class CompanionPermissions(
+    val usage: Boolean = false,
+    val studyNotifications: Boolean = false,
+    val bedtimeNotifications: Boolean = false,
+)
+
+@Composable
+internal fun CompanionSettingsPage(
+    state: CompanionChatState,
+    origin: String,
+    permissions: CompanionPermissions,
+    saveOrigin: (String) -> Boolean,
+    openUsage: () -> Unit,
+    openNotifications: () -> Unit,
+    revoke: () -> Unit,
+    endCheck: () -> Unit,
+    goToChat: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                "此设备",
+                style = MaterialTheme.typography.headlineLarge,
+                color = colors.onSurface,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text("管理连接和本机提醒权限。", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        }
+        SettingsSection("服务连接") {
+            val connection = state.connection
+            if (connection == null) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("尚未配对", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                    OriginEditor(origin, state.busy, saveOrigin)
+                    if (state.status.isNotEmpty()) CompanionStatus(state.status, state.busy)
+                    Button(onClick = goToChat, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("前往聊天配对")
+                    }
+                }
+            } else {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("已配对", style = MaterialTheme.typography.titleMedium, color = colors.primary)
+                    Text("服务地址", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Text(connection.origin(), style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
+                    if (state.status.isNotEmpty()) CompanionStatus(state.status, state.busy)
+                }
+                HorizontalDivider(color = colors.outlineVariant)
+                TextButton(
+                    onClick = revoke,
+                    enabled = !state.busy,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp).heightIn(min = 48.dp),
+                ) {
+                    Text("解除本机配对", color = if (state.busy) colors.onSurfaceVariant else colors.error)
+                }
+            }
+            if (state.pending != null) {
+                HorizontalDivider(color = colors.outlineVariant)
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("有一条消息待核对", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                    TextButton(onClick = endCheck, enabled = !state.busy, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("结束核对", color = if (state.busy) colors.onSurfaceVariant else colors.error)
+                    }
+                }
+            }
+        }
+        SettingsSection("本机权限") {
+            SettingsRow(
+                title = "使用情况访问",
+                detail = if (permissions.usage) "已授权" else "未授权",
+                symbol = CompanionSymbol.Lock,
+                actionLabel = if (permissions.usage) "管理" else "授权",
+                action = openUsage,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "学习与睡觉通知",
+                detail = when {
+                    permissions.studyNotifications && permissions.bedtimeNotifications -> "已开启"
+                    permissions.studyNotifications || permissions.bedtimeNotifications -> "部分开启"
+                    else -> "未开启"
+                },
+                symbol = CompanionSymbol.Bell,
+                actionLabel = "管理",
+                action = openNotifications,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OriginEditor(origin: String, busy: Boolean, saveOrigin: (String) -> Boolean) {
+    val focus = LocalFocusManager.current
+    var address by rememberSaveable(origin) { mutableStateOf(origin) }
+    var error by rememberSaveable { mutableStateOf<String?>(null) }
+    var savedAddress by rememberSaveable { mutableStateOf<String?>(null) }
+    val canSave = !busy && address.isNotBlank() && address != origin
+    val save: () -> Unit = {
+        if (canSave) {
+            val normalized = try {
+                ChatConnection.validateOrigin(address)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            when {
+                normalized == null -> error = "请输入完整的 HTTPS 服务地址，无需添加路径。"
+                !saveOrigin(normalized) -> error = "无法保存服务地址，请重试。"
+                else -> {
+                    address = normalized
+                    savedAddress = normalized
+                    error = null
+                    focus.clearFocus()
+                }
+            }
+        }
+    }
+    OutlinedTextField(
+        value = address,
+        onValueChange = {
+            address = it
+            error = null
+            savedAddress = null
+        },
+        label = { Text("服务地址") },
+        singleLine = true,
+        enabled = !busy,
+        isError = error != null,
+        shape = RoundedCornerShape(15.dp),
+        modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { save() }),
+    )
+    if (error != null) CompanionStatus(error.orEmpty(), false)
+    if (savedAddress == address) CompanionStatus("服务地址已保存。", false)
+    if (address != origin) {
+        Button(onClick = save, enabled = canSave, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text("保存地址")
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(title: String, content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            title,
+            modifier = Modifier.padding(start = 4.dp).semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.onSurface,
+        )
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CompanionCardShape,
+            color = colors.surface,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+        ) {
+            Column { content() }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRow(title: String, detail: String, symbol: CompanionSymbol, actionLabel: String, action: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(37.dp).background(colors.surfaceVariant, RoundedCornerShape(11.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            CompanionIcon(symbol, colors.primary, Modifier.size(21.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        OutlinedButton(onClick = action) { Text(actionLabel) }
+    }
+}
+
+internal enum class DestructiveAction(val title: String, val detail: String, val label: String) {
+    Revoke("解除本机配对？", "本机需要重新配对才能聊天。服务端的聊天记录会保留。", "解除配对"),
+    EndCheck("结束核对上一条消息？", "这条消息可能已经送达。正文会放回空白输入框，请确认未送达后再发送。", "结束核对"),
+}
+
+@Composable
+internal fun CompanionDestructiveDialog(
+    action: DestructiveAction,
+    enabled: Boolean,
+    dismiss: () -> Unit,
+    confirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(action.title) },
+        text = { Text(action.detail) },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+        confirmButton = {
+            TextButton(onClick = confirm, enabled = enabled) {
+                Text(action.label, color = if (enabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        shape = CompanionCardShape,
+        containerColor = MaterialTheme.colorScheme.surface,
+    )
+}

@@ -1,0 +1,90 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+    id 'org.jetbrains.kotlin.android' version '2.2.20'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.2.20'
+}
+
+def localSettings = new Properties()
+def localSettingsFile = file('local.properties')
+if (localSettingsFile.isFile()) {
+    localSettingsFile.withInputStream { localSettings.load(it) }
+}
+
+def signingProperties = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword']
+        .collectEntries { name -> [(name): localSettings.getProperty("companion.${name}")] }
+def hasCompanionSigning = signingProperties.values().every { value -> value != null && !value.isBlank() }
+def companionKeystore = hasCompanionSigning ? file(signingProperties.storeFile).canonicalFile : null
+if (hasCompanionSigning) {
+    if (companionKeystore.toPath().startsWith(layout.buildDirectory.get().asFile.canonicalFile.toPath())) {
+        throw new GradleException('The companion signing keystore must be outside the build directory.')
+    }
+} else {
+    logger.warn('Companion signing is unconfigured. Debug builds use the default Android debug key and release builds are unsigned.')
+}
+
+android {
+    namespace 'org.botheart.companion'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'org.botheart.companion'
+        minSdk 34
+        targetSdk 35
+        versionCode 41
+        versionName '0.4.33'
+    }
+
+    signingConfigs {
+        if (hasCompanionSigning) {
+            companion {
+                storeFile companionKeystore
+                storePassword signingProperties.storePassword
+                keyAlias signingProperties.keyAlias
+                keyPassword signingProperties.keyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (hasCompanionSigning) signingConfig signingConfigs.companion
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasCompanionSigning) signingConfig signingConfigs.companion
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['src', 'src-kotlin']
+            res.srcDirs = ['res']
+        }
+        test.java.srcDirs = ['tests']
+    }
+
+    buildFeatures { compose = true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin { jvmToolchain(21) }
+
+// Keep Kotlin bytecode aligned with the existing Java sources.
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+}
+
+dependencies {
+    implementation platform('androidx.compose:compose-bom:2025.04.01')
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-core'
+    testImplementation 'junit:junit:4.13.2'
+}
