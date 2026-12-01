@@ -9,15 +9,26 @@ import logging
 import math
 from contextlib import aclosing
 from typing import Any, AsyncIterator
+from urllib.parse import urlsplit
 
-from openai import AsyncOpenAI, BadRequestError
+from openai import APIConnectionError, AsyncOpenAI, BadRequestError
 
 from botheart.config import settings
+from botheart.core.tool_policy import parse_tool_arguments
 from botheart.guardrails import GuardrailBlocked, get_guardrails
 
 log = logging.getLogger(__name__)
 
 _MOCK_EMBED_DIM = 64
+_TRANSIENT_LLM_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+
+
+def is_transient_llm_error(exc: Exception) -> bool:
+    if isinstance(exc, GuardrailBlocked):
+        return False
+    return isinstance(exc, (APIConnectionError, TimeoutError)) or (
+        getattr(exc, "status_code", None) in _TRANSIENT_LLM_STATUSES
+    )
 
 
 
@@ -29,6 +40,10 @@ def _mock_embed(text: str) -> list[float]:
         b = h[i % len(h)]
         vec.append((b / 255.0) * 2.0 - 1.0)
     return vec
+
+
+class ToolCallStreamError(RuntimeError):
+    """工具调用流结束时缺少完整且有效的调用。"""
 
 
 class LLMClient:
@@ -47,6 +62,26 @@ class LLMClient:
             self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
         # token 用量累计:{model: {prompt, completion, calls}},持久化到 kv(60s 周期 + 关停落盘)
         self.usage: dict[str, dict[str, int]] = {}
+
+    # 关闭思考模式的供应商白名单：只允许 DeepSeek 官方与已核实的达海聚合渠道，
+    # 且模型必须是 flash 家族。理由是 thinking 会吃光 llm_max_tokens，令结构化输出为空；
+    # pro / 非 DeepSeek 模型与仿冒域名一律不下发该参数。
+    _THINKING_OFF_HOSTS = frozenset({"api.deepseek.com", "model.misakacloud.net"})
+    _THINKING_OFF_MODELS = frozenset({
+        "deepseek-flash",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp",
+        "nku/deepseek-v4-1-flash-261017",
+        "nku/deepseek-v4-1-flash-260910",
+        "nku/deepseek-v4-flash-ga-260731",
+    })
+
+    def _thinking_switch_supported(self, model: str) -> bool:
+        """该供应商/模型是否允许下发 thinking=disabled（白名单精确匹配）。"""
+        return (
+            urlsplit(self.base_url).hostname in self._THINKING_OFF_HOSTS
+            and model in self._THINKING_OFF_MODELS
+        )
 
     def _session_headers(self, session_id: str | None = None) -> dict[str, str]:
         """opencode Go 需要 x-opencode-session;per-request 传值优先,兜底用全局 ID。"""
@@ -143,6 +178,8 @@ class LLMClient:
         model: str | None = None,
         temperature: float | None = None,
         session_id: str | None = None,
+        *,
+        thinking_disabled: bool = False,
     ) -> AsyncIterator[str]:
         """流式对话,逐 token 产出文本增量。session_id: 按对话稳定(opencode 路由/计量)。"""
         if self.mock:
@@ -151,6 +188,9 @@ class LLMClient:
             return
         assert self._client is not None
         used_model = model or settings.llm_chat_model
+        extra = {}
+        if thinking_disabled and self._thinking_switch_supported(used_model):
+            extra["extra_body"] = {"thinking": {"type": "disabled"}}
         try:
             stream = self._create_stream(
                 model=used_model,
@@ -159,6 +199,7 @@ class LLMClient:
                 max_tokens=settings.llm_max_tokens,
                 timeout=settings.llm_timeout_s,
                 extra_headers=self._session_headers(session_id) or None,
+                **extra,
             )
             usage_done = False
             async with aclosing(stream):
@@ -184,9 +225,11 @@ class LLMClient:
         model: str | None = None,
         temperature: float | None = None,
         session_id: str | None = None,
+        *,
+        thinking_disabled: bool = False,
     ) -> str:
         parts: list[str] = []
-        async for p in self.stream_chat(messages, model=model, temperature=temperature, session_id=session_id):
+        async for p in self.stream_chat(messages, model=model, temperature=temperature, session_id=session_id, thinking_disabled=thinking_disabled):
             parts.append(p)
         return "".join(parts)
 
@@ -294,6 +337,7 @@ class LLMClient:
             )
             pending: dict[int, dict[str, str]] = {}
             usage_done = False
+            finish_reason = None
             async with aclosing(stream):
                 async for chunk in stream:
                     if not usage_done and getattr(chunk, "usage", None):
@@ -301,20 +345,34 @@ class LLMClient:
                         usage_done = True
                     if not chunk.choices:
                         continue
-                    delta = chunk.choices[0].delta
+                    choice = chunk.choices[0]
+                    if choice.finish_reason is not None:
+                        finish_reason = choice.finish_reason
+                    delta = choice.delta
                     if delta.tool_calls:
                         for tc in delta.tool_calls:
                             idx = tc.index
                             slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                             if tc.id:
-                                slot["id"] = tc.id
+                                slot['id'] += tc.id
                             if tc.function and tc.function.name:
                                 slot["name"] += tc.function.name
                             if tc.function and tc.function.arguments:
                                 slot["arguments"] += tc.function.arguments
                     if delta.content:
                         yield ("content", delta.content)
+            if bool(pending) != (finish_reason == 'tool_calls'):
+                raise ToolCallStreamError('工具调用流未完整结束')
             if pending:
+                ids = set()
+                for call in pending.values():
+                    if not call['id'] or not call['name'] or call['id'] in ids:
+                        raise ToolCallStreamError('工具调用缺少唯一 ID 或工具名')
+                    ids.add(call['id'])
+                    try:
+                        parse_tool_arguments(call['arguments'])
+                    except (ValueError, TypeError) as exc:
+                        raise ToolCallStreamError('工具调用参数必须是 JSON 对象') from exc
                 yield (
                     "tool_calls",
                     [

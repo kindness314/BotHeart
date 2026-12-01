@@ -514,6 +514,7 @@
     }
 
     function onKeydown(event) {
+      if (options.isBlocked && options.isBlocked()) return;
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
       if (isEditableTarget(event.target)) return;
       if (event.key === "ArrowRight") {
@@ -543,6 +544,7 @@
       return false;
     }
     function onWheel(event) {
+      if (options.isBlocked && options.isBlocked()) return;
       var panel = pages[index] && pages[index].element;
       if (Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.2) {
         event.preventDefault();

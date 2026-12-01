@@ -21,23 +21,30 @@ class IdentityResolver:
         self.db = db
 
     async def init(self) -> None:
-        """初始化：把 settings.owner_binding（如 qq:123456）标记为拥有者。"""
-        if not settings.owner_binding:
-            return
-        try:
-            platform_str, external_id = settings.owner_binding.split(":", 1)
-            platform = Platform(platform_str)
-        except (ValueError, KeyError):
-            log.warning("owner_binding 格式错误（应为 platform:external_id）: %s", settings.owner_binding)
-            return
-        person = await self.resolve(platform, external_id, name="主人")
-        for b in person.bindings:
-            if b.platform == platform and b.external_id == external_id and not b.is_owner:
-                await self.db.execute(
-                    "UPDATE bindings SET is_owner=1 WHERE platform=? AND external_id=?",
-                    (platform.value, external_id),
-                )
-                log.info("已把 %s:%s 设为拥有者", platform.value, external_id)
+        """按配置同步拥有者及其配对权限。"""
+        await self.reconcile_owners(settings.owner_bindings())
+
+    async def reconcile_owners(self, bindings) -> None:
+        from botheart.identity.companion import CompanionDevices
+
+        configured = set()
+        for platform, account in bindings:
+            try:
+                configured.add((Platform(platform), account))
+            except ValueError:
+                log.warning("已忽略未知的拥有者绑定平台")
+        devices = CompanionDevices(self.db)
+        async with self.db.transaction():
+            existing = await self.db.query('SELECT platform, external_id FROM bindings WHERE is_owner=1')
+            for row in existing:
+                key = (row['platform'], row['external_id'])
+                if key not in configured:
+                    await self.db.execute('UPDATE bindings SET is_owner=0 WHERE platform=? AND external_id=?', key)
+                    await devices.revoke_from_qq(*key)
+            for platform, account in configured:
+                await self.resolve(platform, account)
+                await self.db.execute('UPDATE bindings SET is_owner=1 WHERE platform=? AND external_id=?',
+                                      (platform.value, account))
 
     async def resolve(self, platform: Platform, external_id: str, name: str = "") -> Person:
         """按平台账号解析 Person：不存在则自动创建。"""
@@ -54,19 +61,32 @@ class IdentityResolver:
                     "UPDATE bindings SET name=? WHERE platform=? AND external_id=?",
                     (name, platform.value, external_id),
                 )
-            await self.db.execute("UPDATE persons SET last_active_at=? WHERE id=?", (now, person.id))
+            cutoff = now - 60
+            if person.last_active_at <= cutoff:
+                changed = await self.db.execute_mod(
+                    'UPDATE persons SET last_active_at=? WHERE id=? AND COALESCE(last_active_at,0)<=?',
+                    (now, person.id, cutoff),
+                )
+                if changed:
+                    person.last_active_at = now
             return person
-        # 新人物
-        person = Person(name=name or external_id, created_at=now, last_active_at=now)
-        await self.db.execute(
-            "INSERT INTO persons(id, name, note, created_at, last_active_at) VALUES(?,?,?,?,?)",
-            (person.id, person.name, person.note, now, now),
-        )
-        await self.db.execute(
-            "INSERT INTO bindings(platform, external_id, person_id, name, is_owner) VALUES(?,?,?,?,0)",
-            (platform.value, external_id, person.id, name),
-        )
-        log.info("新人物 %s (%s:%s)", person.name, platform.value, external_id)
+        async with self.db.transaction():
+            existing = await self.db.query_one(
+                'SELECT person_id FROM bindings WHERE platform=? AND external_id=?',
+                (platform.value, external_id),
+            )
+            if existing:
+                return await self._load(existing['person_id'])
+            person = Person(name=name or external_id, created_at=now, last_active_at=now)
+            await self.db.execute(
+                'INSERT INTO persons(id, name, note, created_at, last_active_at) VALUES(?,?,?,?,?)',
+                (person.id, person.name, person.note, now, now),
+            )
+            await self.db.execute(
+                'INSERT INTO bindings(platform, external_id, person_id, name, is_owner) VALUES(?,?,?,?,0)',
+                (platform.value, external_id, person.id, name),
+            )
+        log.info('新人物 %s (%s:%s)', person.name, platform.value, external_id)
         return person
 
     async def bind(self, person_id: str, platform: Platform, external_id: str, name: str = "") -> None:

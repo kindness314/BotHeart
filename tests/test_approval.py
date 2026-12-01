@@ -1,77 +1,258 @@
-"""审批服务与敏感工具闸门测试。"""
-import time
+import asyncio
+import hashlib
+import json
+import re
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
+
+from botheart.agent.orchestrator import AgentOrchestrator
+from botheart.config import settings
 from botheart.core.approval import ApprovalService
-from botheart.core.bus import EventBus
-from botheart.schemas.message import ChannelType, ChatChannel, Platform
+from botheart.core.bus import EVENT_APPROVAL_REQUESTED, EventBus
+from botheart.core.db import DB
+from botheart.plugins.builtin.approval import allow, pending, plugin, reject
+from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform, Segment, SegmentType
 
 
-def make_channel() -> ChatChannel:
-    return ChatChannel(
-        platform=Platform.CONSOLE, channel_type=ChannelType.PRIVATE, channel_id="c1"
-    )
+def group(channel_id, platform=Platform.QQBOT):
+    return ChatChannel(platform=platform, channel_type=ChannelType.GROUP, channel_id=channel_id)
 
 
-async def test_request_creates_pending(db):
-    svc = ApprovalService(db, EventBus())
-    receipt = await svc.request("sandbox_exec", {"code": "print(1)"}, make_channel(), "u1", "小明")
-    assert "审批中" in receipt and "ap_" in receipt
-    items = await svc.list(status="pending")
-    assert len(items) == 1
-    assert items[0]["tool_name"] == "sandbox_exec"
-    assert items[0]["args"] == {"code": "print(1)"}
-
-
-async def test_duplicate_request_reuses_pending(db):
-    """防抖：同一会话同一工具的待审单复用，不重复刷单。"""
-    svc = ApprovalService(db, EventBus())
-    ch = make_channel()
-    r1 = await svc.request("tool_x", {}, ch, "u1", "小明")
-    r2 = await svc.request("tool_x", {}, ch, "u1", "小明")
-    assert "审批中" in r1 and "审批中" in r2
-    items = await svc.list(status="pending")
-    assert len(items) == 1
-
-
-async def test_decide_approve_and_reject(db):
-    svc = ApprovalService(db, EventBus())
-    await svc.request("tool_x", {}, make_channel(), "u1", "小明")
-    aid = (await svc.list(status="pending"))[0]["id"]
-    assert await svc.decide(aid, "approve", "主人")
-    assert (await svc.get(aid))["status"] == "approved"
-    # 已处理的单不能再决定
-    assert not await svc.decide(aid, "reject", "主人")
-
-
-async def test_decide_unknown_returns_false(db):
-    svc = ApprovalService(db, EventBus())
-    assert not await svc.decide("ap_nonexist", "approve", "主人")
-
-
-async def test_decide_concurrent_only_one_wins(db):
-    """并发批准同一审批单只有一个成功(原子 UPDATE):防同一敏感工具被执行两次。"""
-    import asyncio
-
+@pytest.fixture
+async def approval(tmp_path):
+    db = DB(tmp_path / 'approvals.db')
+    await db.init()
     bus = EventBus()
-    fired = []
-    from botheart.core.bus import EVENT_APPROVAL_DECIDED
-
-    bus.subscribe(EVENT_APPROVAL_DECIDED, lambda p: fired.append(p))
-    svc = ApprovalService(db, bus)
-    await svc.request("tool_x", {}, make_channel(), "u1", "小明")
-    aid = (await svc.list(status="pending"))[0]["id"]
-    results = await asyncio.gather(*[svc.decide(aid, "approve", "主人") for _ in range(5)])
-    assert results.count(True) == 1
-    assert len(fired) == 1  # 只执行一次
+    service = ApprovalService(db, bus)
+    try:
+        yield service
+    finally:
+        await service.stop()
+        await db.close()
 
 
-async def test_expire_stale_marks_timeout(db):
-    """超过时限的 pending 在读取路径上被惰性标记为 timeout。"""
-    svc = ApprovalService(db, EventBus())
-    await svc.request("tool_x", {}, make_channel(), "u1", "小明")
-    aid = (await svc.list(status="pending"))[0]["id"]
-    old = time.time() - 11 * 60  # 11 分钟前（默认超时 10 分钟）
-    await db.execute("UPDATE approvals SET created_at=? WHERE id=?", (old, aid))
-    items = await svc.list(status="pending")
-    assert items == []
-    assert (await svc.get(aid))["status"] == "timeout"
+async def test_pending_cap_per_requester_is_atomic_across_channels(approval):
+    cards = []
+
+    async def record(card):
+        cards.append(card)
+
+    approval.bus.subscribe(EVENT_APPROVAL_REQUESTED, record)
+    results = await asyncio.gather(*(
+        approval.request('tool', {'i': i}, group(str(i)), 'member', '成员')
+        for i in range(4)
+    ))
+    assert sum(result.startswith('[审批已满]') for result in results) == 1
+    assert len(await approval.list()) == len(cards) == 3
+    assert (await approval.request('tool', {'i': 0}, group('0', Platform.COMPANION), 'member', '成员')).startswith('[审批中]')
+
+
+async def test_pending_cap_per_channel_and_owner_exemption(approval):
+    channel = group('group')
+    for i in range(5):
+        assert (await approval.request('tool', {'i': i}, channel, str(i), '成员')).startswith('[审批中]')
+    assert (await approval.request('tool', {'i': 5}, channel, '5', '成员')).startswith('[审批已满]')
+    for i in range(4):
+        result = await approval.request('tool', {'i': i}, channel, 'owner', '主人', requester_is_owner=True)
+        assert result.startswith('[审批中]')
+    assert len(await approval.list(status='pending')) == 9
+
+
+async def test_zero_caps_disable_pending_limits(approval, monkeypatch):
+    monkeypatch.setattr(settings, 'approval_max_pending_per_requester', 0)
+    monkeypatch.setattr(settings, 'approval_max_pending_per_channel', 0)
+    for i in range(6):
+        result = await approval.request('tool', {'i': i}, group('one'), 'member', '成员')
+        assert result.startswith('[审批中]')
+    assert len(await approval.list(status='pending')) == 6
+
+
+async def test_identical_request_deduplicates_at_cap(approval):
+    channel = group('group')
+    first = await approval.request('tool', {'a': [1], 'b': 2}, channel, 'member', '成员')
+    for i in range(2):
+        await approval.request('tool', {'i': i}, channel, 'member', '成员')
+    repeat = await approval.request('tool', {'b': 2, 'a': [1]}, channel, 'member', '成员')
+    assert re.search(r'ap_[a-f0-9]+', first).group() in repeat
+    assert len(await approval.list(status='pending')) == 3
+
+
+async def test_reject_cooldown_is_scoped_and_expires(approval):
+    channel = group('one')
+    first = await approval.request('tool', {}, channel, 'member', '成员')
+    approval_id = re.search(r'ap_[a-f0-9]+', first).group()
+    assert await approval.decide(approval_id, 'reject', 'owner')
+    other_channel = group('two')
+    blocked = await approval.request('tool', {'different': True}, other_channel, 'member', '成员')
+    assert '冷却' in blocked
+    assert len(await approval.list()) == 1
+    assert (await approval.request('other_tool', {}, other_channel, 'member', '成员')).startswith('[审批中]')
+    assert (await approval.request('tool', {}, other_channel, 'other', '其他')).startswith('[审批中]')
+    await approval.db.execute('UPDATE approvals SET decided_at=decided_at-301 WHERE id=?', (approval_id,))
+    assert (await approval.request('tool', {}, other_channel, 'member', '成员')).startswith('[审批中]')
+
+
+async def test_allow_refuses_oversized_args_but_reject_is_available(approval):
+    result = await approval.request('tool', {'text': '长' * 5000}, group('one'), 'member', '成员')
+    approval_id = re.search(r'ap_[a-f0-9]+', result).group()
+    ctx = SimpleNamespace(approval=approval)
+    msg = SimpleNamespace(channel=ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE,
+                                             channel_id='owner'), sender_name='主人', sender_id='owner')
+    assert '面板' in await allow(ctx, msg, approval_id)
+    assert (await approval.get(approval_id))['status'] == 'pending'
+    assert '已拒绝' in await reject(ctx, msg, approval_id)
+
+
+async def test_allow_accepts_arguments_at_configured_limit(approval, monkeypatch):
+    args = {'text': '你好'}
+    monkeypatch.setattr(settings, 'approval_qq_max_args_chars', len(json.dumps(args, ensure_ascii=False)))
+    result = await approval.request('tool', args, group('one'), 'member', '成员')
+    approval_id = re.search(r'ap_[a-f0-9]+', result).group()
+    msg = SimpleNamespace(channel=ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE,
+                                             channel_id='owner'), sender_name='主人', sender_id='owner')
+    assert '已批准' in await allow(SimpleNamespace(approval=approval), msg, approval_id)
+    assert (await approval.get(approval_id))['status'] == 'approved'
+
+
+@pytest.mark.parametrize('length', [500, 1600])
+async def test_card_and_pending_show_complete_args_or_panel_only(approval, monkeypatch, length):
+    async def send(channel, segments):
+        sent.extend(segment.data['text'] for segment in segments)
+
+    sent = []
+    monkeypatch.setattr(type(settings), 'owner_bindings', lambda self: [('qqbot', 'owner')])
+    orch = SimpleNamespace(adapters={Platform.QQBOT: SimpleNamespace(send=send)})
+
+    async def notify(payload):
+        await AgentOrchestrator._on_approval_requested(orch, payload)
+
+    approval.bus.subscribe(EVENT_APPROVAL_REQUESTED, notify)
+    args = {'text': '长' * length}
+    await approval.request('tool', args, group('one'), 'member', '成员')
+    card, = sent
+    msg = SimpleNamespace(channel=ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE,
+                                             channel_id='owner'))
+    listed = await pending(SimpleNamespace(approval=approval), msg, '')
+    serialized = json.dumps(args, ensure_ascii=False)
+    encoded = serialized.encode('utf-8')
+    assert str(len(encoded)) in card
+    assert hashlib.sha256(encoded).hexdigest()[:12] in card
+    if length <= 1500:
+        assert serialized in card and serialized in listed
+        assert '审核通过 ap_' in card
+    else:
+        assert '仅可在面板审批页批准' in card and '仅可在面板审批页批准' in listed
+        assert '审核通过' not in card
+
+
+@pytest.mark.parametrize('text, owner, private, quoted, outcome', [
+    ('好，审核通过。', True, True, False, 'approved'),
+    ('我同意执行', True, True, False, 'approved'),
+    ('审核通过', False, True, False, 'pending'),
+    ('审核通过', True, False, False, 'pending'),
+    ('审核通过', True, True, True, 'pending'),
+    ('不要审核通过', True, True, False, 'pending'),
+    ('“审核通过”是什么意思？', True, True, False, 'pending'),
+])
+async def test_plain_approval_requires_direct_owner_consent(approval, text, owner, private, quoted, outcome):
+    await approval.request('tool', {}, group('one'), 'member', '成员')
+    item, = await approval.list(status='pending')
+    channel = (ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+               if private else group('one'))
+    msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人',
+                      raw_text=text, segments=[Segment(type=SegmentType.REPLY)] if quoted else [])
+
+    async def is_owner(msg):
+        return owner
+
+    review = AsyncMock(return_value='OTHER')
+    ctx = SimpleNamespace(approval=approval, is_owner=is_owner, llm=SimpleNamespace(chat=review))
+    rule, = plugin.rules
+    await rule.fn(ctx, msg)
+    if not owner or not private or quoted:
+        review.assert_not_awaited()
+    assert (await approval.get(item['id']))['status'] == outcome
+
+
+async def test_implicit_approval_does_not_cross_new_or_concurrent_requests(approval):
+    channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+    msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人',
+                      raw_text='审核通过', timestamp=0)
+
+    async def is_owner(msg):
+        return True
+
+    await approval.request('first', {}, group('one'), 'member', '成员')
+    first, = await approval.list(status='pending')
+    rule, = plugin.rules
+    assert '早于' in await rule.fn(SimpleNamespace(approval=approval, is_owner=is_owner), msg)
+    await approval.request('second', {}, group('one'), 'member', '成员')
+    assert not await approval.decide(first['id'], 'approve', 'owner', only_pending=True)
+    assert len(await approval.list(status='pending')) == 2
+
+
+async def test_plain_approval_disambiguates_and_enforces_preview_limit(approval):
+    await approval.request('large', {'text': '长' * 5000}, group('one'), 'member', '成员')
+    await approval.request('small', {}, group('one'), 'member', '成员')
+    small, large = await approval.list(status='pending')
+    channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+    msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人')
+
+    async def is_owner(msg):
+        return True
+
+    ctx = SimpleNamespace(approval=approval, is_owner=is_owner)
+    rule, = plugin.rules
+    assert '审批号' in await rule.fn(ctx, msg.model_copy(update={'raw_text': '审核通过'}))
+    assert '已批准' in await rule.fn(ctx, msg.model_copy(update={'raw_text': f"审核通过 {small['id']}"}))
+    assert '面板' in await rule.fn(ctx, msg.model_copy(update={'raw_text': '审核通过'}))
+    assert (await approval.get(large['id']))['status'] == 'pending'
+
+
+@pytest.mark.parametrize('owner_checks, result, expected', [
+    ([True, True], 'APPROVE', 'approved'),
+    ([False], 'APPROVE', 'pending'),
+    ([True, False], 'APPROVE', 'pending'),
+    ([True], 'OTHER', 'pending'),
+    ([True], 'APPROVE\nOTHER', 'pending'),
+    ([True], TimeoutError(), 'pending'),
+])
+async def test_semantic_approval_keeps_identity_and_decision_checks(approval, owner_checks, result, expected):
+    await approval.request('tool', {'private': 'fixture-only secret'}, group('one'), 'member', '成员')
+    item, = await approval.list(status='pending')
+    channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+    text = '这项我看过了，按这个执行吧。'
+    msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人', raw_text=text)
+    classify = AsyncMock(side_effect=result if isinstance(result, Exception) else None, return_value=result)
+    ctx = SimpleNamespace(approval=approval, is_owner=AsyncMock(side_effect=owner_checks), llm=SimpleNamespace(chat=classify))
+    rule, = plugin.rules
+    await rule.fn(ctx, msg)
+    assert (await approval.get(item['id']))['status'] == expected
+    if owner_checks[0]:
+        classify.assert_awaited_once()
+        prompt = classify.await_args.args[0]
+        assert prompt[-1] == {'role': 'user', 'content': text}
+        assert all('fixture-only secret' not in entry['content'] for entry in prompt)
+    else:
+        classify.assert_not_awaited()
+
+
+async def test_semantic_consent_never_switches_to_new_pending_item(approval):
+    channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+    await approval.request('first', {}, group('one'), 'member', '成员')
+    first, = await approval.list(status='pending')
+    msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人',
+                      raw_text='这个我看过了，可以按原样执行。')
+
+    async def classify(*args, **kwargs):
+        assert await approval.decide(first['id'], 'reject', 'owner')
+        await approval.request('second', {}, group('one'), 'member', '成员')
+        return 'APPROVE'
+
+    rule, = plugin.rules
+    ctx = SimpleNamespace(approval=approval, is_owner=AsyncMock(return_value=True), llm=SimpleNamespace(chat=classify))
+    await rule.fn(ctx, msg)
+    second, = await approval.list(status='pending')
+    assert second['tool_name'] == 'second'

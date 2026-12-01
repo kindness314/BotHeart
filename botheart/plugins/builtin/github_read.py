@@ -1,0 +1,102 @@
+"""Read public GitHub repository metadata and the latest published release."""
+from __future__ import annotations
+
+import json
+import re
+
+import httpx
+
+from botheart.guardrails import GuardrailBlocked
+from botheart.plugins.base import BotPlugin, PluginContext
+
+plugin = BotPlugin(name="github_read", description="查询公开 GitHub 仓库和最新 release")
+
+_API = "https://api.github.com"
+_TIMEOUT = 15.0
+_MAX_BODY = 1024 * 1024
+_OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", re.ASCII)
+_REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}", re.ASCII)
+_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "owner": {"type": "string", "description": "GitHub 用户或组织名，例如 NapNeko"},
+        "repo": {"type": "string", "description": "仓库名，例如 NapCatQQ"},
+    },
+    "required": ["owner", "repo"],
+}
+_REPOSITORY_FIELDS = (
+    "full_name", "description", "html_url", "homepage", "language", "license",
+    "stargazers_count", "forks_count", "open_issues_count", "default_branch",
+    "created_at", "updated_at", "pushed_at", "archived", "topics",
+)
+_RELEASE_FIELDS = (
+    "tag_name", "name", "body", "html_url", "published_at", "created_at",
+    "prerelease", "draft", "assets",
+)
+
+
+def _result(**values) -> str:
+    return json.dumps(values, ensure_ascii=False)
+
+
+async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, recent: bool = False) -> str:
+    if (not isinstance(owner, str) or not isinstance(repo, str)
+            or not _OWNER.fullmatch(owner) or not _REPO.fullmatch(repo)
+            or repo in {".", ".."}):
+        return _result(error="无效的 GitHub owner 或 repo；只接受仓库名称，不接受 URL。")
+
+    url = f"{_API}/repos/{owner}/{repo}" + ("/releases?per_page=3" if recent else "/releases/latest" if release else "")
+    try:
+        async with ctx.guardrails.request(_API, operation="github_read", billable=False):
+            async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
+                async with client.stream(
+                    "GET", url,
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": "BotHeart", "X-GitHub-Api-Version": "2022-11-28"},
+                ) as response:
+                    if response.status_code != 200:
+                        return _result(source=url, error=f"GitHub API HTTP {response.status_code} {response.reason_phrase}")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > _MAX_BODY:
+                            return _result(source=url, error=f"GitHub API 响应超过 {_MAX_BODY} 字节限制")
+                        body.extend(chunk)
+        payload = json.loads(body)
+        if recent:
+            if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+                return _result(source=url, error="GitHub API 返回的发布列表格式非法")
+            return _result(source=url, data=[{key: item[key] for key in _RELEASE_FIELDS if key in item} for item in payload[:3]])
+        if not isinstance(payload, dict):
+            return _result(source=url, error="GitHub API 返回的 JSON 不是对象")
+        fields = _RELEASE_FIELDS if release else _REPOSITORY_FIELDS
+        return _result(source=url, data={key: payload[key] for key in fields if key in payload})
+    except GuardrailBlocked:
+        raise
+    except (httpx.HTTPError, ValueError, UnicodeError) as exc:
+        return _result(source=url, error=f"GitHub API 请求失败：{type(exc).__name__}: {exc}")
+
+
+@plugin.tool(
+    "github_repository",
+    description="查询公开 GitHub 仓库元数据，例如 NapNeko/NapCatQQ；返回结构化数据和来源。",
+    parameters=_PARAMETERS,
+)
+async def _github_repository(ctx: PluginContext, owner: str = "", repo: str = "") -> str:
+    return await _lookup(ctx, owner, repo, False)
+
+
+@plugin.tool(
+    "github_latest_release",
+    description="查询公开 GitHub 仓库最新正式 release，例如 NapNeko/NapCatQQ；返回结构化数据和来源。",
+    parameters=_PARAMETERS,
+)
+async def _github_latest_release(ctx: PluginContext, owner: str = "", repo: str = "") -> str:
+    return await _lookup(ctx, owner, repo, True)
+
+
+@plugin.tool(
+    "github_recent_releases",
+    description="查询公开 GitHub 仓库最近三个 release（包括预发布），例如 NapNeko/NapCatQQ。",
+    parameters=_PARAMETERS,
+)
+async def _github_recent_releases(ctx: PluginContext, owner: str = "", repo: str = "") -> str:
+    return await _lookup(ctx, owner, repo, True, recent=True)

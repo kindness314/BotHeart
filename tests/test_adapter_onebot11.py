@@ -1,7 +1,42 @@
 """OneBot11 适配器事件转换测试：戳一戳分发、自@剥离、引用查询。"""
+import pytest
+
 from botheart.adapters.onebot11.adapter import OneBot11Adapter
 from botheart.core.bus import EVENT_MESSAGE_RECEIVED, EventBus
 from botheart.schemas.message import Platform, SegmentType
+
+
+async def test_failed_initial_dial_does_not_report_disconnection(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from botheart.adapters.onebot11 import client as onebot
+
+    events = []
+    attempts = 0
+
+    class ClosedSocket:
+        async def __aiter__(self):
+            connection._stop = True
+            for message in ():
+                yield message
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("startup connection refused")
+        yield ClosedSocket()
+
+    connection = onebot.OneBot11Client(
+        "ws://127.0.0.1:1", "", None,
+        on_connect=lambda: events.append("connected"),
+        on_disconnect=lambda: events.append("disconnected"),
+    )
+    monkeypatch.setattr(onebot.websockets, "connect", connect)
+    await connection._run()
+    assert attempts == 2
+    assert events == ["connected", "disconnected"]
 
 
 class FakeClient:
@@ -283,3 +318,105 @@ async def test_account_apis_return_false_on_failure():
     assert await adapter.set_nickname("x") is False
     assert await adapter.set_signature("y") is False
     assert await adapter.set_online_status(10) is False
+
+
+async def test_duplicate_voice_event_skips_asr_before_dispatch(monkeypatch):
+    import asyncio
+    from botheart.config import settings
+    monkeypatch.setattr(settings, "asr_enabled", True)
+    bus, adapter = make_adapter()
+    got = await _collect(bus)
+    transcribed = []
+    async def transcribe(segments):
+        transcribed.append(True)
+        await asyncio.sleep(0)
+        return segments
+    monkeypatch.setattr(adapter, "_transcribe_voice_segments", transcribe)
+    def event(channel="u1", sender="u1", message_id=42):
+        return {"post_type": "message", "message_type": "group", "self_id": 12345,
+            "group_id": channel, "user_id": sender, "message_id": message_id,
+            "message": [{"type": "record", "data": {"file": "voice.mp3"}}]}
+    await asyncio.gather(adapter._on_event(event()), adapter._on_event(event()))
+    await adapter._on_event(event("u2"))
+    await adapter._on_event(event(sender="u2"))
+    await adapter._on_event(event(message_id=None))
+    await adapter._on_event(event(message_id=None))
+    assert len(transcribed) == len(got) == 5
+
+
+async def test_self_voice_event_never_transcribes(monkeypatch):
+    from botheart.config import settings
+    monkeypatch.setattr(settings, "asr_enabled", True)
+    bus, adapter = make_adapter()
+    adapter._self_id = "12345"
+    async def transcribe(segments):
+        raise AssertionError("机器人自身语音不应调用 ASR")
+    monkeypatch.setattr(adapter, "_transcribe_voice_segments", transcribe)
+    await adapter._on_event({"post_type": "message", "message_type": "private",
+        "self_id": 12345, "user_id": 12345, "message_id": 43,
+        "message": [{"type": "record", "data": {"file": "voice.mp3"}}]})
+
+
+async def test_failed_send_has_no_confirmed_text_or_media(monkeypatch, caplog):
+    from botheart.schemas.message import ChatChannel, ChannelType, Segment, text_segment
+
+    async def unexpected_action(*args, **kwargs):
+        pytest.fail("Preflight failure must not call send_msg")
+
+    _, adapter = make_adapter()
+    channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001")
+    segments = [text_segment("结果"), Segment(type=SegmentType.IMAGE, data={"file": "base64://QUJD"})]
+    monkeypatch.setattr(adapter.client, "call_action", unexpected_action)
+    adapter.client.connected = False
+    disconnected = await adapter.send(channel, segments)
+    assert disconnected.channel == channel
+    assert disconnected.segments == [] and disconnected.group_msg_id == ""
+    assert disconnected.delivery_uncertain is False
+    assert channel.key() in caplog.text and "结果" not in caplog.text
+
+    adapter.client.connected = True
+    invalid_channel = channel.model_copy(update={"channel_id": "invalid"})
+    invalid = await adapter.send(invalid_channel, segments)
+    assert invalid.channel == invalid_channel
+    assert invalid.segments == [] and invalid.group_msg_id == ""
+    assert invalid.delivery_uncertain is False
+
+
+@pytest.mark.parametrize(
+    ("response", "uncertain", "message_id"),
+    [
+        pytest.param(None, True, "", id="timeout-or-disconnect"),
+        pytest.param({"status": "failed", "retcode": 1200, "data": None}, False, "", id="rejected"),
+        pytest.param({"status": "ok", "retcode": 0, "data": None}, True, "", id="missing-data"),
+        pytest.param({"status": "ok", "retcode": 0, "data": {}}, True, "", id="missing-id"),
+        pytest.param({"status": "ok", "retcode": 0, "data": {"message_id": -123}}, False, "-123", id="confirmed"),
+    ],
+)
+async def test_send_classifies_platform_receipt(monkeypatch, response, uncertain, message_id):
+    from botheart.schemas.message import ChatChannel, ChannelType, Segment, text_segment
+
+    _, adapter = make_adapter()
+    channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.GROUP, channel_id="10001")
+    image_data = {"file": "base64://QUJD"}
+    segments = [text_segment("结果"), Segment(type=SegmentType.IMAGE, data=image_data)]
+    calls = []
+
+    async def call_action(action, params):
+        calls.append((action, params))
+        return response
+
+    monkeypatch.setattr(adapter.client, "call_action", call_action)
+    receipt = await adapter.send(channel, segments)
+
+    assert receipt.channel == channel
+    assert receipt.segments == (segments if message_id else [])
+    assert receipt.group_msg_id == message_id
+    assert receipt.delivery_uncertain is uncertain
+    assert calls == [("send_msg", {
+        "message_type": "group",
+        "group_id": 10001,
+        "message": [
+            {"type": "text", "data": {"text": "结果"}},
+            {"type": "image", "data": image_data},
+        ],
+    })]

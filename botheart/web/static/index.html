@@ -6,11 +6,11 @@
   <title>BotHeart 管理面板</title>
   <link rel="preload" href="/static/fonts/cinzel-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/static/fonts/jetbrainsmono-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=panel-hardening-20261127">
   <script src="/static/navigation.js" defer></script>
   <script src="/static/story-art.js" defer></script>
   <script src="/static/story.js" defer></script>
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v=panel-hardening-20261127" defer></script>
 </head>
 <body>
   <div class="bg-layers" id="bg">
@@ -64,9 +64,10 @@
     <span class="metric" id="metricSandboxRate">沙盒成功率 —</span>
     <span class="metric" id="metricSandboxCalls">沙盒调用 —</span>
   </div>
+  <div id="guardrailBanner" class="guardrail-banner hidden" role="status" aria-live="polite"></div>
 
   <main class="viewport" id="viewport">
-    <div class="subbar" id="subbar" role="tablist" aria-label="子页"></div>
+    <div class="subbar" id="subbar" role="navigation" aria-label="子页"></div>
     <div class="shot-veil" id="shotVeil" aria-hidden="true">
       <i class="bar top"></i><i class="bar bottom"></i><i class="sweep"></i><i class="flare"></i>
     </div>
@@ -106,11 +107,39 @@
       <div class="card" id="statusExtra"></div>
     </div></section>
 
+    <!-- 沙盒 -->
+    <section class="panel" id="page-sandbox"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">02</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>沙盒</h2>
+        <button id="btnSandboxRefresh" class="btn" type="button">刷新</button>
+      </div>
+      <div class="card rv">
+        <h3>运行状态</h3>
+        <p class="hint" id="sandboxStatusFeedback" role="status" aria-live="polite">尚未读取运行状态。</p>
+        <div id="sandboxRuntime"><p class="hint">运行状态未知。</p></div>
+      </div>
+      <div class="card rv">
+        <div class="row"><h3>沙盒设置</h3><button id="btnSandboxSave" class="btn btn-primary" type="button" disabled>保存沙盒设置</button></div>
+        <p class="hint" id="sandboxSettingsFeedback" role="status" aria-live="polite">尚未读取沙盒设置。</p>
+        <div class="grid-2" id="sandboxSettingsFields">
+          <label>配置后端（切换需重启）
+            <select id="setSandboxBackend" disabled><option value="docker">Docker（无网）</option><option value="gvisor">gVisor（公网联网）</option></select>
+          </label>
+          <label>联网任务超时（秒）<input type="number" id="setSandboxExecTimeout" min="1" max="1800" required disabled></label>
+        </div>
+        <p class="hint">通过 BOTHEART_SANDBOX_ENABLED 启用。上方运行后端来自当前进程，配置后端切换需重启。Python 在无网沙箱中运行；联网 Shell 需要主人审批。每次执行后环境销毁，执行服务不可用时拒绝运行。</p>
+      </div>
+    </div></section>
+
     <!-- 设置 -->
     <section class="panel" id="page-settings"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">09</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>设置</h2>
-        <button id="btnSettingsSave" class="btn btn-primary" type="button">保存设置</button>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">10</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>设置</h2>
+        <button id="btnSettingsSave" class="btn btn-primary" type="button" disabled>保存设置</button>
       </div>
+      <div id="settingsDirtyHint" class="row hidden">
+        <span class="hint" role="status">有未保存的修改，未重新读取</span>
+        <button id="btnSettingsDiscard" class="btn btn-sm" type="button">放弃修改并重读</button>
+      </div>
+      <div id="settingsLoadStatus" role="status"></div>
 
       <!-- 服务状态一览 -->
       <div class="card-grid" id="settingsStatus">
@@ -180,7 +209,6 @@
           <button class="btn" id="btnRefreshModels" type="button">刷新模型列表</button>
           <span class="hint" id="modelListHint">模型候选来自预设；点刷新可从供应商 /models 实时拉取。</span>
         </div>
-        <label class="inline"><input type="checkbox" id="setLlmBlockPro" checked> 禁用 pro 模型（防高单价模型烧钱；对话/思考/视觉与档案保存全部拦截，取消勾选即解除）</label>
         <label class="inline"><input type="checkbox" id="setLlmMock"> 强制演示模式（mock）</label>
         <label class="inline"><input type="checkbox" id="setAsrEnabled"> 语音转文字（ASR，需供应商支持 /audio/transcriptions）</label>
         <div class="grid-3">
@@ -263,6 +291,8 @@
         <p class="hint">冷却：同一会话触发主动消息后，冷却期内不再重复触发。</p>
         <label class="inline"><input type="checkbox" id="setGrowthEnabled"> 人格成长（从真实经历形成候选认识，经审查后进入对话）</label>
         <p class="hint">关闭后不再反思/审查，也不再向提示词注入成长段；已有的候选与生效条目原样保留。运行中切换即时生效；若启动时就是关闭状态，改回开启后需重启才装配成长服务。</p>
+        <label class="inline"><input type="checkbox" id="setReadingEnabled"> 阅读塑造（从读过的书形成人格倾向，人工采纳后进入对话）</label>
+        <p class="hint">关闭后不再向提示词注入读书段。选书计划、原文入库、候选生成三个入口不受该开关拒答：运行中关闭后仍可显式调用（服务已装配）；运行中切换即时生效。若启动时就是关闭状态，改回开启后需重启才装配阅读服务，装配前阅读接口一律返回 503。</p>
       </div>
 
       <!-- 开放范围 -->
@@ -276,8 +306,8 @@
               <option value="none">私聊不回复</option>
             </select>
           </label>
-          <label>主人绑定（platform:QQ号）
-            <input type="text" id="setOwnerBinding" placeholder="qq:123456789">
+          <label>主人绑定（platform:账号，多个平台用逗号分隔）
+            <input type="text" id="setOwnerBinding" placeholder="qq:123456789,weixin:xxx@im.wechat">
           </label>
         </div>
         <div class="grid-2">
@@ -355,9 +385,14 @@
 
     <!-- 人设 -->
     <section class="panel" id="page-persona"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">08</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>人设编辑</h2>
-        <button id="btnPersonaSave" class="btn btn-primary" type="button">保存人设</button>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">11</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>人设编辑</h2>
+        <button id="btnPersonaSave" class="btn btn-primary" type="button" disabled>保存人设</button>
       </div>
+      <div id="personaDirtyHint" class="row hidden">
+        <span class="hint" role="status">有未保存的修改，未重新读取</span>
+        <button id="btnPersonaDiscard" class="btn btn-sm" type="button">放弃修改并重读</button>
+      </div>
+      <div id="personaLoadStatus" role="status"></div>
       <div class="card grid-2">
         <label>名字 <input type="text" id="pName"></label>
         <label>头像表情 <input type="text" id="pEmoji"></label>
@@ -379,7 +414,7 @@
       <div class="card">
         <div class="page-head">
           <h3>对话示例</h3>
-          <button id="btnAddExample" class="btn" type="button">+ 添加示例</button>
+          <button id="btnAddExample" class="btn" type="button" disabled>+ 添加示例</button>
         </div>
         <div id="exampleList"></div>
       </div>
@@ -422,7 +457,7 @@
 
     <!-- 记忆 -->
     <section class="panel" id="page-memories"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">06</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>记忆库</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">07</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>记忆库</h2>
         <button id="btnMemoryRefresh" class="btn" type="button">刷新</button>
       </div>
       <div class="card filters">
@@ -471,7 +506,7 @@
 
     <!-- 人物 -->
     <section class="panel" id="page-persons"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">07</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>人物管理</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">08</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>人物管理</h2>
         <button id="btnPersonsRefresh" class="btn" type="button">刷新</button>
       </div>
       <div class="card">
@@ -482,23 +517,258 @@
           <button id="btnPersonCreate" class="btn btn-primary" type="button">创建</button>
         </div>
       </div>
+      <p id="personListState" class="empty-state hidden" role="status">还没有人物，先在下方新建一个吧。</p>
       <div id="personList" class="card-grid"></div>
+    </div></section>
+
+    <!-- 阅读：书目 → 选书 → 抽取 → 候选 → 人工审阅 → 事件 -->
+    <section class="panel" id="page-reading"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">09</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>阅读</h2>
+        <div class="row">
+          <span class="badge badge-unknown" id="readingServiceState" role="status" aria-live="polite">检测中…</span>
+          <button id="btnReadingRefresh" class="btn" type="button">刷新全部</button>
+        </div>
+      </div>
+      <p class="hint" id="readingServiceHint">阅读模块未启用时，这一页只说明不可用；不会显示空书目、空候选或任何“已采纳”。开关在「设置 → 阅读塑造」：启动时未装配，重新开启需重启服务，只刷新不会装配。</p>
+
+      <div class="card">
+        <h3>书目</h3>
+        <p class="hint">按类别、标签、风险筛选只读书目；「用作抽取」把作品 id 带入下一张卡片。</p>
+        <div class="filters">
+          <label>类别
+            <select id="readingKind">
+              <option value="">全部类别</option>
+              <option value="novel_cn">中文小说</option>
+              <option value="novel_foreign">外国小说</option>
+              <option value="philosophy_cn">中国哲学</option>
+              <option value="philosophy_west">西方哲学</option>
+              <option value="marxist">马克思主义</option>
+              <option value="game">游戏</option>
+            </select>
+          </label>
+          <label>标签 <input type="text" id="readingTag" placeholder="如：尊严，留空不限"></label>
+          <label>风险
+            <select id="readingRisk">
+              <option value="">全部风险</option>
+              <option value="low">低</option>
+              <option value="medium">中</option>
+              <option value="high">高</option>
+            </select>
+          </label>
+          <button id="btnReadingCatalog" class="btn btn-primary" type="button">查询书目</button>
+        </div>
+        <p id="readingCatalogState" class="hint" role="status" aria-live="polite"></p>
+        <ul id="readingCatalog" class="reading-works"></ul>
+      </div>
+
+      <div class="card">
+        <h3>选书计划</h3>
+        <p class="hint">按缺口让模型从目录里挑 1–3 部（至少跨两类）。违反选书规则或给出目录外 id 时会显示后端的真实错误。</p>
+        <div class="grid-2">
+          <label>想补的缺口（逗号分隔）<input type="text" id="readingPlanGaps" placeholder="如：对结构限制的认识"></label>
+          <label>数量上限（可选，1–3）<input type="number" id="readingPlanLimit" min="1" max="3" placeholder="默认"></label>
+        </div>
+        <div class="row"><button id="btnReadingPlan" class="btn btn-primary" type="button">生成计划</button></div>
+        <p id="readingPlanFeedback" class="hint" role="status" aria-live="polite"></p>
+        <div id="readingPlanResult" class="reading-result"><p class="hint">尚未生成计划。</p></div>
+      </div>
+
+      <div class="card">
+        <h3>段落抽取</h3>
+        <p class="hint">粘贴原文段落（空行分段，逐段抽取）。只抽取原文真实出现的内容；超限整段作废并记事件，不做截断入库。</p>
+        <div class="grid-2">
+          <label>作品 id <input type="text" id="readingWorkId" placeholder="如：luxun-nahan"></label>
+          <label>段落（空行分隔）<textarea id="readingPassages" rows="5" placeholder="在这里粘贴原文段落…"></textarea></label>
+        </div>
+        <div class="row">
+          <button id="btnReadingIngest" class="btn btn-primary" type="button">抽取入库</button>
+          <button id="btnReadingLocalImport" class="btn" type="button">从本地目录导入</button>
+          <span class="hint" id="readingIngestFeedback" role="status" aria-live="polite"></span>
+        </div>
+        <p class="hint">本地导入只读 <code>&lt;data_dir&gt;/reading/&lt;work_id&gt;/</code> 的直接子 <code>.txt</code> 文件
+          （UTF-8、不递归、按文件名顺序），单文件 ≤ 1 MiB、合计 ≤ 5 MiB，切块后最多 200 段
+          （= 最多 200 次模型调用）；任一项超限整轮拒绝，不做截断。
+          仅书目 <code>text: user_provided</code> 的作品可导入；出厂书目目前没有这类条目，
+          需自行在 <code>catalog/*.yaml</code> 加一条。路径、编码、大小非法会显示后端真实原因。</p>
+        <div id="readingIngestResult" class="reading-result"></div>
+      </div>
+
+      <div class="card">
+        <h3>生成候选</h3>
+        <p class="hint">用库里已有的观点提候选（进入待审阅，不自动采纳）。门禁拒绝与提案失败只记事件，原因见下方事件列表。</p>
+        <div class="grid-2">
+          <label>缺口（逗号分隔，可选）<input type="text" id="readingProposeGaps" placeholder="留空表示不限"></label>
+          <label>只用这些作品的证据（逗号分隔，可选）<input type="text" id="readingProposeWorks" placeholder="留空表示全部已入库作品"></label>
+        </div>
+        <div class="row">
+          <label class="inline">条数上限 <input type="number" id="readingProposeLimit" min="1" placeholder="默认"></label>
+          <button id="btnReadingPropose" class="btn btn-primary" type="button">生成候选</button>
+          <span class="hint" id="readingProposeFeedback" role="status" aria-live="polite"></span>
+        </div>
+        <div id="readingProposeResult" class="reading-result"></div>
+      </div>
+
+      <div class="card reading-review">
+        <h3>候选审阅</h3>
+        <p class="hint">候选卡片并列两条独立状态：模型评审（语义通过 / 待人工复核 / 语义拒绝 / 历史未记录）与人工生命周期。模型 allow 只表示语义通过，<b>不等于已采纳</b>；review 仍由你决定采纳或拒绝；模型 reject 不建立候选，也不显示采纳动作。只有这里的人工操作会改变人工状态：待审阅可采纳/拒绝，已采纳可撤回。每次提交都带界面读到的 revision 与理由；revision 过期会提示“版本已变化”并重读详情，不自动重试写入。</p>
+        <div class="filters">
+          <label>状态
+            <select id="readingStatus">
+              <option value="observing" selected>待审阅</option>
+              <option value="adopted">已采纳</option>
+              <option value="rejected">已拒绝</option>
+              <option value="retired">已撤回</option>
+              <option value="">全部状态</option>
+            </select>
+          </label>
+          <label>每页 <input type="number" id="readingPageSize" value="20" min="1" max="100"></label>
+          <button id="btnReadingCandidates" class="btn btn-primary" type="button">查询候选</button>
+        </div>
+        <p id="readingListState" class="hint" role="status" aria-live="polite"></p>
+        <div id="readingCandidateList" class="reading-list"></div>
+        <div class="row reading-pager">
+          <button id="btnReadingMore" class="btn hidden" type="button">下一页</button>
+          <span id="readingPageInfo" class="hint"></span>
+        </div>
+      </div>
+
+      <div class="card reading-review-records">
+        <h3>模型评审记录（只读）</h3>
+        <p class="hint">这是模型按人格根基给出的意见，与人工生命周期分开记录：allow = 语义通过（<b>仍需人工采纳</b>）；review = 待人工复核（仍可由你决定采纳或拒绝）；reject = 语义拒绝，不建立候选。failure_kind 非空表示执行失败，不是模型的真实结论；历史候选没有记录时显示“历史未记录”，不能当作通过。本卡片只读，采纳/拒绝/撤回请到上方「候选审阅」，这里不提供任何人工动作。</p>
+        <div class="filters">
+          <label>模型结论
+            <select id="readingReviewVerdict">
+              <option value="">全部结论</option>
+              <option value="allow">语义通过（allow）</option>
+              <option value="review">待人工复核（review）</option>
+              <option value="reject">语义拒绝（reject）</option>
+            </select>
+          </label>
+          <label>每页 <input type="number" id="readingReviewLimit" value="20" min="1" max="100"></label>
+          <button id="btnReadingReviews" class="btn btn-primary" type="button">查询记录</button>
+        </div>
+        <p id="readingReviewState" class="hint" role="status" aria-live="polite"></p>
+        <div id="readingReviewList" class="reading-review-records-list"></div>
+        <div class="row reading-pager">
+          <button id="btnReadingReviewsMore" class="btn hidden" type="button">下一页</button>
+          <span id="readingReviewInfo" class="hint"></span>
+        </div>
+      </div>
+
+      <div class="card reading-reflections">
+        <h3>心的阅读回应</h3>
+        <p class="hint">每一条都是心对一组材料或一本书的原话。这里只做人工复核：采纳只写决定，不进入人格提示词。</p>
+        <div class="filters">
+          <label>决定
+            <select id="readingReflectionDecision">
+              <option value="">全部</option>
+              <option value="none">未决定</option>
+              <option value="adopt">已采纳</option>
+              <option value="reject">已否决</option>
+            </select>
+          </label>
+          <label>每页 <input type="number" id="readingReflectionLimit" value="20" min="1" max="100"></label>
+          <button id="btnReadingReflections" class="btn btn-primary" type="button">读取回应</button>
+        </div>
+        <p id="readingReflectionState" class="hint" role="status" aria-live="polite"></p>
+        <div id="readingReflectionList" class="reading-reflections-list"></div>
+        <div class="row reading-pager">
+          <button id="btnReadingReflectionsMore" class="btn hidden" type="button">加载更多</button>
+          <span id="readingReflectionInfo" class="hint"></span>
+        </div>
+      </div>
+
+      <div class="card reading-summaries">
+        <h3>自我总结</h3>
+        <p class="hint">由心按她自己全部回应写出来，不是从候选或聚类标签拼的。确认后也不会自动进提示词。</p>
+        <div class="filters">
+          <button id="btnReadingSummaryNew" class="btn btn-primary" type="button">让心总结</button>
+          <button id="btnReadingSummaries" class="btn" type="button">刷新总结</button>
+        </div>
+        <p id="readingSummaryState" class="hint" role="status" aria-live="polite"></p>
+        <div id="readingSummaryList" class="reading-summaries-list"></div>
+      </div>
+
+      <div class="card">
+        <h3>阅读事件</h3>
+        <p class="hint">门禁拒绝、提案/选书失败、抽取失败与状态迁移都记在这里；不填过滤条件时看全局最近事件。</p>
+        <div class="filters">
+          <label>候选 id <input type="text" id="readingEventCandidate" placeholder="留空不限"></label>
+          <label>作品 id <input type="text" id="readingEventWork" placeholder="留空不限"></label>
+          <label>条数 <input type="number" id="readingEventLimit" value="50" min="1" max="200"></label>
+          <button id="btnReadingEvents" class="btn btn-primary" type="button">读取事件</button>
+        </div>
+        <p id="readingEventState" class="hint" role="status" aria-live="polite"></p>
+        <ol id="readingEventList" class="reading-events"></ol>
+      </div>
     </div></section>
 
     <!-- 插件 -->
     <section class="panel" id="page-plugins"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">12</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>插件管理</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">14</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>插件管理</h2>
         <button id="btnPluginsRefresh" class="btn" type="button">刷新</button>
       </div>
       <div class="card">
+        <div class="plugin-session-toolbar">
+          <p id="pluginPolicyHelp" class="hint">总开关关闭时，插件在所有会话中均不可用。默认策略适用于没有单独设置的会话；单独设置仍受总开关和整体会话闸门限制。</p>
+          <label for="pluginSessionSelect">当前会话</label>
+          <select id="pluginSessionSelect" aria-describedby="pluginPolicyHelp pluginSessionStatus">
+            <option value="">查看所有会话的默认策略</option>
+          </select>
+          <p id="pluginSessionStatus" class="hint" role="status" aria-live="polite">选择会话仅切换查看范围；只有更改插件策略选项才会保存。</p>
+        </div>
         <ul id="pluginList" class="plugin-list"></ul>
       </div>
+    </div></section>
+
+    <!-- 禁令 -->
+    <section class="panel" id="page-guardrails"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">15</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>禁令</h2>
+        <button id="btnGuardrailsRefresh" class="btn" type="button">刷新</button>
+      </div>
+      <div class="card guardrail-card">
+        <div class="guardrail-card-head guardrail-toggle-head">
+          <label class="switch"><input type="checkbox" id="guardrailBlockPro" aria-label="禁用 pro 模型" role="switch" disabled><span class="slider"></span></label>
+          <h3>pro 模型禁令</h3><span id="guardrailProState" role="status">未知</span>
+        </div>
+        <p id="guardrailProError" class="hint error-state hidden" role="status"></p>
+      </div>
+      <div class="card guardrail-card">
+        <div class="guardrail-card-head guardrail-toggle-head">
+          <label class="switch"><input type="checkbox" id="guardrailCostEnabled" aria-label="启用费用异常禁令" role="switch" disabled><span class="slider"></span></label>
+          <h3>费用异常禁令</h3><span id="guardrailState" role="status">读取中…</span>
+        </div>
+        <p class="hint">单次费用 &gt; ¥1 时暂停</p>
+        <p id="guardrailReadError" class="hint error-state hidden" role="status"></p>
+        <p id="guardrailIncident" class="guardrail-incident hidden"></p>
+        <div id="guardrailRecovery" class="hidden">
+          <label>恢复说明<textarea id="guardrailResumeNote" rows="2" placeholder="说明已核查的费用与恢复原因" disabled></textarea></label>
+          <button id="btnGuardrailResume" class="btn" type="button" disabled>恢复当前事故</button>
+        </div>
+        <details class="guardrail-fold"><summary>价格配置</summary>
+          <label>美元兑人民币汇率（美元报价时必填）<input id="guardrailUsdCny" type="number" min="0.0001" step="any" placeholder="填写实际汇率"></label>
+          <button id="btnGuardrailPricesPreview" class="btn" type="button">读取供应商官方报价</button>
+          <p class="hint">支持 DeepSeek 官方高峰价格上界、OpenRouter 可完整计价的模型；仅读取预览，保存后生效。订阅额度与实际扣款分别核验。</p>
+          <label>价格 JSON 数组<textarea id="guardrailPrices" rows="8" spellcheck="false" aria-describedby="guardrailPriceHelp" disabled></textarea></label>
+          <button id="btnGuardrailPricesSave" class="btn" type="button" disabled>保存价格</button>
+          <details class="guardrail-fold"><summary>格式帮助</summary>
+            <p class="hint" id="guardrailPriceHelp">保存将替换整张价格表。provider（供应商 base URL）、model、operation 精确匹配；operation 支持 chat / embed / vision / asr / search。金额用十进制字符串；currency 为 CNY 或 USD，cny_per_unit 为人民币汇率（CNY 填 "1"，USD 填实际正汇率）。</p>
+            <p class="hint">按 token 计价：填写 input_per_million、output_per_million、cached_input_per_million，per_request 填 null。按次计价：三个 token 单价填 "0"，per_request 填单次价格。</p>
+            <p class="hint">搜索须使用 operation="search"、model=""、按次计价。Bocha：provider="https://api.bochaai.com/v1"；Tavily：provider="https://api.tavily.com"。</p>
+            <pre class="guardrail-detail">[{"provider":"https://provider.example/v1","model":"your-model","operation":"chat","currency":"CNY","cny_per_unit":"1","input_per_million":"2.00","output_per_million":"6.00","cached_input_per_million":"0.50","per_request":null},
+{"provider":"https://api.tavily.com","model":"","operation":"search","currency":"USD","cny_per_unit":"7.00","input_per_million":"0","output_per_million":"0","cached_input_per_million":"0","per_request":"0.01"}]</pre>
+            <p class="hint">示例并非实际报价，请核对供应商价格与汇率。未配置价格时不发送计费请求；费用依据不足时暂停，需人工核查。</p>
+          </details>
+        </details>
+        <details class="guardrail-fold"><summary>历史处理记录</summary><ul id="guardrailAudit" class="plugin-list"><li>读取中…</li></ul></details>
+      </div>
+      <p id="guardrailFeedback" class="hint" role="status" aria-live="polite"></p>
     </div></section>
 
 
     <!-- 审批 -->
     <section class="panel" id="page-approvals"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">13</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>敏感操作审批</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">16</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>敏感操作审批</h2>
         <div class="row">
           <label class="inline">状态
             <select id="apprStatus">
@@ -513,20 +783,22 @@
         </div>
       </div>
       <div class="card">
-        <table class="table">
-          <thead>
-            <tr><th>审批号</th><th>工具</th><th>参数</th><th>来源</th><th>请求人</th><th>时间</th><th>状态</th><th>操作</th></tr>
-          </thead>
-          <tbody id="apprRows"></tbody>
-        </table>
-        <p id="apprEmpty" class="empty-state table-empty hidden">暂无审批记录，敏感操作触发时会出现在这里</p>
+        <div class="table-scroll" role="region" aria-label="审批记录" tabindex="0">
+          <table class="table">
+            <thead>
+              <tr><th>审批号</th><th>工具</th><th>参数</th><th>来源</th><th>请求人</th><th>时间</th><th>状态</th><th>操作</th></tr>
+            </thead>
+            <tbody id="apprRows"></tbody>
+          </table>
+        </div>
+        <p id="apprEmpty" class="empty-state table-empty hidden" role="status">暂无审批记录，敏感操作触发时会出现在这里</p>
       </div>
     </div></section>
 
 
     <!-- QQ 接入（自研 UI，不嵌 NapCat WebUI） -->
     <section class="panel" id="page-qq"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">10</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>QQ 接入</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">12</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>QQ 接入</h2>
         <div class="row">
           <span class="badge badge-unknown" id="qqBadge">检测中…</span>
           <span class="hint" id="qqHint"></span>
@@ -563,6 +835,38 @@
           <button class="btn" id="btnNapcatRefresh" type="button">刷新状态</button>
         </div>
         <p class="hint" id="napcatProcessError" style="color: var(--err, #e74c3c);"></p>
+      </div>
+
+      <!-- QQ 官方 bot（开放平台 WebSocket 接入，与 NapCat 并存） -->
+      <div class="card" id="qqbotCard">
+        <div class="row">
+          <h3 style="margin:0">QQ 官方 bot</h3>
+          <span class="badge badge-unknown" id="qqbotBadge">检测中…</span>
+        </div>
+        <p class="hint">QQ 开放平台机器人（独立 bot 账号，与 NapCat 并存）：AppID / AppSecret 在开放平台「开发设置」获取，「事件订阅」选 WebSocket；新会话默认不回复，需在「会话」页放行。</p>
+        <div class="grid-3">
+          <label>状态
+            <input type="text" id="qqbotState" readonly disabled value="检测中…">
+          </label>
+          <label>AppID
+            <input type="text" id="qqbotAppId" placeholder="开放平台 AppID" autocomplete="off">
+          </label>
+          <label>AppSecret
+            <input type="password" id="qqbotAppSecret" placeholder="开放平台 AppSecret" autocomplete="off">
+          </label>
+        </div>
+        <label class="inline"><input type="checkbox" id="qqbotEnabled"> 启用 QQ 官方 bot（保存后自动重载连接）</label>
+        <div class="row">
+          <button class="btn btn-primary" id="btnQqbotSave" type="button" disabled>保存并重载</button>
+          <button class="btn" id="btnQqbotReload" type="button">重载连接</button>
+        </div>
+        <div id="qqbotDirtyHint" class="row hidden">
+          <span class="hint" role="status">有未保存的修改，未重新读取</span>
+          <button id="btnQqbotDiscard" class="btn btn-sm" type="button">放弃修改并重读</button>
+        </div>
+        <div id="qqbotLoadStatus" role="status"></div>
+        <p class="hint">AppSecret 已保存时显示 ***（不回显真实值），保持 *** 或留空即不修改；连接异常或被平台停用时，原因显示在下方。</p>
+        <p class="hint" id="qqbotError" style="color: var(--err, #e74c3c);"></p>
       </div>
 
       <!-- 扫码登录 -->
@@ -641,7 +945,7 @@
     <!-- 测试对话 -->
     <!-- QQ 管理（以机器人身份直接管理 QQ） -->
     <section class="panel" id="page-qqadmin"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">11</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>QQ 管理</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">13</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>QQ 管理</h2>
         <button id="btnQqAdminRefresh" class="btn" type="button">刷新</button>
       </div>
 
@@ -693,7 +997,7 @@
     </div></section>
 
     <section class="panel" id="page-chat"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">02</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>测试对话</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">04</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>测试对话</h2>
         <button id="btnChatClear" class="btn" type="button">清空</button>
       </div>
       <div class="card chat-box">
@@ -712,8 +1016,12 @@
 
     <!-- 会话记录 -->
     <section class="panel" id="page-history"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">03</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>会话记录</h2>
-        <button id="btnHistoryRefresh" class="btn" type="button">刷新</button>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">05</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>会话记录</h2>
+        <div class="row">
+          <button id="btnCompactionRecovery" class="btn hidden" type="button">恢复上下文压缩</button>
+          <button id="btnHistoryTrash" class="btn hidden" type="button" aria-controls="historyMessages">查看回收站</button>
+          <button id="btnHistoryRefresh" class="btn" type="button">刷新</button>
+        </div>
       </div>
       <div class="chat-layout">
         <div class="card chat-side">
@@ -736,7 +1044,7 @@
 
     <!-- 任务板 -->
     <section class="panel" id="page-tasks"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">04</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>任务板</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">06</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>任务板</h2>
         <div class="row">
           <button id="btnTaskRefresh" class="btn" type="button">刷新</button>
           <button id="btnTaskBoard" class="btn" type="button">下载任务板</button>
@@ -767,13 +1075,15 @@
           </div>
           <p id="taskStats" class="hint" style="margin: 0;"></p>
         </div>
-        <table class="table">
-          <thead>
-            <tr><th>编号</th><th>标题</th><th>状态</th><th>优先级</th><th>认领人</th><th>截止</th><th>操作</th></tr>
-          </thead>
-          <tbody id="taskRows"></tbody>
-        </table>
-        <p id="taskEmpty" class="empty-state table-empty hidden">暂无任务。可导入固定格式 Markdown，或在 QQ 里发送“/任务 添加 标题”。</p>
+        <div class="table-scroll" role="region" aria-label="任务列表" tabindex="0">
+          <table class="table">
+            <thead>
+              <tr><th>编号</th><th>标题</th><th>状态</th><th>优先级</th><th>认领人</th><th>截止</th><th>操作</th></tr>
+            </thead>
+            <tbody id="taskRows"></tbody>
+          </table>
+        </div>
+        <p id="taskEmpty" class="empty-state table-empty hidden" role="status">暂无任务。可导入固定格式 Markdown，或在 QQ 里发送“/任务 添加 标题”。</p>
       </div>
 
       <div class="card">
@@ -797,7 +1107,7 @@
 
     <!-- 日志 -->
     <section class="panel" id="page-logs"><div class="panel-in">
-      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">05</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>日志</h2>
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">03</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>日志</h2>
         <div class="row">
           <div class="seg" id="logTabs">
             <button type="button" class="btn seg-btn active" data-kind="run">运行日志</button>
@@ -808,6 +1118,7 @@
         </div>
       </div>
       <div class="card log-card">
+        <p id="logState" class="hint" role="status"></p>
         <pre id="logContent" class="log-view"></pre>
       </div>
     </div></section>
@@ -817,15 +1128,15 @@
   <div class="pager">
     <button class="arrow" id="prev" type="button">上一页</button>
     <button class="arrow" id="next" type="button">下一页</button>
-    <div class="dots" id="dots" role="tablist" aria-label="分页"></div>
-    <span class="idx" id="idx">01 / 13</span>
+    <div class="dots" id="dots" role="navigation" aria-label="分页"></div>
+    <span class="idx" id="idx">01 / 16</span>
     <span class="src">数据来自本机</span>
   </div>
 
   <!-- 登录弹窗 -->
   <div class="modal-backdrop hidden" id="loginModal">
-    <div class="modal">
-      <h3>需要管理员令牌</h3>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="loginHeading">
+      <h3 id="loginHeading">需要管理员令牌</h3>
       <p class="hint">服务端开启了鉴权。请输入 .env 中配置的 <code>BOTHEART_ADMIN_TOKEN</code>
         （服务端未配置时留空即可）。令牌只保存在本机浏览器 localStorage。</p>
       <input type="password" id="loginToken" placeholder="Admin Token" autocomplete="off">
@@ -838,7 +1149,7 @@
 
   <!-- 任务编辑弹窗 -->
   <div class="modal-backdrop hidden" id="taskEditModal">
-    <div class="modal" style="width:620px;max-height:88vh;overflow:auto;">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="taskEditHeading" style="width:620px;max-height:88vh;overflow:auto;">
       <h3 id="taskEditHeading">编辑任务</h3>
       <p id="taskEditMeta" class="hint"></p>
       <label>标题<input id="taskEditTitle" type="text" maxlength="200"></label>
@@ -866,7 +1177,9 @@
     </div>
   </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" aria-hidden="true"></div>
+  <div id="toastStatus" class="toast-announcement" role="status" aria-atomic="true"></div>
+  <div id="toastAlert" class="toast-announcement" role="alert" aria-atomic="true"></div>
 
   <noscript><style>
     #boot { display: none; }

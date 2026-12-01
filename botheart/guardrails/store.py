@@ -22,6 +22,7 @@ class GuardrailStore:
             conn.execute("CREATE TABLE IF NOT EXISTS calls (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS cost_control (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL)")
             conn.execute("INSERT OR IGNORE INTO cost_control(id,enabled) VALUES(1,1)")
+            conn.execute("CREATE TABLE IF NOT EXISTS provider_cost_control (provider TEXT PRIMARY KEY, enabled INTEGER NOT NULL)")
 
     @contextmanager
     def transaction(self):
@@ -96,6 +97,14 @@ class GuardrailStore:
     def set_cost_enabled(self, enabled: bool) -> None:
         with self.transaction() as conn:
             conn.execute("UPDATE cost_control SET enabled=? WHERE id=1", (int(enabled),))
+
+    def provider_cost_enabled(self) -> dict[str, bool]:
+        with self.transaction() as conn:
+            return {row["provider"]: bool(row["enabled"]) for row in conn.execute("SELECT provider, enabled FROM provider_cost_control")}
+
+    def set_provider_cost_enabled(self, provider: str, enabled: bool) -> None:
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO provider_cost_control(provider,enabled) VALUES(?,?) ON CONFLICT(provider) DO UPDATE SET enabled=excluded.enabled", (provider, int(enabled)))
 
     def resume(self, incident_id: str, note: str, actor: str, timestamp: str) -> None:
         with self.transaction() as conn:

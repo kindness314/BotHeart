@@ -1,0 +1,3 @@
+# BuildKit runs these files in Linux even from a Windows checkout.
+docker/** text eol=lf
+client/gradlew text eol=lf

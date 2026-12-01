@@ -1,7 +1,9 @@
 """记忆存取 — SQLite 为主库，向量库为辅（可用时同步维护）。"""
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from botheart.core.db import DB, dumps_json, loads_json
@@ -12,6 +14,16 @@ from botheart.schemas.memory import MemoryEntry, MemoryKind
 from botheart.memory.vector import VectorStore
 
 log = get_logger(__name__)
+
+RESTORED_MEMORY_KEY_PREFIX = "memory:restored:"
+_VECTOR_WORK_LIMIT = 200
+_EMBED_BATCH_SIZE = 32
+_PENDING_EMBED = "id=? AND person_id=? AND content=? AND status='active' AND embedded_at=0"
+
+
+def _id_batches(ids: Sequence[str]) -> Iterator[tuple[str, ...]]:
+    for start in range(0, len(ids), _VECTOR_WORK_LIMIT):
+        yield tuple(ids[start : start + _VECTOR_WORK_LIMIT])
 
 
 def entry_from_row(row: dict[str, Any]) -> MemoryEntry:
@@ -37,36 +49,69 @@ def entry_from_row(row: dict[str, Any]) -> MemoryEntry:
 
 
 class MemoryStore:
-    """记忆存取：写 SQLite，向量可用时同步写入向量库；embedding 失败不阻断主流程。"""
+    """SQLite 保存记忆和同步进度，Qdrant 恢复后继续处理未完成的操作。"""
 
     def __init__(self, db: DB, vector: VectorStore) -> None:
         self.db = db
         self.vector = vector
+        self._vector_write_lock = asyncio.Lock()
 
     # ---- 私有辅助 ----
-    def _payload(self, entry: MemoryEntry) -> dict:
-        """向量点携带的元信息，便于检索结果直接展示。"""
-        return {
-            "person_id": entry.person_id,
-            "kind": entry.kind.value,
-            "importance": entry.importance,
-            "content": entry.content,
-            "created_at": entry.created_at,
-        }
-
-    async def _embed_and_upsert(self, entry: MemoryEntry) -> None:
-        """向量可用时对内容做 embedding 并写入向量库；任何失败都不阻断主流程。"""
-        if not self.vector.available:
-            return
+    async def _embed_batch(self, texts: list[str]) -> list[list[float]]:
         try:
-            vecs = await self.vector.embed_fn([entry.content])
-            if vecs:
-                entry.embedding = vecs[0]
-                await self.vector.upsert(entry.id, entry.embedding, self._payload(entry))
+            vectors = await self.vector.embed_fn(texts)
         except GuardrailBlocked:
             raise
         except Exception:
-            log.warning("记忆向量化失败（不影响 SQLite 存储）: %s", entry.id, exc_info=True)
+            log.warning("记忆向量化失败（%d 条待重试）", len(texts))
+            return []
+        if vectors is None or len(vectors) != len(texts):
+            log.warning("记忆向量化结果数量不匹配（%d 条待重试）", len(texts))
+            return []
+        return vectors
+
+    async def _upsert_pending(self, id: str, person_id: str, content: str, vector: list[float]) -> bool:
+        if not vector:
+            return False
+        params = (id, person_id, content)
+        # 与向量删除串行；SQLite 仍可随时删除或编辑记忆。
+        async with self._vector_write_lock:
+            if not await self.db.query_one(f"SELECT 1 FROM memories WHERE {_PENDING_EMBED}", params):
+                return False
+            if not await self.vector.upsert(id, vector, {"person_id": person_id}):
+                return False
+            return bool(await self.db.execute_mod(
+                f"UPDATE memories SET embedded_at=? WHERE {_PENDING_EMBED}", (time.time(), *params),
+            ))
+
+    async def _embed_and_upsert(self, entry: MemoryEntry) -> None:
+        if not self.vector.available or self.db.in_transaction or entry.status != "active":
+            return
+        params = (entry.id, entry.person_id, entry.content)
+        if not await self.db.query_one(f"SELECT 1 FROM memories WHERE {_PENDING_EMBED}", params):
+            return
+        vectors = await self._embed_batch([entry.content])
+        if vectors and await self._upsert_pending(*params, vectors[0]):
+            entry.embedding = vectors[0]
+
+    async def backfill_vectors(self, limit: int = _VECTOR_WORK_LIMIT) -> int:
+        """回填一批待同步的 active 记忆，返回本次确认并登记的条数。"""
+        if not self.vector.available or self.db.in_transaction or limit <= 0:
+            return 0
+        rows = await self.db.query(
+            "SELECT id, person_id, content FROM memories WHERE status='active' AND embedded_at=0"
+            " ORDER BY created_at, id LIMIT ?",
+            (min(limit, _VECTOR_WORK_LIMIT),),
+        )
+        completed = 0
+        for start in range(0, len(rows), _EMBED_BATCH_SIZE):
+            batch = rows[start : start + _EMBED_BATCH_SIZE]
+            vectors = await self._embed_batch([row["content"] for row in batch])
+            if not vectors:
+                continue
+            for row, vector in zip(batch, vectors, strict=True):
+                completed += await self._upsert_pending(row["id"], row["person_id"], row["content"], vector)
+        return completed
 
     # ---- 增删改查 ----
     async def add(self, entry: MemoryEntry) -> MemoryEntry:
@@ -123,12 +168,84 @@ class MemoryStore:
                 entry.id,
             ),
         )
-        await self._embed_and_upsert(entry)
+        if entry.status == "active":
+            await self._embed_and_upsert(entry)
+        else:
+            await self.drain_vector_deletions(ids=[entry.id])
+
+    async def restore(self, id: str) -> bool:
+        """恢复归档记忆并保护它免于再次自动归档；向量由后台回填。"""
+        async with self.db.transaction():
+            updated = await self.db.execute_mod(
+                "UPDATE memories SET status='active' WHERE id=? AND status='archived'", (id,),
+            )
+            if updated:
+                await self.db.kv_set(RESTORED_MEMORY_KEY_PREFIX + id, "1")
+        return bool(updated)
 
     async def delete(self, id: str) -> None:
-        """删除记忆；同步删向量（向量库不可用时自动 no-op）。"""
-        await self.db.execute("DELETE FROM memories WHERE id=?", (id,))
-        await self.vector.delete([id])
+        """删除记忆，事务提交后尽力同步删除向量。"""
+        await self.delete_rows([id])
+        await self.drain_vector_deletions(ids=[id])
+
+    async def delete_rows(self, ids: Sequence[str]) -> int:
+        """只修改 SQLite；删除触发器在同一事务写入向量删除队列。"""
+        if not ids:
+            return 0
+        removed = 0
+        async with self.db.transaction():
+            for batch in _id_batches(ids):
+                placeholders = ",".join("?" * len(batch))
+                removed += await self.db.execute_mod(f"DELETE FROM memories WHERE id IN ({placeholders})", batch)
+                await self.db.execute(
+                    f"DELETE FROM kv WHERE key IN ({placeholders})",
+                    tuple(RESTORED_MEMORY_KEY_PREFIX + id for id in batch),
+                )
+        return removed
+
+    async def pending_vector_deletions(self, ids: Sequence[str]) -> int:
+        """返回指定记忆尚待删除的向量数。"""
+        count = 0
+        for batch in _id_batches(tuple(dict.fromkeys(ids))):
+            placeholders = ",".join("?" * len(batch))
+            rows = await self.db.query(
+                f"SELECT COUNT(*) AS n FROM memory_vector_deletions WHERE memory_id IN ({placeholders})", batch,
+            )
+            count += rows[0]["n"]
+        return count
+
+    async def drain_vector_deletions(
+        self, limit: int = _VECTOR_WORK_LIMIT, *, ids: Sequence[str] | None = None,
+    ) -> int:
+        """提交后投递一批删除，保留所有未获 Qdrant 确认的记录。"""
+        if not self.vector.available or self.db.in_transaction or limit <= 0 or (ids is not None and not ids):
+            return 0
+        limit = min(limit, _VECTOR_WORK_LIMIT)
+        async with self._vector_write_lock:
+            pending = []
+            if ids is None:
+                pending = await self.db.query(
+                    "SELECT memory_id FROM memory_vector_deletions ORDER BY rowid LIMIT ?", (limit,),
+                )
+            else:
+                for batch in _id_batches(tuple(dict.fromkeys(ids))):
+                    placeholders = ",".join("?" * len(batch))
+                    pending.extend(await self.db.query(
+                        f"SELECT memory_id FROM memory_vector_deletions WHERE memory_id IN ({placeholders})"
+                        " ORDER BY rowid LIMIT ?", (*batch, limit - len(pending)),
+                    ))
+                    if len(pending) == limit:
+                        break
+            if not pending:
+                return 0
+            confirmed = [row["memory_id"] for row in pending]
+            if not await self.vector.delete(confirmed):
+                return 0
+            placeholders = ",".join("?" * len(confirmed))
+            await self.db.execute(
+                f"DELETE FROM memory_vector_deletions WHERE memory_id IN ({placeholders})", tuple(confirmed),
+            )
+            return len(confirmed)
 
     async def touch(self, id: str) -> None:
         """召回命中时更新最近访问时间与访问次数。"""
@@ -145,21 +262,23 @@ class MemoryStore:
         limit: int = 50,
         min_importance: float = 0.0,
         status: str = "active",
+        source_channel: str | None = None,
+        *, include_global: bool = True,
     ) -> list[MemoryEntry]:
         """按条件查询记忆（按创建时间倒序）。
 
         默认只查 active 记忆（版本链中当前有效版本）；status 传空串可查全部
         （含 superseded/archived，供审计回溯）。指定具体 person_id 时同时包含
-        该人的记忆与 global 记忆。
+        该人的记忆与 global 记忆。source_channel 非 None 时只查该来源通道，
+        供群聊命令在 SQL 层收紧，避免先截断再过滤导致本群记忆被私聊记录挤掉。
         """
         where: list[str] = []
         params: list[Any] = []
-        if person_id == "global":
+        if person_id == "global" or not include_global:
             where.append("person_id=?")
-            params.append("global")
         else:
             where.append("(person_id=? OR person_id='global')")
-            params.append(person_id)
+        params.append(person_id)
         if kind is not None:
             kind_value = kind.value if isinstance(kind, MemoryKind) else str(kind)
             where.append("kind=?")
@@ -167,6 +286,9 @@ class MemoryStore:
         if min_importance > 0:
             where.append("importance>=?")
             params.append(min_importance)
+        if source_channel is not None:
+            where.append("source_channel=?")
+            params.append(source_channel)
         if status:
             where.append("status=?")
             params.append(status)

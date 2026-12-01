@@ -1,0 +1,77 @@
+import hmac
+import ipaddress
+from collections.abc import Callable
+
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+
+def panel_authorized(scope: Scope, token: str) -> bool:
+    if token:
+        supplied = Headers(scope=scope).get('authorization', '')
+        return hmac.compare_digest(supplied.encode(), f'Bearer {token}'.encode())
+    client = scope.get('client')
+    try:
+        return client is not None and ipaddress.ip_address(client[0]).is_loopback
+    except ValueError:
+        return False
+
+
+class BodyLimit:
+    """Limit request bodies before validation, including chunked uploads."""
+
+    def __init__(self, app: ASGIApp, admin_token: Callable[[], str]) -> None:
+        self.admin_token = admin_token
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http' or scope['method'] not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope['path']
+        if path == '/companion/v1/attachments' and scope['method'] == 'POST':
+            # The authenticated upload handler bounds the stream before decoding it.
+            await self.app(scope, receive, send)
+            return
+        if path.startswith('/companion/v1/'):
+            limit = 64 * 1024
+        elif path.startswith('/api/'):
+            if not panel_authorized(scope, self.admin_token()):
+                limit = 64 * 1024
+            elif path.startswith('/api/qq/chats/'):
+                limit = 22 * 1024 * 1024
+            elif path.startswith('/api/reading/'):
+                limit = 8 * 1024 * 1024
+            elif path == '/api/tasks/import':
+                limit = 2 * 1024 * 1024
+            else:
+                limit = 1024 * 1024
+        else:
+            await self.app(scope, receive, send)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message['type'] == 'http.disconnect':
+                return
+            chunk = message.get('body', b'')
+            if len(body) + len(chunk) > limit:
+                response = JSONResponse({'detail': '请求正文过大。'}, status_code=413)
+                await response(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get('more_body', False):
+                break
+
+        supplied = False
+
+        async def bounded_receive():
+            nonlocal supplied
+            if supplied:
+                return await receive()
+            supplied = True
+            return {'type': 'http.request', 'body': bytes(body), 'more_body': False}
+
+        await self.app(scope, bounded_receive, send)

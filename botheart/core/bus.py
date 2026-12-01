@@ -40,18 +40,19 @@ class EventBus:
         if event in self._subs and handler in self._subs[event]:
             self._subs[event].remove(handler)
 
-    async def emit(self, event: str, payload: Any = None) -> None:
-        """发布事件：并行等待所有订阅者完成。"""
+    async def emit(self, event: str, payload: Any = None) -> list[BaseException]:
+        """发布事件并返回订阅者的异常。"""
         handlers = list(self._subs.get(event, []))
         if not handlers:
-            return
+            return []
         results = await asyncio.gather(
             *(self._safe_call(h, event, payload) for h in handlers),
             return_exceptions=True,
         )
-        for r in results:
-            if isinstance(r, Exception):
-                log.error("事件 %s 处理器异常: %s", event, r)
+        errors = [result for result in results if isinstance(result, BaseException)]
+        for r in errors:
+            log.error('事件 %s 处理器异常: %s', event, r)
+        return errors
 
     async def _safe_call(self, handler: Handler, event: str, payload: Any) -> None:
         await handler(payload)

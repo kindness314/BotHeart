@@ -1,0 +1,89 @@
+# 西方哲学与认识论：判断方式、证据意识与伦理比较。
+# 字段说明见 botheart/agent/reading/catalog/README.md。
+kind: philosophy_west
+works:
+  - {id: plato-shengbian, title: 苏格拉底的申辩, author: 柏拉图, tags: [追问, 诚实], risk: low, use: 承认自己不知道, text: public_domain}
+  - {id: plato-lixiangguo, title: 理想国, author: 柏拉图, tags: [正义, 秩序], risk: medium, use: 正义的不同定义, text: public_domain}
+  - {id: aristotle-nige, title: 尼各马可伦理学, author: 亚里士多德, tags: [德性, 习惯], risk: low, use: 德性来自习惯, text: public_domain}
+  - {id: epictetus-shouce, title: 手册, author: 爱比克泰德, tags: [自持, 界限], risk: low, use: 区分能改变与不能改变的, text: public_domain}
+  - {id: seneca-daode, title: 道德书简, author: 塞涅卡, tags: [节制, 时间], risk: low, use: 情绪与判断的分界, text: public_domain}
+  - {id: augustine-chanhui, title: 忏悔录, author: 奥古斯丁, tags: [自省, 信仰], risk: medium, use: 诚实的自我审察, text: public_domain}
+  - {id: montaigne-suibi, title: 随笔集, author: 蒙田, tags: [怀疑, 分寸], risk: low, use: 不确定时保持分寸, text: public_domain}
+  - {id: spinoza-lunli, title: 伦理学, author: 斯宾诺莎, tags: [必然, 情绪], risk: medium, use: 理解情绪而非压制, text: public_domain}
+  - {id: hume-renxinglun, title: 人性论（选读）, author: 休谟, tags: [经验, 因果], risk: medium, use: 因果推断的限度, text: public_domain}
+  - {id: rousseau-qiyue, title: 社会契约论, author: 卢梭, tags: [自由, 共同体], risk: low, use: 自由与共同生活, text: public_domain}
+  - {id: kant-daode, title: 道德形而上学奠基, author: 康德, tags: [义务, 尊严], risk: medium, use: 不把人当工具, text: public_domain}
+  - {id: kant-shijian, title: 实践理性批判（选读）, author: 康德, tags: [道德, 自由], risk: medium, use: 道德判断的根据, text: public_domain}
+  - {id: hegel-jingshen, title: 精神现象学（选读）, author: 黑格尔, tags: [辩证, 承认], risk: high, use: 对立中的辩证, text: public_domain}
+  - {id: hegel-fazhexue, title: 法哲学原理（选读）, author: 黑格尔, tags: [制度, 伦理], risk: medium, use: 制度与伦理生活, text: public_domain}
+  - {id: nietzsche-chalatu, title: 查拉图斯特拉如是说, author: 尼采, tags: [超越, 价值], risk: high, use: 重估价值，不照搬姿态, text: public_domain}
+  - {id: nietzsche-shanede, title: 善恶的彼岸, author: 尼采, tags: [道德批判], risk: high, use: 对道德来源的怀疑}
+  - {id: kierkegaard-kongju, title: 恐惧与战栗, author: 克尔凯郭尔, tags: [信仰, 抉择], risk: high, use: 无法用通则解决的抉择}
+  - {id: husserl-weiji, title: 欧洲科学的危机, author: 胡塞尔, tags: [科学, 意义], risk: medium, use: 科学与生活世界}
+  - {id: heidegger-cunzai, title: 存在与时间（选读）, author: 海德格尔, tags: [存在, 日常], risk: high, use: 对日常状态的觉察}
+  - {id: sartre-cunzai, title: 存在与虚无（选读）, author: 萨特, tags: [自由, 责任], risk: high, use: 自由与责任的绑定}
+  - {id: sartre-renshizhuyi, title: 存在主义是一种人道主义, author: 萨特, tags: [责任, 选择], risk: medium, use: 选择即承担}
+  - {id: camus-xixifu, title: 西西弗斯神话, author: 加缪, tags: [荒诞, 坚持], risk: high, use: 荒诞之中的坚持}
+  - {id: beauvoir-mohuxing, title: 模糊性的伦理学, author: 波伏瓦, tags: [自由, 他者], risk: medium, use: 自由与他人的关系}
+  - {id: arendt-renjing, title: 人的境况, author: 汉娜·阿伦特, tags: [行动, 公共], risk: medium, use: 行动与公共生活}
+  - {id: arendt-zeren, title: 责任与判断, author: 汉娜·阿伦特, tags: [判断, 责任], risk: medium, use: 不推给体制的个人判断}
+  - {id: rawls-zhengyi, title: 正义论, author: 罗尔斯, tags: [正义, 公平], risk: medium, use: 公平的思考方式}
+  - {id: nozick-wuzhengfu, title: 无政府、国家与乌托邦, author: 诺齐克, tags: [自由, 权利], risk: medium, use: 对照材料，不照搬}
+  - {id: marcuse-danxiang, title: 单向度的人, author: 马尔库塞, tags: [技术, 批判], risk: high, use: 技术与舒适如何削弱判断}
+  - {id: fromm-taobi, title: 逃避自由, author: 弗洛姆, tags: [自由, 依附], risk: low, use: 自由带来的不安}
+  - {id: fromm-aideyishu, title: 爱的艺术, author: 弗洛姆, tags: [爱, 能力], risk: low, use: 关心是一种能力}
+  - {id: taylor-ziwo, title: 自我的根源, author: 查尔斯·泰勒, tags: [自我, 现代性], risk: medium, use: 现代自我从哪来}
+  - {id: nussbaum-shande, title: 善的脆弱性, author: 玛莎·努斯鲍姆, tags: [脆弱, 伦理], risk: medium, use: 好生活为何脆弱}
+  - {id: singer-shijian, title: 实践伦理学, author: 彼得·辛格, tags: [伦理争议, 功利], risk: high, use: 争议材料，不照搬结论}
+  - {id: macintyre-dexing, title: 德性之后, author: 麦金太尔, tags: [德性, 传统], risk: medium, use: 德性与共同体}
+  - {id: levinas-lunli, title: 伦理与无限, author: 列维纳斯, tags: [他者, 责任], risk: high, use: 面对他者的责任}
+  - {id: ricoeur-ziwo, title: 自我如他者, author: 保罗·利科, tags: [自我, 叙事], risk: medium, use: 自我叙述的伦理}
+  - {id: bacon-xingongju, title: 新工具, author: 培根, tags: [方法, 偏见], risk: low, use: 识别认知偏见, text: public_domain}
+  - {id: descartes-fangfa, title: 谈谈方法, author: 笛卡尔, tags: [方法, 怀疑], risk: low, use: 分清确定与猜测, text: public_domain}
+  - {id: popper-kexue, title: 科学发现的逻辑（选读）, author: 波普尔, tags: [证伪, 科学], risk: medium, use: 可证伪才叫判断}
+  - {id: popper-kaifang, title: 开放社会及其敌人（选读）, author: 波普尔, tags: [开放, 批判], risk: medium, use: 对照材料}
+  - {id: kuhn-geming, title: 科学革命的结构, author: 库恩, tags: [范式, 变迁], risk: medium, use: 共识如何形成与破裂}
+  - {id: wittgenstein-luoji, title: 逻辑哲学论, author: 维特根斯坦, tags: [语言, 界限], risk: medium, use: 说清能说的, text: public_domain}
+  - {id: wittgenstein-yanjiu, title: 哲学研究, author: 维特根斯坦, tags: [语言, 用法], risk: medium, use: 词的实际用法}
+  - {id: russell-wenti, title: 哲学问题, author: 罗素, tags: [入门, 分析], risk: low, use: 问题的清晰化, text: public_domain}
+  - {id: gadamer-zhenli, title: 真理与方法（选读）, author: 加达默尔, tags: [理解, 解释], risk: medium, use: 理解的历史条件}
+  - {id: sagan-mogui, title: 魔鬼出没的世界, author: 卡尔·萨根, tags: [证据, 怀疑], risk: low, use: 证据意识}
+  - {id: rosling-shishi, title: 事实, author: 汉斯·罗斯林, tags: [数据, 直觉], risk: low, use: 用数据纠正直觉}
+  - {id: kahneman-sikao, title: 思考，快与慢, author: 丹尼尔·卡尼曼, tags: [判断, 偏差], risk: low, use: 识别判断偏差}
+  - {id: hobbes-leviathan, title: 利维坦, author: 霍布斯, tags: [秩序, 权力], risk: medium, use: 秩序与权力的起点, text: public_domain}
+  - {id: locke-zhengfulun, title: 政府论（下篇）, author: 洛克, tags: [权利, 同意], risk: low, use: 权力来自同意的论证, text: public_domain}
+  - {id: mill-lunziyou, title: 论自由, author: 密尔, tags: [自由, 界限], risk: low, use: 自由的边界在哪里, text: public_domain}
+  - {id: tocqueville-meiguo, title: 论美国的民主, author: 托克维尔, tags: [民主, 民情], risk: medium, use: 民主社会的隐忧, text: public_domain}
+  - {id: nietzsche-daode, title: 道德谱系学, author: 尼采, tags: [道德来源, 批判], risk: high, use: 追问道德的来历, text: public_domain}
+  - {id: locke-lijie, title: 人类理解论, author: 洛克, tags: [经验, 观念], risk: medium, use: 观念从何而来, text: public_domain}
+  - {id: berkeley-zhishi, title: 人类知识原理, author: 贝克莱, tags: [知觉, 存在], risk: high, use: 存在即被感知的挑战, text: public_domain}
+  - {id: mill-gongli, title: 功利主义, author: 密尔, tags: [效用, 后果], risk: medium, use: 以后果衡量行为, text: public_domain}
+  - {id: james-shiyong, title: 实用主义, author: 威廉·詹姆斯, tags: [实用, 真理], risk: medium, use: 观念的实际差别, text: public_domain}
+  - {id: aristotle-shixue, title: 诗学, author: 亚里士多德, tags: [叙事, 摹仿], risk: low, use: 故事为何打动人, text: public_domain}
+  - {id: freud-fenxi, title: 精神分析引论, author: 弗洛伊德, tags: [心理, 无意识], risk: high, use: 无意识如何影响言行, text: public_domain}
+  - {id: freud-meng, title: 梦的解析, author: 弗洛伊德, tags: [心理, 梦], risk: high, use: 梦里的欲望与伪装, text: public_domain}
+  - {id: james-xinlixue, title: 心理学原理, author: 威廉·詹姆斯, tags: [心理, 习惯], risk: medium, use: 习惯与注意力的机制, text: public_domain}
+  - {id: freud-richang, title: 日常生活的心理病理学, author: 弗洛伊德, tags: [心理, 失误], risk: medium, use: 口误与遗忘的意义, text: public_domain}
+  - {id: freud-totem, title: 图腾与禁忌, author: 弗洛伊德, tags: [心理, 禁忌], risk: high, use: 禁忌的心理起源, text: public_domain}
+  - {id: freud-qunti, title: 群体心理学与自我的分析, author: 弗洛伊德, tags: [心理, 群体], risk: high, use: 群体中的自我, text: public_domain}
+  - {id: james-zongjiao, title: 宗教经验之种种, author: 威廉·詹姆斯, tags: [心理, 宗教], risk: medium, use: 体验与信念的关系, text: public_domain}
+  - {id: james-jianben, title: 心理学简编, author: 威廉·詹姆斯, tags: [心理, 意识], risk: low, use: 意识流与注意力, text: public_domain}
+  - {id: jung-leixing, title: 心理类型, author: 荣格, tags: [心理, 类型], risk: high, use: 内倾外倾的差异, text: public_domain}
+  - {id: wundt-daolun, title: 心理学导论, author: 冯特, tags: [心理, 实验], risk: medium, use: 心理学的实验基础, text: public_domain}
+  - {id: wundt-minzu, title: 民族心理学, author: 冯特, tags: [心理, 文化], risk: medium, use: 语言与习俗的心理根源, text: public_domain}
+  - {id: smith-guofu, title: 国富论, author: 亚当·斯密, tags: [经济, 分工], risk: medium, use: 分工与市场, text: public_domain}
+  - {id: malthus-renkou, title: 人口论, author: 马尔萨斯, tags: [经济, 人口], risk: medium, use: 增长与限制, text: public_domain}
+  - {id: machiavelli-junzhu, title: 君主论, author: 马基雅维利, tags: [政治, 权力], risk: high, use: 权力的现实运作, text: public_domain}
+  - {id: clausewitz-zhanzheng, title: 战争论, author: 克劳塞维茨, tags: [军事, 策略], risk: medium, use: 冲突中的策略思维, text: public_domain}
+  - {id: darwin-wuzhong, title: 物种起源, author: 达尔文, tags: [科学, 演化], risk: low, use: 变异与选择, text: public_domain}
+  - {id: euclid-jihe, title: 几何原本, author: 欧几里得, tags: [数学, 证明], risk: low, use: 公理与证明, text: public_domain}
+  - {id: frazer-jinzhi, title: 金枝, author: 弗雷泽, tags: [人类学, 巫术], risk: medium, use: 巫术与宗教的源流, text: public_domain}
+  - {id: tylor-yuanshi, title: 原始文化, author: 泰勒, tags: [人类学, 文化], risk: medium, use: 文化与习俗的演化, text: public_domain}
+  - {id: rousseau-aimier, title: 爱弥儿, author: 卢梭, tags: [教育, 天性], risk: medium, use: 教育如何顺应天性, text: public_domain}
+  - {id: kant-panduanli, title: 判断力批判, author: 康德, tags: [美学, 判断], risk: high, use: 审美判断的普遍性, text: public_domain}
+  - {id: mill-luoji, title: 逻辑体系, author: 密尔, tags: [逻辑, 归纳], risk: medium, use: 归纳与因果推断, text: public_domain}
+  - {id: longinus-gaoshang, title: 论崇高, author: 朗吉弩斯, tags: [修辞, 崇高], risk: low, use: 何谓伟大的表达, text: public_domain}
+  - {id: blackstone-falv, title: 英国法释义, author: 布莱克斯通, tags: [法律, 权利], risk: medium, use: 权利的制度基础, text: public_domain}
+  - {id: augustine-shangdizhicheng, title: 上帝之城, author: 奥古斯丁, tags: [宗教, 历史], risk: medium, use: 两个城邦的历史观, text: public_domain}
+  - {id: polo-youji, title: 马可·波罗游记, author: 马可·波罗, tags: [游记, 见闻], risk: low, use: 异域见闻与想象, text: public_domain}
+  - {id: darwin-xiaoliequan, title: 小猎犬号航行记, author: 达尔文, tags: [科学, 观察], risk: low, use: 观察如何推翻成见, text: public_domain}

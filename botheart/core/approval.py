@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 
 from botheart.config import settings
 from botheart.core.bus import EVENT_APPROVAL_DECIDED, EVENT_APPROVAL_REQUESTED, EventBus
@@ -20,12 +22,45 @@ from botheart.schemas.message import ChatChannel
 
 log = logging.getLogger(__name__)
 
+APPROVAL_PANEL_ONLY = "参数过长，仅可在面板审批页批准"
+_REJECT_COOLDOWN_SECONDS = 5 * 60
+
+
+def approval_args_text(args: dict) -> str:
+    return json.dumps(args, ensure_ascii=False)
+
+
+def approval_args_preview(args: dict) -> tuple[str, bool]:
+    args_text = approval_args_text(args)
+    encoded = args_text.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()[:12]
+    limit = settings.approval_qq_max_args_chars
+    oversized = len(args_text) > limit
+    preview = args_text[:limit] + f"\n…（{APPROVAL_PANEL_ONLY}）" if oversized else args_text
+    return f"参数（{len(encoded)} 字节，SHA-256 {digest}）：\n{preview}", oversized
+
+
+def _json_equal(left: object, right: object) -> bool:
+    """比较 JSON 值：对象无序，数组有序，布尔值不同于数字。"""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
 
 class ApprovalService:
     def __init__(self, db: DB, bus: EventBus) -> None:
         self.db = db
         self.bus = bus
         self._lock = asyncio.Lock()
+        self._dispatch_tasks: set[asyncio.Task] = set()
 
     # ---------------------------------------------------------------- 请求
 
@@ -36,42 +71,76 @@ class ApprovalService:
         channel: ChatChannel,
         requester_id: str,
         requester_name: str,
+        *,
+        reason: str = "",
+        requester_is_owner: bool = False,
     ) -> str:
         """为敏感工具调用生成审批单，返回给 LLM 的回执文本。"""
         await self._expire_stale()
-        # 防抖：同一会话对同一工具已有待审单时复用，避免 LLM 重试刷单
-        existing = await self.db.query_one(
-            "SELECT id FROM approvals WHERE tool_name=? AND channel_key=? "
-            "AND status='pending' ORDER BY created_at DESC LIMIT 1",
-            (tool_name, channel.key()),
-        )
-        if existing:
-            return f"[审批中] 该操作已请求主人批准（审批号 {existing['id']}），请等待结果"
-        aid = "ap_" + uuid.uuid4().hex[:10]
-        await self.db.execute(
-            "INSERT INTO approvals(id, tool_name, args_json, channel_key, platform, "
-            "requester_id, requester_name, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                aid,
-                tool_name,
-                json.dumps(args, ensure_ascii=False),
-                channel.key(),
-                channel.platform.value,
-                requester_id,
-                requester_name,
-                "pending",
-                time.time(),
-            ),
-        )
+        args_json = approval_args_text(args)
+        normalized_args = json.loads(args_json)
+        # BEGIN IMMEDIATE 将查找和插入作为一个操作，跨服务实例也不会并发刷单。
+        async with self.db.transaction():
+            rejected = await self.db.query_one(
+                "SELECT 1 FROM approvals WHERE platform=? AND requester_id=? AND tool_name=? "
+                "AND status='rejected' AND decided_at>? LIMIT 1",
+                (channel.platform.value, requester_id, tool_name, time.time() - _REJECT_COOLDOWN_SECONDS),
+            )
+            if rejected:
+                return "[审批冷却] 主人刚拒绝了该工具的请求，请至少等待 5 分钟，期间勿重试"
+            candidates = await self.db.query(
+                "SELECT id, args_json FROM approvals WHERE tool_name=? AND channel_key=? "
+                "AND requester_id=? AND status='pending' ORDER BY created_at DESC",
+                (tool_name, channel.key(), requester_id),
+            )
+            for candidate in candidates:
+                try:
+                    existing_args = json.loads(candidate["args_json"])
+                except (TypeError, ValueError):
+                    continue
+                if _json_equal(existing_args, normalized_args):
+                    return f"[审批中] 该操作已请求主人批准（审批号 {candidate['id']}），请等待结果"
+            if not requester_is_owner:
+                requester_limit = settings.approval_max_pending_per_requester
+                if requester_limit and await self.db.query_one(
+                    "SELECT 1 FROM approvals WHERE status='pending' AND platform=? AND requester_id=? "
+                    "LIMIT 1 OFFSET ?",
+                    (channel.platform.value, requester_id, requester_limit - 1),
+                ):
+                    return "[审批已满] 请求人待审批操作过多，请等待处理，勿重复请求"
+                channel_limit = settings.approval_max_pending_per_channel
+                if channel_limit and await self.db.query_one(
+                    "SELECT 1 FROM approvals WHERE status='pending' AND channel_key=? LIMIT 1 OFFSET ?",
+                    (channel.key(), channel_limit - 1),
+                ):
+                    return "[审批已满] 当前会话待审批操作过多，请等待处理，勿重复请求"
+            aid = "ap_" + uuid.uuid4().hex[:10]
+            await self.db.execute(
+                "INSERT INTO approvals(id, tool_name, args_json, channel_key, platform, "
+                "requester_id, requester_name, reason, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    aid,
+                    tool_name,
+                    args_json,
+                    channel.key(),
+                    channel.platform.value,
+                    requester_id,
+                    requester_name,
+                    reason,
+                    "pending",
+                    time.time(),
+                ),
+            )
         await self.bus.emit(
             EVENT_APPROVAL_REQUESTED,
             {
                 "id": aid,
                 "tool_name": tool_name,
-                "args": args,
+                "args": normalized_args,
                 "channel_key": channel.key(),
                 "requester_id": requester_id,
                 "requester_name": requester_name,
+                "reason": reason,
             },
         )
         log.info("审批请求 %s: %s %s", aid, tool_name, str(args)[:80])
@@ -79,25 +148,62 @@ class ApprovalService:
 
     # ---------------------------------------------------------------- 决定
 
-    async def decide(self, approval_id: str, action: str, decided_by: str) -> bool:
+    async def decide(
+        self, approval_id: str, action: str, decided_by: str, *, defer: bool = False, only_pending: bool = False,
+    ) -> bool:
         """批准/拒绝审批单。action: approve | reject。返回是否成功。"""
         await self._expire_stale()
         status = "approved" if action == "approve" else "rejected"
         # 原子决策:并发批准时只有先把 pending 翻走的那个成功(防同一审批单被执行两次)
+        unique_pending = (" AND NOT EXISTS (SELECT 1 FROM approvals WHERE status='pending' AND id<>?)"
+                          if only_pending else '')
         changed = await self.db.execute_mod(
-            "UPDATE approvals SET status=?, decided_at=?, decided_by=? WHERE id=? AND status='pending'",
-            (status, time.time(), decided_by, approval_id),
+            "UPDATE approvals SET status=?, decided_at=?, decided_by=?, dispatch_state=?"
+            " WHERE id=? AND status='pending'" + unique_pending,
+            (status, time.time(), decided_by, 'queued' if status == 'approved' else None, approval_id)
+            + ((approval_id,) if only_pending else ()),
         )
         if changed != 1:
             return False
-        row = await self.db.query_one(
-            "SELECT * FROM approvals WHERE id=?", (approval_id,)
+        if status == 'approved':
+            if defer:
+                task = asyncio.create_task(self._dispatch_approved(approval_id))
+                self._dispatch_tasks.add(task)
+                task.add_done_callback(self._dispatch_finished)
+            else:
+                await self._dispatch_approved(approval_id)
+        else:
+            await self._emit_decision(approval_id)
+        log.info('审批 %s 被 %s %s', approval_id, decided_by, status)
+        return True
+
+    def _dispatch_finished(self, task: asyncio.Task) -> None:
+        self._dispatch_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            log.error('审批后台派发失败', exc_info=error)
+
+    async def _dispatch_approved(self, approval_id: str) -> None:
+        changed = await self.db.execute_mod(
+            "UPDATE approvals SET dispatch_state='claimed' WHERE id=? AND status='approved' AND dispatch_state='queued'",
+            (approval_id,),
         )
-        await self.bus.emit(
+        if not changed:
+            return
+        errors = await self._emit_decision(approval_id)
+        await self.db.execute(
+            "UPDATE approvals SET dispatch_state=? WHERE id=? AND dispatch_state='claimed'",
+            ('unknown' if errors else 'processed', approval_id),
+        )
+
+    async def _emit_decision(self, approval_id: str) -> list[BaseException]:
+        row = await self.db.query_one('SELECT * FROM approvals WHERE id=?', (approval_id,))
+        if row is None:
+            return []
+        return await self.bus.emit(
             EVENT_APPROVAL_DECIDED,
             {
                 "id": approval_id,
-                "status": status,
+                "status": row['status'],
                 "tool_name": row["tool_name"],
                 "args": json.loads(row["args_json"] or "{}"),
                 "channel_key": row["channel_key"],
@@ -106,8 +212,35 @@ class ApprovalService:
                 "requester_name": row["requester_name"],
             },
         )
-        log.info("审批 %s 被 %s %s", approval_id, decided_by, status)
-        return True
+
+    async def resume_queued(self, is_adapter_ready: Callable[[str], bool], *, wait: bool = True) -> None:
+        rows = await self.db.query("SELECT id, platform FROM approvals WHERE status='approved' AND dispatch_state='queued'")
+        while rows:
+            pending = []
+            for row in rows:
+                if is_adapter_ready(row['platform']):
+                    await self._dispatch_approved(row['id'])
+                else:
+                    pending.append(row)
+            if not pending or not wait:
+                return
+            rows = pending
+            await asyncio.sleep(0.25)
+
+    async def run(self, is_adapter_ready: Callable[[str], bool]) -> None:
+        while True:
+            try:
+                await self._expire_stale()
+                await self.resume_queued(is_adapter_ready, wait=False)
+            except Exception:
+                log.exception('审批周期检查失败')
+            await asyncio.sleep(60)
+
+    async def stop(self) -> None:
+        tasks = tuple(self._dispatch_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def get(self, approval_id: str) -> dict | None:
         await self._expire_stale()
@@ -137,18 +270,18 @@ class ApprovalService:
     async def _expire_stale(self) -> None:
         """惰性超时：把超过时限的 pending 标记为 timeout。"""
         cutoff = time.time() - settings.approval_timeout_min * 60
+        expired = []
         async with self._lock:
             rows = await self.db.query(
-                "SELECT id FROM approvals WHERE status='pending' AND created_at < ?",
-                (cutoff,),
+                "SELECT id FROM approvals WHERE status='pending' AND created_at < ?", (cutoff,),
             )
             for r in rows:
-                await self.db.execute(
-                    "UPDATE approvals SET status='timeout' WHERE id=?",
-                    (r["id"],),
+                changed = await self.db.execute_mod(
+                    "UPDATE approvals SET status='timeout', decided_at=? WHERE id=? AND status='pending'",
+                    (time.time(), r['id']),
                 )
-                await self.bus.emit(
-                    EVENT_APPROVAL_DECIDED,
-                    {"id": r["id"], "status": "timeout", "tool_name": "", "args": {}, "channel_key": ""},
-                )
-                log.info("审批 %s 超时自动拒绝", r["id"])
+                if changed:
+                    expired.append(r['id'])
+        for approval_id in expired:
+            await self._emit_decision(approval_id)
+            log.info('审批 %s 超时自动拒绝', approval_id)

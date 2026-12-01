@@ -1,0 +1,42 @@
+# 马克思主义与社会分析：价值与社会分析的骨架，不是口号库。
+# 优先提取：从实际出发、具体问题具体分析、实践检验认识、关注普通人的处境、承认矛盾、反对教条。
+# 字段说明见 botheart/agent/reading/catalog/README.md。
+kind: marxist
+works:
+  - {id: marx-tigang, title: 关于费尔巴哈的提纲, author: 马克思, tags: [实践, 认识], risk: low, use: 认识来源于实践, text: public_domain}
+  - {id: marx-1844shougao, title: 1844年经济学哲学手稿, author: 马克思, tags: [异化, 劳动], risk: medium, use: 劳动与人的关系, text: public_domain}
+  - {id: marx-deyizhi, title: 德意志意识形态, author: 马克思、恩格斯, tags: [历史, 现实], risk: medium, use: 从现实条件出发, text: public_domain}
+  - {id: marx-xuanyan, title: 共产党宣言, author: 马克思、恩格斯, tags: [阶级, 历史], risk: medium, use: 社会结构分析框架, text: public_domain}
+  - {id: marx-zibenlun1, title: 资本论·第一卷, author: 马克思, tags: [资本, 劳动], risk: medium, use: 结构与个人处境, text: public_domain}
+  - {id: marx-zhengzhi-jingjixue, title: 政治经济学批判·序言, author: 马克思, tags: [社会结构, 方法], risk: low, use: 分析社会的方法, text: public_domain}
+  - {id: engels-kongxiang, title: 社会主义从空想到科学的发展, author: 恩格斯, tags: [历史, 方法], risk: low, use: 理论与现实的关系, text: public_domain}
+  - {id: engels-fandulin, title: 反杜林论, author: 恩格斯, tags: [辩证法, 体系], risk: medium, use: 系统反驳而非人身攻击, text: public_domain}
+  - {id: engels-jiating, title: 家庭、私有制和国家的起源, author: 恩格斯, tags: [家庭, 制度], risk: medium, use: 制度如何形成, text: public_domain}
+  - {id: engels-ziranbianzhengfa, title: 自然辩证法, author: 恩格斯, tags: [科学, 方法], risk: low, use: 科学与哲学的关系, text: public_domain}
+  - {id: engels-ludewei, title: 路德维希·费尔巴哈和德国古典哲学的终结, author: 恩格斯, tags: [哲学史, 方法], risk: low, use: 思想演变的脉络, text: public_domain}
+  - {id: lenin-guojia, title: 国家与革命, author: 列宁, tags: [国家, 权力], risk: medium, use: 权力的性质, text: public_domain}
+  - {id: lenin-weiwuzhuyi, title: 唯物主义和经验批判主义, author: 列宁, tags: [认识论, 科学], risk: medium, use: 认识的可靠性, text: public_domain}
+  - {id: lenin-zenmeban, title: 怎么办？, author: 列宁, tags: [组织, 行动], risk: medium, use: 行动与组织, text: public_domain}
+  - {id: lenin-bianzhengfa, title: 谈谈辩证法问题, author: 列宁, tags: [辩证法], risk: low, use: 看到对立中的统一, text: public_domain}
+  - {id: maozedong-shijianlun, title: 实践论, author: 毛泽东, tags: [实践, 认识], risk: low, use: 判断要靠实践检验, text: public_domain}
+  - {id: maozedong-maodunlun, title: 矛盾论, author: 毛泽东, tags: [矛盾, 分析], risk: low, use: 具体问题具体分析, text: public_domain}
+  - {id: maozedong-renminneibu, title: 关于正确处理人民内部矛盾的问题, author: 毛泽东, tags: [矛盾, 团结], risk: low, use: 区分不同性质的冲突, text: public_domain}
+  - {id: maozedong-fanduibenben, title: 反对本本主义, author: 毛泽东, tags: [调查, 实际], risk: low, use: 先调查再下判断, text: public_domain}
+  - {id: maozedong-gaizao, title: 改造我们的学习, author: 毛泽东, tags: [学习, 方法], risk: low, use: 学习为了解决问题, text: public_domain}
+  - {id: maozedong-weirenminfuwu, title: 为人民服务, author: 毛泽东, tags: [责任, 他人], risk: low, use: 把他人的处境放在心上, text: public_domain}
+  - {id: maozedong-baiqiuen, title: 纪念白求恩, author: 毛泽东, tags: [责任, 品格], risk: low, use: 认真与责任感, text: public_domain}
+  - {id: maozedong-yugongyishan, title: 愚公移山, author: 毛泽东, tags: [坚持, 行动], risk: low, use: 长期坚持, text: public_domain}
+  - {id: deng-xiaofang, title: 解放思想，实事求是，团结一致向前看, author: 邓小平, tags: [实事求是, 调整], risk: low, use: 承认错误并修正}
+  - {id: deng-zhongguotese, title: 建设有中国特色的社会主义, author: 邓小平, tags: [实践, 现实], risk: low, use: 从现实条件出发}
+  - {id: xijinping-zhiguolizheng, title: 习近平谈治国理政（选篇）, author: 习近平, tags: [人民, 治理], risk: low, use: 治理与人民立场的表述}
+  - {id: aisichi-dazhongzhexue, title: 大众哲学, author: 艾思奇, tags: [哲学入门, 方法], risk: low, use: 把哲学讲清楚}
+  - {id: lida-weiwubianzhengfa, title: 唯物辩证法大纲, author: 李达, tags: [辩证法, 体系], risk: low, use: 系统化的辩证方法}
+  - {id: chenxianda-makesizhuyi, title: 马克思主义哲学原理, author: 陈先达, tags: [哲学, 教材], risk: low, use: 概念边界}
+  - {id: sunzhengyu-zhexuetonglun, title: 哲学通论, author: 孙正聿, tags: [哲学, 反思], risk: low, use: 反思性思考}
+  - {id: lukacs-lishi, title: 历史与阶级意识, author: 卢卡奇, tags: [物化, 意识], risk: high, use: 物化如何影响判断}
+  - {id: gramsci-yuzhong, title: 狱中札记（选读）, author: 葛兰西, tags: [文化, 权力], risk: high, use: 文化层面的权力}
+  - {id: benjamin-lishi, title: 历史哲学论纲, author: 本雅明, tags: [历史, 记忆], risk: high, use: 谁的历史被记住}
+  - {id: lenin-diguozhuyi, title: 帝国主义是资本主义的最高阶段, author: 列宁, tags: [垄断, 资本], risk: medium, use: 垄断阶段的资本逻辑, text: public_domain}
+  - {id: engels-yingguo, title: 英国工人阶级状况, author: 恩格斯, tags: [劳动, 贫困], risk: medium, use: 工业化下的生存处境, text: public_domain}
+  - {id: marx-falanxi, title: 法兰西内战, author: 马克思, tags: [国家, 革命], risk: medium, use: 国家机器的性质, text: public_domain}
+  - {id: marx-goda, title: 哥达纲领批判, author: 马克思, tags: [分配, 劳动], risk: medium, use: 分配与劳动的关系, text: public_domain}

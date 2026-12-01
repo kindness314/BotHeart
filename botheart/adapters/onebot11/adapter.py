@@ -380,8 +380,8 @@ class OneBot11Adapter(Adapter):
 
     async def send(self, channel: ChatChannel, segments: list[Segment]) -> OutgoingMessage:
         if not self.client.connected:
-            log.warning("NapCat 未连接，消息丢弃: %s", extract_text(segments)[:50])
-            return OutgoingMessage(channel=channel, segments=segments)
+            log.warning("NapCat 未连接，消息丢弃: %s", channel.key())
+            return OutgoingMessage(channel=channel, segments=[])
         message = self._to_onebot(segments)
         try:
             if channel.channel_type == ChannelType.GROUP:
@@ -390,12 +390,18 @@ class OneBot11Adapter(Adapter):
                 params = {"message_type": "private", "user_id": int(channel.channel_id), "message": message}
         except ValueError:
             log.error("非法 channel_id: %s", channel.channel_id)
-            return OutgoingMessage(channel=channel, segments=segments)
+            return OutgoingMessage(channel=channel, segments=[])
         resp = await self.client.call_action("send_msg", params)
-        group_msg_id = ""
-        if resp and resp.get("status") == "ok" and resp.get("data"):
-            group_msg_id = str(resp["data"].get("message_id") or "")
-        return OutgoingMessage(channel=channel, segments=segments, group_msg_id=group_msg_id)
+        if resp is None:
+            # 超时或连接中断后无法判断 NapCat 是否已执行发送。
+            return OutgoingMessage(channel=channel, segments=[], delivery_uncertain=True)
+        if resp.get("status") != "ok":
+            return OutgoingMessage(channel=channel, segments=[])
+        data = resp.get("data")
+        message_id = data.get("message_id") if isinstance(data, dict) else None
+        if not message_id:
+            return OutgoingMessage(channel=channel, segments=[], delivery_uncertain=True)
+        return OutgoingMessage(channel=channel, segments=segments, group_msg_id=str(message_id))
 
     async def send_file(self, channel: ChatChannel, name: str, b64: str) -> bool:
         """经 NapCat 上传文件到群/私聊（base64 免落盘）。"""

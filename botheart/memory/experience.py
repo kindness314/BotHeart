@@ -52,6 +52,7 @@ _SECRET_PATTERNS = (
         r"\1***",
     ),
     (re.compile(r"\bsk-[A-Za-z0-9._-]{12,}"), "sk-***"),
+    (re.compile(r"(/确认关联\s+)[A-Za-z0-9_-]{20,}"), r"\1[关联码已隐藏]"),
 )
 
 

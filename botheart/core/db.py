@@ -1,16 +1,22 @@
 """SQLite 存储层（aiosqlite）。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
-from contextvars import ContextVar
+import sqlite3
+from collections.abc import Coroutine
+from contextlib import asynccontextmanager, closing
+from datetime import date, datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 import aiosqlite
 
 log = logging.getLogger(__name__)
+_BUSY_TIMEOUT_MS = 5000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS persons (
@@ -28,6 +34,52 @@ CREATE TABLE IF NOT EXISTS bindings (
   is_owner INTEGER DEFAULT 0,
   PRIMARY KEY (platform, external_id)
 );
+CREATE TABLE IF NOT EXISTS companion_pairings (
+  code_hash TEXT PRIMARY KEY,
+  person_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  account TEXT NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS companion_devices (
+  token_hash TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  person_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  account TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS companion_receipts (
+  channel_key TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  text_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','accepted','completed','rejected')),
+  PRIMARY KEY (channel_key, request_id)
+);
+CREATE TABLE IF NOT EXISTS companion_attachments (
+  id TEXT PRIMARY KEY,
+  channel_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  body BLOB NOT NULL,
+  byte_count INTEGER NOT NULL,
+  created_at REAL NOT NULL,
+  request_id TEXT,
+  message_id TEXT
+);
+CREATE INDEX IF NOT EXISTS companion_attachments_channel ON companion_attachments(channel_key);
+CREATE INDEX IF NOT EXISTS companion_attachments_message ON companion_attachments(message_id);
+CREATE TABLE IF NOT EXISTS study_tasks (
+  id TEXT PRIMARY KEY,
+  person_id TEXT NOT NULL,
+  owner_channel TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('app','qq')),
+  request_id TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  ends_at INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','started','stopped')),
+  UNIQUE (person_id, owner_channel, source, request_id)
+);
+CREATE INDEX IF NOT EXISTS study_tasks_owner ON study_tasks(person_id, owner_channel);
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   channel_key TEXT NOT NULL,
@@ -40,8 +92,24 @@ CREATE TABLE IF NOT EXISTS messages (
   platform_msg_id TEXT DEFAULT '',
   archived INTEGER DEFAULT 0,
   recalled_at REAL DEFAULT 0,        -- >0：显式撤证（与压缩的 archived 区分）
+  restored_at REAL NOT NULL DEFAULT 0,
+  plugin_derived INTEGER NOT NULL DEFAULT 0,
+  origin TEXT NOT NULL DEFAULT '',
   experience_skip INTEGER DEFAULT 0  -- 迁移前已存在：不进入经历账本（禁止猜测回填）
 );
+CREATE TABLE IF NOT EXISTS message_trash (
+  id TEXT PRIMARY KEY,
+  channel_key TEXT NOT NULL,
+  role TEXT NOT NULL,
+  sender_id TEXT,
+  platform_msg_id TEXT NOT NULL DEFAULT '',
+  deleted_at REAL NOT NULL,
+  recalled_at REAL NOT NULL DEFAULT 0,
+  snapshot TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_message_trash_page ON message_trash(channel_key, deleted_at DESC, id)
+  WHERE snapshot IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_message_trash_platform ON message_trash(channel_key, platform_msg_id, role);
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
   person_id TEXT NOT NULL,
@@ -58,7 +126,14 @@ CREATE TABLE IF NOT EXISTS memories (
   status TEXT DEFAULT 'active',
   supersedes_id TEXT DEFAULT '',
   source_type TEXT DEFAULT '',
-  confidence REAL DEFAULT 1.0
+  confidence REAL DEFAULT 1.0,
+  embedded_at REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS memory_vector_deletions (
+  memory_id TEXT PRIMARY KEY NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_growth_retirements (
+  experience_id TEXT PRIMARY KEY NOT NULL
 );
 CREATE TABLE IF NOT EXISTS person_profiles (
   person_id TEXT PRIMARY KEY,
@@ -67,6 +142,19 @@ CREATE TABLE IF NOT EXISTS person_profiles (
   generated_at REAL DEFAULT 0,
   source_ts REAL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS person_profile_versions (
+  id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  person_id TEXT NOT NULL,
+  channel_key TEXT NOT NULL,
+  profile_json TEXT NOT NULL,
+  source_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at REAL NOT NULL,
+  PRIMARY KEY (id, revision),
+  UNIQUE (person_id, channel_key, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_person_profile_scope
+  ON person_profile_versions(person_id, channel_key, revision DESC);
 CREATE TABLE IF NOT EXISTS channels (
   key TEXT PRIMARY KEY,
   platform TEXT,
@@ -77,6 +165,16 @@ CREATE TABLE IF NOT EXISTS channels (
 CREATE TABLE IF NOT EXISTS plugin_state (
   plugin TEXT PRIMARY KEY,
   enabled INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS plugin_session_defaults (
+  plugin TEXT PRIMARY KEY,
+  allowed INTEGER NOT NULL CHECK (allowed IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS plugin_session_overrides (
+  plugin TEXT NOT NULL,
+  channel_key TEXT NOT NULL,
+  allowed INTEGER NOT NULL CHECK (allowed IN (0,1)),
+  PRIMARY KEY (plugin, channel_key)
 );
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
@@ -103,6 +201,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   platform TEXT DEFAULT '',
   requester_id TEXT DEFAULT '',
   requester_name TEXT DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
   status TEXT DEFAULT 'pending',
   created_at REAL,
   decided_at REAL DEFAULT 0,
@@ -120,6 +219,18 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
   status TEXT DEFAULT 'active',    -- active / done / cancelled
   created_at REAL
 );
+CREATE TABLE IF NOT EXISTS reminder_deliveries (
+  reminder_id TEXT NOT NULL,
+  channel_key TEXT NOT NULL,
+  scheduled_at REAL NOT NULL,
+  recorded_at REAL NOT NULL,
+  content TEXT NOT NULL,
+  state TEXT NOT NULL,
+  receipt TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (reminder_id, scheduled_at)
+);
+CREATE INDEX IF NOT EXISTS idx_reminder_delivery_channel
+ ON reminder_deliveries(channel_key, scheduled_at DESC);
 CREATE TABLE IF NOT EXISTS memory_generation_attempts (
   kind TEXT NOT NULL,
   scope TEXT NOT NULL,
@@ -171,6 +282,7 @@ CREATE TABLE IF NOT EXISTS growth_items (
   retired_reason TEXT DEFAULT '',   -- 显式退役理由（反例/撤回/用户纠正，不混为自然遗忘）
   revision INTEGER NOT NULL DEFAULT 1,
   fingerprint TEXT DEFAULT '',      -- 建立该条目的反思输入指纹（同输入重放时回取）
+  review_sig TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
   UNIQUE(channel_key, person_id, subject, scope, content_key)
@@ -203,6 +315,16 @@ CREATE TABLE IF NOT EXISTS growth_reflections (
   item_count INTEGER DEFAULT 0,
   created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS growth_progress (
+  experience_id TEXT PRIMARY KEY,   -- 经历稳定 id：处理进度的唯一身份（不用时间水位）
+  channel_key TEXT NOT NULL,        -- 与经历一致的关系范围，便于隔离查询与导出
+  person_id TEXT NOT NULL,          -- 一对一关系；群聊经历不登记
+  state TEXT NOT NULL,              -- pending（未执行/门禁阻塞）/ attempted（已请求不重试）/ done / partial（只反思了截断内容）
+  reason TEXT DEFAULT '',
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_growth_progress_context
+  ON growth_progress(channel_key, person_id, state);
 -- 高频查询索引（IF NOT EXISTS：旧库启动时自动补齐）
 CREATE INDEX IF NOT EXISTS idx_messages_channel_ts ON messages(channel_key, ts);
 CREATE INDEX IF NOT EXISTS idx_experiences_channel_ts ON experiences(channel_key, occurred_at);
@@ -214,32 +336,221 @@ CREATE INDEX IF NOT EXISTS idx_bindings_person ON bindings(person_id);
 CREATE INDEX IF NOT EXISTS idx_growth_items_context ON growth_items(channel_key, person_id, status);
 CREATE INDEX IF NOT EXISTS idx_growth_evidence_experience ON growth_evidence(experience_id);
 CREATE INDEX IF NOT EXISTS idx_growth_reflections_fingerprint ON growth_reflections(fingerprint);
+-- ---- 阅读塑造初始气质 ----
+CREATE TABLE IF NOT EXISTS reading_works (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL,
+  tags TEXT DEFAULT '', risk TEXT NOT NULL DEFAULT 'low', text_source TEXT NOT NULL DEFAULT 'summary_only',
+  status TEXT NOT NULL DEFAULT 'planned', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS reading_work_notes (
+  work_id TEXT PRIMARY KEY, core_conflict TEXT DEFAULT '', setting TEXT DEFAULT '',
+  conclusion TEXT DEFAULT '', open_questions TEXT DEFAULT '', created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS reading_viewpoints (
+  id TEXT PRIMARY KEY, work_id TEXT NOT NULL, claim TEXT NOT NULL, source TEXT NOT NULL,
+  speaker TEXT DEFAULT '', context TEXT DEFAULT '', created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS reading_tensions (
+  id TEXT PRIMARY KEY, work_id TEXT NOT NULL, viewpoint_a TEXT NOT NULL, viewpoint_b TEXT NOT NULL,
+  nature TEXT DEFAULT '', handling TEXT DEFAULT '', created_at REAL NOT NULL);
+-- 仅记录新版本明确完成的原文块，不推断历史笔记的来源。
+CREATE TABLE IF NOT EXISTS reading_ingested_chunks (
+  work_id TEXT NOT NULL, text_hash TEXT NOT NULL, result TEXT NOT NULL,
+  created_at REAL NOT NULL, PRIMARY KEY(work_id, text_hash));
+CREATE TABLE IF NOT EXISTS reading_ingest_segments (
+  work_id TEXT NOT NULL, segment_id TEXT NOT NULL, content_hash TEXT NOT NULL,
+  PRIMARY KEY(work_id, segment_id));
+CREATE TABLE IF NOT EXISTS reading_candidates (
+  id TEXT PRIMARY KEY, content TEXT NOT NULL, content_key TEXT NOT NULL UNIQUE,
+  boundary TEXT DEFAULT '', counterexample TEXT DEFAULT '',
+  support_works TEXT DEFAULT '', support_viewpoints TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'candidate', revision INTEGER NOT NULL DEFAULT 1,
+  retired_reason TEXT DEFAULT '', rejected_reason TEXT DEFAULT '',
+  created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS reading_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, candidate_id TEXT DEFAULT '', work_id TEXT DEFAULT '',
+  kind TEXT NOT NULL, detail TEXT DEFAULT '', created_at REAL NOT NULL);
+-- 语义评审记录：模型意见（allow/review/reject）与人工生命周期是两条轴。
+-- candidate_id 为 NULL 表示语义拒绝没有建立候选；content 留存当时送审的倾向摘要。
+-- failure_kind 空串＝模型真实结论，非空＝这一轮评审执行失败/输出不可信（fail closed）。
+CREATE TABLE IF NOT EXISTS reading_reviews (
+  id TEXT PRIMARY KEY, candidate_id TEXT, verdict TEXT NOT NULL,
+  reason TEXT DEFAULT '', failure_kind TEXT DEFAULT '', content TEXT DEFAULT '',
+  created_at REAL NOT NULL);
+-- 心的回应：把聚合材料转成开放问题，保存心的原话与人工决定。
+-- 一次模型回答只是当次表达，不等于稳定人格；只有人工 decision 才影响后续流程。
+CREATE TABLE IF NOT EXISTS reading_reflections (
+  id TEXT PRIMARY KEY, topic TEXT DEFAULT '', question TEXT NOT NULL,
+  context TEXT DEFAULT '', answer TEXT DEFAULT '', answer_kind TEXT DEFAULT '',
+  model TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+  error TEXT DEFAULT '', decision TEXT DEFAULT '', decision_reason TEXT DEFAULT '',
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL, updated_at REAL NOT NULL);
+-- 心的自我总结：由她自己的回应归纳而来，必须人工确认后才有后续用途。
+CREATE TABLE IF NOT EXISTS reading_self_summaries (
+  id TEXT PRIMARY KEY, content TEXT NOT NULL, source_count INTEGER NOT NULL,
+  source_ids TEXT DEFAULT '', model TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+  note TEXT DEFAULT '', revision INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_reading_self_summaries_created
+  ON reading_self_summaries(created_at, id);
+-- 心的回答被重答前的旧版本：重答不覆盖历史，原话与当时的决定一并保留。
+CREATE TABLE IF NOT EXISTS reading_reflection_archive (
+  id TEXT PRIMARY KEY, reflection_id TEXT NOT NULL, answer TEXT NOT NULL,
+  answer_kind TEXT DEFAULT '', model TEXT DEFAULT '', decision TEXT DEFAULT '',
+  decision_reason TEXT DEFAULT '', reason TEXT DEFAULT '',
+  answered_at REAL, archived_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_reading_reflection_archive_ref
+  ON reading_reflection_archive(reflection_id, archived_at);
+-- 人设修订：每一版人设都留完整 YAML；非人工直改必须 pending → 人工 approved 才落盘。
+CREATE TABLE IF NOT EXISTS persona_revisions (
+  id TEXT PRIMARY KEY, content TEXT NOT NULL, content_sha TEXT NOT NULL,
+  base_sha TEXT DEFAULT '', author TEXT NOT NULL, note TEXT DEFAULT '',
+  status TEXT NOT NULL, decision_note TEXT DEFAULT '', revision INTEGER NOT NULL DEFAULT 1,
+  decided_at REAL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_persona_revisions_created ON persona_revisions(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_reading_reflections_created ON reading_reflections(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_reading_viewpoints_work ON reading_viewpoints(work_id);
+CREATE INDEX IF NOT EXISTS idx_reading_candidates_status ON reading_candidates(status);
+CREATE INDEX IF NOT EXISTS idx_reading_events_candidate ON reading_events(candidate_id);
+CREATE INDEX IF NOT EXISTS idx_reading_events_work ON reading_events(work_id);
+CREATE INDEX IF NOT EXISTS idx_reading_candidates_created ON reading_candidates(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_reading_reviews_created ON reading_reviews(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_reading_reviews_verdict ON reading_reviews(verdict, created_at, id);
+-- 一条候选只在建立时评审一次：唯一索引让「候选的评审」无歧义，也挡住重复写入
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reading_reviews_candidate
+  ON reading_reviews(candidate_id) WHERE candidate_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS identity_links (
+  person_a TEXT NOT NULL, person_b TEXT NOT NULL, created_at REAL NOT NULL,
+  PRIMARY KEY(person_a, person_b)
+);
 """
+
+
+def _check_schema_version(version: int) -> int:
+    latest = _MIGRATIONS[-1][0]
+    if not 0 <= version <= latest:
+        raise RuntimeError(f'SQLite schema version {version} is unsupported (supported: 0–{latest})')
+    return version
+
+
+async def _schema_version(conn: aiosqlite.Connection) -> int:
+    async with conn.execute('PRAGMA user_version') as cursor:
+        row = await cursor.fetchone()
+    return _check_schema_version(row[0])
+
+
+async def _execute_schema(conn: aiosqlite.Connection, schema: str) -> None:
+    # executescript() commits implicitly. complete_statement() handles trigger bodies.
+    statement = ''
+    for line in schema.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            async with conn.execute(statement):
+                pass
+            statement = ''
+    if statement.strip():
+        raise sqlite3.OperationalError('Incomplete SQLite migration statement')
+
+
+async def _finish_sqlite_operation(operation: Coroutine[Any, Any, None]) -> None:
+    # Cancellation does not stop operations already queued in the SQLite worker.
+    # Keep the connection alive and locked until the worker finishes with it.
+    work = asyncio.create_task(operation)
+    try:
+        await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+        work.result()
+        raise
+
+
+@asynccontextmanager
+async def _immediate_transaction(conn: aiosqlite.Connection) -> AsyncIterator[None]:
+    try:
+        async with conn.execute('BEGIN IMMEDIATE'):
+            pass
+        yield
+        await conn.commit()
+    except BaseException:
+        await _finish_sqlite_operation(conn.rollback())
+        raise
+
+
+async def _enable_wal(conn: aiosqlite.Connection) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            async with conn.execute('PRAGMA journal_mode=WAL'):
+                pass
+            return
+        except sqlite3.OperationalError as exc:
+            # SQLite can skip the busy handler when concurrent openers upgrade journal mode.
+            if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or loop.time() >= deadline:
+                raise
+            await asyncio.sleep(0.05)
+
+
 class DB:
 
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
-        # 事务连接（ContextVar：只对发起事务的任务可见）。事务走独立连接，其他协程
-        # 的读写仍在主连接上，不会被事务吸收，也看不到未提交的行。
-        self._tx_conn: ContextVar[aiosqlite.Connection | None] = ContextVar(
-            "db_tx_conn", default=None
-        )
+        self._tx_conn: aiosqlite.Connection | None = None
+        self._tx_owner: asyncio.Task[Any] | None = None
+        self._tx_lock = asyncio.Lock()
+
     async def init(self) -> None:
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        if self._conn is not None:
-            # 重复初始化（迁移验证/热重启）不能泄漏旧连接：aiosqlite 工作线程会残留
-            await self._conn.close()
-            self._conn = None
-        self._conn = await aiosqlite.connect(self.path)
-        self._conn.row_factory = aiosqlite.Row
-        # WAL：读写并发不互锁（聊天写入频繁，默认 journal 模式高并发会锁库）；
-        # busy_timeout：写锁竞争时等待而非立即报 database is locked
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute("PRAGMA busy_timeout=5000")
-        await self._conn.execute("PRAGMA synchronous=NORMAL")
-        await self._conn.executescript(_SCHEMA)
-        # 兼容旧库：新增列在旧库中不存在时补上
+        if self.in_transaction:
+            raise RuntimeError('Cannot initialize SQLite from inside a transaction')
+        async with self._tx_lock:
+            await self._close_connections()
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            conn = await aiosqlite.connect(self.path)
+            try:
+                conn.row_factory = aiosqlite.Row
+                current = await _schema_version(conn)
+                await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
+                await _enable_wal(conn)
+                await conn.execute('PRAGMA synchronous=NORMAL')
+                await self._run_migrations(conn, current)
+            except BaseException:
+                await conn.close()
+                raise
+            self._conn = conn
+        log.info('数据库就绪: %s', self.path)
+
+    async def _run_migrations(self, conn: aiosqlite.Connection, current: int) -> None:
+        snapshot_checked = False
+        for version, name, migrate in _MIGRATIONS:
+            if current >= version:
+                continue
+            async with _immediate_transaction(conn):
+                # Other DB instances may have migrated while we waited for the write lock.
+                current = await _schema_version(conn)
+                if current >= version:
+                    continue
+                if not snapshot_checked:
+                    await self._backup_before_migration(conn, current)
+                    snapshot_checked = True
+                await migrate(self, conn)
+                await conn.execute(f'PRAGMA user_version={version}')
+            log.info('SQLite migration %d (%s) applied', version, name)
+
+    async def _backup_before_migration(self, conn: aiosqlite.Connection, version: int) -> None:
+        async with conn.execute("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1") as cursor:
+            if await cursor.fetchone() is None:
+                return
+        # A separate reader copies the committed state while this connection holds the write lock.
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        directory = Path(self.path).parent / 'backups'
+        await self._publish_snapshot(directory / f'pre-migrate-v{version}-{stamp}-{uuid4().hex}.db')
+
+    async def _migrate_baseline(self, conn: aiosqlite.Connection) -> None:
+        await _execute_schema(conn, _SCHEMA)
+        # ALTER guards support both unversioned databases and the fresh baseline schema.
         for alter in (
             "ALTER TABLE messages ADD COLUMN archived INTEGER DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN platform_msg_id TEXT DEFAULT ''",
@@ -248,20 +559,122 @@ class DB:
             "ALTER TABLE memories ADD COLUMN source_type TEXT DEFAULT ''",
             "ALTER TABLE memories ADD COLUMN confidence REAL DEFAULT 1.0",
             "ALTER TABLE messages ADD COLUMN recalled_at REAL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN restored_at REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE message_trash ADD COLUMN sender_id TEXT",
             "ALTER TABLE messages ADD COLUMN experience_skip INTEGER DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN plugin_derived INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE messages ADD COLUMN inbound_phase TEXT",
+            "ALTER TABLE messages ADD COLUMN inbound_digest TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE messages ADD COLUMN inbound_trigger TEXT NOT NULL DEFAULT 'message'",
+            "ALTER TABLE messages ADD COLUMN inbound_mentioned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE memory_generation_attempts ADD COLUMN state TEXT NOT NULL DEFAULT 'attempted'",
+            "ALTER TABLE memory_generation_attempts ADD COLUMN failures INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE growth_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'insight'",
             "ALTER TABLE growth_items ADD COLUMN condition TEXT DEFAULT ''",
             "ALTER TABLE growth_items ADD COLUMN retired_reason TEXT DEFAULT ''",
+            "ALTER TABLE growth_items ADD COLUMN review_sig TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE reading_candidates ADD COLUMN rejected_reason TEXT DEFAULT ''",
+            "ALTER TABLE approvals ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE approvals ADD COLUMN dispatch_state TEXT",
+            "ALTER TABLE scheduled_tasks ADD COLUMN weekdays TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE scheduled_tasks ADD COLUMN until_date TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE scheduled_tasks ADD COLUMN origin TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE scheduled_tasks ADD COLUMN valid_until REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE scheduled_tasks ADD COLUMN created_by_id TEXT NOT NULL DEFAULT ''",
         ):
             try:
-                await self._conn.execute(alter)
-            except aiosqlite.OperationalError:
-                pass  # 列已存在
-        await self._record_experience_boundary()
-        await self._conn.commit()
-        log.info("数据库就绪: %s", self.path)
+                await conn.execute(alter)
+            except aiosqlite.OperationalError as exc:
+                if 'duplicate column name' not in str(exc).lower():
+                    raise
+        async with conn.execute('PRAGMA table_info(memories)') as cursor:
+            memory_columns = {column['name'] for column in await cursor.fetchall()}
+        if 'embedded_at' not in memory_columns:
+            await conn.execute('ALTER TABLE memories ADD COLUMN embedded_at REAL NOT NULL DEFAULT 0')
+        await _execute_schema(conn, '''
+            CREATE TRIGGER IF NOT EXISTS invalidate_summary_on_message_delete
+                AFTER DELETE ON messages BEGIN
+                    DELETE FROM kv WHERE key='compacted:' || OLD.channel_key;
+                END;
+            CREATE TRIGGER IF NOT EXISTS invalidate_summary_on_message_recall
+                AFTER UPDATE OF recalled_at ON messages
+                WHEN COALESCE(OLD.recalled_at,0)=0 AND NEW.recalled_at>0 BEGIN
+                    DELETE FROM kv WHERE key='compacted:' || OLD.channel_key;
+                END;
+            CREATE INDEX IF NOT EXISTS idx_memories_vectors_pending ON memories(created_at,id)
+                WHERE status='active' AND embedded_at=0;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_delete AFTER DELETE ON memories
+                BEGIN INSERT OR IGNORE INTO memory_vector_deletions VALUES(OLD.id); END;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_insert AFTER INSERT ON memories
+                WHEN NEW.status='active'
+                BEGIN DELETE FROM memory_vector_deletions WHERE memory_id=NEW.id; END;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_update
+                AFTER UPDATE OF status,person_id,content ON memories
+                WHEN OLD.status IS NOT NEW.status OR OLD.person_id IS NOT NEW.person_id OR OLD.content IS NOT NEW.content
+                BEGIN
+                    UPDATE memories SET embedded_at=0 WHERE id=NEW.id;
+                    INSERT OR IGNORE INTO memory_vector_deletions SELECT NEW.id WHERE NEW.status IS NOT 'active';
+                    DELETE FROM memory_vector_deletions WHERE memory_id=NEW.id AND NEW.status='active';
+                END;
+        ''')
+        async with conn.execute('PRAGMA table_info(messages)') as cursor:
+            message_columns = {column['name'] for column in await cursor.fetchall()}
+        if 'consolidated_at' not in message_columns:
+            await conn.execute('ALTER TABLE messages ADD COLUMN consolidated_at REAL NOT NULL DEFAULT 0')
+            async with conn.execute("SELECT value FROM kv WHERE key='last_consolidated_ts'") as cursor:
+                row = await cursor.fetchone()
+            try:
+                cutoff = float(row[0]) if row and row[0] else None
+            except ValueError:
+                cutoff = None
+            if cutoff is None:
+                await conn.execute('UPDATE messages SET consolidated_at=1')
+            else:
+                await conn.execute('UPDATE messages SET consolidated_at=1 WHERE ts <= ?', (cutoff,))
+        await conn.execute('''
+            CREATE INDEX IF NOT EXISTS idx_messages_unconsolidated ON messages(ts,id)
+            WHERE consolidated_at=0 AND archived=0 AND channel_key NOT LIKE 'console:%'
+        ''')
+        async with conn.execute('PRAGMA table_info(companion_devices)') as cursor:
+            device_columns = {column['name'] for column in await cursor.fetchall()}
+        if 'id' not in device_columns:
+            await conn.execute("ALTER TABLE companion_devices ADD COLUMN id TEXT NOT NULL DEFAULT ''")
+            await conn.execute('ALTER TABLE companion_devices ADD COLUMN created_at REAL NOT NULL DEFAULT 0')
+            await conn.execute('ALTER TABLE companion_devices ADD COLUMN last_seen_at REAL NOT NULL DEFAULT 0')
+            await conn.execute("UPDATE companion_devices SET id=lower(hex(randomblob(16))), created_at=unixepoch(),last_seen_at=unixepoch()")
+        await conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_companion_device_id ON companion_devices(id)')
+        if 'label' not in device_columns:
+            await conn.execute("ALTER TABLE companion_devices ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+        async with conn.execute('PRAGMA table_info(companion_receipts)') as cursor:
+            receipt_columns = {column['name'] for column in await cursor.fetchall()}
+        if 'created_at' not in receipt_columns:
+            await conn.execute('ALTER TABLE companion_receipts ADD COLUMN created_at REAL NOT NULL DEFAULT 0')
+            await conn.execute('UPDATE companion_receipts SET created_at=unixepoch()')
+        await conn.execute('CREATE INDEX IF NOT EXISTS idx_companion_receipts_terminal_age '
+                           "ON companion_receipts(created_at) WHERE status IN ('completed','rejected')")
+        await self._record_experience_boundary(conn)
 
-    async def _record_experience_boundary(self) -> None:
+    async def _migrate_message_indexes(self, conn: aiosqlite.Connection) -> None:
+        await conn.execute('CREATE INDEX IF NOT EXISTS idx_messages_chan_pmid ON messages(channel_key, platform_msg_id)')
+        await conn.execute('CREATE INDEX IF NOT EXISTS idx_messages_pmid ON messages(platform_msg_id)')
+
+    async def _migrate_companion_attachments(self, conn: aiosqlite.Connection) -> None:
+        start = _SCHEMA.index('CREATE TABLE IF NOT EXISTS companion_attachments')
+        end = _SCHEMA.index('CREATE TABLE IF NOT EXISTS study_tasks', start)
+        await _execute_schema(conn, _SCHEMA[start:end])
+
+    async def _restore_legacy_importance(self, conn: aiosqlite.Connection) -> None:
+        # These automatic producers kept the baseline in confidence or used a fixed score.
+        await conn.execute(
+            "UPDATE memories SET importance=confidence WHERE kind='semantic' AND source_type='summary' "
+            "AND confidence BETWEEN 0 AND 1 AND importance < confidence"
+        )
+        await conn.execute(
+            "UPDATE memories SET importance=0.6 WHERE kind='semantic' AND source_type='compaction' AND importance < 0.6"
+        )
+
+    async def _record_experience_boundary(self, conn: aiosqlite.Connection) -> None:
         """登记经历账本的迁移边界（kv 存 JSON 复合游标）并标出迁移前的消息。
 
         边界取迁移时最后一条消息的 (ts, id)；迁移前已存在的消息一律标
@@ -269,41 +682,52 @@ class DB:
         摄取按 (ts, id) 稳定分页，因此迁移后即使时间戳回退（时钟回拨、掉线补推、
         导入旧数据），只要消息是迁移后新写入的就仍会被摄取，不会被边界永久挡住。
         """
-        cur = await self._conn.execute("SELECT value FROM kv WHERE key='experience_boundary'")
-        if await cur.fetchone() is not None:
-            return
+        async with conn.execute("SELECT value FROM kv WHERE key='experience_boundary'") as cursor:
+            if await cursor.fetchone() is not None:
+                return
         # 上一版的单一时间水位：沿用原值作边界，避免把迁移后的新消息误标为不回填
-        cur = await self._conn.execute("SELECT value FROM kv WHERE key='experience_capture_ts'")
-        legacy = await cur.fetchone()
+        async with conn.execute("SELECT value FROM kv WHERE key='experience_capture_ts'") as cursor:
+            legacy = await cursor.fetchone()
         boundary_id = ""
         if legacy is not None and legacy[0]:
             boundary_ts = float(legacy[0])
-            cur = await self._conn.execute("SELECT MAX(id) FROM messages WHERE ts = ?", (boundary_ts,))
-            row = await cur.fetchone()
+            async with conn.execute('SELECT MAX(id) FROM messages WHERE ts = ?', (boundary_ts,)) as cursor:
+                row = await cursor.fetchone()
             boundary_id = (row[0] or "") if row else ""
-            await self._conn.execute("DELETE FROM kv WHERE key='experience_capture_ts'")
+            await conn.execute("DELETE FROM kv WHERE key='experience_capture_ts'")
         else:
-            cur = await self._conn.execute(
-                "SELECT ts, id FROM messages WHERE ts IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1"
-            )
-            row = await cur.fetchone()
+            async with conn.execute(
+                'SELECT ts, id FROM messages WHERE ts IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1'
+            ) as cursor:
+                row = await cursor.fetchone()
             boundary_ts = float(row[0]) if row else 0.0
             boundary_id = (row[1] or "") if row else ""
-        await self._conn.execute(
+        await conn.execute(
             "INSERT OR IGNORE INTO kv(key, value) VALUES('experience_boundary', ?)",
             (json.dumps({"ts": boundary_ts, "id": boundary_id}, ensure_ascii=False),),
         )
         # 迁移前已存在的消息（含与边界同 ts 的）不进入经历账本
-        await self._conn.execute(
+        await conn.execute(
             "UPDATE messages SET experience_skip=1 WHERE ts IS NOT NULL"
             " AND (ts < ? OR (ts = ? AND id <= ?))",
             (boundary_ts, boundary_ts, boundary_id),
         )
 
     async def close(self) -> None:
-        if self._conn:
-            await self._conn.close()
-            self._conn = None
+        if self.in_transaction:
+            raise RuntimeError('Cannot close SQLite from inside a transaction')
+        async with self._tx_lock:
+            await self._close_connections()
+
+    async def _close_connections(self) -> None:
+        tx, self._tx_conn = self._tx_conn, None
+        conn, self._conn = self._conn, None
+        try:
+            if tx is not None:
+                await _finish_sqlite_operation(tx.close())
+        finally:
+            if conn is not None:
+                await _finish_sqlite_operation(conn.close())
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -312,47 +736,94 @@ class DB:
         return self._conn
 
     @asynccontextmanager
+    async def snapshot(self) -> AsyncIterator[aiosqlite.Connection]:
+        source = Path(self.path).resolve().as_uri() + '?mode=ro'
+        async with aiosqlite.connect(source, uri=True) as reader:
+            reader.row_factory = aiosqlite.Row
+            await reader.execute('BEGIN')
+            yield reader
+
+    async def copy_snapshot(self, target: Path) -> None:
+        source = Path(self.path).resolve().as_uri() + '?mode=ro'
+        async with aiosqlite.connect(source, uri=True) as reader, aiosqlite.connect(target) as backup:
+            await _finish_sqlite_operation(reader.backup(backup, pages=256))
+            async with backup.execute('PRAGMA quick_check') as cursor:
+                if (await cursor.fetchone()) != ('ok',):
+                    raise RuntimeError('SQLite 快照完整性检查失败')
+
+    async def backup_daily(self, directory: Path, *, day: date | None = None) -> Path:
+        target = directory / f'botheart-{day or date.today():%Y-%m-%d}.sqlite3'
+        if target.exists():
+            return target
+        await self._publish_snapshot(target)
+        snapshots = sorted(directory.glob('botheart-????-??-??.sqlite3'), reverse=True)
+        for expired in snapshots[7:]:
+            expired.unlink(missing_ok=True)
+        return target
+
+    async def backup_manual(self, directory: Path) -> Path:
+        """Atomically replace the latest on-demand snapshot."""
+        target = directory / 'botheart-manual.sqlite3'
+        await self._publish_snapshot(target)
+        return target
+
+    async def _publish_snapshot(self, target: Path) -> None:
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+            staged = Path(temp.name)
+        try:
+            await self.copy_snapshot(staged)
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+
+    @asynccontextmanager
     async def transaction(self) -> AsyncIterator["DB"]:
         """把多条写语句合成一个事务：要么全部生效，要么全部回滚。
 
-        事务在**独立连接**上执行（WAL + busy_timeout），本任务内的 execute/query
-        自动路由到该连接；其他协程仍走主连接，既不会被事务吸收提交/回滚，也读不到
-        未提交的行。事务期间其他协程的写会在写锁上等待（busy_timeout），因此事务体
-        必须短小，不要在里面调模型/网络。
-
-        嵌套调用复用最外层事务（不再 BEGIN/COMMIT），回滚责任归最外层。
-        注意：不要在事务内 create_task（子任务会继承本任务的 ContextVar，从而共享
-        同一事务连接）。
+        专用连接由事务锁串行复用，只有发起事务的任务可以访问未提交的数据。
+        同一任务内的嵌套调用复用最外层事务，回滚责任归最外层。
+        事务内不要等待其他任务写入数据库，或调用模型、网络。
         """
-        if self._tx_conn.get() is not None:
+        if self.in_transaction:
             yield self
             return
-        conn = await aiosqlite.connect(self.path)
-        conn.row_factory = aiosqlite.Row
-        token = self._tx_conn.set(conn)
-        try:
-            await conn.execute("PRAGMA busy_timeout=5000")
-            await conn.execute("PRAGMA synchronous=NORMAL")
-            await conn.execute("BEGIN IMMEDIATE")
+        async with self._tx_lock:
+            _ = self.conn
+            if self._tx_conn is None:
+                conn = await aiosqlite.connect(self.path)
+                try:
+                    conn.row_factory = aiosqlite.Row
+                    await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
+                    await conn.execute('PRAGMA synchronous=NORMAL')
+                except BaseException:
+                    await conn.close()
+                    raise
+                self._tx_conn = conn
+            conn = self._tx_conn
             try:
-                yield self
+                async with _immediate_transaction(conn):
+                    self._tx_owner = asyncio.current_task()
+                    try:
+                        yield self
+                    finally:
+                        self._tx_owner = None
             except BaseException:
-                await conn.rollback()
+                if conn.in_transaction:
+                    self._tx_conn = None
+                    await conn.close()
                 raise
-            else:
-                await conn.commit()
-        finally:
-            self._tx_conn.reset(token)
-            await conn.close()
 
-    def _writer(self) -> aiosqlite.Connection:
-        """当前任务应使用的连接：事务内用独立连接，其余用主连接。"""
-        tx = self._tx_conn.get()
-        return tx if tx is not None else self.conn
+    @property
+    def in_transaction(self) -> bool:
+        return self._tx_owner is not None and self._tx_owner is asyncio.current_task()
+
+    def _transaction_connection(self) -> aiosqlite.Connection | None:
+        return self._tx_conn if self.in_transaction else None
 
     async def execute(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回 lastrowid。"""
-        tx = self._tx_conn.get()
+        tx = self._transaction_connection()
         conn = tx if tx is not None else self.conn
         cur = await conn.execute(sql, params)
         if tx is None:
@@ -361,7 +832,7 @@ class DB:
 
     async def execute_mod(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回受影响行数（条件更新判成败用）。"""
-        tx = self._tx_conn.get()
+        tx = self._transaction_connection()
         conn = tx if tx is not None else self.conn
         cur = await conn.execute(sql, params)
         if tx is None:
@@ -369,14 +840,15 @@ class DB:
         return cur.rowcount
 
     async def execute_many(self, sql: str, seq: list[tuple]) -> None:
-        tx = self._tx_conn.get()
+        tx = self._transaction_connection()
         conn = tx if tx is not None else self.conn
         await conn.executemany(sql, seq)
         if tx is None:
             await conn.commit()
 
     async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        cur = await self._writer().execute(sql, params)
+        conn = self._transaction_connection() or self.conn
+        cur = await conn.execute(sql, params)
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
@@ -396,6 +868,14 @@ class DB:
         )
 
 
+_MIGRATIONS = (
+    (1, 'baseline', DB._migrate_baseline),
+    (2, 'message lookup indexes', DB._migrate_message_indexes),
+    (3, 'restore legacy memory importance', DB._restore_legacy_importance),
+    (4, 'companion attachments', DB._migrate_companion_attachments),
+)
+
+
 def dumps_json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
@@ -407,3 +887,33 @@ def loads_json(s: str | None, default: Any = None) -> Any:
         return json.loads(s)
     except json.JSONDecodeError:
         return default
+
+
+def _verify_file(path: Path) -> int:
+    if path.stat().st_size == 0:
+        raise RuntimeError('SQLite snapshot is empty')
+    source = path.resolve().as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(source, uri=True)) as reader:
+        reader.execute('BEGIN')
+        version = _check_schema_version(reader.execute('PRAGMA user_version').fetchone()[0])
+        if reader.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+            raise RuntimeError('SQLite integrity check failed')
+    return version
+
+
+def _main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Offline SQLite snapshot verification')
+    parser.add_argument('command', choices=['verify'])
+    parser.add_argument('file', type=Path)
+    args = parser.parse_args()
+    try:
+        version = _verify_file(args.file)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        parser.exit(1, f'{exc}\n')
+    print(f'SQLite integrity check passed (schema version {version})')
+
+
+if __name__ == '__main__':
+    _main()

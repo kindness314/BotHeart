@@ -1,0 +1,533 @@
+"""Mobile chat routes with their own device authentication."""
+import asyncio
+import hashlib
+import imaplib
+import json
+import os
+import re
+import time
+from collections import deque
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
+from io import BytesIO
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from pydantic import UUID4, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from PIL import Image, ImageOps
+
+from botheart import mail_alerts
+from botheart.config import settings
+from botheart.identity.companion import CompanionBusy, CompanionDevices, CompanionReceipt, prune_companion_receipts
+from botheart.life import busy_key, store_busy
+from botheart.mail163 import MailError
+from botheart.plugins.builtin.agenda import change_personal_agenda, read_personal_agenda
+from botheart.schemas.message import ChatChannel, ChannelType, Platform, Segment, SegmentType
+from botheart.ysu import agenda, study
+from botheart.ysu.relay import login_remote
+from botheart.ysu.study import StudyConflict, StudyTasks
+
+
+class Pairing(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    label: str | None = Field(default=None, max_length=80)
+
+
+MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
+MAX_UPLOAD_BODY = 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3) + 4096
+AttachmentID = Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{32}$')]
+
+
+class AttachmentUpload(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+    mime: str = Field(min_length=1, max_length=127, pattern=r'^[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+$')
+    data: str = Field(min_length=1, max_length=MAX_UPLOAD_BODY)
+
+
+def _attachment_metadata(data: dict[str, str]) -> dict[str, str]:
+    item = dict(id=data['companion_attachment_id'], name=data['name'], mime=data['mime'])
+    if data.get('thumbnail'):
+        item['thumbnail'] = data['thumbnail']
+    return item
+
+
+def _thumbnail(data: bytes) -> str:
+    try:
+        with Image.open(BytesIO(data)) as source:
+            if source.width * source.height > 20_000_000:
+                return ''
+            source.thumbnail((128, 128))
+            output = BytesIO()
+            ImageOps.exif_transpose(source).convert('RGB').save(output, format='JPEG', quality=72)
+        return b64encode(output.getvalue()).decode('ascii')
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return ''
+
+
+class ChatInput(BaseModel):
+    text: str = Field(default='', max_length=4000)
+    request_id: UUID4 | None = None
+    attachments: list[AttachmentID] = Field(default_factory=list, max_length=4)
+
+
+class StudyAcknowledgement(BaseModel):
+    id: UUID4
+    status: Literal['started', 'stopped']
+
+
+class ExamSelection(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+
+
+class AgendaMetadata(BaseModel):
+    category: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
+    important: bool | None = Field(default=None, strict=True)
+    urgent: bool | None = Field(default=None, strict=True)
+
+
+class AgendaChange(BaseModel):
+    action: Literal['add', 'update', 'cancel', 'complete', 'snooze']
+    id: str = Field(pattern=r'^(?:[0-9a-f]{12}|[0-9a-f]{32})$')
+    title: str = Field(default='', max_length=200)
+    starts_at: str = Field(default='', max_length=40)
+    ends_at: str | None = Field(default=None, max_length=40)
+    minutes: int | None = Field(default=None, ge=0, le=10080)
+    remind_at: str | None = Field(default=None, max_length=40)
+    deadline: bool = False
+    metadata: AgendaMetadata | None = None
+
+
+class BusyInterval(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    start: int = Field(strict=True, ge=0)
+    end: int = Field(strict=True, ge=0)
+
+
+class BusySnapshot(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    intervals: list[BusyInterval] = Field(max_length=200)
+
+
+def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
+    router = APIRouter(prefix='/companion/v1')
+    devices = CompanionDevices(db)
+    study_tasks = StudyTasks(db)
+    exam_cache = study.ExamCache()
+    pairing_attempts: deque[tuple[float, str, object]] = deque()
+    next_receipt_prune = float('-inf')
+
+    async def current_device(request: Request) -> tuple[str, dict]:
+        scheme, _, token = request.headers.get('Authorization', '').partition(' ')
+        device = await devices.authenticate(token) if scheme == 'Bearer' else None
+        if device is None:
+            raise HTTPException(401, '设备未配对或授权已撤销。')
+        return token, device
+
+    def channel_of(device):
+        return ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id=device['channel_id'])
+
+    async def require_authorized(token):
+        if await devices.authenticate(token) is None:
+            raise HTTPException(401, '设备授权已撤销。')
+
+    async def require_exam_owner(person_id: str) -> str:
+        owner_channel = await study_tasks.owner_channel(person_id)
+        if owner_channel is None:
+            raise HTTPException(403, '只有已配置的燕大查询拥有者可以查看或选择考试。')
+        return owner_channel
+
+    async def require_mail_owner(person_id: str) -> None:
+        key = os.getenv('BOTHEART_MAIL163_OWNER_CHANNEL', '').strip()
+        platform, _, sender = key.partition(':private:')
+        if platform not in {'qq', 'qqbot'} or not sender or not await db.query_one(
+            'SELECT 1 FROM bindings WHERE platform=? AND external_id=? AND person_id=? AND is_owner=1',
+            (platform, sender, person_id),
+        ):
+            raise HTTPException(403, '只有 163 邮箱所有者的配对设备可以接收提醒。')
+
+    @router.get('/mail-alerts')
+    async def current_mail_alerts(
+        response: Response, auth=Depends(current_device),
+        cursor: str | None = Header(default=None, alias='X-BotHeart-Mail-Cursor', max_length=128),
+    ):
+        token, device = auth
+        await require_mail_owner(device['person_id'])
+        try:
+            result = await asyncio.to_thread(mail_alerts.poll, settings.data_dir, cursor, token)
+        except (MailError, OSError, ValueError, imaplib.IMAP4.error):
+            raise HTTPException(503, '邮件提醒暂时不可用。', headers={'Cache-Control': 'no-store'}) from None
+        await require_authorized(token)
+        await require_mail_owner(device['person_id'])
+        response.headers['Cache-Control'] = 'no-store'
+        return result
+
+    async def lookup_exams(owner_channel: str, *, max_age: float) -> dict[str, study.ExamSlot]:
+        try:
+            return await exam_cache.get(owner_channel, max_age=max_age)
+        except (ValueError, KeyError, TypeError, OSError):
+            raise HTTPException(503, '暂时无法读取燕大考试安排，请稍后再试。') from None
+
+    @router.post('/pair')
+    async def pair(body: Pairing, request: Request, response: Response):
+        now = time.monotonic()
+        origin = request.client.host if request.client is not None else ''
+        while pairing_attempts and pairing_attempts[0][0] <= now - 60:
+            pairing_attempts.popleft()
+        source = [at for at, host, _ in pairing_attempts if host == origin]
+        if len(pairing_attempts) >= 30 or len(source) >= 10:
+            retry_at = max(pairing_attempts[0][0] if len(pairing_attempts) >= 30 else 0,
+                           source[0] if len(source) >= 10 else 0)
+            raise HTTPException(429, '配对尝试过于频繁，请稍后再试。',
+                                headers={'Retry-After': str(max(1, int(retry_at + 61 - now)))})
+        attempt = (now, origin, object())
+        pairing_attempts.append(attempt)
+        try:
+            token = await devices.redeem(body.code.strip(), label=(body.label or '').strip())
+        except ValueError as exc:
+            raise HTTPException(401, str(exc)) from None
+        if attempt in pairing_attempts:
+            pairing_attempts.remove(attempt)
+        response.headers['Cache-Control'] = 'no-store'
+        return {'token': token}
+
+    @router.get('/messages')
+    async def messages(
+        response: Response, auth=Depends(current_device),
+        request_id: UUID4 | None = Header(default=None, alias='X-BotHeart-Request-Id'),
+    ):
+        token, device = auth
+        channel_key = channel_of(device).key()
+        result = {'supports_attachments': True}
+        # Read the receipt first so an accepted receipt is followed by a history read after its commit.
+        if request_id is not None:
+            receipt = CompanionReceipt(db, channel_key, str(request_id))
+            saved = await receipt.read()
+            result.update(receipt.payload(saved['status'] if saved else 'unknown'))
+        rows = await db.query(
+            "SELECT role,content,ts,segments_json FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 "
+            "AND role IN ('user','assistant') ORDER BY ts DESC,rowid DESC LIMIT 50", (channel_key,))
+        await require_authorized(token)
+        for row in rows:
+            segments = json.loads(row.pop('segments_json') or '[]')
+            attachments = [segment['data'] for segment in segments if segment.get('data', {}).get('companion_attachment_id')]
+            if attachments:
+                row['attachments'] = [_attachment_metadata(item) for item in attachments]
+        response.headers['Cache-Control'] = 'no-store'
+        result['messages'] = list(reversed(rows))
+        return result
+
+    @router.get('/study')
+    async def current_study(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        person_id = device['person_id']
+        owner_channel = await study_tasks.owner_channel(person_id)
+        task = await study_tasks.current(person_id, owner_channel) if owner_channel else None
+        await require_authorized(token)
+        response.headers['Cache-Control'] = 'no-store'
+        return {'study': task if task and task['ends_at'] > time.time() * 1000 else None}
+
+    @router.post('/study')
+    async def acknowledge_study(body: StudyAcknowledgement, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        person_id = device['person_id']
+        async with db.transaction():
+            await require_authorized(token)
+            owner_channel = await study_tasks.owner_channel(person_id)
+            try:
+                task = await study_tasks.acknowledge(person_id, owner_channel, str(body.id), body.status) if owner_channel else None
+            except StudyConflict as exc:
+                raise HTTPException(409, str(exc)) from None
+            if task is None:
+                raise HTTPException(404, '找不到当前复习任务，请刷新后再试。')
+        response.headers['Cache-Control'] = 'no-store'
+        return {'study': task}
+
+    @router.api_route('/ysu/login', methods=['GET', 'POST'])
+    async def ysu_login(request: Request, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        person_id = device['person_id']
+        owner_channel = await require_exam_owner(person_id)
+        submission = None
+        if request.method == 'POST':
+            if request.headers.get('content-encoding', 'identity') != 'identity':
+                raise HTTPException(400, '验证码请求格式无效。')
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 512:
+                    raise HTTPException(413, '验证码请求过大。')
+                body.extend(chunk)
+            try:
+                data = json.loads(body)
+                if data == {'action': 'start'}:
+                    submission = data
+                else:
+                    challenge_id, code = data['id'], data['code']
+                    if not (re.fullmatch(r'[a-f0-9]{32}', challenge_id) and re.fullmatch(r'[A-Za-z0-9]{1,12}', code)):
+                        raise ValueError()
+                    submission = {'id': challenge_id, 'code': code}
+            except (ValueError, TypeError, KeyError):
+                raise HTTPException(400, '验证码请求格式无效。') from None
+            await require_authorized(token)
+            if await require_exam_owner(person_id) != owner_channel:
+                raise HTTPException(403, '燕大查询拥有者授权已变更。')
+        result = await login_remote(settings.ysu_relay_socket, settings.ysu_relay_token, submission)
+        await require_authorized(token)
+        if await require_exam_owner(person_id) != owner_channel:
+            raise HTTPException(403, '燕大查询拥有者授权已变更。')
+        response.headers['Cache-Control'] = 'no-store'
+        return result
+
+
+    def agenda_channel(device) -> str:
+        return ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
+                           channel_id=device['account']).key()
+
+    @router.post('/calendar-busy')
+    async def import_busy(body: BusySnapshot, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        try:
+            async with db.transaction():
+                await require_authorized(token)
+                count = await store_busy(db, agenda_channel(device), hashlib.sha256(token.encode()).hexdigest(),
+                    [(row.start, row.end) for row in body.intervals], int(time.time()))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        response.headers['Cache-Control'] = 'no-store'
+        return {'count': count}
+
+    @router.delete('/calendar-busy', status_code=204)
+    async def clear_busy(auth=Depends(current_device)):
+        token, device = auth
+        async with db.transaction():
+            await require_authorized(token)
+            await db.execute('DELETE FROM kv WHERE key=?', (busy_key(agenda_channel(device)),))
+        return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+
+    @router.get('/agenda')
+    async def list_agenda(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        channel = agenda_channel(device)
+        async with db.transaction():
+            personal = await read_personal_agenda(db, channel)
+            owner_channel = await study_tasks.owner_channel(device['person_id'])
+            campus = await agenda.read(db, owner_channel) if owner_channel is not None else None
+            await require_authorized(token)
+        response.headers['Cache-Control'] = 'no-store'
+        return {'supports_event_metadata': True,
+                'personal': [event for event in personal['events'].values() if not event.get('cancelled')],
+                'campus': ({key: campus[key] for key in ('status', 'updated_at', 'events', 'periods') if key in campus}
+                           if campus is not None else None)}
+
+
+    @router.post('/agenda')
+    async def update_agenda(body: AgendaChange, response: Response, auth=Depends(current_device)):
+        if scheduler is None:
+            raise HTTPException(503, 'Bot 日程服务暂不可用。')
+        token, device = auth
+        try:
+            async with db.transaction():
+                await require_authorized(token)
+                event = await change_personal_agenda(db, scheduler, agenda_channel(device), body.action, body.id,
+                                                     body.title, body.starts_at, body.minutes, body.ends_at,
+                                                     preserve_end='ends_at' not in body.model_fields_set,
+                                                     remind_at=body.remind_at, deadline=body.action == 'add' and body.deadline,
+                                                     metadata=body.metadata.model_dump() if body.metadata is not None else None)
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(422, str(exc)) from None
+        response.headers['Cache-Control'] = 'no-store'
+        return {'event': event}
+
+
+    @router.get('/exams')
+    async def list_exams(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        person_id = device['person_id']
+        owner_channel = await require_exam_owner(person_id)
+        exams = await lookup_exams(owner_channel, max_age=300)
+        await require_authorized(token)
+        if await require_exam_owner(person_id) != owner_channel:
+            raise HTTPException(403, '燕大查询拥有者授权已变更，请刷新后再试。')
+        rows = []
+        for exam_id, exam in exams.items():
+            opening, closing = exam.opens_at(), exam.closes_at()
+            rows.append({'id': exam_id, 'subject': exam.subject,
+                         'starts_at': int(opening.timestamp() * 1000) if opening is not None else None,
+                         'ends_at': int(closing.timestamp() * 1000) if closing is not None else None})
+        response.headers['Cache-Control'] = 'no-store'
+        return {'exams': rows}
+
+    @router.post('/exams')
+    async def select_exam(body: ExamSelection, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        person_id = device['person_id']
+        owner_channel = await require_exam_owner(person_id)
+        exams = await lookup_exams(owner_channel, max_age=120)
+        async with db.transaction():
+            await require_authorized(token)
+            if await require_exam_owner(person_id) != owner_channel:
+                raise HTTPException(403, '燕大查询拥有者授权已变更，请刷新后再试。')
+            exam = exams.get(body.id)
+            if exam is None:
+                raise HTTPException(404, '找不到这场考试，请刷新考试列表后再试。')
+            opening = exam.opens_at()
+            if opening is None:
+                raise HTTPException(409, '这场考试的开考时间尚未公布。')
+            try:
+                task = await study_tasks.create(
+                    person_id, owner_channel, 'app', f'exam:{body.id}', exam.subject,
+                    int(opening.timestamp() * 1000), exclusive=True,
+                )
+            except StudyConflict as exc:
+                raise HTTPException(409, str(exc)) from None
+            if task is None:
+                raise HTTPException(403, '燕大查询拥有者授权已变更，请刷新后再试。')
+        response.headers['Cache-Control'] = 'no-store'
+        return {'study': task}
+
+    @router.post('/attachments')
+    async def upload_attachment(request: Request, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > MAX_UPLOAD_BODY:
+                raise HTTPException(413, '附件不得超过 12 MiB。')
+            raw.extend(chunk)
+        try:
+            body = AttachmentUpload.model_validate_json(raw)
+            data = b64decode(body.data, validate=True)
+        except (ValidationError, Base64Error, ValueError):
+            raise HTTPException(422, '附件格式无效。') from None
+        if not data or len(data) > MAX_ATTACHMENT_BYTES:
+            raise HTTPException(413, '附件必须大于 0 且不超过 12 MiB。')
+        mime = body.mime.lower()
+        if mime.startswith('video/'):
+            raise HTTPException(415, '暂不支持发送视频。')
+        name = re.split(r'[/\\]', body.name)[-1].strip()
+        if name in ('', '.', '..') or re.search(r'[\x00-\x1f\x7f]', name):
+            raise HTTPException(422, '附件名称无效。')
+        key = channel_of(device).key()
+        item = {'id': uuid4().hex, 'name': name, 'mime': mime}
+        async with db.transaction():
+            await require_authorized(token)
+            await db.execute('DELETE FROM companion_attachments WHERE channel_key=? AND message_id IS NULL AND created_at<?',
+                             (key, time.time() - 86400))
+            used = await db.query_one('SELECT COALESCE(SUM(byte_count),0) AS used FROM companion_attachments WHERE channel_key=?', (key,))
+            if used['used'] + len(data) > 256 * 1024 * 1024:
+                raise HTTPException(413, '附件存储已满。')
+            await db.execute('INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
+                             (item['id'], key, name, mime, data, len(data), time.time()))
+        response.headers['Cache-Control'] = 'no-store'
+        return item
+
+    @router.get('/attachments/{attachment_id}')
+    async def download_attachment(attachment_id: AttachmentID, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        row = await db.query_one(
+            'SELECT a.id,a.name,a.mime,a.body FROM companion_attachments a LEFT JOIN messages m ON a.message_id=m.id '
+            'WHERE a.channel_key=? AND a.id=? AND (a.message_id IS NULL OR (m.id IS NOT NULL AND COALESCE(m.recalled_at,0)=0))',
+            (channel_of(device).key(), attachment_id),
+        )
+        await require_authorized(token)
+        if row is None:
+            raise HTTPException(404, '附件不存在。')
+        response.headers['Cache-Control'] = 'no-store'
+        return {**{field: row[field] for field in ('id', 'name', 'mime')}, 'data': b64encode(row['body']).decode('ascii')}
+
+    @router.post('/chat')
+    async def chat(body: ChatInput, response: Response, auth=Depends(current_device)):
+        nonlocal next_receipt_prune
+        token, device = auth
+        text = body.text.strip()
+        ids = body.attachments
+        if (not text and not ids) or text.startswith('/'):
+            raise HTTPException(422, '请输入私聊正文或添加附件。')
+        if ids and (body.request_id is None or len(set(ids)) != len(ids)):
+            raise HTTPException(422, '附件消息需要请求编号和不重复的附件。')
+        response.headers['Cache-Control'] = 'no-store'
+        channel = channel_of(device)
+        if body.request_id is None:
+            try:
+                reply = await orchestrator.handle_companion(channel, device['person_id'], text)
+            except CompanionBusy:
+                raise HTTPException(429, '上一条消息仍在处理，请稍后刷新对话。') from None
+            await require_authorized(token)
+            return {'reply': reply}
+
+        receipt = CompanionReceipt(db, channel.key(), str(body.request_id))
+        fingerprint = json.dumps([text, ids], ensure_ascii=False) if ids else text
+        text_hash = hashlib.sha256(fingerprint.encode()).hexdigest()
+        now = time.monotonic()
+        if now >= next_receipt_prune:
+            await prune_companion_receipts(db)
+            next_receipt_prune = now + 3600
+        async with db.transaction():
+            await require_authorized(token)
+            claimed = await receipt.claim(text_hash)
+            if not claimed:
+                previous = await receipt.read()
+                if previous['text_hash'] != text_hash:
+                    raise HTTPException(409, '此请求编号已用于其他消息。')
+                return receipt.payload(previous['status'])
+            for attachment_id in ids:
+                changed = await db.execute_mod(
+                    'UPDATE companion_attachments SET request_id=?,created_at=? '
+                    'WHERE channel_key=? AND id=? AND request_id IS NULL AND message_id IS NULL',
+                    (receipt.request_id, time.time(), channel.key(), attachment_id),
+                )
+                if not changed:
+                    raise HTTPException(404, '附件不存在或已发送。')
+
+        # The claim commits before the turn starts. A cancellation or restart must leave it in place.
+        try:
+            attachments = []
+            if ids:
+                from botheart.core.chat_attachments import describe_attachment
+
+                for attachment_id in ids:
+                    item = await db.query_one('SELECT name,mime,body FROM companion_attachments WHERE channel_key=? AND id=? AND request_id=?',
+                                              (channel.key(), attachment_id, receipt.request_id))
+                    if item is None:
+                        raise HTTPException(404, '附件已过期。')
+                    mime, name = item['mime'], item['name']
+                    try:
+                        context = await describe_attachment(name, mime, item['body'])
+                    except ValueError as error:
+                        context = f'读取失败：{error}'
+                    kind = SegmentType.IMAGE if mime.startswith('image/') else (
+                        SegmentType.VOICE if mime.startswith('audio/') else SegmentType.FILE)
+                    metadata = {'companion_attachment_id': attachment_id, 'name': name, 'mime': mime,
+                                'attachment_context': context}
+                    if kind == SegmentType.IMAGE:
+                        metadata['thumbnail'] = await asyncio.to_thread(_thumbnail, item['body'])
+                    attachments.append(Segment(type=kind, data=metadata))
+                reply = await orchestrator.handle_companion(channel, device['person_id'], text, receipt=receipt,
+                                                             attachments=attachments)
+            else:
+                reply = await orchestrator.handle_companion(channel, device['person_id'], text, receipt=receipt)
+        except CompanionBusy:
+            async with db.transaction():
+                await db.execute('UPDATE companion_attachments SET request_id=NULL WHERE channel_key=? AND request_id=? AND message_id IS NULL',
+                                 (channel.key(), receipt.request_id))
+                await receipt.record('rejected')
+            await require_authorized(token)
+            return receipt.payload('rejected')
+        await receipt.record('completed')
+        result = {'reply': reply, **receipt.payload('completed')}
+        if attachments:
+            result['attachments'] = [_attachment_metadata(item.data) for item in attachments]
+        person_id = device['person_id']
+        owner_channel = await study_tasks.owner_channel(person_id)
+        if owner_channel:
+            task = await study_tasks.by_request(person_id, owner_channel, 'app', f'{channel.key()}:{receipt.request_id}')
+            if task is not None:
+                result['study'] = task
+        await require_authorized(token)
+        return result
+
+    @router.delete('/device', status_code=204)
+    async def revoke(auth=Depends(current_device)):
+        await devices.revoke(auth[0])
+        return Response(status_code=204)
+
+    return router

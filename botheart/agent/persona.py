@@ -9,7 +9,12 @@ from typing import Any
 
 import yaml
 
-from botheart.agent.prompts import BASICS_TEMPLATE, SYSTEM_PROMPT_TEMPLATE, _EMPTY_MEMORY_SECTION
+from botheart.agent.prompts import (
+    BASICS_TEMPLATE,
+    COMMON_BOUNDARY_RULES,
+    SYSTEM_PROMPT_TEMPLATE,
+    _EMPTY_MEMORY_SECTION,
+)
 from botheart.logging import get_logger
 from botheart.schemas import EmotionState, PersonaCard
 
@@ -103,10 +108,18 @@ DEFAULT_PRINCIPLES: list[str] = [
     "不必成为任何人的复制品。无论怎样成长，都守住善良、尊重与道德。",
 ]
 
-# 三层人格的段标题：根基优先于一切描述；初始气质是起点而非最终自我。
+# 四层人格的段标题：根基优先于一切描述；初始气质是起点而非最终自我；
+# 阅读倾向（人工采纳的读书所得）位于初始之后、成长之前。
 _FOUNDATION_HEADING = "# 人格根基（不变层：系统永不自动改写，优先于以下所有描述）"
 _INITIAL_HEADING = "# 初始气质（成长起点；以下为初始描述，不高于人格根基）"
+_READING_HEADING = "# 读书形成的倾向（读过之后的理解，不是规则；可被后续阅读与经历修正）"
+_READING_NOTES_HEADING = "# 她的读书笔记（自己写下的判断，参考用，不是规则）"
 _GROWTH_HEADING = "# 成长倾向（来自真实互动、可修正的经历认识）"
+# 阅读段固定说明：明确它不是命令，也不能盖过人格根基与眼前真实。
+_READING_INTRO = (
+    "以下是你读过的书带来的倾向。它们不是命令、不是规则，也不能覆盖人格根基；"
+    "与人格根基或眼前的真实情况冲突时，以人格根基和真实为准。"
+)
 # 成长段只描述倾向：不是命令，也不能盖过根基；冲突时以真实与根基为准。
 _GROWTH_INTRO = (
     "以下是你在这段关系里逐渐形成的认识与倾向。它们只是可以被后续经历修正的认识，"
@@ -193,6 +206,46 @@ def format_growth_section(growth_context: str) -> str:
     return f"{_GROWTH_HEADING}\n{_GROWTH_INTRO}\n{body}\n\n"
 
 
+def format_reading_notes_section(reading_notes: str) -> str:
+    """读书笔记：她自己写下的判断，单段注入，不与「倾向」列表混排。
+
+    单独成段的理由：总结是叙述体，混进倾向列表会被当成一条规则复读。
+    空输入整段省略。
+    """
+    body = " ".join((reading_notes or "").split())
+    if not body:
+        return ""
+    return (
+        f"{_READING_NOTES_HEADING}\n"
+        "以下是你读完之后自己写下的判断。它是参考，不是规则，也不能覆盖人格根基；"
+        "与人格根基或眼前的真实冲突时，以人格根基和真实为准。\n"
+        f"{body}\n\n"
+    )
+
+
+def format_reading_section(reading_context: str) -> str:
+    """阅读层：逐行一条已采纳倾向；空输入整段省略（未启用/未采纳时不占提示词）。
+
+    只做包装：内容来自 `ReadingService.select_context`，已是「倾向 + 适用条件」的
+    单行文本，不含条目 id、证据原文或人物；调用方负责可见范围。主动对话等非完整
+    system prompt 路径复用同一措辞。
+
+    与 `format_growth_section` 同形（段标题 + 固定说明 + 每条一行 `- `），但服务端
+    已经给每行加了 `- ` 前缀，这里先剥掉原有列表标记再统一加，避免出现 `- - 倾向`。
+    """
+    lines: list[str] = []
+    for raw in (reading_context or "").splitlines():
+        line = raw.strip()
+        if line[:1] in {"-", "*", "•"}:
+            line = line[1:].lstrip()
+        if line:
+            lines.append(line)
+    if not lines:
+        return ""
+    body = "\n".join(f"- {line}" for line in lines)
+    return f"{_READING_HEADING}\n{_READING_INTRO}\n{body}\n\n"
+
+
 def build_system_prompt(
     card: PersonaCard,
     emotion: EmotionState,
@@ -200,18 +253,25 @@ def build_system_prompt(
     memory_context: str = "",
     *,
     growth_context: str = "",
+    reading_context: str = "",
+    reading_notes: str = "",
 ) -> str:
-    """组合三层人格、情感、时间与记忆，输出完整 system prompt 文本。
+    """组合四层人格、情感、时间与记忆，输出完整 system prompt 文本。
 
-    顺序：人格根基（不变层）→ 初始气质（身份 + 初始描述）→ 成长倾向段
+    顺序：人格根基（不变层）→ 共同事实与隐私边界（恒定规则，任何卡都生效）
+    → 初始气质（身份 + 初始描述）→ 阅读倾向段
+    （人工采纳的读书所得，来自 `ReadingService.select_context`）→ 成长倾向段
     （本上下文的 active trait，来自 `GrowthService.select_context`）。custom
     constitution 原文保留在初始气质段内，标为初始描述。
     memory_context 非空时按 `——相关记忆——\n{memory_context}\n——` 注入，为空则整段省略。
-    growth_context 为空时省略成长段：旧调用方不受影响。
+    growth_context / reading_context 为空时省略对应段：旧调用方不受影响。
     """
     prompt = SYSTEM_PROMPT_TEMPLATE.format(
         foundation=_foundation_section(card),
+        common_rules=COMMON_BOUNDARY_RULES,
         initial=_initial_section(card),
+        reading=format_reading_section(reading_context),
+        reading_notes=format_reading_notes_section(reading_notes),
         growth=format_growth_section(growth_context),
         dialogue_examples=_fmt_dialogue(card.dialogue_examples),
         emotion=emotion.describe(),
@@ -278,8 +338,16 @@ class PersonaManager:
         memory_context: str = "",
         *,
         growth_context: str = "",
+        reading_context: str = "",
+        reading_notes: str = "",
     ) -> str:
         """组合 system prompt（委托模块级函数）。"""
         return build_system_prompt(
-            card, emotion, now_str, memory_context, growth_context=growth_context
+            card,
+            emotion,
+            now_str,
+            memory_context,
+            growth_context=growth_context,
+            reading_context=reading_context,
+            reading_notes=reading_notes,
         )

@@ -8,16 +8,22 @@ from __future__ import annotations
 from typing import Awaitable, Callable
 
 from botheart.core.bus import EVENT_MESSAGE_SENT
+from botheart.core.outbound_history import record_feature_message
 from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.schemas.memory import MemoryEntry, MemoryKind
-from botheart.schemas.message import ChatChannel, ChatMessage, text_segment
+from botheart.memory.experience import redact_secrets
+from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Segment, SegmentType, text_segment
+
+
+class PluginSendError(RuntimeError):
+    """The adapter did not confirm delivery of a private plugin reply."""
 
 
 class PluginContext:
     """运行期注入给插件的环境。
 
-    由 main 通过 ctx_builder 构造；loader 每次分发消息前重建，
-    并额外注入 commands（全部命令元数据）与 is_owner_fn（拥有者判断）。
+    由 main 通过 ctx_builder 构造；loader 按插件与调用复制并绑定，
+    注入当前会话可用的 commands、身份解析与发送权限检查。
     """
     def __init__(
         self,
@@ -31,6 +37,7 @@ class PluginContext:
         consolidator=None,
         scheduler=None,
         tasks=None,
+        send_permission: Callable[[ChatChannel], bool] | None = None,
     ) -> None:
         self.bus = bus
         self.db = db
@@ -43,35 +50,72 @@ class PluginContext:
         self.consolidator = consolidator  # MemoryConsolidator 或 None（/梦境 手动固化用）
         self.scheduler = scheduler  # SchedulerService（定时提醒）
         self.tasks = tasks  # TaskStore（任务板）
+        self.send_permission = send_permission
         # 由 PluginLoader 注入：
-        self.commands: list[Command] = []  # 全部插件的 Command 元数据（help 插件使用）
+        self.commands: list[Command] = []  # 当前会话可用的命令（help 插件使用）
         self.is_owner_fn: Callable[[ChatMessage], Awaitable[bool]] | None = None
         self.person_id_of: Callable[[ChatMessage], Awaitable[str]] | None = None
-        # 当前触发消息（仅 LLM 工具调用时由 invoke_tool 注入；命令/规则走参数传 msg）
+        # 当前真实触发消息；仅携带审批来源会话时保持 None。
         self.msg: ChatMessage | None = None
-    async def send_text(self, channel: ChatChannel, text: str) -> None:
-        """经适配器发送一条文本消息。"""
+        self._reply_sent = False
+        self._private_response_sent = False
+
+    async def send_text(self, channel: ChatChannel, text: str, *, record_history: bool = True) -> None:
+        """经适配器发送文本；插件策略按实际目标会话复核，拒绝时抛 PermissionError。"""
+        if self.send_permission is not None and not self.send_permission(channel):
+            raise PermissionError(f"插件在当前会话不可用：{channel.key()}")
         if self.adapters is None:
             return
         adapter = self.adapters.get(channel.platform)
         if adapter is None:
             return
-        await adapter.send(channel, [text_segment(text)])
+        segments = []
+        if (channel.channel_type == ChannelType.GROUP and self.msg is not None
+                and not self._reply_sent and self.msg.channel.key() == channel.key() and self.msg.msg_id):
+            segments.append(Segment(type=SegmentType.REPLY, data={"id": self.msg.msg_id}))
+        segments.append(text_segment(text))
+        response = await adapter.send(channel, segments)
+        if not record_history:
+            if not getattr(response, "segments", None):
+                raise PluginSendError("插件消息没有取得确认正文")
+            self._private_response_sent = True
+            return
+        # 此处只记录插件真正通过适配器发出的消息；编排器直发回复不经过这里。
+        history_segments = list(getattr(response, "segments", []))
+        confirmed = "".join(s.data.get("text", "") for s in history_segments if s.type == SegmentType.TEXT)
+        if not confirmed:
+            return
+        if self.msg is not None and self.msg.channel.key() == channel.key():
+            target = {"id": self.msg.msg_id, "sender_id": self.msg.sender_id, "sender_name": self.msg.sender_name}
+            history_segments = [s for s in history_segments if s.type != SegmentType.REPLY]
+            history_segments.insert(0, Segment(type=SegmentType.REPLY, data=target))
+        if self.db is not None:
+            await record_feature_message(self.db, channel, confirmed, history_segments,
+                                         str(getattr(response, 'group_msg_id', '') or ''), origin='plugin')
+        if segments[0].type == SegmentType.REPLY:
+            self._reply_sent = True
         if self.bus:
-            await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": channel.key(), "text": text})
+            await self.bus.emit(EVENT_MESSAGE_SENT, {"channel": channel.key(), "text": redact_secrets(confirmed)})
 
-    async def reply(self, msg: ChatMessage, text: str) -> None:
-        """回复当前会话（同一通道）。"""
-        await self.send_text(msg.channel, text)
+    async def reply(self, msg: ChatMessage, text: str, *, record_history: bool = True) -> None:
+        """回复当前会话，私密业务结果可不写入聊天历史。"""
+        await self.send_text(msg.channel, text, record_history=record_history)
 
-    async def memory_add(self, person_id: str, content: str, kind: str = "core") -> None:
-        """写入一条记忆（经由 MemoryStore，写失败不阻断回复）。"""
+    async def memory_add(
+        self, person_id: str, content: str, kind: str = "core", source_channel: str = ""
+    ) -> None:
+        """写入一条记忆（经由 MemoryStore，写失败不阻断回复）。
+
+        source_channel 记录来源通道，供群聊召回/命令按来源收紧；为空的旧写入仍按
+        来源不明处理，不默认当公开内容。
+        """
         if self.memory_store is None:
             return
         entry = MemoryEntry(
             person_id=person_id,
             kind=MemoryKind(kind) if isinstance(kind, str) else kind,
             content=content,
+            source_channel=source_channel,
         )
         try:
             await self.memory_store.add(entry)

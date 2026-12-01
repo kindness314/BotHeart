@@ -61,6 +61,7 @@ class NapCatManager:
         self.webui_token = webui_token
         self._process: subprocess.Popen | None = None
         self._running = False
+        self._started_at: float = 0.0  # 本进程启动时刻（判断二维码是否本轮生成）
         self._status = NapCatStatus()
 
         # 容器模式：all-in-one 镜像内（QQ NT 在 /opt/QQ/qq，NapCat 内置在 /app）
@@ -350,8 +351,12 @@ class NapCatManager:
         env["FFMPEG_PATH"] = "/usr/bin/ffmpeg"
         # NapCat 工作目录：config/cache（含二维码 qrcode.png）均在 /app/napcat 下
         env["NAPCAT_WORKDIR"] = "/app/napcat"
-        if not logged_in:
-            # 首次登录走扫码：剔除密码回退变量——新环境密码登录必触发风控验证码，卡死流程
+        if logged_in:
+            # NapCat 内部重建 Worker 不保留 -q，但会继承环境并读取该账号。
+            env["NAPCAT_QUICK_ACCOUNT"] = account
+        else:
+            # 首次扫码不能继承自动登录账号或密码，避免进入密码验证流程。
+            env.pop("NAPCAT_QUICK_ACCOUNT", None)
             env.pop("NAPCAT_QUICK_PASSWORD_MD5", None)
             env.pop("NAPCAT_QUICK_PASSWORD", None)
 
@@ -370,6 +375,7 @@ class NapCatManager:
             self._running = True
             self._status.running = True
             self._status.pid = self._process.pid
+            self._started_at = time.time()
             self._status.error = ""
             self._start_log_drain()
             log.info("NapCat 已启动 (PID: %s)", self._process.pid)
@@ -421,6 +427,7 @@ class NapCatManager:
             self._running = True
             self._status.running = True
             self._status.pid = self._process.pid
+            self._started_at = time.time()
             self._start_log_drain()
             log.info("NapCat 已启动 (PID: %s)", self._process.pid)
             return True
@@ -430,16 +437,19 @@ class NapCatManager:
             return False
 
     async def stop(self) -> None:
-        """停止 NapCat 进程。"""
+        """停止 NapCat 进程（进程已自己退出时也要能清理状态，供重启链路使用）。"""
         if not self._running or self._process is None:
             return
         log.info("停止 NapCat (PID: %s)", self._process.pid)
-        self._process.terminate()
         try:
+            if self._process.poll() is None:
+                self._process.terminate()
             await asyncio.get_event_loop().run_in_executor(None, self._process.wait, 5)
         except subprocess.TimeoutExpired:
             self._process.kill()
             await asyncio.get_event_loop().run_in_executor(None, self._process.wait)
+        except (ProcessLookupError, OSError):
+            log.warning("NapCat 进程已不在，直接清理状态")
         self._running = False
         self._status.running = False
         self._status.pid = None
@@ -689,12 +699,25 @@ class NapCatManager:
                 ok = False
         return ok
 
+    def _fresh_qrcode(self) -> bool:
+        """本轮启动后是否生成过二维码（= QQ 停在扫码页，等人工授权）。"""
+        if self._started_at <= 0:
+            return False
+        for p in self._qrcode_candidates():
+            try:
+                if p.exists() and p.stat().st_mtime >= self._started_at - 1:
+                    return True
+            except OSError:
+                continue
+        return False
+
     async def get_phase(self) -> str:
-        """统一状态机：stopped / error / starting / connected / online。
+        """统一状态机：stopped / error / starting / awaiting_scan / connected / online。
 
         - stopped：进程未运行
         - error：进程层有错误
         - starting：进程在跑但 WS 未连（QQ 启动/登录流程中）
+        - awaiting_scan：进程在跑、WS 未连、本轮已生成二维码（停在扫码页，需人工登录）
         - connected：WS 可连但拿不到登录信息（过渡态）
         - online：已登录（login_info 有 user_id）
         """
@@ -704,7 +727,7 @@ class NapCatManager:
             return "error"
         connected = await self.check_health()
         if not connected:
-            return "starting"
+            return "awaiting_scan" if self._fresh_qrcode() else "starting"
         info = await self.get_login_info()
         if info and info.get("user_id"):
             return "online"
@@ -719,6 +742,8 @@ class NapCatManager:
             return f"错误: {self._status.error}"
         if phase == "starting":
             return "进程运行中，等待 QQ 连接…"
+        if phase == "awaiting_scan":
+            return "等待扫码登录（掉线后快速登录失败，请在面板扫码）"
         if phase == "connected":
             return "已连接，等待登录信息…"
         info = self._status.login_info or {}

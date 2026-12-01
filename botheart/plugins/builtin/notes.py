@@ -1,7 +1,7 @@
 """便签插件：/note 保存便签（CORE 记忆），/notes 列出该人的便签。"""
 from botheart.plugins.base import BotPlugin, PluginContext
 from botheart.schemas.memory import MemoryKind
-from botheart.schemas.message import ChatMessage
+from botheart.schemas.message import ChannelType, ChatMessage
 
 plugin = BotPlugin(
     name="notes",
@@ -21,7 +21,10 @@ async def _note(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     if not content:
         return "想记点什么呢？格式：/note <内容>"
     person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
-    await ctx.memory_add(person_id=person_id, content=content, kind="core")
+    await ctx.memory_add(
+        person_id=person_id, content=content, kind="core",
+        source_channel=msg.channel.key(),
+    )
     return f"记好啦：{content}"
 
 
@@ -31,8 +34,11 @@ async def _notes(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     if ctx.memory_store is None:
         return "记忆服务还没准备好，稍后再试吧~"
     person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
+    is_group = msg.channel.channel_type == ChannelType.GROUP
     entries = await ctx.memory_store.query(
-        person_id=person_id, kind=MemoryKind.CORE, limit=_MAX_NOTES
+        person_id=person_id, kind=MemoryKind.CORE, limit=_MAX_NOTES,
+        source_channel=msg.channel.key() if is_group else None,
+        include_global=not is_group and await ctx.is_owner(msg),
     )
     if not entries:
         return "你还没有便签，用 /note <内容> 记一条吧~"

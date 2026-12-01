@@ -1,7 +1,6 @@
 """记忆检索 — 向量 + SQLite 混合召回，按综合分排序。"""
 from __future__ import annotations
 
-import math
 import time
 from typing import Any
 
@@ -23,8 +22,9 @@ class MemoryRecallService:
     """综合检索。
 
     query 非空且向量可用：向量 top-k + SQLite 候选（最近 + 高重要性）合并去重，
-    按 0.5*sim + 0.3*importance + 0.2*recency 排序取 limit；命中条目 touch。
+    按 0.5*sim + 0.3*importance + 0.2*recency 排序取 limit；新鲜度取创建和最后访问中较近者，命中条目 touch。
     query 为空（或向量不可用）：退化为纯重要性/最近排序，供人设背景、主动对话使用。
+    传入 channel_key 且为群聊时：本人记忆只取该群来源，另保留 global；私聊不收紧。
     返回的条目不含 embedding（省内存）。
     """
 
@@ -33,8 +33,16 @@ class MemoryRecallService:
         self.store = store
         self.vector = vector
 
-    async def _sqlite_candidates(self, r: MemoryRecall, limit: int) -> list[MemoryEntry]:
-        """SQLite 候选：最近创建 + 高重要性两组查询的并集（按 id 去重）。"""
+    @staticmethod
+    def _is_group_channel(channel_key: str) -> bool:
+        """通道 key 形如 platform:type:id；只有明确的 group 才启用群聊收紧。"""
+        parts = (channel_key or "").split(":")
+        return len(parts) >= 2 and parts[1] == "group"
+
+    async def _sqlite_candidates(
+        self, r: MemoryRecall, limit: int, channel_key: str = ""
+    ) -> list[MemoryEntry]:
+        """SQLite 候选：最近创建或访问 + 高重要性两组查询的并集（按 id 去重）。"""
         where: list[str] = []
         params: list[Any] = []
         if r.person_id == "global":
@@ -43,6 +51,29 @@ class MemoryRecallService:
         else:
             where.append("(person_id=? OR person_id='global')")
             params.append(r.person_id)
+        if self._is_group_channel(channel_key):
+            # 先按来源拒绝：明确 private/其他群来源的 global 即使标了 manual/bot 也不能进群。
+            # 群聊只允许：本群来源的本人记忆；本群来源的 global；或来源为空且明确
+            # manual/bot 的全局公开项。空来源本身不等于公开。
+            where.append(
+                "((person_id=? AND source_channel=?) OR "
+                "(person_id='global' AND (source_channel=? OR "
+                "(source_channel='' AND source_type IN ('manual','bot')))))"
+            )
+            params.extend([r.person_id, channel_key, channel_key])
+        elif channel_key:
+            # 无通道的内部召回保持原义；有通道时，private 来源 global 仅同一有效私聊可见。
+            parts = channel_key.split(":", 2)
+            private_channel = (
+                channel_key if len(parts) == 3 and all(parts) and parts[1] == "private" else ""
+            )
+            where.append(
+                "(person_id!='global' OR NOT (instr(source_channel, ':')>0 AND "
+                "(substr(source_channel, instr(source_channel, ':')+1)='private' OR "
+                "substr(source_channel, instr(source_channel, ':')+1) GLOB 'private:*')) "
+                "OR source_channel=?)"
+            )
+            params.append(private_channel)
         if r.min_importance > 0:
             where.append("importance>=?")
             params.append(r.min_importance)
@@ -53,7 +84,8 @@ class MemoryRecallService:
         where.append("status='active'")  # 只召回当前有效版本，避免旧版本记忆错乱
         cond = " AND ".join(where)
         recent = await self.db.query(
-            f"SELECT * FROM memories WHERE {cond} ORDER BY created_at DESC LIMIT ?",
+            f"SELECT * FROM memories WHERE {cond}"
+            " ORDER BY MAX(COALESCE(created_at,0), COALESCE(last_access_at,0)) DESC, created_at DESC LIMIT ?",
             (*params, limit),
         )
         important = await self.db.query(
@@ -68,10 +100,10 @@ class MemoryRecallService:
         return list(merged.values())
 
     @staticmethod
-    def _eligible(entry: MemoryEntry, request: MemoryRecall) -> bool:
-        """召回资格：状态有效、归属可见、类型与重要性达标。
+    def _eligible(entry: MemoryEntry, request: MemoryRecall, channel_key: str = "") -> bool:
+        """召回资格：状态有效、归属与来源可见、类型与重要性达标。
 
-        SQL 候选已按同一契约筛选，向量命中可能带回跨人物或其他人的记忆，
+        SQL 候选已按同一契约筛选，向量命中可能带回跨人物/跨通道或其他人的记忆，
         或已删除/superseded/archived 的旧版本，故合并后、排名前统一复查。
         """
         if entry.status != "active":
@@ -81,15 +113,35 @@ class MemoryRecallService:
                 return False
         elif entry.person_id not in (request.person_id, "global"):
             return False
+        if MemoryRecallService._is_group_channel(channel_key):
+            # 群聊不读私聊/其他群来源的本人记忆。global 先按来源拒绝：明确 private
+            # 或其他群来源的 global 即使标了 manual/bot 也不当公开；只允许本群来源，
+            # 或来源为空且明确 manual/bot 的全局公开项。
+            if entry.person_id == "global":
+                if entry.source_channel and entry.source_channel != channel_key:
+                    return False
+                if entry.source_channel != channel_key and entry.source_type not in ("manual", "bot"):
+                    return False
+            elif entry.source_channel != channel_key:
+                return False
+        elif channel_key and entry.person_id == "global":
+            source_parts = entry.source_channel.split(":", 2)
+            if len(source_parts) >= 2 and source_parts[1] == "private":
+                parts = channel_key.split(":", 2)
+                if not (
+                    len(parts) == 3 and all(parts) and parts[1] == "private"
+                    and entry.source_channel == channel_key
+                ):
+                    return False
         if request.kinds and entry.kind not in request.kinds:
             return False
         return entry.importance >= request.min_importance
 
     @staticmethod
-    def _recency(created_at: float, now: float) -> float:
-        """按创建时间把记忆新鲜度归一化到 0~1（半衰期可配置）。"""
+    def _recency(last_used_at: float, now: float) -> float:
+        """自创建或最后访问起，每经过一个配置的半衰期，新鲜度减半。"""
         half_life = settings.memory_recency_halflife_days * 86400
-        return math.exp(-max(0.0, now - created_at) / half_life)
+        return 2 ** (-max(0.0, now - last_used_at) / half_life)
 
     async def embed_query(self, query: str) -> list[float]:
         """为同一轮的不同召回范围生成一次向量；空输入/离线不请求。"""
@@ -107,8 +159,9 @@ class MemoryRecallService:
 
     async def recall(
         self, r: MemoryRecall, *, query_embedding: list[float] | None = None,
-        touched_ids: set[str] | None = None,
+        touched_ids: set[str] | None = None, channel_key: str = "",
     ) -> list[MemoryEntry]:
+        """召回记忆；群聊按本群/公开来源收紧，私聊来源 global 仅同源私聊可见。"""
         limit = r.limit or settings.memory_recall_k
         k = max(limit * 2, 10)
 
@@ -120,7 +173,8 @@ class MemoryRecallService:
             try:
                 vector = query_embedding if query_embedding is not None else await self.embed_query(query_text)
                 if vector:
-                    hits = await self.vector.search(vector, k)
+                    person_ids = ["global"] if r.person_id == "global" else [r.person_id, "global"]
+                    hits = await self.vector.search(vector, k, person_ids=person_ids)
                     for hit in hits:
                         entry = await self.store.get(hit["id"])
                         if entry is None:
@@ -132,11 +186,11 @@ class MemoryRecallService:
             except Exception:
                 log.warning("向量召回失败，退化为 SQLite 候选", exc_info=True)
 
-        for entry in await self._sqlite_candidates(r, k):
+        for entry in await self._sqlite_candidates(r, k, channel_key):
             pool.setdefault(entry.id, (entry, 0.0))
 
-        # 向量命中可能带回跨人物或已失效的记忆，排名前统一复查召回资格
-        pool = {i: v for i, v in pool.items() if self._eligible(v[0], r)}
+        # 向量命中可能带回跨人物/跨通道或已失效的记忆，排名前统一复查召回资格
+        pool = {i: v for i, v in pool.items() if self._eligible(v[0], r, channel_key)}
 
         now = time.time()
 
@@ -145,7 +199,7 @@ class MemoryRecallService:
             return (
                 0.5 * sim
                 + 0.3 * entry.importance
-                + 0.2 * self._recency(entry.created_at, now)
+                + 0.2 * self._recency(max(entry.created_at, entry.last_access_at), now)
             )
 
         ranked = sorted(pool.values(), key=rank, reverse=True)[:limit]

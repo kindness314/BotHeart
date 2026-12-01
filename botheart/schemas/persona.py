@@ -11,10 +11,13 @@ class DialogueExample(BaseModel):
 class PersonaCard(BaseModel):
     """人设卡：定义 bot 是谁、怎么说话、怎么想。
 
-    三层结构（优先级从高到低）：
+    四层结构（优先级从高到低）：
     - principles：人格根基（不变层，设计附录五段文本）。系统永不自动改写，只在
       新建默认卡时写入；旧卡缺该字段时读取为空，不擅自覆盖。
     - 其余字段（含 constitution）：初始气质与初始描述，是成长起点，不是最终自我。
+    - 阅读层：`reading_candidates` 中 adopted 的倾向，经 `ReadingService.select_context`
+      读取，由编排器注入 system prompt；位于初始气质之后、成长层之前；不属于本卡，
+      也不由本卡写入。
     - 成长层：`growth_items` 中 active 的 trait，经 `GrowthService.select_context` 读取，
       由编排器注入 system prompt；不属于本卡，也不由本卡写入。
 

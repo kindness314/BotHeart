@@ -86,7 +86,7 @@ def run_task(task: dict) -> dict:
     proc = None
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-c", _PREAMBLE + code],
+            [sys.executable, '-I', '-c', _PREAMBLE + code],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -122,15 +122,16 @@ def run_task(task: dict) -> dict:
             "error": f"{type(exc).__name__}: {exc}",
         }
     finally:
-        # 清理整个进程组：double-fork/setsid 留下的孙进程也一并杀掉，
-        # 防止跨任务残留窥探后续任务的产出目录
+        # start_new_session 使子进程 PID 成为组 ID，主进程退出后组仍可能存活。
         if proc is not None:
             try:
                 import signal
 
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
+            finally:
+                proc.wait()
     result["files"] = collect_files(out_dir)
     shutil.rmtree(out_dir, ignore_errors=True)
     return result

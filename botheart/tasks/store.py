@@ -5,6 +5,7 @@ import asyncio
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from .models import (
     OPEN_STATUSES,
     PRIORITY_NORMAL,
     STATUS_ALIASES,
+    STATUS_BLOCKED,
     STATUS_CANCELLED,
     STATUS_CLAIMED,
     STATUS_DONE,
@@ -66,10 +68,20 @@ CREATE TABLE IF NOT EXISTS task_events (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_person_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_creator_status ON tasks(created_by, status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
 """
 
+MAX_OPEN_TASKS_PER_MEMBER = 20
+
 _DATE_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y/%m/%d %H:%M", "%Y/%m/%d", "%Y-%m-%dT%H:%M")
+_TASK_ORDER = (
+    " ORDER BY CASE status "
+    "WHEN 'in_progress' THEN 0 WHEN 'claimed' THEN 1 WHEN 'todo' THEN 2 "
+    "WHEN 'blocked' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, "
+    "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, "
+    "due_at=0, due_at, seq"
+)
 
 
 def parse_due(value: str) -> tuple[float, str]:
@@ -143,14 +155,13 @@ class TaskStore:
         row = await self.db.query_one("SELECT * FROM tasks WHERE id=?", (tid,))
         return _row_to_task(row) if row else None
 
-    async def list_tasks(
-        self,
+    @staticmethod
+    def _task_filter(
         status: str | list[str] | None = None,
         assignee_person_id: str | None = None,
         query_text: str = "",
         include_cancelled: bool = True,
-        limit: int = 200,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if status:
@@ -171,25 +182,72 @@ class TaskStore:
             clauses.append("status != ?")
             params.append(STATUS_CANCELLED)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        sql = (
-            "SELECT * FROM tasks" + where +
-            " ORDER BY CASE status "
-            "WHEN 'in_progress' THEN 0 WHEN 'claimed' THEN 1 WHEN 'todo' THEN 2 "
-            "WHEN 'blocked' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, "
-            "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, "
-            "due_at=0, due_at, seq LIMIT ?"
+        return where, params
+
+    async def count_tasks(
+        self,
+        status: str | list[str] | None = None,
+        assignee_person_id: str | None = None,
+        query_text: str = "",
+        include_cancelled: bool = True,
+    ) -> int:
+        where, params = self._task_filter(status, assignee_person_id, query_text, include_cancelled)
+        row = await self.db.query_one("SELECT COUNT(*) AS c FROM tasks" + where, tuple(params))
+        return int(row["c"]) if row else 0
+
+    async def count_open_created_by(self, person_id: str) -> int:
+        statuses = ",".join("?" for _ in OPEN_STATUSES)
+        row = await self.db.query_one(
+            f"SELECT COUNT(*) AS c FROM tasks WHERE created_by=? AND status IN ({statuses})",
+            (person_id, *OPEN_STATUSES),
         )
-        params.append(max(1, min(int(limit), 100000)))
+        return int(row["c"]) if row else 0
+
+    @asynccontextmanager
+    async def board_snapshot(self, **filters):
+        """Read the count and stream only image fields from one consistent snapshot."""
+        where, params = self._task_filter(**filters)
+        sql = (
+            "SELECT id, title, status, priority, assignee_person_id, assignee_name, "
+            "source_channel, tags_json, due_at FROM tasks" + where + _TASK_ORDER
+        )
+        async with self.db.snapshot() as reader:
+            async with reader.execute("SELECT COUNT(*) FROM tasks" + where, params) as cursor:
+                total = (await cursor.fetchone())[0]
+
+            @asynccontextmanager
+            async def scan():
+                async with reader.execute(sql, params) as cursor:
+                    yield (_row_to_task(row) async for row in cursor)
+
+            yield total, scan
+
+    async def list_tasks(
+        self,
+        status: str | list[str] | None = None,
+        assignee_person_id: str | None = None,
+        query_text: str = "",
+        include_cancelled: bool = True,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where, params = self._task_filter(status, assignee_person_id, query_text, include_cancelled)
+        sql = "SELECT * FROM tasks" + where + _TASK_ORDER + " LIMIT ? OFFSET ?"
+        params.extend((max(1, min(int(limit), 100000)), max(0, int(offset))))
         rows = await self.db.query(sql, tuple(params))
         return [_row_to_task(r) for r in rows]
 
     async def stats(self) -> dict[str, Any]:
-        rows = await self.db.query("SELECT status, COUNT(*) AS c FROM tasks GROUP BY status")
+        rows = await self.db.query(
+            "SELECT status, COUNT(*) AS c, SUM(CASE WHEN COALESCE(assignee_person_id,'')<>'' "
+            "OR COALESCE(assignee_name,'')<>'' THEN 1 ELSE 0 END) AS assigned FROM tasks GROUP BY status"
+        )
         counts = {s: 0 for s in STATUSES}
         for row in rows:
             if row["status"] in counts:
                 counts[row["status"]] = int(row["c"])
         total = sum(counts.values())
+        assigned = sum(int(row["assigned"]) for row in rows)
         now = time.time()
         overdue_row = await self.db.query_one(
             "SELECT COUNT(*) AS c FROM tasks WHERE due_at>0 AND due_at<? "
@@ -200,6 +258,8 @@ class TaskStore:
             "total": total,
             "counts": counts,
             "open": sum(counts[s] for s in OPEN_STATUSES),
+            "assigned": assigned,
+            "unassigned": total - assigned,
             "unclaimed": counts[STATUS_TODO],
             "overdue": int(overdue_row["c"]) if overdue_row else 0,
         }
@@ -214,7 +274,7 @@ class TaskStore:
     # ---- 认领人解析 ----
 
     async def resolve_assignee(self, value: str) -> tuple[str, str]:
-        """把 `qq:123456` / person_id / 姓名解析为 (person_id, 显示名)。
+        """把 `qq:123456` / `qqbot:OPENID` / `weixin:xxx@im.wechat` / person_id / 姓名解析为 (person_id, 显示名)。
 
         找不到绑定且值不像平台 ID 时，保留为仅姓名（person_id 为空），
         这类任务只有主人能改状态。
@@ -268,8 +328,9 @@ class TaskStore:
         due_at: float = 0.0,
         external_url: str = "",
         task_id: str = "",
+        open_task_limit: int | None = None,
     ) -> dict[str, Any]:
-        title = (title or "").strip()
+        title = (title or "").strip()[:200]
         if not title:
             raise ValueError("任务标题不能为空")
         status_value = normalize_status(status, default=STATUS_TODO)
@@ -284,38 +345,47 @@ class TaskStore:
         requested_id = normalize_task_id(task_id) if task_id else ""
         if task_id and not requested_id:
             raise ValueError(f"任务编号格式不正确：{task_id}（应为 T-0001）")
-        if requested_id and await self.get(requested_id):
-            raise ValueError(f"任务编号已存在：{requested_id}")
+        # 编号分配和事件必须与插入一起提交，避免编号碰撞留下无编号任务。
 
         now = time.time()
-        seq = await self.db.execute(
-            "INSERT INTO tasks(id, title, description, status, priority, assignee_person_id, "
-            "assignee_name, created_by, created_by_name, source, source_message_id, source_channel, "
-            "tags_json, due_at, external_url, created_at, updated_at, completed_at) "
-            "VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                title,
-                description or "",
-                status_value,
-                priority_value,
-                assignee_id,
-                assignee_name,
-                created_by,
-                created_by_name,
-                source,
-                source_message_id,
-                source_channel,
-                dumps_json(tags or []),
-                float(due_at or 0),
-                external_url or "",
-                now,
-                now,
-                now if status_value == STATUS_DONE else 0,
-            ),
-        )
-        final_id = requested_id or f"T-{seq:04d}"
-        await self.db.execute("UPDATE tasks SET id=? WHERE seq=?", (final_id, seq))
-        await self._log_event(final_id, "create", created_by, created_by_name, title)
+        async with self.db.transaction():
+            if (open_task_limit is not None and status_value in OPEN_STATUSES
+                    and await self.count_open_created_by(created_by) >= open_task_limit):
+                raise ValueError(f"你登记的未完成任务已达到 {open_task_limit} 条上限")
+            if requested_id and await self.get(requested_id):
+                raise ValueError(f"任务编号已存在：{requested_id}")
+            seq = await self.db.execute(
+                "INSERT INTO tasks(id, title, description, status, priority, assignee_person_id, "
+                "assignee_name, created_by, created_by_name, source, source_message_id, source_channel, "
+                "tags_json, due_at, external_url, created_at, updated_at, completed_at) "
+                "VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    title,
+                    (description or "")[:4000],
+                    status_value,
+                    priority_value,
+                    assignee_id,
+                    assignee_name,
+                    created_by,
+                    created_by_name,
+                    source,
+                    source_message_id,
+                    source_channel,
+                    dumps_json(tags or []),
+                    float(due_at or 0),
+                    external_url or "",
+                    now,
+                    now,
+                    now if status_value == STATUS_DONE else 0,
+                ),
+            )
+            final_id = requested_id or f"T-{seq:04d}"
+            if not requested_id:
+                while await self.get(final_id):
+                    seq_candidate = int(final_id[2:]) + 1
+                    final_id = f"T-{seq_candidate:04d}"
+            await self.db.execute("UPDATE tasks SET id=? WHERE seq=?", (final_id, seq))
+            await self._log_event(final_id, "create", created_by, created_by_name, title)
         await self._refresh()
         task = await self.get(final_id)
         if task is None:
@@ -337,19 +407,27 @@ class TaskStore:
         if task["assignee_name"]:
             return False, f"任务 {task['id']} 已指派给 {task['assignee_name']}，不能重复认领"
         now = time.time()
-        changed = await self.db.execute_mod(
-            "UPDATE tasks SET assignee_person_id=?, assignee_name=?, status=?, updated_at=? "
-            "WHERE id=? AND (assignee_person_id IS NULL OR assignee_person_id='') "
-            "AND (assignee_name IS NULL OR assignee_name='')",
-            (person_id, person_name or person_id, STATUS_CLAIMED, now, task["id"]),
-        )
+        async with self.db.transaction():
+            changed = await self.db.execute_mod(
+                "UPDATE tasks SET assignee_person_id=?, assignee_name=?, "
+                "status=CASE WHEN status=? THEN ? ELSE status END, updated_at=? "
+                "WHERE id=? AND assignee_person_id IS ? AND assignee_name IS ? "
+                "AND status=? AND updated_at=?",
+                (person_id, person_name or person_id, STATUS_TODO, STATUS_CLAIMED,
+                 now, task["id"], task["assignee_person_id"], task["assignee_name"],
+                 task["status"], task["updated_at"]),
+            )
+            if changed:
+                await self._log_event(task["id"], "claim", person_id, person_name, "认领任务")
         if not changed:
             current = await self.get(task["id"])
-            who = current.get("assignee_name") if current else ""
-            return False, f"任务 {task['id']} 刚刚被别人认领了{f'：{who}' if who else ''}"
-        await self._log_event(task["id"], "claim", person_id, person_name, "认领任务")
+            if current and current["status"] in (STATUS_DONE, STATUS_CANCELLED):
+                return False, f"任务 {task['id']} 已{label_status(current['status'])}，不能认领"
+            who = (current.get("assignee_name") or current.get("assignee_person_id")) if current else ""
+            return False, f"任务 {task['id']} 已变化，未认领{f'：{who}' if who else ''}"
         await self._refresh()
-        return True, f"已认领 {task['id']}：{task['title']}（状态：已认领）"
+        current = await self.get(task["id"])
+        return True, f"已认领 {task['id']}：{task['title']}（状态：{label_status(current['status'])}）"
 
     async def release(self, task_id: str, actor_id: str, actor_name: str, is_owner: bool = False) -> tuple[bool, str]:
         task = await self.get(task_id)
@@ -357,15 +435,26 @@ class TaskStore:
             return False, f"找不到任务 {task_id}"
         if task["status"] in (STATUS_DONE, STATUS_CANCELLED):
             return False, f"任务 {task['id']} 已{label_status(task['status'])}，不能放弃"
-        if not is_owner and task["assignee_person_id"] != actor_id:
+        if not is_owner and (not actor_id or task["assignee_person_id"] != actor_id):
             return False, "只有认领人或主人能放弃任务"
-        await self.db.execute(
-            "UPDATE tasks SET assignee_person_id='', assignee_name='', status=?, updated_at=? WHERE id=?",
-            (STATUS_TODO, time.time(), task["id"]),
-        )
-        await self._log_event(task["id"], "release", actor_id, actor_name, "放弃认领")
+        if not (task["assignee_person_id"] or task["assignee_name"]):
+            return False, f"任务 {task['id']} 还没有认领人，不能放弃"
+        async with self.db.transaction():
+            changed = await self.db.execute_mod(
+                "UPDATE tasks SET assignee_person_id='', assignee_name='', "
+                "status=CASE WHEN status=? THEN ? ELSE ? END, updated_at=? "
+                "WHERE id=? AND assignee_person_id IS ? AND assignee_name IS ? "
+                "AND status=? AND updated_at=?",
+                (STATUS_BLOCKED, STATUS_BLOCKED, STATUS_TODO, time.time(), task["id"],
+                 task["assignee_person_id"], task["assignee_name"], task["status"], task["updated_at"]),
+            )
+            if changed:
+                await self._log_event(task["id"], "release", actor_id, actor_name, "放弃认领")
+        if not changed:
+            return False, f"任务 {task['id']} 已变化，未放弃认领"
         await self._refresh()
-        return True, f"已放弃 {task['id']}，任务回到待认领"
+        state = STATUS_BLOCKED if task["status"] == STATUS_BLOCKED else STATUS_TODO
+        return True, f"已放弃 {task['id']}，任务状态：{label_status(state)}"
 
     async def assign(self, task_id: str, assignee: str, actor_id: str, actor_name: str) -> tuple[bool, str]:
         task = await self.get(task_id)
@@ -377,11 +466,21 @@ class TaskStore:
         if not (pid or name):
             return False, "请提供认领人（qq:账号 / person_id / 姓名）"
         status = task["status"] if task["status"] not in (STATUS_TODO,) else STATUS_CLAIMED
-        await self.db.execute(
-            "UPDATE tasks SET assignee_person_id=?, assignee_name=?, status=?, updated_at=? WHERE id=?",
-            (pid, name or pid, status, time.time(), task["id"]),
-        )
-        await self._log_event(task["id"], "assign", actor_id, actor_name, f"指派给 {name or pid}")
+        if (task["assignee_person_id"] == pid and task["assignee_name"] == (name or pid)
+                and task["status"] == status):
+            return True, f"任务 {task['id']} 已经指派给 {name or pid}"
+        async with self.db.transaction():
+            changed = await self.db.execute_mod(
+                "UPDATE tasks SET assignee_person_id=?, assignee_name=?, status=?, updated_at=? "
+                "WHERE id=? AND assignee_person_id IS ? AND assignee_name IS ? "
+                "AND status=? AND updated_at=?",
+                (pid, name or pid, status, time.time(), task["id"], task["assignee_person_id"],
+                 task["assignee_name"], task["status"], task["updated_at"]),
+            )
+            if changed:
+                await self._log_event(task["id"], "assign", actor_id, actor_name, f"指派给 {name or pid}")
+        if not changed:
+            return False, f"任务 {task['id']} 已变化，未改派"
         await self._refresh()
         return True, f"已把 {task['id']} 指派给 {name or pid}"
 
@@ -401,8 +500,6 @@ class TaskStore:
         if not target:
             return False, f"未知状态：{status}（可用：待认领/已认领/进行中/阻塞/已完成/已取消）"
         current = task["status"]
-        if target == current:
-            return True, f"任务 {task['id']} 已经是「{label_status(target)}」"
         is_assignee = bool(actor_id) and task["assignee_person_id"] == actor_id
         if not is_owner and not is_assignee:
             return False, "只有认领人或主人能更新任务状态"
@@ -410,6 +507,8 @@ class TaskStore:
             return False, "只有主人能取消任务"
         if current == STATUS_CANCELLED and not is_owner:
             return False, "只有主人能恢复已取消的任务"
+        if target == current:
+            return True, f"任务 {task['id']} 已经是「{label_status(target)}」"
         if not is_owner and target not in TRANSITIONS.get(current, set()):
             return False, f"不能从「{label_status(current)}」直接变为「{label_status(target)}」"
         if target == STATUS_CLAIMED and not (task["assignee_person_id"] or task["assignee_name"]):
@@ -425,15 +524,25 @@ class TaskStore:
             completed_at = now
         elif current == STATUS_DONE and target != STATUS_DONE:
             completed_at = 0
-        await self.db.execute(
-            "UPDATE tasks SET status=?, assignee_person_id=?, assignee_name=?, updated_at=?, completed_at=? "
-            "WHERE id=?",
-            (target, assignee_id, assignee_name, now, completed_at, task["id"]),
-        )
         detail = f"{label_status(current)} → {label_status(target)}"
         if note:
             detail += f"：{note}"
-        await self._log_event(task["id"], "status", actor_id, actor_name, detail)
+        async with self.db.transaction():
+            creator = task['created_by']
+            if (not is_owner and creator and current not in OPEN_STATUSES and target in OPEN_STATUSES
+                    and await self.count_open_created_by(creator) >= MAX_OPEN_TASKS_PER_MEMBER):
+                return False, f"任务创建者的未完成任务已达到 {MAX_OPEN_TASKS_PER_MEMBER} 条上限"
+            changed = await self.db.execute_mod(
+                "UPDATE tasks SET status=?, assignee_person_id=?, assignee_name=?, updated_at=?, completed_at=? "
+                "WHERE id=? AND assignee_person_id IS ? AND assignee_name IS ? "
+                "AND status=? AND updated_at=?",
+                (target, assignee_id, assignee_name, now, completed_at, task["id"],
+                 task["assignee_person_id"], task["assignee_name"], current, task["updated_at"]),
+            )
+            if changed:
+                await self._log_event(task["id"], "status", actor_id, actor_name, detail)
+        if not changed:
+            return False, f"任务 {task['id']} 已变化，未更新状态"
         await self._refresh()
         return True, f"任务 {task['id']} 已更新为「{label_status(target)}」"
 
@@ -472,8 +581,6 @@ class TaskStore:
             pid, name = await self.resolve_assignee(str(fields["assignee"] or ""))
             updates["assignee_person_id"] = pid
             updates["assignee_name"] = name
-            if not pid and not name:
-                updates["status"] = STATUS_TODO
         if "status" in fields:
             target = normalize_status(str(fields["status"]), default="")
             if not target:
@@ -505,11 +612,17 @@ class TaskStore:
             return False, "没有可更新的字段"
         updates["updated_at"] = time.time()
         columns = ", ".join(f"{k}=?" for k in updates)
-        await self.db.execute(
-            f"UPDATE tasks SET {columns} WHERE id=?",
-            tuple(updates.values()) + (task["id"],),
-        )
-        await self._log_event(task["id"], action, actor_id, actor_name, detail)
+        async with self.db.transaction():
+            changed = await self.db.execute_mod(
+                f"UPDATE tasks SET {columns} WHERE id=? "
+                "AND assignee_person_id IS ? AND assignee_name IS ? AND status=? AND updated_at=?",
+                tuple(updates.values()) + (task["id"], task["assignee_person_id"],
+                                          task["assignee_name"], task["status"], task["updated_at"]),
+            )
+            if changed:
+                await self._log_event(task["id"], action, actor_id, actor_name, detail)
+        if not changed:
+            return False, f"任务 {task['id']} 已变化，未更新字段"
         await self._refresh()
         return True, f"已更新 {task['id']}"
 
@@ -550,6 +663,7 @@ class TaskStore:
                 due_ts, due_err = parse_due(str(fields.get("due") or ""))
                 if due_err:
                     errors.append(due_err)
+                    continue
                 fields["due_at"] = due_ts
                 fields.pop("due", None)
             if "link" in fields:

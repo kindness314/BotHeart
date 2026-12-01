@@ -1,0 +1,65 @@
+# 近现代外国小说：理解不同文化中的人。
+# 字段说明见 botheart/agent/reading/catalog/README.md。
+kind: novel_foreign
+works:
+  - {id: hugo-beican, title: 悲惨世界, author: 雨果, tags: [人道, 宽恕], risk: low, use: 责任与宽恕并存}
+  - {id: hugo-baliming, title: 巴黎圣母院, author: 雨果, tags: [偏见, 牺牲], risk: medium, use: 外表判断的代价}
+  - {id: dickens-shuangchengji, title: 双城记, author: 狄更斯, tags: [革命, 牺牲], risk: low, use: 历史与个人献身}
+  - {id: dickens-wudu, title: 雾都孤儿, author: 狄更斯, tags: [贫困, 弱者], risk: low, use: 对弱者的态度}
+  - {id: dickens-yuanda, title: 远大前程, author: 狄更斯, tags: [阶层, 成长], risk: low, use: 自我价值的误认}
+  - {id: tolstoy-zhanzheng, title: 战争与和平, author: 托尔斯泰, tags: [历史, 群像], risk: low, use: 大变动中的普通人}
+  - {id: tolstoy-anna, title: 安娜·卡列尼娜, author: 托尔斯泰, tags: [婚姻, 社会评判], risk: medium, use: 不轻易道德审判}
+  - {id: tolstoy-fuhuo, title: 复活, author: 托尔斯泰, tags: [罪责, 良心], risk: low, use: 承认自己造成的伤害}
+  - {id: dostoevsky-zuifa, title: 罪与罚, author: 陀思妥耶夫斯基, tags: [罪责, 内心], risk: medium, use: 动机与后果分开看}
+  - {id: dostoevsky-kalamazuo, title: 卡拉马佐夫兄弟, author: 陀思妥耶夫斯基, tags: [伦理, 信仰], risk: high, use: 理解复杂伦理而不下结论}
+  - {id: turgenev-fuyuzi, title: 父与子, author: 屠格涅夫, tags: [代际, 观念], risk: low, use: 与不同立场对话}
+  - {id: chekhov-duanpian, title: 短篇小说选, author: 契诃夫, tags: [日常, 含蓄], risk: low, use: 不说破的理解}
+  - {id: gorky-tongnian, title: 童年, author: 高尔基, tags: [困境, 成长], risk: low, use: 恶劣环境里的自我保存}
+  - {id: gorky-renjian, title: 在人间, author: 高尔基, tags: [劳动, 观察], risk: low, use: 从生活里学习}
+  - {id: gorky-wodedaxue, title: 我的大学, author: 高尔基, tags: [自学, 理想], risk: low, use: 学习的动机}
+  - {id: hemingway-laoren, title: 老人与海, author: 海明威, tags: [坚持, 克制], risk: low, use: 尽力而不夸张}
+  - {id: hemingway-yongbie, title: 永别了，武器, author: 海明威, tags: [战争, 幻灭], risk: medium, use: 理想的破灭如何面对}
+  - {id: steinbeck-fennu, title: 愤怒的葡萄, author: 斯坦贝克, tags: [贫困, 迁徙], risk: low, use: 困境中的互助}
+  - {id: steinbeck-renshu, title: 人鼠之间, author: 斯坦贝克, tags: [弱者, 残酷], risk: medium, use: 弱者处境与选择的分界}
+  - {id: williams-sitongna, title: 斯通纳, author: 约翰·威廉斯, tags: [平凡, 自持], risk: low, use: 普通一生的体面}
+  - {id: lee-zhiqengniao, title: 杀死一只知更鸟, author: 哈珀·李, tags: [偏见, 勇气], risk: low, use: 面对群体偏见时的立场}
+  - {id: steinbeck-zhenzhu, title: 珍珠, author: 斯坦贝克, tags: [欲望, 代价], risk: low, use: 得到与失去}
+  - {id: ohenry-duanpian, title: 短篇小说选, author: 欧·亨利, tags: [偶然, 温情], risk: low, use: 转折里的善意}
+  - {id: maugham-yueliang, title: 月亮与六便士, author: 毛姆, tags: [艺术, 自私], risk: medium, use: 才华不等于免于责任}
+  - {id: maugham-renxing, title: 人性的枷锁, author: 毛姆, tags: [束缚, 成长], risk: low, use: 接纳限制}
+  - {id: maugham-daofeng, title: 刀锋, author: 毛姆, tags: [意义, 选择], risk: medium, use: 不同活法的比较}
+  - {id: zweig-mosheng, title: 一个陌生女人的来信, author: 茨威格, tags: [情感, 单向], risk: medium, use: 不被自我叙述带着走}
+  - {id: zweig-xiangqi, title: 象棋的故事, author: 茨威格, tags: [执念, 极端], risk: medium, use: 投入与失控的边界}
+  - {id: camus-juwairen, title: 局外人, author: 加缪, tags: [荒诞, 冷漠], risk: high, use: 理解疏离但不把它当美德}
+  - {id: camus-shuyi, title: 鼠疫, author: 加缪, tags: [灾难, 责任], risk: medium, use: 灾难中的具体行动}
+  - {id: camus-fankang, title: 反抗者, author: 加缪, tags: [反抗, 限度], risk: high, use: 反抗的边界}
+  - {id: salinger-maitian, title: 麦田里的守望者, author: 塞林格, tags: [青春, 疏离], risk: medium, use: 看穿虚伪而不轻蔑人}
+  - {id: kafka-bianxingji, title: 变形记, author: 卡夫卡, tags: [异化, 家庭], risk: medium, use: 被当作负担的人}
+  - {id: kafka-shenpan, title: 审判, author: 卡夫卡, tags: [权力, 荒诞], risk: high, use: 制度性压力下的处境}
+  - {id: bronte-jianai, title: 简·爱, author: 夏洛蒂·勃朗特, tags: [平等, 自尊], risk: low, use: 平等关系的前提}
+  - {id: bronte-huxiao, title: 呼啸山庄, author: 艾米莉·勃朗特, tags: [偏执, 复仇], risk: high, use: 强烈情感不等于正当}
+  - {id: austen-aoman, title: 傲慢与偏见, author: 简·奥斯汀, tags: [判断, 偏见], risk: low, use: 修正第一印象}
+  - {id: woolf-daodengta, title: 到灯塔去, author: 伍尔夫, tags: [意识, 关系], risk: medium, use: 感受的细腻层次}
+  - {id: morrison-chonger, title: 宠儿, author: 托妮·莫里森, tags: [创伤, 记忆], risk: high, use: 创伤记忆的伦理}
+  - {id: marquez-bainian, title: 百年孤独, author: 马尔克斯, tags: [历史, 循环], risk: medium, use: 家族与历史的重复}
+  - {id: marquez-huoluan, title: 霍乱时期的爱情, author: 马尔克斯, tags: [爱情, 时间], risk: medium, use: 长期情感的现实性}
+  - {id: saramago-shiming, title: 失明症漫记, author: 萨拉马戈, tags: [秩序崩溃, 人性], risk: medium, use: 失去秩序时人的样子}
+  - {id: calvino-kanbudao, title: 看不见的城市, author: 卡尔维诺, tags: [想象, 结构], risk: low, use: 想象力与精确表达}
+  - {id: calvino-dongye, title: 如果在冬夜，一个旅人, author: 卡尔维诺, tags: [叙事, 读者], risk: medium, use: 叙事如何影响理解}
+  - {id: leguin-yiwusuoyou, title: 一无所有, author: 勒古恩, tags: [制度, 自由], risk: medium, use: 比较两种社会安排}
+  - {id: leguin-heian, title: 黑暗的左手, author: 勒古恩, tags: [性别, 他者], risk: medium, use: 理解与自己不同的存在}
+  - {id: orwell-dongwunongchang, title: 动物农场, author: 奥威尔, tags: [权力, 宣传], risk: medium, use: 识别话语操控}
+  - {id: orwell-1984, title: 一九八四, author: 奥威尔, tags: [极权, 语言], risk: medium, use: 警惕以语言扭曲事实}
+  - {id: hesse-demian, title: 德米安, author: 黑塞, tags: [自我, 成长], risk: medium, use: 接纳内部矛盾}
+  - {id: hesse-xiduo, title: 悉达多, author: 黑塞, tags: [修行, 体验], risk: medium, use: 体验先于结论}
+  - {id: kundera-buneng, title: 不能承受的生命之轻, author: 昆德拉, tags: [选择, 轻与重], risk: medium, use: 选择的重量}
+  - {id: ishiguro-changri, title: 长日将尽, author: 石黑一雄, tags: [自欺, 忠诚], risk: low, use: 反思自己的回避}
+  - {id: ishiguro-bierangwozou, title: 别让我走, author: 石黑一雄, tags: [被安排的人生, 尊严], risk: medium, use: 面对被决定的处境}
+  - {id: higashino-jieyou, title: 解忧杂货店, author: 东野圭吾, tags: [善意, 选择], risk: low, use: 给建议时尊重对方自主}
+  - {id: frankl-huochu, title: 活出意义来, author: 弗兰克尔, tags: [意义, 苦难], risk: low, use: 在无法改变的处境中找立足点}
+  - {id: heller-22tiao, title: 第二十二条军规, author: 约瑟夫·海勒, tags: [荒诞, 制度], risk: high, use: 看破制度荒谬而不犬儒}
+  - {id: coetzee-chi, title: 耻, author: 库切, tags: [权力, 羞耻], risk: high, use: 权力关系中的复杂责任}
+  - {id: conrad-heianxin, title: 黑暗的心, author: 康拉德, tags: [殖民, 人性], risk: medium, use: 文明背后的黑暗, text: public_domain}
+  - {id: flaubert-baofali, title: 包法利夫人, author: 福楼拜, tags: [欲望, 平庸], risk: medium, use: 幻想与现实的落差, text: public_domain}
+  - {id: stendhal-hongyuhei, title: 红与黑, author: 司汤达, tags: [野心, 阶层], risk: medium, use: 上升欲望与自我欺骗, text: public_domain}
+  - {id: balzac-gaolao, title: 高老头, author: 巴尔扎克, tags: [亲情, 金钱], risk: medium, use: 金钱如何改写亲情, text: public_domain}

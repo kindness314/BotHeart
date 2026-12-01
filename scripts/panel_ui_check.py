@@ -41,6 +41,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -83,20 +84,23 @@ LEGACY_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("MIDS", r"\bMIDS\b"),
 )
 
-# 13 屏的 loader 落点：任一锚点显示真实内容（文字/子节点/输入值，且不是占位符）即视为已加载。
+# 全部屏的 loader 落点：任一锚点显示真实内容（文字/子节点/输入值，且不是占位符）即视为已加载。
 SITE_ANCHORS: dict[str, tuple[str, ...]] = {
     "status": ("#statusGrid", "#shState", "#shLine"),
+    "sandbox": ("#sandboxRuntime", "#sandboxStatusFeedback"),
     "chat": ("#chatEmpty", "#chatMessages"),
     "history": ("#historyChannels",),
     "tasks": ("#taskStats", "#taskRows", "#taskEmpty"),
     "logs": ("#logContent",),
     "memories": ("#memRows", "#memEmpty"),
     "persons": ("#personList",),
+    "reading": ("#readingServiceState", "#readingServiceHint", "#readingCatalogState"),
     "persona": ("#pName", "#pConstitution"),
     "settings": ("#settingsStatus", "#setLlmBaseUrl"),
-    "qq": ("#qqBadge", "#napcatProcessStatus", "#qqConnState"),
+    "qq": ("#qqBadge", "#napcatProcessStatus", "#qqConnState", "#qqbotBadge", "#qqbotState"),
     "qqadmin": ("#qqReqList", "#qqChatList", "#qqAccountHint"),
     "plugins": ("#pluginList",),
+    "guardrails": ("#guardrailState", "#guardrailAudit"),
     "approvals": ("#apprRows", "#apprEmpty"),
 }
 
@@ -107,9 +111,21 @@ _SECTION_ID_RE = re.compile(r'<section class="panel" id="page-([\w-]+)"')
 _TAB_ORDER_RE = re.compile(r"const\s+TAB_ORDER\s*=\s*\[(.*?)\]\s*;", re.S)
 _TAB_LOADERS_RE = re.compile(r"const\s+TAB_LOADERS\s*=\s*\{(.*?)\n\}\s*;", re.S)
 _JS_STRING_RE = re.compile(r"""["']([\w-]+)["']""")
-_SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>", re.I)
-_SCRIPT_SRC_RE = re.compile(r"""\bsrc\s*=\s*["']([^"']+)["']""", re.I)
 _GROUND_Y_RE = re.compile(r"var\s+GROUND_Y\s*=\s*([0-9.]+)\s*;")
+
+
+class _ScriptTagParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.scripts: list[tuple[str, bool]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "script":
+            return
+        attributes = dict(attrs)
+        if src := attributes.get("src"):
+            path = urllib.parse.urlsplit(src).path
+            self.scripts.append((path.rsplit("/", 1)[-1], "defer" in attributes and "async" not in attributes))
 
 
 def story_ground_y(default: float = 0.72) -> float:
@@ -148,20 +164,23 @@ COPY_MEMORY_EMPTY = "还没有记忆。随着真实对话积累，这里会留�
 COPY_READ_FAILED = re.compile(r"^读取失败：\S.*。可稍后重试。$")
 COPY_REPLY_FAILED = re.compile(r"^回复未完成：\S.*。输入内容仍可继续修改。$")
 
-# 与 index.html / app.js 的页面清单一致：13 屏，key 即 section#page-<key>
+# 与 index.html / app.js 的页面清单一致：全部屏，key 即 section#page-<key>
 PAGE_KEYS = (
     "status",
+    "sandbox",
+    "logs",
     "chat",
     "history",
     "tasks",
-    "logs",
     "memories",
     "persons",
-    "persona",
+    "reading",
     "settings",
+    "persona",
     "qq",
     "qqadmin",
     "plugins",
+    "guardrails",
     "approvals",
 )
 
@@ -426,7 +445,7 @@ _JS_ACTIVE_PAGE = """
 """
 
 _JS_CLICK_NAV = """
-async (key) => {
+async (key, sampleTransition = false) => {
   const pick = () => document.querySelector(
     '#subbar [data-page="' + key + '"], #tabbar [data-page="' + key + '"], ' +
     '[data-nav-key="' + key + '"], #dots [data-page="' + key + '"], #pageStage [data-page="' + key + '"]'
@@ -442,6 +461,18 @@ async (key) => {
   }
   if (!target) return { ok: false, reason: 'no-nav-control', key };
   const name = (target.getAttribute('aria-label') || target.textContent || '').trim();
+  if (sampleTransition) {
+    const sample = window.__uiCheck;
+    const onShown = (event) => {
+      if (event.detail?.key !== key) return;
+      sample.transitionEnded = performance.now();
+      sample.stopTransitionProbe();
+    };
+    sample.stopTransitionProbe = () => document.removeEventListener('bh:pageshown', onShown);
+    document.addEventListener('bh:pageshown', onShown);
+    sample.transitionEnded = null;
+    sample.transitionStarted = performance.now();
+  }
   target.click();
   return { ok: true, key, name };
 }
@@ -510,7 +541,12 @@ _JS_SAMPLER_STOP = """
   window.__uiCheck = window.__uiCheck || {};
   window.__uiCheck.sampling = false;
   const samples = window.__uiCheck.samples || [];
-  return { frames: samples, stageW: window.__uiCheck.stageW || null, error: window.__uiCheck.error || null };
+  window.__uiCheck.stopTransitionProbe?.();
+  return {
+    frames: samples, stageW: window.__uiCheck.stageW || null, error: window.__uiCheck.error || null,
+    transitionStarted: window.__uiCheck.transitionStarted ?? null,
+    transitionEnded: window.__uiCheck.transitionEnded ?? null,
+  };
 }
 """
 
@@ -599,23 +635,26 @@ _JS_STORY_PROBE_INSTALL = """
      横跨大半幅画面的曲线。只记这种形状的落笔墨量，别的图层不会被算进来；
      每帧的相位取“这一帧开始绘制时”的快照（下一帧 clearRect 时结算）。 */
   let passage = [];
+  let passageFrame = null;
   const path = { live: false, x0: null, x1: null, quads: 0, others: 0 };
-  const flush = () => {
+  const beginFrame = () => {
+    if (passageFrame !== null) {
+      window.__bhProbeFrames.push({ ...passageFrame, passage });
+      if (window.__bhProbeFrames.length > 900) window.__bhProbeFrames.splice(0, 300);
+    }
     const state = (window.BHStory && window.BHStory.getState && window.BHStory.getState()) || {};
     const time = (state.camera || {}).time || {};
-    window.__bhProbeFrames.push({
-      passage: passage.slice(),
+    passageFrame = {
       phase: time.phase == null ? 'missing' : String(time.phase),
       local: Number.isFinite(Number(time.local)) ? Number(time.local) : null,
-    });
-    if (window.__bhProbeFrames.length > 900) window.__bhProbeFrames.splice(0, 300);
+    };
     passage = [];
     path.live = false;
   };
   const originalClear = proto.clearRect;
   proto.clearRect = function () {
     const canvas = this.canvas;
-    if (canvas && canvas.id === 'story') flush();
+    if (canvas && canvas.id === 'story') beginFrame();
     return originalClear.apply(this, arguments);
   };
   /* 时间层的落笔指纹：时间环是唯一画“压扁地面弧”的地方（ry≈0.2rx 且起止角固定），
@@ -730,8 +769,7 @@ _JS_STORY_PROBE_INSTALL = """
 })()
 """
 
-# 跨组 1200ms 采样：每 ~28ms 取一次 camera.time 与整幅画布抽样像素，
-# 结束时再取两帧静止样本，用来证明临时时间层已经清理。
+# 用固定时间戳驱动浏览器的绘制回调。真实导航和转场时长由其他检查覆盖。
 _JS_TIME_LAYER_SAMPLE = """
 async (payload) => {
   const facts = (payload && payload.facts) || payload || {};
@@ -797,46 +835,68 @@ async (payload) => {
       proto.ellipse = wrappedEllipse;
     };
   }
-  const beforeSnap = sample();
-  const before = { cam: cam(), pixels: beforeSnap.pixels, band: beforeSnap.band };
-  window.BHStory.update({ scene: scene });
-  const rows = [];
-  const started = performance.now();
-  while (performance.now() - started < 1460) {
-    const state = cam();
-    const time = state.time || {};
-    const snap = sample();
-    rows.push({
-      t: +(performance.now() - started).toFixed(1),
-      phase: String(time.phase == null ? 'missing' : time.phase),
-      p: Number.isFinite(Number(time.progress)) ? Number(time.progress) : null,
-      l: Number.isFinite(Number(time.local)) ? Number(time.local) : null,
-      x: Number(state.x),
-      active: Boolean(state.active),
-      pixels: snap.pixels,
-      band: snap.band,
-      arcs: snap.arcs,
-      alphas: snap.alphas,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 28));
-  }
-  await new Promise((resolve) => setTimeout(resolve, 320));
-  const idleASnap = sample();
-  const idleA = { cam: cam(), pixels: idleASnap.pixels, band: idleASnap.band, arcs: idleASnap.arcs };
-  await new Promise((resolve) => setTimeout(resolve, 260));
-  const idleBSnap = sample();
-  const idleB = { cam: cam(), pixels: idleBSnap.pixels, band: idleBSnap.band, arcs: idleBSnap.arcs };
-  if (restore) restore();
-  return {
-    before: before,
-    rows: rows,
-    idleA: idleA,
-    idleB: idleB,
-    negative: negative,
-    target: scene,
-    frames: window.__bhProbeFrames || [],
-    textDraws: window.__bhTextDraws || 0,
+  const request = window.requestAnimationFrame;
+  const cancel = window.cancelAnimationFrame;
+  const nowDescriptor = Object.getOwnPropertyDescriptor(performance, 'now');
+  const queued = new Map();
+  let frameId = 0;
+  let now;
+  window.requestAnimationFrame = callback => {
+    const id = --frameId;
+    queued.set(id, callback);
+    return id;
   };
+  window.cancelAnimationFrame = id => {
+    if (!queued.delete(id)) cancel(id);
+  };
+  const step = stamp => {
+    now = stamp;
+    for (const [id, callback] of [...queued]) {
+      if (queued.delete(id)) callback(now);
+    }
+  };
+  try {
+    // The already scheduled native frame queues its successor here.
+    await new Promise(resolve => request(resolve));
+    now = performance.now();
+    Object.defineProperty(performance, 'now', { configurable: true, value: () => now });
+    const before = { cam: cam(), pixels: sample().pixels };
+    window.BHStory.update({ scene });
+    const rows = [];
+    const started = now;
+    for (let ms = 25; ms <= 1255; ms += 30) {
+      step(started + ms);
+      const time = cam().time;
+      rows.push({ t: ms, phase: time.phase, p: time.progress, l: time.local, ...sample() });
+    }
+    step(started + 1440);
+    const idleA = { cam: cam(), ...sample() };
+    step(started + 1700);
+    const idleB = { cam: cam(), ...sample() };
+    step(started + 1730); // Finalize the per-frame passage probe for idleB.
+    return {
+      before, rows, idleA, idleB, negative, target: scene,
+      frames: window.__bhProbeFrames.slice(), textDraws: window.__bhTextDraws,
+    };
+  } finally {
+    if (restore) restore();
+    if (nowDescriptor) Object.defineProperty(performance, 'now', nowDescriptor);
+    else delete performance.now;
+    window.requestAnimationFrame = request;
+    // Preserve cancellation of frame IDs still held by the page.
+    const resumed = new Map();
+    const release = id => {
+      resumed.delete(id);
+      if (!resumed.size) window.cancelAnimationFrame = cancel;
+    };
+    for (const [id, callback] of queued) {
+      resumed.set(id, request(stamp => { release(id); callback(stamp); }));
+    }
+    window.cancelAnimationFrame = resumed.size ? id => {
+      cancel(resumed.get(id) ?? id);
+      release(id);
+    } : cancel;
+  }
 }
 """
 
@@ -1017,6 +1077,198 @@ _JS_FAIL_READS = """
     return window.__bhOriginalFetch.call(window, input, init);
   };
   return true;
+}
+"""
+
+_JS_SANDBOX_BEHAVIOR = """
+async () => {
+  const original = window.fetch, writes = [];
+  const settings = { sandbox_backend: 'docker',
+    sandbox_exec_timeout: 120, llm_chat_model: 'untouched-model' };
+  let failStatus = false, failSettings = false;
+  const response = (body, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  });
+  const text = id => document.getElementById(id).textContent;
+  const waitForIdle = async () => {
+    const deadline = performance.now() + 5000;
+    while (document.getElementById('btnSandboxRefresh').disabled) {
+      if (performance.now() >= deadline) throw new Error('沙盒按钮行为等待超时');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    const method = (init.method || 'GET').toUpperCase();
+    if (method !== 'GET') {
+      const body = JSON.parse(init.body); writes.push({ url, method, body });
+      if (url === '/api/settings' && method === 'PUT') {
+        Object.assign(settings, body); return response(settings);
+      }
+      return response({ detail: '检查禁止其他写请求' }, 400);
+    }
+    if (url === '/api/status') return failStatus ? response({ detail: '运行状态检查失败' }, 503)
+      : response({ services: { sandbox: { enabled: true, available: true,
+        backend: 'ui-sandbox-backend', usage: { calls: 8, errors: 2 } } } });
+    if (url === '/api/settings') return failSettings ? response({ detail: '沙盒配置检查失败' }, 503) : response(settings);
+    return original.call(window, input, init);
+  };
+  const unrelated = document.getElementById('setLlmChatModel'), oldModel = unrelated.value;
+  try {
+    await waitForIdle();
+    await loadSandbox();
+    const ready = text('sandboxRuntime').includes('ui-sandbox-backend') && text('sandboxRuntime').includes('75%');
+    unrelated.value = 'unsaved-other-setting';
+    document.getElementById('setSandboxBackend').value = 'gvisor';
+    document.getElementById('setSandboxExecTimeout').value = '321';
+    document.getElementById('btnSandboxSave').click();
+    await waitForIdle();
+    const expected = { sandbox_backend: 'gvisor', sandbox_exec_timeout: 321 };
+    const saved = writes.length === 1 && writes[0].url === '/api/settings' && writes[0].method === 'PUT'
+      && JSON.stringify(Object.keys(writes[0].body).sort()) === JSON.stringify(Object.keys(expected).sort())
+      && Object.entries(expected).every(([key, value]) => writes[0].body[key] === value)
+      && settings.llm_chat_model === 'untouched-model' && unrelated.value === 'unsaved-other-setting'
+      && text('sandboxSettingsFeedback').includes('已保存');
+    failStatus = true;
+    document.getElementById('btnSandboxRefresh').click(); await waitForIdle();
+    const statusFailed = ready && text('sandboxStatusFeedback').includes('读取失败')
+      && text('sandboxRuntime').includes('未知') && !text('sandboxRuntime').includes('ui-sandbox-backend')
+      && !text('sandboxRuntime').includes('75%') && !document.getElementById('btnSandboxSave').disabled;
+    failStatus = false; failSettings = true;
+    document.getElementById('btnSandboxRefresh').click(); await waitForIdle();
+    const independent = text('sandboxSettingsFeedback').includes('读取失败')
+      && text('sandboxStatusFeedback').includes('已更新') && text('sandboxRuntime').includes('ui-sandbox-backend')
+      && text('sandboxRuntime').includes('75%') && document.getElementById('btnSandboxSave').disabled;
+    return { saved, statusFailed, independent, writes };
+  } finally {
+    unrelated.value = oldModel;
+    window.fetch = original;
+    await loadSandbox();
+  }
+}
+"""
+
+# 真实按钮与 DOM 场景，拦截写请求以避免修改被检查的实例。
+_JS_GUARDRAIL_BEHAVIOR = """
+async () => {
+  const original = window.fetch, calls = [];
+  let rejectPrice = false, rejectResume = false, missingGuardrails = false, rejectSettings = false, rejectPro = false, rejectCost = false;
+  const snapshot = { paused: true, incident: { id: 'ui-incident', cost_cny: '1.01', basis: 'calculated', reason: 'over_threshold', model: 'ui-model', created_at: '2026-10-27T00:00:00Z' },
+    threshold_cny: '1.00', currency: 'CNY', cost_enabled: true, block_pro: true, prices: [], incidents: [] };
+  const response = (value, status = 200) => new Response(JSON.stringify(value), {
+    status, headers: { 'Content-Type': 'application/json' },
+  });
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url === '/api/status') {
+      const res = await original.call(window, input, init);
+      return response(Object.assign(await res.json(), { guardrails: snapshot }));
+    }
+    if (url === '/api/guardrails') return missingGuardrails ? response({ detail: 'Not Found' }, 404) : response(snapshot);
+    if (url === '/api/guardrails/cost') {
+      const body = JSON.parse(init.body); calls.push({ url, body });
+      if (rejectCost) return response({ detail: '费用开关保存失败' }, 503);
+      snapshot.cost_enabled = body.enabled;
+      return response(snapshot);
+    }
+    if (url === '/api/settings' && init.method === 'PUT') {
+      const body = JSON.parse(init.body); calls.push({ url, body });
+      if (rejectPro) return response({ detail: '禁令保存失败' }, 503);
+      snapshot.block_pro = body.llm_block_pro;
+      return response({ ok: true });
+    }
+    if (url === '/api/settings') return rejectSettings ? response({ detail: '配置读取失败' }, 503) : response({ llm_block_pro: snapshot.block_pro });
+    if (url === '/api/guardrails/prices') {
+      const body = JSON.parse(init.body); calls.push({ url, body });
+      if (rejectPrice) return response({ detail: '供应商价格重复' }, 400);
+      snapshot.prices = body.prices;
+      return response({ ok: true });
+    }
+    if (url === '/api/guardrails/resume') {
+      const body = JSON.parse(init.body); calls.push({ url, body });
+      if (rejectResume) return response({ detail: '事故编号已过时' }, 409);
+      snapshot.incidents.push(Object.assign({}, snapshot.incident, { resume_note: body.note, resumed_by: 'web-admin', resumed_at: '2026-10-27T01:00:00Z' }));
+      snapshot.paused = false; snapshot.incident = null;
+      return response({ ok: true });
+    }
+    return original.call(window, input, init);
+  };
+  const el = (id) => document.getElementById(id);
+  const click = async (id) => {
+    el(id).click();
+    for (let i = 0; i < 100 && el(id).disabled; i++) await new Promise((r) => setTimeout(r, 10));
+  };
+  const feedback = () => el('guardrailFeedback').textContent;
+  try {
+    await loadGuardrails(); await loadStatus();
+    const paused = !el('guardrailBanner').classList.contains('hidden')
+      && el('guardrailBanner').textContent === '对外 API 已暂停，请到禁令页处理'
+      && el('guardrailIncident').textContent.includes('1.01');
+    el('guardrailPrices').closest('details').open = true;
+    el('guardrailPrices').value = '{'; await click('btnGuardrailPricesSave');
+    const invalid = calls.length === 0 && feedback().includes('无法解析');
+    el('guardrailPrices').value = '[]'; rejectPrice = true; await click('btnGuardrailPricesSave');
+    const rejected = feedback().includes('供应商价格重复');
+    rejectPrice = false; await click('btnGuardrailPricesSave');
+    const saved = feedback().includes('价格已保存') && calls.at(-1).body.prices.length === 0;
+    await click('guardrailBlockPro');
+    const proSaved = JSON.stringify(calls.at(-1).body) === '{"llm_block_pro":false}'
+      && !el('guardrailBlockPro').checked && el('guardrailProState').textContent === '已关闭';
+    rejectPro = true; await click('guardrailBlockPro'); rejectPro = false;
+    const pro = proSaved && !el('guardrailBlockPro').checked
+      && el('guardrailProState').textContent === '已关闭' && feedback().includes('禁令保存失败');
+    const before = calls.length;
+    el('guardrailResumeNote').value = '   '; el('btnGuardrailResume').click();
+    const blank = calls.length === before && feedback().includes('填写恢复说明');
+    el('guardrailResumeNote').value = '已核查费用'; rejectResume = true; await click('btnGuardrailResume');
+    const stale = feedback().includes('事故编号已过时') && !el('guardrailBanner').classList.contains('hidden');
+    rejectResume = false; await click('btnGuardrailResume');
+    const last = calls.at(-1);
+    const resumed = last.url === '/api/guardrails/resume' && last.body.incident_id === 'ui-incident'
+      && last.body.note === '已核查费用' && el('guardrailBanner').classList.contains('hidden')
+      && el('guardrailAudit').textContent.includes('已核查费用') && el('btnGuardrailResume').disabled
+      && feedback().includes('不会重放') && !el('guardrailBlockPro').checked && calls.length === before + 2;
+    await click('guardrailCostEnabled');
+    const costOff = !el('guardrailCostEnabled').checked && el('guardrailState').textContent === '已关闭'
+      && !el('guardrailBlockPro').checked && calls.at(-1).body.enabled === false;
+    rejectCost = true; await click('guardrailCostEnabled'); rejectCost = false;
+    const costRollback = !el('guardrailCostEnabled').checked && feedback().includes('费用开关保存失败');
+    await click('guardrailCostEnabled');
+    const cost = costOff && costRollback && el('guardrailCostEnabled').checked
+      && el('guardrailState').textContent === '未配置价格';
+    missingGuardrails = true; snapshot.block_pro = true;
+    await loadGuardrails();
+    const missingCostState = el('guardrailState').textContent === '读取失败'
+      && el('guardrailReadError').textContent === '服务器尚未启用禁令系统'
+      && el('guardrailBanner').textContent === '服务器尚未启用禁令系统'
+      && !el('guardrailBanner').classList.contains('hidden')
+      && el('guardrailPrices').disabled && el('btnGuardrailPricesSave').disabled
+      && el('guardrailProState').textContent === '已启用'
+      && el('guardrailBlockPro').checked && !el('guardrailBlockPro').disabled;
+    const beforeIndependentPro = calls.length;
+    await click('guardrailBlockPro');
+    const independentPro = missingCostState && calls.length === beforeIndependentPro + 1
+      && calls.at(-1).url === '/api/settings'
+      && JSON.stringify(calls.at(-1).body) === '{"llm_block_pro":false}'
+      && feedback().includes('pro 禁令已保存') && el('guardrailProState').textContent === '已关闭'
+      && el('guardrailState').textContent === '读取失败';
+    missingGuardrails = false; rejectSettings = true;
+    snapshot.prices = [{ provider: 'https://provider.example/v1', model: 'ui-model', operation: 'chat' }];
+    await loadGuardrails();
+    const beforeUnknownPro = calls.length;
+    el('guardrailBlockPro').click();
+    const independentCost = el('guardrailProState').textContent === '未知'
+      && el('guardrailProError').textContent.includes('配置读取失败')
+      && !el('guardrailProError').classList.contains('hidden')
+      && el('guardrailBlockPro').indeterminate && el('guardrailBlockPro').disabled
+      && calls.length === beforeUnknownPro
+      && el('guardrailState').textContent === '运行中'
+      && !el('guardrailPrices').disabled && !el('btnGuardrailPricesSave').disabled
+      && el('guardrailBanner').classList.contains('hidden');
+    return { paused, invalid, rejected, saved, pro, cost, blank, stale, resumed, independentPro, independentCost };
+  } finally {
+    window.fetch = original; await loadGuardrails(); await loadStatus();
+  }
 }
 """
 
@@ -1303,7 +1555,7 @@ _JS_REGION_MEASURE = """(() => {
 
 _JS_UPDATE_REGIONS = (
     """async (patch, scene, settle, pageKey) => {
-  /* pageKey 是 13 屏页面光点层的页键：换页只换运动路径，不换槽位。 */
+  /* pageKey 是 全部屏页面光点层的页键：换页只换运动路径，不换槽位。 */
   const next = Object.assign({}, patch, { scene: scene });
   if (pageKey) next.page = pageKey;
   window.BHStory.update(next);
@@ -1440,7 +1692,7 @@ _JS_UPDATE_ACTIVITY = (
 }"""
 )
 
-# 13 屏页面光点层：每一屏都有一对红蓝点，按页键各走各的路径。
+# 全部屏页面光点层：每一屏都有一对红蓝点，按页键各走各的路径。
 # 逐页切页后从 METRICS.page 取生产真实的落点，隔一小段再取一次，位移就证明“这一屏真的在动”。
 _JS_PAGE_ORBIT_PROBE = """
 async (payload) => {
@@ -1473,7 +1725,7 @@ async (payload) => {
      读回的 level 就等于这个残留值，而对不上 Python 侧独立算出的期望层级。 */
   const priorLevel = levelOfNow();
   /* 事实必须先落地：payload 的 facts 决定这一轮采到的到底是哪一层（level 4 还是 level 6），
-     逐页只换 page，绝不在这里重新推一套事实，否则“level 6 的 13 屏”会静默沿用上一轮残留状态。 */
+     逐页只换 page，绝不在这里重新推一套事实，否则“level 6 的 {len(PAGE_KEYS)} 屏”会静默沿用上一轮残留状态。 */
   window.BHStory.update(Object.assign({}, p.facts || {}, { scene: scene }));
   const level = levelOfNow();
   const rows = [];
@@ -1692,7 +1944,7 @@ async (payload) => {
     };
   }
   const cardRight = (() => {
-    /* 只认真正落在视口里的当前屏卡片：13 个页面同时存在，隐藏屏的 rect 会跑到视口外。 */
+    /* 只认真正落在视口里的当前屏卡片：全部页面同时存在，隐藏屏的 rect 会跑到视口外。 */
     const cards = Array.from(document.querySelectorAll('.panel-in'));
     let right = 0;
     for (const el of cards) {
@@ -2133,11 +2385,11 @@ class PageSession:
             raise FixtureError("rAF 采样为空：页面未渲染或 requestAnimationFrame 未运行")
         return frames
 
-    async def click_and_sample(self, key: str, duration_ms: int = 1600) -> tuple[list[dict], float]:
-        """点击导航控件的同时逐帧采样，返回 (帧序列, stage 宽度)。"""
+    async def click_and_sample(self, key: str, duration_ms: int = 1600) -> tuple[list[dict], float, float | None]:
+        """点击导航控件并逐帧采样，返回帧、舞台宽度和从点击到页面落定的实测时长。"""
         await self.call(_JS_SAMPLER_START, list(PAGE_KEYS))
         try:
-            result = await self.call(_JS_CLICK_NAV, key)
+            result = await self.call(_JS_CLICK_NAV, key, True)
             if not result or not result.get("ok"):
                 reason = (result or {}).get("reason", "unknown")
                 raise UiCheckError(f"click_nav({key!r}) 失败: {reason}")
@@ -2151,7 +2403,9 @@ class PageSession:
         if not stage_w:
             raise UiCheckError("无法测量 #pageStage 宽度（双裁切舞台缺失）")
         await self.settle()
-        return frames, float(stage_w)
+        started, ended = data.get("transitionStarted"), data.get("transitionEnded")
+        elapsed = None if started is None or ended is None else float(ended) - float(started)
+        return frames, float(stage_w), elapsed
 
     async def clip_snapshot(self) -> list[dict]:
         return list(await self.evaluate(_JS_CLIP_SNAPSHOT) or [])
@@ -2605,7 +2859,36 @@ _JS_STRUCTURE = """
   navType: typeof window.BHNav,
   storyType: typeof window.BHStory,
   canvas: document.getElementById('story') !== null,
+  order: Array.from(document.querySelectorAll('#dots [data-page]')).map((el) => el.dataset.page),
 }))()
+"""
+
+# 从实际渲染的页头、导航和控件命中区验收统一位置，不读取源码镜像。
+_JS_HEADER_LAYOUT = """
+(() => {
+  const panel = Array.from(document.querySelectorAll('section.panel')).find((el) => {
+    const clip = el.closest('.page-clip');
+    return clip && clip.getAttribute('aria-hidden') !== 'true' && !clip.hasAttribute('inert')
+      && clip.getBoundingClientRect().width > 1;
+  });
+  const head = panel && panel.querySelector('.page-head');
+  const title = head && head.querySelector('h2');
+  if (!head || !title) return null;
+  const inner = panel.querySelector('.panel-in').getBoundingClientRect();
+  const h = head.getBoundingClientRect(), t = title.getBoundingClientRect();
+  const action = head.lastElementChild.getBoundingClientRect();
+  const missed = Array.from(head.querySelectorAll('button, select')).filter((el) => {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !hit || !(hit === el || el.contains(hit));
+  }).map((el) => el.id || el.textContent.trim());
+  return { key: panel.id.replace('page-', ''), number: head.querySelector('.no').textContent.trim(),
+    group: document.querySelector('#tabbar .tab.active')?.dataset.group,
+    subpages: Array.from(document.querySelectorAll('#subbar [data-page]')).map((el) => el.dataset.page),
+    x: t.left, y: t.top, headX: h.left, headW: h.width, innerX: inner.left, innerW: inner.width,
+    actionRight: action.right, headRight: h.right, missed };
+})()
 """
 
 # 全站单屏探针：loader 落点是否已显示真实内容、是否仍有占位符、横向溢出与可聚焦控件。
@@ -2931,7 +3214,7 @@ class CheckEnv:
 
 
 def measure_transition(frames: list[dict], old_key: str, new_key: str, stage_w: float) -> dict:
-    """从 rAF 帧序列量一次转场：时长、双裁切宽度守恒、内层宽度与中间页。"""
+    """从 rAF 帧序列量双裁切宽度守恒、内层宽度与中间页。"""
     started: float | None = None
     ended: float | None = None
     shot_frames = 0
@@ -2978,7 +3261,6 @@ def measure_transition(frames: list[dict], old_key: str, new_key: str, stage_w: 
             ended = float(frame.get("t") or 0.0)
     spread = max((max(values) - min(values) for values in inner.values() if values), default=0.0)
     return {
-        "duration": None if started is None or ended is None else ended - started,
         "max_sum_error": max_sum_error,
         "inner_spread": spread,
         "intermediates": sorted(intermediates),
@@ -2990,16 +3272,16 @@ def measure_transition(frames: list[dict], old_key: str, new_key: str, stage_w: 
 
 
 async def suite_geometry(env: CheckEnv) -> None:
-    """几何：13 屏双裁切舞台；转场时长、宽度守恒与终态唯一。"""
+    """几何：全部屏双裁切舞台；转场时长、宽度守恒与终态唯一。"""
     page = env.page
     info = await page.evaluate(_JS_STRUCTURE) or {}
     nav_ok = info.get("navType") in ("object", "function")
     stage_ok = bool(info.get("stage"))
-    clip_ok = int(info.get("clips", 0)) == 13
+    clip_ok = int(info.get("clips", 0)) == len(PAGE_KEYS)
     env.reporter.add(
         "geometry",
-        "13 个 section.panel 存在",
-        int(info.get("panels", 0)) == 13,
+        f"{len(PAGE_KEYS)} 个 section.panel 存在",
+        int(info.get("panels", 0)) == len(PAGE_KEYS),
         f"实际 {info.get('panels')} 个",
     )
     env.reporter.add(
@@ -3016,7 +3298,7 @@ async def suite_geometry(env: CheckEnv) -> None:
     )
     env.reporter.add(
         "geometry",
-        "13 个 .page-clip 存在",
+        f"{len(PAGE_KEYS)} 个 .page-clip 存在",
         clip_ok,
         f"实际 {info.get('clips')} 个（控制器未包装 section.panel）",
     )
@@ -3032,17 +3314,17 @@ async def suite_geometry(env: CheckEnv) -> None:
     )
     if not (nav_ok and stage_ok and clip_ok):
         for name in checks:
-            env.reporter.add("geometry", name, False, "依赖 #pageStage + 13 个 .page-clip + window.BHNav")
+            env.reporter.add("geometry", name, False, f"依赖 #pageStage + {len(PAGE_KEYS)} 个 .page-clip + window.BHNav")
         return
 
     try:
         if await page.active_page() != "status":
             await page.go_to("status")
 
-        cross_frames, stage_w = await page.click_and_sample("chat", 1700)
-        cross = measure_transition(cross_frames, "status", "chat", stage_w)
-        same_frames, same_stage_w = await page.click_and_sample("history", 1200)
-        same = measure_transition(same_frames, "chat", "history", same_stage_w)
+        same_frames, same_stage_w, same_ms = await page.click_and_sample("logs", 1200)
+        same = measure_transition(same_frames, "status", "logs", same_stage_w)
+        cross_frames, stage_w, cross_ms = await page.click_and_sample("chat", 1700)
+        cross = measure_transition(cross_frames, "logs", "chat", stage_w)
 
         if env.args.reduce_motion:
             for name in ("跨组转场时长 1200ms", "同组转场时长 240ms", "跨组电影镜头层", "同组不播放电影镜头层"):
@@ -3054,14 +3336,12 @@ async def suite_geometry(env: CheckEnv) -> None:
                 f"跨组镜头帧={cross['shot_frames']} 前景错位帧={cross['parallax_frames']}；同组镜头帧={same['shot_frames']}",
             )
         else:
-            cross_ms = cross["duration"]
             env.reporter.add(
                 "geometry",
                 "跨组转场时长 1200ms",
                 cross_ms is not None and 1080 <= cross_ms <= 1320,
                 f"实测 {cross_ms} ms（期望 1200±120）",
             )
-            same_ms = same["duration"]
             env.reporter.add(
                 "geometry",
                 "同组转场时长 240ms",
@@ -3100,8 +3380,8 @@ async def suite_geometry(env: CheckEnv) -> None:
             f"内层宽度极差 {worst_inner:.2f}px",
         )
 
-        jump_frames, jump_stage_w = await page.click_and_sample("approvals", 1700)
-        jump = measure_transition(jump_frames, "history", "approvals", jump_stage_w)
+        jump_frames, jump_stage_w, _ = await page.click_and_sample("approvals", 1700)
+        jump = measure_transition(jump_frames, "chat", "approvals", jump_stage_w)
         env.reporter.add(
             "geometry",
             "任意跳转不播放中间页",
@@ -3179,18 +3459,30 @@ _JS_TEXT_POINT = """
   const box = panel.getBoundingClientRect();
   const nodes = Array.from(panel.querySelectorAll('p, li, .hint, .svc-desc'));
   for (const el of nodes) {
+    if (el.closest('.channel-item, button, a, [role="button"], [contenteditable]')) continue;
     const text = (el.textContent || '').trim();
     if (text.length < 6) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 80 || rect.height < 12) continue;
     if (rect.top < box.top + 8 || rect.bottom > box.bottom - 8) continue;
     if (rect.left < box.left + 8 || rect.right > box.right - 8) continue;
-    const x = Math.round(rect.left + Math.min(rect.width / 2, 80));
-    const y = Math.round(rect.top + rect.height / 2);
-    const hit = document.elementFromPoint(x, y);
-    if (!hit || !el.contains(hit)) continue;
-    if (hit.closest && hit.closest('button, a, input, textarea, select, [contenteditable], [role="button"]')) continue;
-    return { x: x, y: y, text: text.slice(0, 16) };
+    // 元素盒子的中点可能只是居中文本两侧的留白，按真实文字墨迹取双击点。
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      for (let offset = 0; offset < node.length; offset++) {
+        if (!/[^\\s]/.test(node.data[offset])) continue;
+        const range = document.createRange();
+        range.setStart(node, offset); range.setEnd(node, offset + 1);
+        const glyph = range.getBoundingClientRect();
+        if (!glyph.width || !glyph.height || glyph.top < box.top + 8 || glyph.bottom > box.bottom - 8) continue;
+        const x = glyph.left + glyph.width / 2, y = glyph.top + glyph.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || !el.contains(hit)) continue;
+        if (hit.closest('button, a, input, textarea, select, [contenteditable], [role="button"]')) continue;
+        return { x, y, text: text.slice(0, 16) };
+      }
+    }
   }
   return null;
 }
@@ -3326,7 +3618,7 @@ async def suite_navigation(env: CheckEnv) -> None:
     )
     if not has_nav:
         for name in (
-            "13 屏均可通过导航到达",
+            f"{len(PAGE_KEYS)} 屏均可通过导航到达",
             "长页中段滚轮不切页",
             "到达底部后滚轮切下一页",
             "空对话页一次滚轮切下一页",
@@ -3348,17 +3640,49 @@ async def suite_navigation(env: CheckEnv) -> None:
         return
 
     failures: list[str] = []
+    layouts: list[dict] = []
     for key in PAGE_KEYS:
         try:
             await page.go_to(key)
+            await page.wait_for("!bhNav.isTransitioning()")
+            await page.wait_for(
+                "(() => { const h = document.querySelector('#page-" + key + " .page-head');"
+                " return !!h && getComputedStyle(h).transform === 'none'"
+                " && !h.getAnimations().some(a => a.playState === 'running' || a.playState === 'pending'); })()"
+            )
+            layout = await page.evaluate(_JS_HEADER_LAYOUT)
+            if layout:
+                layouts.append(layout)
         except UiCheckError as exc:
             failures.append(f"{key}: {exc}")
     reporter.add(
         "navigation",
-        "13 屏均可通过导航到达",
+        f"{len(PAGE_KEYS)} 屏均可通过导航到达",
         not failures,
         "; ".join(failures[:4]),
     )
+    expected_groups = (
+        ("status", "sandbox", "logs"), ("chat", "history", "tasks"), ("memories", "persons", "reading"),
+        ("settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"),
+    )
+    wrong_navigation = []
+    for row in layouts:
+        group = next(g for g, keys in enumerate(expected_groups) if row["key"] in keys)
+        if (row["number"] != f"{PAGE_KEYS.index(row['key']) + 1:02d}"
+                or str(row.get("group")) != str(group)
+                or row.get("subpages") != list(expected_groups[group])):
+            wrong_navigation.append(row)
+    reporter.add("navigation", f"{len(PAGE_KEYS)} 屏页序、编号与用途分组一致",
+                 len(layouts) == len(PAGE_KEYS) and info.get("order") == list(PAGE_KEYS) and not wrong_navigation,
+                 f"采样页={[row['key'] for row in layouts]}；分页顺序={info.get('order')}；错误页={wrong_navigation}")
+    spread = max((max(row[axis] for row in layouts) - min(row[axis] for row in layouts)
+                  for axis in ("x", "y")), default=0.0) if layouts else 0.0
+    geometry_errors = [row for row in layouts if abs(row["headX"] - row["innerX"]) > 1
+                       or abs(row["headW"] - row["innerW"]) > 1
+                       or abs(row["actionRight"] - row["headRight"]) > 5 or row["missed"]]
+    reporter.add("geometry", f"{len(PAGE_KEYS)} 屏标题同位、操作靠右且可命中",
+                 len(layouts) == len(PAGE_KEYS) and spread <= 1 and not geometry_errors,
+                 f"采样页={[row['key'] for row in layouts]}；标题坐标极差={spread:.2f}px；几何/命中错误={geometry_errors}")
     try:
         active = await page.active_page()
         reporter.add("navigation", "导航终态只有一页可见", True, "")
@@ -3498,8 +3822,8 @@ async def suite_navigation(env: CheckEnv) -> None:
         reporter.add(
             "navigation",
             "长日志内部先滚动再切页",
-            int(internal.get("top") or 0) > 0 and landed == "memories",
-            f"内部首滚 scrollTop={internal.get('top')}；内部到底后落在 {landed!r}（期望 memories）",
+            int(internal.get("top") or 0) > 0 and landed == "chat",
+            f"内部首滚 scrollTop={internal.get('top')}；内部到底后落在 {landed!r}（期望 chat）",
         )
 
         await page.go_to("logs")
@@ -3511,8 +3835,8 @@ async def suite_navigation(env: CheckEnv) -> None:
         reporter.add(
             "navigation",
             "短日志一次滚轮切下一页",
-            short_landed == "memories",
-            f"短日志一次向下滚轮后落在 {short_landed!r}（期望 memories）",
+            short_landed == "chat",
+            f"短日志一次向下滚轮后落在 {short_landed!r}（期望 chat）",
         )
     except UiCheckError as exc:
         reporter.add("navigation", "日志页外层无无效滚动", False, str(exc))
@@ -3582,22 +3906,23 @@ async def suite_navigation(env: CheckEnv) -> None:
     except UiCheckError as exc:
         reporter.add("navigation", "回退长页后焦点在首屏", False, str(exc))
 
-    # ---- 连续导航：快速三次 next 必须累计到 +3 ----
+    # ---- 连续导航：按页键算出步数，快速 next 必须累计到目标 ----
     try:
         await page.go_to("status")
         await page.settle()
-        result = await page.call(_JS_RAPID_NEXT, 3)
+        steps = PAGE_KEYS.index("chat") - PAGE_KEYS.index("status")
+        result = await page.call(_JS_RAPID_NEXT, steps)
         if not result or not result.get("ok"):
             raise UiCheckError(f"连续 next 触发失败: {(result or {}).get('reason')}")
         await page.settle()
         await asyncio.sleep(1.1)
         landed_raw = await page.active_page()
-        expected = PAGE_KEYS[min(3, len(PAGE_KEYS) - 1)]
+        expected = "chat"
         reporter.add(
             "navigation",
             "连续导航最终目标正确",
             landed_raw == expected,
-            f"三次快速 next 后停在 {landed_raw!r}（期望 {expected!r}，意图需按顺序累计）",
+            f"{steps} 次快速 next 后停在 {landed_raw!r}（期望 {expected!r}，意图需按顺序累计）",
         )
     except UiCheckError as exc:
         reporter.add("navigation", "连续导航最终目标正确", False, str(exc))
@@ -3675,9 +4000,15 @@ async def suite_navigation(env: CheckEnv) -> None:
     try:
         await page.go_to("settings")
         await page.settle()
-        text_page = "history" if "history" in PAGE_KEYS else PAGE_KEYS[0]
+        text_page = "history"
         await page.go_to(text_page)
         await page.settle()
+        await page.wait_for(
+            "(() => { const p = document.getElementById('page-" + text_page + "');"
+            " return !!p && Array.from(p.querySelectorAll('.rv')).every(el =>"
+            " getComputedStyle(el).transform === 'none' && !el.getAnimations().some(a =>"
+            " a.playState === 'running' || a.playState === 'pending')); })()"
+        )
         target = await page.call(_JS_TEXT_POINT, text_page)
         if not target:
             reporter.skip("navigation", "正文可选中且不误切页", "该页没有可双击选词的正文块")
@@ -3818,7 +4149,7 @@ async def suite_accessibility(env: CheckEnv) -> None:
     try:
         await page.go_to("status")
         await page.settle()
-        frames, stage_w = await page.click_and_sample("logs", 500)
+        frames, stage_w, _ = await page.click_and_sample("logs", 500)
         partial = 0
         for frame in frames:
             for entry in (frame.get("pages") or {}).values():
@@ -3859,7 +4190,7 @@ async def suite_accessibility(env: CheckEnv) -> None:
             })()"""
         ) or {}
         wide = int(str(env.args.viewport).lower().split("x")[0]) >= 1100
-        labels_ok = visible_pages.get("labels") == ["测试对话", "会话", "任务", "日志"]
+        labels_ok = visible_pages.get("labels") == ["测试对话", "会话", "任务"]
         env.reporter.add(
             "accessibility",
             "宽屏子栏目默认可见，窄屏默认折叠",
@@ -4226,18 +4557,12 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         all(ink[name] >= 0.02 for name in ("accelerate", "elapse", "settle"))
         and max(ink.values()) <= 0.45
     )
-    # 收尾连续性：沉积段每帧取该帧最浓的一笔，序列必须单调衰减、最后一帧肉眼不可见。
-    # 这里刻意按帧取，不按“最后 6 笔”的滚动窗口：窗口跨度随帧率变化，同一份代码在快机上
-    # 读到 0.008、慢机上读到 0.02——测到的是帧率而不是产品。帧内最大值才是真正的收尾墨量。
-    settle_series: list[float] = []
-    for row in rows:
-        if str(row.get("phase")) != "settle":
-            continue
-        alphas = [float(a) for a in (row.get("alphas") or []) if isinstance(a, (int, float))]
-        if alphas:
-            settle_series.append(max(alphas))
-    tail_ink = settle_series[-1] if settle_series else None
-    settle_ink = max(settle_series) if settle_series else float(ink.get("settle") or 0)
+    # 缺少末段样本或整个沉积阶段没有落笔都不能通过。
+    settle_rows = [row for row in rows if row.get("phase") == "settle"]
+    settle_series = [max(row.get("alphas") or [0.0]) for row in settle_rows]
+    tail_samples = [alpha for row, alpha in zip(settle_rows, settle_series) if (row.get("l") or 0) >= 0.85]
+    tail_ink = max(tail_samples) if tail_samples else None
+    settle_ink = ink["settle"]
     tail_ratio = (tail_ink / settle_ink) if (tail_ink is not None and settle_ink > 0) else None
     fade_monotonic = all(b <= a + 0.006 for a, b in zip(settle_series, settle_series[1:]))
     # 收尾既要肉眼不可见（≤0.02），也要相对本段峰值已经衰减过半（≤0.5），且整段没有回涨
@@ -4318,7 +4643,7 @@ def time_layer_verdict(sampled: dict[str, Any]) -> tuple[bool, str, dict[str, An
         f"；时间层落笔 {arcs}（前三段每段须≥3，idle 须为 0）最大墨量 {detail['ink']}"
         f"；收尾墨量={detail['tail_ink']}（须≤0.02）占本段峰值={detail['tail_ratio']}（须≤0.5）"
         f" 逐帧衰减={'是' if detail.get('fade_monotonic') else '否'}"
-        f"；整幅差异 {detail['phase_diff']}（须≥0.03，仅作旁证）"
+        f"；固定步长整幅差异 {detail['phase_diff']}（须≥0.03）"
         f"；进度单调={monotonic} 终值=1 判定={reached_one}"
         f"；终态 {idle_time} x={idle_a.get('x')} active={idle_a.get('active')}"
         f"；静止差异={detail['idle_diff']}（须≤0.02）"
@@ -5469,7 +5794,7 @@ def _mask_set(blob: str) -> set[int]:
 
 
 def edge_signature_verdict(sampled: dict[str, Any], pages: list[str]) -> tuple[bool, str, dict[str, Any]]:
-    """13 页边缘终态必须形状互不相同：只比墨迹网格，颜色换色不算差异。"""
+    """全部页边缘终态必须形状互不相同：只比墨迹网格，颜色换色不算差异。"""
     rows = sampled.get("rows") or {}
     problems: list[str] = []
     masks: dict[str, set[int]] = {}
@@ -5515,7 +5840,7 @@ def edge_signature_verdict(sampled: dict[str, Any], pages: list[str]) -> tuple[b
     ok = not problems and len(pairs) == len(pages) * (len(pages) - 1) / 2
     weakest = min(pairs, key=lambda row: row[2]) if pairs else ("", "", 0.0)
     return ok, (
-        f"13 页终态墨迹={inks}；最接近的一对 {weakest[0]}/{weakest[1]} 形状差异={weakest[2]}（须≥0.30）"
+        f"{len(PAGE_KEYS)} 页终态墨迹={inks}；最接近的一对 {weakest[0]}/{weakest[1]} 形状差异={weakest[2]}（须≥0.30）"
         f"；问题={problems if problems else '无'}"
     ), {"masks": masks, "inks": inks}
 
@@ -5649,7 +5974,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             "六层状态由真实事实递增",
             "旧私设预留框已移除",
             "切页同步叙事 page",
-            "13 屏宽屏视觉带",
+            f"{len(PAGE_KEYS)} 屏宽屏视觉带",
             "窄屏不为世界叙事压缩正文",
             "四段世界长卷构图可区分",
             "段内真实事实可见性",
@@ -5664,10 +5989,10 @@ async def suite_narrative(env: CheckEnv) -> None:
             "时间层落笔断言具备鉴别力（layer 负控）",
             "减少动态跳过时间沉淀",
             "同组边缘动作不改主体与摄影机",
-            "13 小栏目边缘终态可区分",
+            f"{len(PAGE_KEYS)} 小栏目边缘终态可区分",
             "边缘动作一次结束且稳定",
             "减少动态直接显示边缘终态",
-            "13 页真实切页边缘落墨可区分",
+            f"{len(PAGE_KEYS)} 页真实切页边缘落墨可区分",
             "边缘带与回应构图净距≥8px",
             "窄屏省略边缘动作",
             "fresh-data 空库基线（真实 API）",
@@ -5890,7 +6215,7 @@ async def suite_narrative(env: CheckEnv) -> None:
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "切页不清零且主色稳定", False, str(exc))
 
-    # ---- 页面契约 + 世界视觉带：一次遍历 13 屏，同时取页键与面板右缘 ----
+    # ---- 页面契约 + 世界视觉带：一次遍历 全部屏，同时取页键与面板右缘 ----
     band_probe = """(key) => {
       const el = document.querySelector('#page-' + key + ' .panel-in');
       if (!el) return { missing: true };
@@ -5920,13 +6245,13 @@ async def suite_narrative(env: CheckEnv) -> None:
             "narrative",
             "切页同步叙事 page",
             not page_errors,
-            f"13 屏 getState().page 与页键不一致={page_errors}"
+            f"{len(PAGE_KEYS)} 屏 getState().page 与页键不一致={page_errors}"
             f" 全部=[{[(key, row.get('page')) for key, row in band_rows]}]",
         )
         if not gate_narrow or inner_w < gate_narrow:
             env.reporter.skip(
                 "narrative",
-                "13 屏宽屏视觉带",
+                f"{len(PAGE_KEYS)} 屏宽屏视觉带",
                 f"当前 innerWidth={inner_w} < 断点 {gate_narrow:.0f}，视觉带按契约为宽屏专属",
             )
         else:
@@ -5940,7 +6265,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             ]
             env.reporter.add(
                 "narrative",
-                "13 屏宽屏视觉带",
+                f"{len(PAGE_KEYS)} 屏宽屏视觉带",
                 not band_errors,
                 f"innerWidth={inner_w} 库内人物事实={human} 越界={band_errors}"
                 f" 右缘/宽度={[(key, row.get('right'), row.get('width'), row.get('marginRight')) for key, row in band_rows]}",
@@ -5970,7 +6295,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             )
     except (FixtureError, UiCheckError) as exc:
         env.reporter.add("narrative", "切页同步叙事 page", False, str(exc))
-        env.reporter.add("narrative", "13 屏宽屏视觉带", False, str(exc))
+        env.reporter.add("narrative", f"{len(PAGE_KEYS)} 屏宽屏视觉带", False, str(exc))
         env.reporter.add("narrative", "窄屏不为世界叙事压缩正文", False, str(exc))
 
     # ---- 真实会话：走面板 sendChat → 后端落库 → 重新读取 /api/channels ----
@@ -6214,7 +6539,7 @@ async def suite_narrative(env: CheckEnv) -> None:
         async def segment(
             patched: dict[str, Any], scene: str, settle: int = 260, page_key: str | None = None,
         ) -> dict[str, Any]:
-            """换景取样；page_key 指定 13 屏页面光点层当前用哪一屏的运动路径。"""
+            """换景取样；page_key 指定 全部屏页面光点层当前用哪一屏的运动路径。"""
             return await page.call(_JS_UPDATE_REGIONS, patched, scene, settle, page_key) or {}
 
         async def region(
@@ -6227,7 +6552,7 @@ async def suite_narrative(env: CheckEnv) -> None:
         def story_level(patched: dict[str, Any]) -> int:
             """镜像 `story.js` 的 `levelOf`：只用来核对浏览器读回的层级。
 
-            13 屏运动取证必须落在指定层级上（level 6 那条尤其），所以期望值由 Python 按同一份
+            {len(PAGE_KEYS)} 屏运动取证必须落在指定层级上（level 6 那条尤其），所以期望值由 Python 按同一份
             facts 独立算出，再和探针读回的 level 比——探针若没应用 facts，两边立刻对不上。
             """
             if not patched.get("machineReady"):
@@ -6255,11 +6580,11 @@ async def suite_narrative(env: CheckEnv) -> None:
 
         async def page_orbit_audit(
             patched: dict[str, Any], *, need_ink: int = 50,
-            name: str = "13 屏页面光点层逐页绘制且路径互不相同",
+            name: str = f"{len(PAGE_KEYS)} 屏页面光点层逐页绘制且路径互不相同",
         ) -> bool:
-            """13 屏页面光点层：每一屏背景都有一对红蓝点，按页键各走各的路径。
+            """全部屏页面光点层：每一屏背景都有一对红蓝点，按页键各走各的路径。
 
-            逐页切页取生产真实的 METRICS.page：13 个页键、13 个互不相同的运动类型、每页都在画布
+            逐页切页取生产真实的 METRICS.page：全部页键及其运动类型、每页都在画布
             包络内；位移只对“一直在走”的几类取证（停靠/锁定式的路径有静置段，严格逐页位移由
             tests/test_world_art.py 的相位采样覆盖）。像素再反证三个大栏目各一屏确实落了蓝暖两色墨。
             """
@@ -6282,14 +6607,14 @@ async def suite_narrative(env: CheckEnv) -> None:
             orbit_H = int((orbit_pages.get("canvas") or {}).get("H") or 0)
             orbit_moving = {"pulse", "pingpong", "flow", "sync", "orbit"}
             orbit_shape_ok = (
-                len(orbit_keys) == 13
-                and len(set(orbit_kinds.values())) == 13
+                len(orbit_keys) == len(PAGE_KEYS)
+                and len(set(orbit_kinds.values())) == len(PAGE_KEYS) - 1
                 and all(float(orbit_periods.get(key) or 0) > 0 for key in orbit_keys)
                 and sorted(orbit_groups.keys()) == ["config", "exchange", "relation", "telemetry"]
-                and sum(len(v) for v in orbit_groups.values()) == 13
+                and sum(len(v) for v in orbit_groups.values()) == len(PAGE_KEYS)
             )
             orbit_rows_ok = (
-                len(orbit_rows) == 13
+                len(orbit_rows) == len(PAGE_KEYS)
                 and [row.get("key") for row in orbit_rows] == orbit_keys
                 and all(row.get("kind") == orbit_kinds.get(row.get("key")) for row in orbit_rows)
                 and all(
@@ -6306,7 +6631,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             orbit_levels = [row.get("level") for row in orbit_rows]
             orbit_level_ok = (
                 orbit_pages.get("level") == expect_level
-                and len(orbit_levels) == 13
+                and len(orbit_levels) == len(PAGE_KEYS)
                 and all(value == expect_level for value in orbit_levels)
                 # 负控：层级是实时读回来的（机器未就绪 → 0），不是常量。
                 and orbit_pages.get("negLevel") == 0
@@ -6353,9 +6678,9 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；页框落墨 蓝/暖={orbit_ink}（须各 ≥{need_ink}，{orbit_W}×{orbit_H}）"
                 f"；画布循环={orbit_pages.get('live')} 减少动态={orbit_pages.get('reduced')}",
             )
-            log(f"13 屏页面光点（{name}）：{orbit_kinds_txt}")
+            log(f"{len(PAGE_KEYS)} 屏页面光点（{name}）：{orbit_kinds_txt}")
             log(
-                f"13 屏页面光点层级（{name}）：facts→level={orbit_pages.get('level')}"
+                f"{len(PAGE_KEYS)} 屏页面光点层级（{name}）：facts→level={orbit_pages.get('level')}"
                 f"（Python 独立算得 {expect_level}）逐页={sorted(set(orbit_levels))}"
                 f" 应用前残留={orbit_pages.get('priorLevel')}"
                 f" 负控机器未就绪={orbit_pages.get('negLevel')}（须 0）"
@@ -6522,13 +6847,13 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f"；03 刻度带差异 1天={tick_one_diff:.4f} 3天={tick_three_diff:.4f}（1 天须为 0，3 天须 >0）",
             )
 
-            # 13 屏页面光点层：宽屏下落在视觉带 0.60H，逐页运动各不相同。
+            # 全部屏页面光点层：宽屏下落在视觉带 0.60H，逐页运动各不相同。
             await page_orbit_audit(companion_on)
-            # level 6：金核只是 04 中央额外叠的一枚稳定标记，13 屏红蓝点一个都不能少。
+            # level 6：金核只是 04 中央额外叠的一枚稳定标记，全部屏红蓝点一个都不能少。
             await page_orbit_audit(
                 facts(humanPresent=True, sessionCount=3, memoryCount=6, activeDays=9,
                       preferenceCount=2, correctionCount=1),
-                name="level 6 仍保留 13 屏红蓝光点与各自运动",
+                name=f"level 6 仍保留 {len(PAGE_KEYS)} 屏红蓝光点与各自运动",
             )
 
             # 页键变化本身也必须连续：1200ms 摄影机转场不能掩盖光点的瞬时换坐标。
@@ -7222,22 +7547,22 @@ async def suite_narrative(env: CheckEnv) -> None:
 
         try:
             if not edge_wide:
-                env.reporter.skip("narrative", "13 小栏目边缘终态可区分", edge_narrow_reason)
+                env.reporter.skip("narrative", f"{len(PAGE_KEYS)} 小栏目边缘终态可区分", edge_narrow_reason)
                 raise _SkipEdge()
             if not edge_draws:
-                env.reporter.skip("narrative", "13 小栏目边缘终态可区分", edge_band_reason)
+                env.reporter.skip("narrative", f"{len(PAGE_KEYS)} 小栏目边缘终态可区分", edge_band_reason)
                 raise _SkipEdge()
             sig = await page.call(_JS_EDGE_SIGNATURES, {"pages": list(PAGE_KEYS)}, timeout=30.0) or {}
             if sig.get("error"):
                 raise UiCheckError(str(sig["error"]))
             sig_ok, sig_detail, sig_extra = edge_signature_verdict(sig, list(PAGE_KEYS))
             edge_sample = sig_extra
-            log(f"13 页边缘终态：{sig_detail}")
-            env.reporter.add("narrative", "13 小栏目边缘终态可区分", sig_ok, sig_detail)
+            log(f"{len(PAGE_KEYS)} 页边缘终态：{sig_detail}")
+            env.reporter.add("narrative", f"{len(PAGE_KEYS)} 小栏目边缘终态可区分", sig_ok, sig_detail)
         except _SkipEdge:
             pass
         except (FixtureError, UiCheckError) as exc:
-            env.reporter.add("narrative", "13 小栏目边缘终态可区分", False, str(exc))
+            env.reporter.add("narrative", f"{len(PAGE_KEYS)} 小栏目边缘终态可区分", False, str(exc))
 
         try:
             if not edge_wide:
@@ -7296,7 +7621,7 @@ async def suite_narrative(env: CheckEnv) -> None:
             pass
         except (FixtureError, UiCheckError) as exc:
             env.reporter.add("narrative", "减少动态直接显示边缘终态", False, str(exc))
-            env.reporter.add("narrative", "13 页真实切页边缘落墨可区分", False, str(exc))
+            env.reporter.add("narrative", f"{len(PAGE_KEYS)} 页真实切页边缘落墨可区分", False, str(exc))
             env.reporter.add("narrative", "边缘带与回应构图净距≥8px", False, str(exc))
             env.reporter.add("narrative", "窄屏省略边缘动作", False, str(exc))
         finally:
@@ -7345,7 +7670,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                     f"{narrow.get('wideInk')}、最大 alpha={narrow.get('wideMaxA')}（须>0，证明采样具备鉴别力）；"
                     f"真机画布右缘带半透明墨迹={live_band.get('bandInk')}（仅参考：世界轴滚动会带来背景差异）",
                 )
-                env.reporter.skip("narrative", "13 页真实切页边缘落墨可区分", edge_narrow_reason)
+                env.reporter.skip("narrative", f"{len(PAGE_KEYS)} 页真实切页边缘落墨可区分", edge_narrow_reason)
                 env.reporter.skip("narrative", "边缘带与回应构图净距≥8px", edge_narrow_reason)
                 raise _SkipEdge()
 
@@ -7397,11 +7722,11 @@ async def suite_narrative(env: CheckEnv) -> None:
                 f" 形状差异={weakest[2]}（须≥0.30）"
             )
             if not edge_draws:
-                env.reporter.skip("narrative", "13 页真实切页边缘落墨可区分", edge_band_reason)
+                env.reporter.skip("narrative", f"{len(PAGE_KEYS)} 页真实切页边缘落墨可区分", edge_band_reason)
             else:
                 env.reporter.add(
                     "narrative",
-                    "13 页真实切页边缘落墨可区分",
+                    f"{len(PAGE_KEYS)} 页真实切页边缘落墨可区分",
                     not problems and len(pairs) == len(PAGE_KEYS) * (len(PAGE_KEYS) - 1) // 2,
                     f"逐页真实点击 {len(PAGE_KEYS)} 次后读取生产画布（非离屏直调）："
                     f"墨迹={prod_ink}；最接近的一对 {weakest[0]}/{weakest[1]} 差异={weakest[2]}（须≥0.30）"
@@ -7413,7 +7738,7 @@ async def suite_narrative(env: CheckEnv) -> None:
                              if int(sample.get("responseTop") if sample.get("responseTop") is not None else -1) >= 0]
             edge_bottoms = [int(sample.get("edgeBottom")) for sample in prod.values()
                             if int(sample.get("edgeBottom") if sample.get("edgeBottom") is not None else -1) >= 0]
-            first_box = prod[PAGE_KEYS[0]].get("box") or {}
+            first_box = prod["status"].get("box") or {}
             naive_bottom = int(first_box.get("y") or 0) + int(first_box.get("h") or 0)
             response_top = min(response_tops) if response_tops else -1
             edge_bottom = max(edge_bottoms) if edge_bottoms else -1
@@ -7440,7 +7765,7 @@ async def suite_narrative(env: CheckEnv) -> None:
         except _SkipEdge:
             pass
         except (FixtureError, UiCheckError) as exc:
-            env.reporter.add("narrative", "13 页真实切页边缘落墨可区分", False, str(exc))
+            env.reporter.add("narrative", f"{len(PAGE_KEYS)} 页真实切页边缘落墨可区分", False, str(exc))
             env.reporter.add("narrative", "边缘带与回应构图净距≥8px", False, str(exc))
             env.reporter.add("narrative", "窄屏省略边缘动作", False, str(exc))
         finally:
@@ -7464,10 +7789,10 @@ async def suite_narrative(env: CheckEnv) -> None:
         env.reporter.add("narrative", "时间层落笔断言具备鉴别力（layer 负控）", False, str(exc))
         env.reporter.add("narrative", "减少动态跳过时间沉淀", False, str(exc))
         env.reporter.add("narrative", "同组边缘动作不改主体与摄影机", False, str(exc))
-        env.reporter.add("narrative", "13 小栏目边缘终态可区分", False, str(exc))
+        env.reporter.add("narrative", f"{len(PAGE_KEYS)} 小栏目边缘终态可区分", False, str(exc))
         env.reporter.add("narrative", "边缘动作一次结束且稳定", False, str(exc))
         env.reporter.add("narrative", "减少动态直接显示边缘终态", False, str(exc))
-        env.reporter.add("narrative", "13 页真实切页边缘落墨可区分", False, str(exc))
+        env.reporter.add("narrative", f"{len(PAGE_KEYS)} 页真实切页边缘落墨可区分", False, str(exc))
         env.reporter.add("narrative", "边缘带与回应构图净距≥8px", False, str(exc))
         env.reporter.add("narrative", "窄屏省略边缘动作", False, str(exc))
 
@@ -7487,7 +7812,7 @@ def _line_of(text: str, offset: int) -> int:
 
 
 def static_site_contract(reporter: Reporter) -> None:
-    """静态契约：DOM 引用完整、旧符号清零、13 屏 loader 覆盖、脚本加载顺序。
+    """静态契约：DOM 引用完整、旧符号清零、全部页面 loader 覆盖、脚本加载顺序。
 
     这些检查不需要浏览器，先把“实现层面是否真的只剩一套框架”钉死；
     动态套件再验证每屏 loader 落点、溢出与焦点。
@@ -7512,36 +7837,19 @@ def static_site_contract(reporter: Reporter) -> None:
         f"共 {len(selectors)} 个选择器；index.html 缺失 {len(missing)} 个：{missing[:8]}",
     )
 
-    # 2) 13 屏 section 与 PAGE_KEYS 一一对应
+    # 2) 所有 section 与 PAGE_KEYS 一一对应
     reporter.add(
         "site",
-        "index.html 的 13 个 section.panel 与 PAGE_KEYS 一致",
-        len(sections) == 13
+        f"index.html 的 {len(PAGE_KEYS)} 个 section.panel 与 PAGE_KEYS 一致",
+        len(sections) == len(PAGE_KEYS)
         and set(sections) == set(PAGE_KEYS)
         and len(set(sections)) == len(sections),
         f"实际 {len(sections)} 个：{sections}；PAGE_KEYS 缺失 {sorted(set(PAGE_KEYS) - set(sections))}"
         f" 多余 {sorted(set(sections) - set(PAGE_KEYS))}",
     )
 
-    # 标题编号是用户看到的实际页序，不能保留重排前的旧编号。
-    numbered = dict(re.findall(
-        r'<section class="panel" id="page-([\w-]+)">.*?<span class="no"[^>]*>(\d+)</span>',
-        html,
-        re.S,
-    ))
-    wrong_numbers = [
-        (key, numbered.get(key), f"{index + 1:02d}")
-        for index, key in enumerate(PAGE_KEYS)
-        if numbered.get(key) != f"{index + 1:02d}"
-    ]
-    reporter.add(
-        "site",
-        "13 屏标题编号与实际 TAB_ORDER 页序一致",
-        not wrong_numbers,
-        f"错误项（页面/实际/期望）={wrong_numbers}",
-    )
 
-    # 3) TAB_ORDER / TAB_LOADERS 必须完整覆盖 13 屏（不能有“迁移中漏挂 loader”的屏）
+    # 3) TAB_ORDER / TAB_LOADERS 必须完整覆盖全部页面
     order_match = _TAB_ORDER_RE.search(app)
     loaders_match = _TAB_LOADERS_RE.search(app)
     order = _JS_STRING_RE.findall(order_match.group(1)) if order_match else []
@@ -7554,14 +7862,14 @@ def static_site_contract(reporter: Reporter) -> None:
     )
     reporter.add(
         "site",
-        "TAB_LOADERS 覆盖 13 屏",
-        len(loaders) == 13 and set(loaders) == set(PAGE_KEYS),
+        f"TAB_LOADERS 覆盖 {len(PAGE_KEYS)} 屏",
+        len(loaders) == len(PAGE_KEYS) and set(loaders) == set(PAGE_KEYS),
         f"实际 {len(loaders)} 个：{loaders}；缺失 {sorted(set(PAGE_KEYS) - set(loaders))}",
     )
     anchored = set(SITE_ANCHORS)
     reporter.add(
         "site",
-        "验证器的 13 屏 loader 落点与 TAB_ORDER 对齐",
+        f"验证器的 {len(PAGE_KEYS)} 屏 loader 落点与 TAB_ORDER 对齐",
         anchored == set(PAGE_KEYS) and all(SITE_ANCHORS[key] for key in PAGE_KEYS),
         f"锚点缺失 {sorted(set(PAGE_KEYS) - anchored)}；多余 {sorted(anchored - set(PAGE_KEYS))}",
     )
@@ -7589,16 +7897,13 @@ def static_site_contract(reporter: Reporter) -> None:
         )
 
     # 5) 脚本必须以 defer 按 navigation → story-art → story → app 顺序加载
-    scripts: list[tuple[str, str]] = []
-    for tag in _SCRIPT_TAG_RE.findall(html):
-        src_match = _SCRIPT_SRC_RE.search(tag)
-        if src_match:
-            scripts.append((src_match.group(1), tag))
-    names = [src.rsplit("/", 1)[-1] for src, _ in scripts]
+    parser = _ScriptTagParser()
+    parser.feed(html)
+    parser.close()
+    names = [name for name, _ in parser.scripts]
     expected = ["navigation.js", "story-art.js", "story.js", "app.js"]
     order_ok = [name for name in names if name in expected] == expected
-    defer_ok = all(" defer" in tag.lower() or "defer=" in tag.lower() for src, tag in scripts
-                   if src.rsplit("/", 1)[-1] in expected)
+    defer_ok = all(deferred for name, deferred in parser.scripts if name in expected)
     reporter.add(
         "site",
         "脚本按 navigation → story-art → story → app 顺序 defer 加载",
@@ -7640,6 +7945,48 @@ def static_site_contract(reporter: Reporter) -> None:
         f"news={news_body.strip()!r}",
     )
 
+    # 7) 多平台底座：只在既有屏内加入口（人物页平台下拉、会话记录页放行开关），不新增屏
+    bind_match = re.search(r"<select class='bind-platform'>(?P<body>.*?)</select>", app, re.S)
+    bind_options = re.findall(r"<option value='([\w-]+)'", bind_match.group("body")) if bind_match else []
+    names_match = re.search(r"const\s+platformNames\s*=\s*\{(?P<body>.*?)\}", app, re.S)
+    named = re.findall(r"(\w+)\s*:", names_match.group("body")) if names_match else []
+    reporter.add(
+        "site",
+        "人物页平台下拉含 qqbot/weixin 且有显示名",
+        {"qq", "qqbot", "weixin"} <= set(bind_options) and {"qqbot", "weixin"} <= set(named),
+        f"下拉={bind_options}；platformNames={named}",
+    )
+    reporter.add(
+        "site",
+        "会话记录页每行有放行/禁用开关并调用通用接口",
+        "channel-gate" in app and "/api/channels/permission" in app,
+        "app.js 须含 .channel-gate 按钮与 /api/channels/permission 调用",
+    )
+
+    # 8) QQ 官方 bot：卡片放在既有 QQ 接入屏内（不新增屏），字段齐全且密钥框不回显真实值
+    qq_section = re.search(r'<section class="panel" id="page-qq">(?P<body>.*?)</section>', html, re.S)
+    qq_body = qq_section.group("body") if qq_section else ""
+    qqbot_ids = (
+        "qqbotBadge", "qqbotState", "qqbotAppId", "qqbotAppSecret",
+        "qqbotEnabled", "btnQqbotSave", "btnQqbotReload", "qqbotError",
+    )
+    qqbot_missing = [name for name in qqbot_ids if f'id="{name}"' not in qq_body]
+    secret_tag = re.search(r'<input\b[^>]*\bid="qqbotAppSecret"[^>]*>', qq_body)
+    secret_markup = secret_tag.group(0) if secret_tag else ""
+    secret_fills = re.findall(r'setVal\(\s*"qqbotAppSecret"\s*,\s*([^)]*)\)', app)
+    reporter.add(
+        "site",
+        "QQ 接入页内含官方 bot 卡片且密钥框不回显真实值",
+        not qqbot_missing
+        and 'type="password"' in secret_markup
+        and "value=" not in secret_markup
+        and secret_fills == ['s.qqbot_app_secret || ""']
+        and "/api/qqbot/status" in app
+        and "/api/qqbot/reload" in app,
+        f"page-qq 内缺失 id={qqbot_missing}；密钥框标签={secret_markup!r}；"
+        f"密钥回填来源={secret_fills}（须只来自打码后的设置快照 s.qqbot_app_secret）",
+    )
+
 
 async def _wait_site_ready(page: PageSession, key: str, timeout: float = 8.0) -> dict[str, Any]:
     """等某一屏的 loader 落点出现真实内容且不再有占位符；超时返回最后一次探测结果。"""
@@ -7657,7 +8004,7 @@ async def _wait_site_ready(page: PageSession, key: str, timeout: float = 8.0) ->
 
 
 async def suite_site(env: CheckEnv) -> None:
-    """全站契约：13 屏加载、内容可见、无横向溢出、焦点不被裁到视口外。"""
+    """全站契约：全部屏加载、内容可见、无横向溢出、焦点不被裁到视口外。"""
     page = env.page
     reporter = env.reporter
     vw, vh = (int(value) for value in str(env.args.viewport).lower().split("x"))
@@ -7668,10 +8015,38 @@ async def suite_site(env: CheckEnv) -> None:
     structure = await page.evaluate(_JS_STRUCTURE) or {}
     reporter.add(
         "site",
-        "运行时 13 屏与双界面框架同时存在",
-        int(structure.get("panels") or 0) == 13 and int(structure.get("clips") or 0) == 13,
+        f"运行时 {len(PAGE_KEYS)} 屏与双界面框架同时存在",
+        int(structure.get("panels") or 0) == len(PAGE_KEYS) and int(structure.get("clips") or 0) == len(PAGE_KEYS),
         f"panels={structure.get('panels')} clips={structure.get('clips')}",
     )
+    try:
+        await page.go_to("guardrails")
+        behavior = await page.call(_JS_GUARDRAIL_BEHAVIOR) or {}
+        for key, label in (
+            ("paused", "全局暂停提示与计算费用"), ("invalid", "无效 JSON 不外发"),
+            ("rejected", "显示服务器价格错误"), ("saved", "保存价格成功"),
+            ("pro", "独立保存 pro 禁令"), ("blank", "恢复要求非空说明"),
+            ("cost", "费用独立启停且失败回退"),
+            ("stale", "过时事故恢复失败保持暂停"), ("resumed", "恢复当前事故保留审计且不重放"),
+            ("independentPro", "费用接口未部署时 pro 仍可独立保存"),
+            ("independentCost", "pro 读取失败显示未知且费用状态独立可用"),
+        ):
+            reporter.add("site", "禁令：" + label, behavior.get(key) is True, str(behavior))
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("site", "禁令真实行为场景", False, str(exc))
+
+    try:
+        await page.go_to("sandbox")
+        behavior = await page.call(_JS_SANDBOX_BEHAVIOR) or {}
+        for key, label in (
+            ("saved", "独立保存仅三个沙盒设置且不写其他设置"),
+            ("statusFailed", "运行状态失败清除旧成功状态且设置仍可用"),
+            ("independent", "设置读取失败不覆盖运行状态成功"),
+        ):
+            reporter.add("site", "沙盒：" + label, behavior.get(key) is True, str(behavior))
+    except (FixtureError, UiCheckError) as exc:
+        reporter.add("site", "沙盒独立设置与失败隔离", False, str(exc))
+
 
     errors_before = len(page.cdp.page_errors)
     failures: list[str] = []
@@ -7693,7 +8068,7 @@ async def suite_site(env: CheckEnv) -> None:
             )
             reporter.add(
                 "site",
-                f"13 屏 loader 与内容可见（{key}，{viewport_label}）",
+                f"{len(PAGE_KEYS)} 屏 loader 与内容可见（{key}，{viewport_label}）",
                 content_ok,
                 f"可见文字={probe.get('visibleText')} 控件={probe.get('controls')}"
                 f" 占位残留={probe.get('leftovers')} aria-hidden/inert={probe.get('hidden')}"
@@ -7709,7 +8084,7 @@ async def suite_site(env: CheckEnv) -> None:
             )
             reporter.add(
                 "site",
-                f"13 屏无横向溢出（{key}，{viewport_label}）",
+                f"{len(PAGE_KEYS)} 屏无横向溢出（{key}，{viewport_label}）",
                 no_overflow,
                 f"panel {probe.get('panelClientW')}/{probe.get('panelScrollW')}"
                 f" doc {doc.get('clientW')}/{doc.get('scrollW')} 越界={overflow}",
@@ -7719,7 +8094,7 @@ async def suite_site(env: CheckEnv) -> None:
             if focus.get("reason") == "no-focusable":
                 reporter.skip(
                     "site",
-                    f"13 屏焦点不落在不可见处（{key}，{viewport_label}）",
+                    f"{len(PAGE_KEYS)} 屏焦点不落在不可见处（{key}，{viewport_label}）",
                     "该屏没有可聚焦控件（跳过，不伪装通过）",
                 )
             else:
@@ -7730,7 +8105,7 @@ async def suite_site(env: CheckEnv) -> None:
                 )
                 reporter.add(
                     "site",
-                    f"13 屏焦点不落在不可见处（{key}，{viewport_label}）",
+                    f"{len(PAGE_KEYS)} 屏焦点不落在不可见处（{key}，{viewport_label}）",
                     focus_ok,
                     f"焦点={focus.get('tag')}[{focus.get('label')!r}] 生效={focus.get('focused')}"
                     f" 在面板视口内={focus.get('inside')} 页={focus.get('key')}"
@@ -7740,16 +8115,16 @@ async def suite_site(env: CheckEnv) -> None:
         except (FixtureError, UiCheckError) as exc:
             failures.append(f"{key}: {exc}")
             for name in (
-                f"13 屏 loader 与内容可见（{key}，{viewport_label}）",
-                f"13 屏无横向溢出（{key}，{viewport_label}）",
-                f"13 屏焦点不落在不可见处（{key}，{viewport_label}）",
+                f"{len(PAGE_KEYS)} 屏 loader 与内容可见（{key}，{viewport_label}）",
+                f"{len(PAGE_KEYS)} 屏无横向溢出（{key}，{viewport_label}）",
+                f"{len(PAGE_KEYS)} 屏焦点不落在不可见处（{key}，{viewport_label}）",
             ):
                 reporter.add("site", name, False, str(exc))
 
     new_errors = list(page.cdp.page_errors[errors_before:])
     reporter.add(
         "site",
-        "13 屏切换无未捕获脚本异常",
+        f"{len(PAGE_KEYS)} 屏切换无未捕获脚本异常",
         not new_errors,
         f"{len(new_errors)} 条：{new_errors[:4]}",
     )

@@ -1,0 +1,7 @@
+**
+!botheart/sandbox/executor.py
+!botheart/sandbox/executor_network.py
+!docker/executor-requirements.txt
+!docker/task-requirements.txt
+!docker/install-debian-packages.sh
+!docker/executor-entrypoint.sh

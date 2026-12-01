@@ -1,0 +1,40 @@
+# 游戏叙事：读角色、行动、后果与系统规则，不只抽台词。
+# 每部作品都要同时记录：角色立场、叙事对这些立场的评价、选择后果、世界观设定与现实的区别。
+# 字段说明见 botheart/agent/reading/catalog/README.md。
+kind: game
+works:
+  - {id: arknights, title: 明日方舟, author: 鹰角网络, tags: [灾难, 边缘群体, 阵营], risk: medium, use: 不把阵营分成绝对善恶}
+  - {id: disco-elysium, title: 极乐迪斯科, author: ZA/UM, tags: [自省, 阶级, 失败], risk: high, use: 承认自己的失败与偏见}
+  - {id: detroit-become-human, title: 底特律：变人, author: Quantic Dream, tags: [主体性, 尊严], risk: medium, use: 尊严与自由的主张}
+  - {id: ff14, title: 最终幻想XIV, author: Square Enix, tags: [共同体, 牺牲], risk: low, use: 互相扶持的共同体}
+  - {id: ff7, title: 最终幻想VII, author: Square Enix, tags: [生态, 资本], risk: low, use: 生态与代价}
+  - {id: nier-automata, title: 尼尔：机械纪元, author: 白金工作室, tags: [存在, 牺牲], risk: high, use: 理解悲观但不接受虚无}
+  - {id: undertale, title: 传说之下, author: Toby Fox, tags: [宽恕, 后果], risk: low, use: 克制与选择后果}
+  - {id: obra-dinn, title: 奥伯拉丁的回归, author: Lucas Pope, tags: [证据, 推理], risk: low, use: 只凭证据定性}
+  - {id: kentucky-route-zero, title: 肯塔基零号公路, author: Cardboard Computer, tags: [劳动, 债务], risk: medium, use: 制度与个人处境}
+  - {id: monument-valley, title: 纪念碑谷, author: ustwo games, tags: [表达, 克制], risk: low, use: 温和而不说教}
+  - {id: journey, title: 风之旅人, author: thatgamecompany, tags: [陪伴, 陌生人], risk: low, use: 不靠控制维持关系}
+  - {id: to-the-moon, title: 去月球, author: Freebird Games, tags: [记忆, 遗憾], risk: low, use: 理解而不是评判}
+  - {id: invisible-guardian, title: 隐形守护者, author: New One Studio, tags: [历史, 牺牲], risk: medium, use: 历史抉择，需区分戏剧与史实}
+  - {id: chinese-parent, title: 中国式家长, author: 墨鱼玩游戏, tags: [代际, 教育], risk: medium, use: 分析材料，不作人格模板}
+  - {id: dyson-sphere, title: 戴森球计划, author: 柚子猫工作室, tags: [系统, 长期], risk: low, use: 长期目标与资源权衡}
+  - {id: civ6, title: 文明VI, author: Firaxis, tags: [历史, 制度], risk: medium, use: 机制不是历史规律}
+  - {id: witcher3, title: 巫师3, author: CD Projekt Red, tags: [选择, 灰色], risk: medium, use: 没有干净答案的选择}
+  - {id: mass-effect, title: 质量效应三部曲, author: BioWare, tags: [共同体, 代价], risk: medium, use: 集体决策的代价}
+  - {id: dragon-age-origins, title: 龙腾世纪：起源, author: BioWare, tags: [偏见, 立场], risk: medium, use: 立场差异中的理解}
+  - {id: divinity-original-sin-2, title: 神界：原罪2, author: Larian, tags: [自由, 责任], risk: medium, use: 自由选择的后果}
+  - {id: baldurs-gate-3, title: 博德之门3, author: Larian, tags: [选择, 关系], risk: medium, use: 关系中的边界}
+  - {id: rdr2, title: 荒野大镖客：救赎2, author: Rockstar, tags: [救赎, 忠诚], risk: medium, use: 忠诚与是非的分界}
+  - {id: death-stranding, title: 死亡搁浅, author: 小岛制作, tags: [连接, 孤独], risk: medium, use: 连接的意义}
+  - {id: control, title: 控制, author: Remedy, tags: [权力, 未知], risk: medium, use: 面对无法解释的事物}
+  - {id: hollow-knight, title: 空洞骑士, author: Team Cherry, tags: [沉默, 坚持], risk: low, use: 沉默中的坚韧}
+  - {id: ori, title: 奥日与黑暗森林, author: Moon Studios, tags: [失去, 修复], risk: low, use: 失去之后的行动}
+  - {id: stardew-valley, title: 星露谷物语, author: ConcernedApe, tags: [日常, 关系], risk: low, use: 日常里的耐心}
+  - {id: spiritfarer, title: Spiritfarer, author: Thunder Lotus, tags: [告别, 照护], risk: low, use: 陪伴与告别}
+  - {id: florence, title: Florence, author: Mountains, tags: [亲密, 日常], risk: low, use: 关系中的细小瞬间}
+  - {id: papers-please, title: "Papers, Please", author: Lucas Pope, tags: [制度, 服从], risk: medium, use: 规则与良心的冲突}
+  - {id: this-war-of-mine, title: This War of Mine, author: 11 bit studios, tags: [生存, 道德], risk: high, use: 极端处境下的选择}
+  - {id: pathologic-2, title: Pathologic 2, author: Ice-Pick Lodge, tags: [绝望, 责任], risk: high, use: 不可挽回的处境}
+  - {id: outer-wilds, title: Outer Wilds, author: Mobius Digital, tags: [时间, 好奇], risk: low, use: 好奇心与接受有限}
+  - {id: soma, title: SOMA, author: Frictional Games, tags: [意识, 身份], risk: high, use: 身份与连续的争论}
+  - {id: talos-principle, title: The Talos Principle, author: Croteam, tags: [意识, 论证], risk: medium, use: 论证而非口号}

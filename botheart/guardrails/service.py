@@ -21,9 +21,18 @@ from .store import GuardrailStore
 
 THRESHOLD_CNY = Decimal("1.00")
 
+# 只有这两处官方端点可产生自动价格；其他来源一律按人工价格处理。
+DEEPSEEK_SOURCE = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
+OPENROUTER_SOURCE = "https://openrouter.ai/api/v1/models"
+_OFFICIAL_SOURCES = {DEEPSEEK_SOURCE, OPENROUTER_SOURCE}
+
 
 class GuardrailBlocked(ValueError):
     """全局锁、模型禁令或缺失定价；调用方不得重试或备用绕过。"""
+
+    def __init__(self, message: str, *, request_started: bool = False):
+        super().__init__(message)
+        self.request_started = request_started
 
 
 def is_pro_model(name: str) -> bool:
@@ -93,10 +102,19 @@ def _prices(rows: list[dict]) -> list[dict]:
         if fixed is not None and any(rates.values()):
             raise ValueError("per_request 固定价不能与 token 计价混用")
         source = row.get("source_url")
+        if source is not None and not isinstance(source, str):
+            raise ValueError("source_url 必须是字符串")
+        auto = row.get("auto", False)
+        if not isinstance(auto, bool):
+            raise ValueError("auto 必须是布尔值")
         result.append({"provider": provider, "model": model, "operation": operation, "currency": currency, "cny_per_unit": str(fx), **{name: str(rate) for name, rate in rates.items()}, "per_request": str(fixed) if fixed is not None else None})
-        if source in {"https://api-docs.deepseek.com/zh-cn/quick_start/pricing/", "https://openrouter.ai/api/v1/models"}:
+        if source in _OFFICIAL_SOURCES:
             result[-1]["source_url"] = source
             result[-1]["price_kind"] = row.get("price_kind", "catalog")
+        if auto:
+            if source not in _OFFICIAL_SOURCES:
+                raise ValueError("自动价格必须来自已核验的官方来源")
+            result[-1]["auto"] = True
     return result
 
 
@@ -209,6 +227,7 @@ class GuardrailService:
         self._incident, self._epoch, prices = self._store.load()
         self._prices = _prices(prices)
         self._cost_enabled = self._store.cost_enabled()
+        self._provider_cost_enabled = self._store.provider_cost_enabled()
         self._active: dict[str, UsageCall] = {}
         self._storage_failed = False
         self._incidents, self._calls = self._store.history()
@@ -238,6 +257,83 @@ class GuardrailService:
                 raise self._storage_error(exc) from exc
             self._prices = normalized
 
+    def prices(self) -> list[dict]:
+        """只读当前价格表副本；供自动报价刷新做指纹与合并，不触碰历史/事故状态。"""
+        with self._mutex:
+            return copy.deepcopy(self._prices)
+
+    @staticmethod
+    def _managed_by_source(row: dict, provider: str, source_url: str, price_kind: str) -> bool:
+        """判断某条价格是否由该官方来源托管。
+
+        新条目带 auto=True；历史生产数据没有该字段，只要 provider、官方 source_url
+        与官方产出的 price_kind 同时吻合，就视为同来源条目并允许接管。人工价格即使
+        与自动价同 key，只要没有官方来源标记就不会被刷新覆盖。
+        """
+        if row["provider"] != provider or row.get("source_url") != source_url:
+            return False
+        if row.get("auto") is True:
+            return True
+        # 历史条目没有 auto 标记：必须与官方来源产出的币种和价格类型同时吻合才接管。
+        expected_currency = "CNY" if source_url == DEEPSEEK_SOURCE else "USD"
+        return row.get("price_kind") == price_kind and row.get("currency") == expected_currency
+
+    def merge_auto_prices(self, provider: str, source_url: str, rows: list[dict]) -> dict:
+        """原子地按成功返回的 key 覆盖同来源自动价，保留其他所有价格。
+
+        只有本次成功解析出的 (provider, model, operation) 才会被更新；未返回的旧模型、
+        当前配置但官方未报价的模型、其他来源与全部人工价格一律保留原值，不主动删除。
+        官方缺价时宁可保留上一次有效价格，也不清空或套用其他模型报价。
+        整个「读当前表 → 合并 → 落盘」在既有互斥锁内完成，避免与管理员保存价格并发时
+        丢手工条目。
+        """
+        provider = _provider(provider)
+        if source_url == DEEPSEEK_SOURCE:
+            price_kind = "upper_bound"
+        elif source_url == OPENROUTER_SOURCE:
+            price_kind = "catalog"
+        else:
+            raise ValueError("自动报价来源必须是已核验的官方端点")
+        incoming = _prices(rows)
+        for row in incoming:
+            if row["provider"] != provider or row.get("source_url") != source_url:
+                raise ValueError("自动报价的供应商或来源与刷新目标不一致")
+            row["auto"] = True
+            row["price_kind"] = price_kind
+        with self._mutex:
+            existing = self._prices
+            managed = [
+                row for row in existing
+                if self._managed_by_source(row, provider, source_url, price_kind)
+            ]
+            manual_keys = {
+                (row["provider"], row["model"], row["operation"]) for row in existing
+                if not self._managed_by_source(row, provider, source_url, price_kind)
+            }
+            incoming_keys = {(row["provider"], row["model"], row["operation"]) for row in incoming}
+            replaced_keys = incoming_keys - manual_keys
+            kept = [
+                row for row in existing
+                if (row["provider"], row["model"], row["operation"]) not in replaced_keys
+            ]
+            added = [row for row in incoming if (row["provider"], row["model"], row["operation"]) not in manual_keys]
+            normalized = _prices(kept + added)
+            try:
+                self._store.replace_prices(normalized)
+            except (sqlite3.Error, OSError) as exc:
+                raise self._storage_error(exc) from exc
+            self._prices = normalized
+            return {
+                "provider": provider,
+                "source_url": source_url,
+                "refreshed": len(added),
+                "preserved_manual": len(manual_keys & incoming_keys),
+                "preserved_previous": sum(
+                    1 for row in managed
+                    if (row["provider"], row["model"], row["operation"]) not in incoming_keys
+                ),
+            }
+
     def set_cost_enabled(self, enabled: bool) -> None:
         with self._mutex:
             try:
@@ -245,6 +341,17 @@ class GuardrailService:
             except (sqlite3.Error, OSError) as exc:
                 raise self._storage_error(exc) from exc
             self._cost_enabled = enabled
+
+    def set_provider_cost_enabled(self, provider: str, enabled: bool) -> None:
+        provider = _provider(provider)
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled 必须是布尔值")
+        with self._mutex:
+            try:
+                self._store.set_provider_cost_enabled(provider, enabled)
+            except (sqlite3.Error, OSError) as exc:
+                raise self._storage_error(exc) from exc
+            self._provider_cost_enabled[provider] = enabled
 
     def _cancel_others(self, incident_id: str) -> None:
         try:
@@ -274,7 +381,7 @@ class GuardrailService:
             self.check_model(model)
             provider = _provider(provider)
             matched = next((row for row in self._prices if (row["provider"], row["model"], row["operation"]) == (provider, model, operation)), None)
-            cost_enabled = self._cost_enabled
+            cost_enabled = self._cost_enabled and self._provider_cost_enabled.get(provider, True)
             if cost_enabled and billable and (matched is None or (operation == "search" and matched["per_request"] is None)):
                 raise GuardrailBlocked(f"尚未明确配置供应商 {provider} / {model} / {operation} 的计费价格，请先在禁令管理页配置")
             call = UsageCall(provider, model, operation, billable, copy.deepcopy(matched), self._epoch, asyncio.current_task())
@@ -294,7 +401,7 @@ class GuardrailService:
         except BaseException as exc:
             self._settle(call, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error")
             if isinstance(exc, asyncio.CancelledError) and call.cancel_requested:
-                raise GuardrailBlocked("请求因全局禁令被取消，需人工核实恢复") from exc
+                raise GuardrailBlocked('请求因全局禁令被取消，需人工核实恢复', request_started=True) from exc
             raise
         else:
             self._settle(call, "success")
@@ -340,7 +447,10 @@ class GuardrailService:
                 raise self._storage_error(exc) from exc
             # gate取消转专用异常以保活业务循环；普通shutdown仍传播CancelledError。
             if blocked and (status != "cancelled" or call.cancel_requested):
-                raise GuardrailBlocked("当前请求触发或遭遇禁令，全局对外 API 已暂停；需人工核实恢复" if self._incident else "请求属于恢复前已取消批次，响应已拒绝")
+                raise GuardrailBlocked(
+                    '当前请求触发或遭遇禁令，全局对外 API 已暂停；需人工核实恢复' if self._incident
+                    else '请求属于恢复前已取消批次，响应已拒绝', request_started=True,
+                )
 
     def resume(self, incident_id: str, note: str, actor: str) -> None:
         if not isinstance(note, str) or not note.strip():
@@ -349,7 +459,37 @@ class GuardrailService:
             raise ValueError("恢复必须记录操作者")
         with self._mutex:
             if self._storage_failed:
-                raise GuardrailBlocked("禁令存储故障尚未恢复，请先修复并重启核实持久状态")
+                if self._incident is None or self._incident['id'] != incident_id:
+                    raise ValueError('事故编号已过时，请刷新后核实当前事故')
+                if self._active:
+                    raise GuardrailBlocked('仍有此前的请求等待结算，请稍后再确认恢复')
+                try:
+                    self._store.recover_pending()
+                    saved, epoch, prices = self._store.load()
+                    cost_enabled = self._store.cost_enabled()
+                    providers = self._store.provider_cost_enabled()
+                    normalized_prices = _prices(prices)
+                    if saved is None:
+                        with self._store.transaction() as conn:
+                            current, epoch = self._store.state(conn)
+                            if current is not None:
+                                raise ValueError('已发现持久化事故，请刷新后核实')
+                            audit = {**self._incident, 'resumed_at': _now(), 'resumed_by': actor.strip(),
+                                     'resume_note': note.strip()}
+                            conn.execute('INSERT INTO incidents(id,created_at,payload) VALUES(?,?,?)',
+                                         (incident_id, audit['created_at'], json.dumps(audit, ensure_ascii=False)))
+                            conn.execute('UPDATE state SET epoch=epoch+1 WHERE id=1')
+                        epoch += 1
+                except (sqlite3.Error, OSError) as exc:
+                    raise self._storage_error(exc) from exc
+                self._incident, self._epoch, self._prices = saved, epoch, normalized_prices
+                self._cost_enabled = cost_enabled
+                self._provider_cost_enabled = providers
+                self._storage_failed = False
+                if saved is None:
+                    return
+                if saved['id'] != incident_id:
+                    raise ValueError('已发现持久化事故，请刷新后核实')
             try:
                 self._store.resume(incident_id, note.strip(), actor.strip(), _now())
                 self._incident, self._epoch, prices = self._store.load()
@@ -357,16 +497,34 @@ class GuardrailService:
             except (sqlite3.Error, OSError) as exc:
                 raise self._storage_error(exc) from exc
 
+    def active_incident(self) -> dict | None:
+        with self._mutex:
+            if self._storage_failed or self._cost_enabled:
+                return copy.deepcopy(self._incident)
+            return None
+
     def snapshot(self) -> dict:
         with self._mutex:
+            storage_warning = None
             try:
                 self._incidents, self._calls = self._store.history()
-            except (sqlite3.Error, OSError) as exc:
-                self._storage_error(exc)
+            except (sqlite3.Error, OSError):
+                storage_warning = '暂时无法读取最新事故和请求记录，显示上次读取的数据。'
             incidents = self._incidents
             if self._incident and not any(row["id"] == self._incident["id"] for row in incidents):
                 incidents = [self._incident, *incidents]
-            return copy.deepcopy({"cost_enabled": self._cost_enabled, "paused": self._storage_failed or (self._cost_enabled and self._incident is not None), "incident": self._incident, "threshold_cny": "1.00", "currency": "CNY", "block_pro": bool(settings.llm_block_pro), "prices": self._prices, "incidents": incidents, "calls": self._calls})
+            providers = set(self._provider_cost_enabled)
+            providers.update(row["provider"] for row in self._prices)
+            search_provider = {"bocha": "https://api.bochaai.com/v1", "tavily": "https://api.tavily.com", "bing": "https://www.bing.com"}.get(settings.search_provider)
+            if search_provider:
+                providers.add(search_provider)
+            for value in (settings.llm_base_url, settings.vision_base_url, settings.asr_base_url):
+                if value:
+                    try:
+                        providers.add(_provider(value))
+                    except ValueError:
+                        pass
+            return copy.deepcopy({"cost_enabled": self._cost_enabled, "provider_cost_enabled": self._provider_cost_enabled, "configured_providers": sorted(providers), "paused": self._storage_failed or (self._cost_enabled and self._incident is not None), "incident": self._incident, "threshold_cny": "1.00", "currency": "CNY", "block_pro": bool(settings.llm_block_pro), "prices": self._prices, "incidents": incidents, "calls": self._calls, 'storage_warning': storage_warning})
 
 
 _services: dict[Path, GuardrailService] = {}

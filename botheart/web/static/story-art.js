@@ -79,11 +79,11 @@
   var CORE_RING = 0.03;
   var CORE_DOT = 0.011;
   var CORE_GLOW = 0.05;
-  /* 13 屏页面光点层：红蓝两点是每一屏背景的主体，不再只属于 03 段。
-     四个大栏目四种动作类型，13 个小栏目各有自己的几何路径。 */
+  /* 16 屏页面光点层：红蓝两点是每一屏背景的主体，不再只属于 03 段。
+     四个大栏目四种动作类型，16 个小栏目各有自己的几何路径。 */
   var PAGE_KEYS = [
-    "status", "chat", "history", "tasks", "logs", "memories",
-    "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals",
+    "status", "sandbox", "logs", "chat", "history", "tasks", "memories",
+    "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals",
   ];
   var TAU = Math.PI * 2;
   /* 抽象标记的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
@@ -200,7 +200,7 @@
     return PAGE_KEYS.indexOf(page) >= 0 ? page : null;
   }
   function pagePhase(rt, motion) {
-    /* 减少动态（snap 帧，dt=0）停在该页自己的固定构型：静帧逐笔一致，13 页却各不相同。 */
+    /* 减少动态（snap 帧，dt=0）停在该页自己的固定构型：静帧逐笔一致，16 页却各不相同。 */
     if (!(rt.dt > 0)) return motion.still;
     return fracOf((rt.now || 0) / motion.period);
   }
@@ -285,8 +285,9 @@
     };
   }
 
-  /* ---------------- 13 屏页面光点运动 ----------------
-   * 每个页键一条独立几何路径，坐标是相对锚点的归一化值（bx/by 蓝点、wx/wy 暖点），
+  /* ---------------- 16 屏页面光点运动 ----------------
+   * 每个页键都有一条几何路径，
+   * 坐标是相对锚点的归一化值（bx/by 蓝点、wx/wy 暖点），
    * 乘上轨道的 ax/ay 才是像素：宽屏与窄屏因此共用同一套运动，只是尺度不同。
    * 大栏目四种动作类型：遥测脉冲 / 双向交流 / 关系运动 / 配置动作。
    */
@@ -314,6 +315,19 @@
       at: function (u) {
         var up = 0.5 + 0.5 * Math.sin(TAU * u);
         return { bx: -0.62 + 1.24 * up, by: -0.36, wx: 0.62 - 1.24 * up, wy: 0.36 };
+      },
+    },
+    /* 沙盒沿用框形几何：两点在有界框边相对巡行，不表示真实执行状态。 */
+    sandbox: {
+      kind: "patrol", period: 8000, still: 0.11,
+      at: function (u) {
+        var leg = fracOf(u) * 4;
+        var x, y;
+        if (leg < 1) { x = -0.72 + 1.44 * leg; y = -0.62; }
+        else if (leg < 2) { x = 0.72; y = -0.62 + 1.24 * (leg - 1); }
+        else if (leg < 3) { x = 0.72 - 1.44 * (leg - 2); y = 0.62; }
+        else { x = -0.72; y = 0.62 - 1.24 * (leg - 3); }
+        return { bx: x, by: y, wx: -x, wy: -y };
       },
     },
     /* 会话组：双向交流——两点在同一条轴上交换位置。 */
@@ -373,6 +387,15 @@
         return { bx: 0.2 + 0.7 * d, by: -0.12 - 0.5 * d, wx: -(0.2 + 0.7 * d), wy: 0.12 + 0.5 * d };
       },
     },
+    /* 阅读：两点沿错开的波线前行，表示阅读与回应。 */
+    reading: {
+      kind: "reading", period: 11000, still: 0.2,
+      at: function (u) {
+        var a = TAU * u;
+        return { bx: 0.8 * Math.sin(a), by: -0.35 + 0.2 * Math.cos(a),
+          wx: -0.8 * Math.sin(a), wy: 0.35 - 0.2 * Math.cos(a) };
+      },
+    },
     persona: {
       kind: "lock", period: 10000, still: 0.75,
       at: function (u) {
@@ -422,6 +445,15 @@
         };
       },
     },
+    guardrails: {
+      kind: "gate", period: 9200, still: 0.62,
+      at: function (u) {
+        /* 沿用配置门形运动，以横向展开、偏置轨道区分页身份；不代表真实门禁状态。 */
+        var open = 0.5 - 0.5 * Math.cos(TAU * u);
+        var sep = 0.28 + 0.6 * open;
+        return { bx: -sep, by: -0.7, wx: sep, wy: 0.18 };
+      },
+    },
     approvals: {
       kind: "gate", period: 5600, still: 0.32,
       at: function (u) {
@@ -433,10 +465,10 @@
     },
   };
   var PAGE_GROUPS = {
-    telemetry: ["status"],
-    exchange: ["chat", "history", "tasks", "logs"],
-    relation: ["memories", "persons", "persona"],
-    config: ["settings", "qq", "qqadmin", "plugins", "approvals"],
+    telemetry: ["status", "sandbox", "logs"],
+    exchange: ["chat", "history", "tasks"],
+    relation: ["memories", "persons", "reading"],
+    config: ["settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"],
   };
   var PAGE_PERIODS = (function () {
     var out = {};
@@ -1128,7 +1160,7 @@
     drawTimePassage(ctx, rt, envelope, progress, ground);
   }
 
-  /* ---------------- 小栏目边缘短动作（13 页各自一次，800ms） ----------------
+  /* ---------------- 小栏目边缘短动作（16 页各自一次，800ms） ----------------
    * 只画在宽屏视觉带右上的留白里：1px 线、alpha ≤0.24、运动光点 ≤3 个。
    * 进度只来自 story.js 的 edge.progress（0→1 一次），这里不读时钟也不累积：
    * progress=0 一笔不画，progress=1 是各页不同的终态形状，之后不再重复。
@@ -1154,7 +1186,7 @@
   }
 
   function edgeStroke(ctx, rt, k, build) {
-    var a = EDGE_ALPHA * clamp01(k);
+    var a = rt.edgeAlpha * clamp01(k);
     if (a <= 0.004) return;
     ctx.strokeStyle = rgba(rt.line, a);
     ctx.beginPath();
@@ -1178,7 +1210,7 @@
   }
 
   function edgeBox(ctx, rt, k, x, y, w, h) {
-    var a = EDGE_ALPHA * clamp01(k);
+    var a = rt.edgeAlpha * clamp01(k);
     if (a <= 0.004) return;
     ctx.strokeStyle = rgba(rt.line, a);
     ctx.strokeRect(x, y, w, h);
@@ -1186,7 +1218,7 @@
 
   /* weight：光点压在线端上时用 0.5，避免两笔叠墨把 alpha 顶到上限以上。 */
   function edgeDot(ctx, rt, k, x, y, r, weight) {
-    var a = EDGE_ALPHA * clamp01(k) * (weight == null ? 1 : weight);
+    var a = rt.edgeAlpha * clamp01(k) * (weight == null ? 1 : weight);
     if (a <= 0.004) return;
     ctx.fillStyle = rgba(rt.line, a);
     ctx.beginPath();
@@ -1281,7 +1313,7 @@
     });
   }
 
-  /* 13 页各自的终态形状：结构互不相同，换色冒充不了页身份。 */
+  /* 16 页各自的终态形状：结构互不相同，换色冒充不了页身份。 */
   var EDGE_GLYPHS = {
     /* 01 运行状态：一排服务器指示刻度依次点亮。 */
     status: function (ctx, rt, p) {
@@ -1292,7 +1324,15 @@
       }
     },
 
-    /* 02 测试对话：两端各自长出一半，接成一条连接线，再落三个消息块。 */
+    /* 沙盒复用框线与节点：边界逐段落笔，两个角点随后停住。 */
+    sandbox: function (ctx, rt, p) {
+      var k = edgeGrow(p, 0, 0.8);
+      edgePoly(ctx, rt, edgeGate(k), [[34, 10], [186, 10], [186, 38], [34, 38], [34, 10]], k);
+      edgeDot(ctx, rt, edgeGrow(p, 0.65, 0.9), 24, 10, 2);
+      edgeDot(ctx, rt, edgeGrow(p, 0.75, 1), 196, 38, 2);
+    },
+
+    /* 04 测试对话：两端各自长出一半，接成一条连接线，再落三个消息块。 */
     chat: function (ctx, rt, p) {
       edgeCircle(ctx, rt, edgeGrow(p, 0, 0.3), 26, 24, 5);
       edgeCircle(ctx, rt, edgeGrow(p, 0.05, 0.35), 194, 24, 5);
@@ -1304,7 +1344,7 @@
       }
     },
 
-    /* 03 会话：三条短路径依次归入同一个边缘节点。 */
+    /* 05 会话：三条短路径依次归入同一个边缘节点。 */
     history: function (ctx, rt, p) {
       var ends = [[176, 14], [176, 24], [176, 34]];
       for (var i = 0; i < 3; i++) {
@@ -1315,19 +1355,19 @@
       edgeDot(ctx, rt, edgeGrow(p, 0.75, 1), 188, 24, 2);
     },
 
-    /* 04 任务：一个光点沿边缘路径走到终点后停下。 */
+    /* 06 任务：一个光点沿边缘路径走到终点后停下。 */
     tasks: function (ctx, rt, p) {
       var pts = [[12, 40], [52, 40], [52, 16], [120, 16], [120, 34], [178, 34]];
       var k = edgeGrow(p, 0.05, 0.9);
       edgePoly(ctx, rt, edgeGate(k), pts, k);
       if (k > 0.02 && k < 0.98) {
-        /* 笔头落在刚画过的折线上：光点只做半强度，叠墨后仍不超过 0.24。 */
+        /* 笔头与折线错开，避免重叠时超出透明度上限。 */
         var head = edgePolyHead(pts, k);
-        edgeDot(ctx, rt, 1, head[0], head[1], 1.6, 0.5);
+        edgeDot(ctx, rt, 1, head[0], head[1] - 4, 1.6, 0.5);
       }
     },
 
-    /* 05 日志：细刻度从下向上短暂滚动一段后停住。 */
+    /* 03 日志：细刻度从下向上短暂滚动一段后停住。 */
     logs: function (ctx, rt, p) {
       for (var i = 0; i < 6; i++) {
         var k = edgeGrow(p, i * 0.1, 0.4 + i * 0.1);
@@ -1336,7 +1376,7 @@
       }
     },
 
-    /* 06 记忆库：年轮弧一圈圈从缺口处延伸出来。 */
+    /* 07 记忆库：年轮弧一圈圈从缺口处延伸出来。 */
     memories: function (ctx, rt, p) {
       var radii = [36, 28, 20];
       for (var i = 0; i < 3; i++) {
@@ -1345,7 +1385,7 @@
       }
     },
 
-    /* 07 人物页：一个节点与既有数据路径接通。 */
+    /* 08 人物页：一个节点与既有数据路径接通。 */
     persons: function (ctx, rt, p) {
       edgeCircle(ctx, rt, edgeGrow(p, 0, 0.25), 26, 15, 6);
       var k = edgeGrow(p, 0.15, 0.8);
@@ -1353,7 +1393,7 @@
       edgeBox(ctx, rt, edgeGrow(p, 0.7, 1), 150, 30, 7, 7);
     },
 
-    /* 08 人设：几段短划线重新排列成稳定参数刻度。 */
+    /* 11 人设：几段短划线重新排列成稳定参数刻度。 */
     persona: function (ctx, rt, p) {
       edgeV(ctx, rt, edgeGrow(p, 0, 0.3), 30, 6, 44);
       var lens = [26, 54, 40, 68, 34];
@@ -1364,7 +1404,7 @@
       }
     },
 
-    /* 09 设置：调节刻度移动到定位点后停下。 */
+    /* 10 设置：调节刻度移动到定位点后停下。 */
     settings: function (ctx, rt, p) {
       edgeH(ctx, rt, edgeGrow(p, 0, 0.3), 20, 200, 22);
       for (var i = 0; i < 5; i++) {
@@ -1374,7 +1414,7 @@
       edgeDot(ctx, rt, edgeGate(k), 48 + 112 * k, 38, 2.4);
     },
 
-    /* 10 QQ 接入：两个端点各走一步并接通。 */
+    /* 12 QQ 接入：两个端点各走一步并接通。 */
     qq: function (ctx, rt, p) {
       if (p >= 0.999) {
         edgeStroke(ctx, rt, 1, function (c) {
@@ -1399,7 +1439,7 @@
       });
     },
 
-    /* 11 QQ 管理：两条短通道依次接通到同一节点。 */
+    /* 13 QQ 管理：两条短通道依次接通到同一节点。 */
     qqadmin: function (ctx, rt, p) {
       edgePoly(ctx, rt, edgeGate(edgeGrow(p, 0, 0.55)), [[196, 10], [104, 10], [44, 22]], edgeGrow(p, 0, 0.55));
       edgePoly(ctx, rt, edgeGate(edgeGrow(p, 0.4, 1)), [[196, 38], [104, 38], [44, 26]], edgeGrow(p, 0.4, 1));
@@ -1407,7 +1447,7 @@
       edgeDot(ctx, rt, edgeGrow(p, 0.75, 1), 36, 24, 1.8);
     },
 
-    /* 12 插件：一个小模块沿边缘滑入插槽。 */
+    /* 14 插件：一个小模块沿边缘滑入插槽。 */
     plugins: function (ctx, rt, p) {
       edgeStroke(ctx, rt, edgeGrow(p, 0, 0.45), function (c) {
         c.moveTo(132, 8);
@@ -1419,7 +1459,15 @@
       edgeBox(ctx, rt, edgeGate(k), 40 + 112 * k, 15, 12, 12);
     },
 
-    /* 13 审批：两侧括弧向中间合拢成门形后停下。 */
+    /* 15 禁令：沿用参数框架，以三条错位限位线组成独立终态。 */
+    guardrails: function (ctx, rt, p) {
+      edgeBox(ctx, rt, edgeGrow(p, 0, 0.45), 22, 10, 176, 28);
+      edgeV(ctx, rt, edgeGrow(p, 0.2, 0.65), 78, 10, 27);
+      edgeV(ctx, rt, edgeGrow(p, 0.4, 0.8), 112, 21, 38);
+      edgeV(ctx, rt, edgeGrow(p, 0.6, 1), 146, 10, 27);
+    },
+
+    /* 16 审批：两侧括弧向中间合拢成门形后停下。 */
     approvals: function (ctx, rt, p) {
       edgeV(ctx, rt, edgeGrow(p, 0, 0.35), 64, 8, 40);
       edgeV(ctx, rt, edgeGrow(p, 0.05, 0.4), 156, 8, 40);
@@ -1428,6 +1476,15 @@
       edgeH(ctx, rt, edgeGate(k), 66, 66 + 36 * k, 33);
       edgeH(ctx, rt, edgeGate(k), 154 - 36 * k, 154, 15);
       edgeH(ctx, rt, edgeGate(k), 154 - 36 * k, 154, 33);
+    }
+  };
+  /* 阅读：书页轮廓展开，三行文字依次显现。 */
+  EDGE_GLYPHS.reading = function (ctx, rt, p) {
+    var k = edgeGrow(p, 0, 0.65);
+    edgePoly(ctx, rt, edgeGate(k), [[44, 38], [44, 10], [176, 10], [176, 38]], k);
+    for (var i = 0; i < 3; i++) {
+      var line = edgeGrow(p, 0.3 + i * 0.14, 0.65 + i * 0.14);
+      edgeH(ctx, rt, edgeGate(line), 62, 62 + (88 - i * 18) * line, 18 + i * 8);
     }
   };
 
@@ -1451,10 +1508,12 @@
     var glyph = EDGE_GLYPHS[edge && edge.page];
     if (typeof glyph !== "function") return;
     var p = edge && typeof edge.progress === "number" ? clamp01(edge.progress) : 1;
+    rt.edgeAlpha = ["sandbox", "plugins", "guardrails"].includes(edge.page) ? 0.18 :
+      edge.page === "tasks" ? 0.22 : EDGE_ALPHA;
     ctx.save();
     ctx.translate(box.x, box.y);
     ctx.lineWidth = 1;
-    ctx.lineCap = "round";
+    ctx.lineCap = edge.page === "tasks" ? "butt" : "round";
     glyph(ctx, rt, p);
     ctx.restore();
   }

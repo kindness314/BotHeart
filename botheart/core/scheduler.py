@@ -3,28 +3,96 @@
 任务类型：
 - once：一次性（run_at 时间戳），触发后置 done。
 - daily：每天 HH:MM（time_of_day），用 last_fired_date 防同日重复触发。
+- recurring：按 ISO 星期循环，run_at 保存下一次触发时间戳。
 
 提醒文本由 LLM 工具层把自然语言时间归一化成结构化参数，本模块不解析中文时间。
 """
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import time
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
+from botheart.core.clock import from_ts, to_ts
 from botheart.core.db import DB
+from botheart.core.outbound_history import record_feature_message
 from botheart.logging import get_logger
 from botheart.schemas.message import (
     ChannelType,
     ChatChannel,
     Platform,
+    extract_text,
     text_segment,
 )
 
 log = get_logger(__name__)
 
 _TICK_SECONDS = 20  # 轮询间隔：提醒精度 ~20s，对 IM 场景足够
+_DELIVERY_RETRY_SECONDS = 3600
+_EVERY_DAY = "1234567"
+_ACTIVE_TASKS = "SELECT * FROM scheduled_tasks WHERE status='active'"
+
+_SOURCE_LABELS = {'personal-agenda': '个人日程', 'ysu-agenda': '校园日程',
+                  'ysu-personal-agenda': '个人日程调整', 'ysu': '课程提醒'}
+
+
+def reminder_source_label(origin: str) -> str:
+    return _SOURCE_LABELS.get(origin, f'来源 {origin}') if origin else '手动提醒'
+
+
+def _require_manual_reminder(row: dict) -> None:
+    if origin := row['origin']:
+        source = reminder_source_label(origin)
+        destination = '原日程' if origin in {'personal-agenda', 'ysu-agenda', 'ysu-personal-agenda'} else '该来源'
+        raise ValueError(f'这条提醒由{source}管理，请通过{destination}修改提醒。')
+
+
+def _observe_creator(row: dict, action: str, actor: tuple[str, bool] | None) -> None:
+    if actor is None:
+        return
+    actor_id, is_owner = actor
+    creator_id = row['created_by_id']
+    legacy_private = not creator_id and row['channel_key'].partition(':')[2].startswith('private:')
+    if not is_owner and not legacy_private and (not creator_id or creator_id != actor_id):
+        log.warning('reminder_policy would_deny action=%s reason=not_creator', action)
+
+
+def _clock(value: str) -> str:
+    return datetime.strptime(value, "%H:%M").strftime("%H:%M")
+
+
+def _weekdays(values: list[int]) -> str:
+    if not values or any(type(day) is not int or day not in range(1, 8) for day in values):
+        raise ValueError("weekdays 必须包含 1 至 7 之间的星期编号")
+    return "".join(str(day) for day in sorted(set(values)))
+
+
+def _next_at(clock: str, weekdays: str, until: str, after: float, consumed: str = "") -> float | None:
+    start = from_ts(after).date()
+    if consumed:
+        start = max(start, date.fromisoformat(consumed) + timedelta(days=1))
+    limit = date.fromisoformat(until) if until else date.max
+    when = datetime.strptime(clock, "%H:%M").time()
+    for offset in range(8):
+        day = start + timedelta(days=offset)
+        if day > limit:
+            break
+        if str(day.isoweekday()) in weekdays:
+            timestamp = to_ts(datetime.combine(day, when))
+            if timestamp > after:
+                return timestamp
+    return None
+
+
+def _pending_at(row: dict, now: float) -> float | None:
+    if row["kind"] != "daily":
+        return row["run_at"]
+    today = from_ts(now).date()
+    if row["last_fired_date"] != today.isoformat():
+        return to_ts(datetime.combine(today, datetime.strptime(row["time_of_day"], "%H:%M").time()))
+    return _next_at(row["time_of_day"], _EVERY_DAY, "", now, row["last_fired_date"])
 
 
 class SchedulerService:
@@ -34,16 +102,49 @@ class SchedulerService:
         self.db = db
         self.adapters = adapters
         self._task: asyncio.Task | None = None
+        self._in_flight: set[str] = set()
+        self.source_permissions: dict[str, Callable[[str], Awaitable[bool]]] = {}
 
     # ---- 增删查（插件工具层调用）----
 
-    async def add_once(self, channel_key: str, run_at: float, content: str, created_by: str) -> str:
+    async def replace_source(self, channel_key: str, origin: str, events: dict[str, tuple[float, str]],
+                             valid_until: float, *, now: float) -> None:
+        """Replace future occurrences of one source inside the caller's write transaction."""
+        retained = set()
+        for key, (run_at, content) in events.items():
+            task_id = uuid.uuid5(uuid.NAMESPACE_URL, f"botheart:{origin}:{channel_key}:{key}").hex
+            if run_at <= now:
+                if now - run_at <= 120:
+                    unchanged = await self.db.execute_mod(
+                        "UPDATE scheduled_tasks SET valid_until=? WHERE id=? AND status='active' AND run_at=?",
+                        (valid_until, task_id, run_at),
+                    )
+                    if unchanged:
+                        retained.add(task_id)
+                continue
+            retained.add(task_id)
+            await self.db.execute(
+                "INSERT INTO scheduled_tasks(id,channel_key,kind,run_at,content,created_at,origin,valid_until)"
+                " VALUES(?,?,'source',?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET"
+                " run_at=excluded.run_at,content=excluded.content,valid_until=excluded.valid_until,status='active'"
+                " WHERE scheduled_tasks.status!='done'",
+                (task_id, channel_key, run_at, content, now, origin, valid_until),
+            )
+        active = await self.db.query(
+            _ACTIVE_TASKS + " AND origin=? AND channel_key=?", (origin, channel_key),
+        )
+        for row in active:
+            if row['id'] not in retained:
+                await self.db.execute("UPDATE scheduled_tasks SET status='cancelled' WHERE id=?", (row['id'],))
+
+    async def add_once(self, channel_key: str, run_at: float, content: str, created_by: str,
+                       *, created_by_id: str = '') -> str:
         """登记一次性提醒，返回任务 id。"""
         task_id = uuid.uuid4().hex[:8]
         await self.db.execute(
-            "INSERT INTO scheduled_tasks(id, channel_key, kind, run_at, content, created_by, created_at)"
-            " VALUES(?,?,?,?,?,?,?)",
-            (task_id, channel_key, "once", run_at, content, created_by, time.time()),
+            "INSERT INTO scheduled_tasks(id, channel_key, kind, run_at, content, created_by, created_at, created_by_id)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (task_id, channel_key, "once", run_at, content, created_by, time.time(), created_by_id),
         )
         return task_id
 
@@ -57,24 +158,140 @@ class SchedulerService:
         )
         return task_id
 
-    async def list_active(self, channel_key: str) -> list[dict]:
-        """通道内全部进行中的提醒。"""
+    async def add_recurring(self, channel_key: str, clock: str, weekdays: list[int], until: str,
+                            content: str, created_by: str, *, created_by_id: str = '') -> str:
+        """登记由自然语言工具或业务插件提供的结构化循环规则。"""
+        now = time.time()
+        clock = _clock(clock)
+        days = _weekdays(weekdays)
+        until = date.fromisoformat(until).isoformat() if until else ""
+        next_at = _next_at(clock, days, until, now)
+        if next_at is None:
+            raise ValueError("截止日前没有下一次提醒")
+        task_id = uuid.uuid4().hex[:8]
+        await self.db.execute(
+            "INSERT INTO scheduled_tasks(id,channel_key,kind,run_at,time_of_day,weekdays,until_date,content,created_by,created_at,created_by_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, channel_key, "recurring", next_at, clock, days, until, content, created_by, now, created_by_id),
+        )
+        return task_id
+
+    async def update(self, task_id: str, channel_key: str, *, clock: str | None = None,
+                     weekdays: list[int] | None = None, until: str | None = None,
+                     run_at: float | None = None, content: str | None = None,
+                     actor: tuple[str, bool] | None = None) -> dict | None:
+        now = time.time()
+        async with self.db.transaction():
+            row = await self.db.query_one(_ACTIVE_TASKS + " AND id=? AND channel_key=?", (task_id, channel_key))
+            if row is None:
+                return None
+            _require_manual_reminder(row)
+            kind = row["kind"]
+            at, hhmm, days, end = row["run_at"], row["time_of_day"], row["weekdays"], row["until_date"]
+            recurring_change = any(value is not None for value in (clock, weekdays, until))
+            if run_at is not None:
+                if kind != "once" or recurring_change or run_at <= now:
+                    raise ValueError("一次性提醒须提供未来时间，且不能与循环参数混用")
+                at = run_at
+            elif recurring_change:
+                if kind == "once":
+                    raise ValueError("修改一次性提醒请提供 run_at")
+                kind = "recurring"
+                hhmm = _clock(clock) if clock is not None else hhmm
+                days = _weekdays(weekdays) if weekdays is not None else days or _EVERY_DAY
+                end = (date.fromisoformat(until).isoformat() if until else "") if until is not None else end
+                at = _next_at(hhmm, days, end, now, row["last_fired_date"])
+                if at is None:
+                    raise ValueError("截止日前没有下一次提醒")
+            content = row["content"] if content is None else content
+            await self.db.execute(
+                "UPDATE scheduled_tasks SET kind=?,run_at=?,time_of_day=?,weekdays=?,until_date=?,content=? WHERE id=?",
+                (kind, at, hhmm, days, end, content, task_id),
+            )
+            _observe_creator(row, 'update', actor)
+            row.update(kind=kind, run_at=at, time_of_day=hhmm, weekdays=days, until_date=end, content=content)
+            row["next_at"] = _pending_at(row, now)
+            return row
+
+    async def skip_next(self, task_id: str, channel_key: str, *,
+                        actor: tuple[str, bool] | None = None) -> tuple[float, float | None] | None:
+        now = time.time()
+        async with self.db.transaction():
+            row = await self.db.query_one(_ACTIVE_TASKS + " AND id=? AND channel_key=?", (task_id, channel_key))
+            if row is None:
+                return None
+            _require_manual_reminder(row)
+            if row["kind"] == "once":
+                raise ValueError("一次性提醒请用取消；跳过适用于循环提醒")
+            at = _pending_at(row, now)
+            day = from_ts(at).date().isoformat()
+            following = _next_at(row["time_of_day"], row["weekdays"] or _EVERY_DAY,
+                                 row["until_date"], now, day)
+            await self._record_occurrence(row, at, now, "skipped", following)
+            _observe_creator(row, 'skip_next', actor)
+            return at, following
+
+    async def delivery_history(self, channel_key: str, start: float, end: float) -> list[dict]:
+        origins = ['']
+        for origin, permission in tuple(self.source_permissions.items()):
+            if await permission(channel_key):
+                origins.append(origin)
+        placeholders = ','.join('?' for _ in origins)
         return await self.db.query(
-            "SELECT id, kind, run_at, time_of_day, content, created_by FROM scheduled_tasks"
-            " WHERE channel_key=? AND status='active' ORDER BY created_at",
-            (channel_key,),
+            "SELECT d.reminder_id,d.scheduled_at,d.recorded_at,d.content,d.state,d.receipt"
+            " FROM reminder_deliveries d JOIN scheduled_tasks t ON t.id=d.reminder_id AND t.channel_key=d.channel_key"
+            f" WHERE d.channel_key=? AND t.origin IN ({placeholders}) AND ((d.scheduled_at>=? AND d.scheduled_at<?)"
+            " OR (d.state IN ('sent','unknown','failed') AND d.recorded_at>=? AND d.recorded_at<?))"
+            " ORDER BY d.scheduled_at DESC, d.reminder_id LIMIT 31",
+            (channel_key, *origins, start, end, start, end),
         )
 
-    async def cancel(self, task_id: str, channel_key: str) -> bool:
-        """取消提醒（限本通道，防跨群误删）；返回是否命中。"""
-        row = await self.db.query_one(
-            "SELECT id FROM scheduled_tasks WHERE id=? AND channel_key=? AND status='active'",
-            (task_id, channel_key),
+    async def list_active(self, channel_key: str) -> list[dict]:
+        """通道内全部进行中的提醒。"""
+        rows = await self.db.query(
+            _ACTIVE_TASKS + " AND channel_key=? ORDER BY created_at",
+            (channel_key,),
         )
-        if not row:
-            return False
-        await self.db.execute("UPDATE scheduled_tasks SET status='cancelled' WHERE id=?", (task_id,))
-        return True
+        now = time.time()
+        for row in rows:
+            row["next_at"] = _pending_at(row, now)
+        return rows
+
+    async def reschedule_unknown_once(self, channel_key: str, task_id: str, requested_by: str) -> bool:
+        """手动补发本会话最近一次不确定的普通提醒，保留原投递记录。"""
+        async with self.db.transaction():
+            row = await self.db.query_one(
+                "SELECT d.content,d.scheduled_at FROM reminder_deliveries d"
+                " JOIN scheduled_tasks t ON t.id=d.reminder_id"
+                " WHERE d.channel_key=? AND d.reminder_id=? AND t.origin=''"
+                " AND d.state='unknown' AND d.recorded_at>=? ORDER BY d.scheduled_at DESC LIMIT 1",
+                (channel_key, task_id, time.time() - 86400),
+            )
+            if row is None:
+                return False
+            resend_id = uuid.uuid5(uuid.NAMESPACE_URL, f'botheart:resend:{channel_key}:{task_id}:{row["scheduled_at"]}').hex
+            now = time.time()
+            changed = await self.db.execute_mod(
+                "INSERT OR IGNORE INTO scheduled_tasks(id,channel_key,kind,run_at,content,created_by,created_at)"
+                " VALUES(?,?,'once',?,?,?,?)", (resend_id, channel_key, now, row['content'], requested_by, now),
+            )
+            return changed == 1
+
+    async def cancel(self, task_id: str, channel_key: str, *, actor: tuple[str, bool] | None = None) -> bool:
+        """取消本会话的手动提醒；有一次发送正在进行时返回 False。"""
+        async with self.db.transaction():
+            row = await self.db.query_one(_ACTIVE_TASKS + ' AND id=? AND channel_key=?', (task_id, channel_key))
+            if row is None:
+                return False
+            _require_manual_reminder(row)
+            if task_id in self._in_flight:
+                return False
+            changed = await self.db.execute_mod(
+                "UPDATE scheduled_tasks SET status='cancelled' WHERE id=?", (task_id,),
+            ) == 1
+            if changed:
+                _observe_creator(row, 'cancel', actor)
+            return changed
 
     # ---- 后台循环 ----
 
@@ -84,8 +301,9 @@ class SchedulerService:
 
     async def stop(self) -> None:
         if self._task:
-            self._task.cancel()
-            self._task = None
+            task, self._task = self._task, None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _loop(self) -> None:
         while True:
@@ -95,52 +313,118 @@ class SchedulerService:
                 log.exception("提醒调度轮询失败")
             await asyncio.sleep(_TICK_SECONDS)
 
+    async def _record_occurrence(self, row: dict, at: float, now: float, state: str,
+                                 following: float | None) -> bool:
+        claimed = await self.db.execute_mod(
+            "INSERT OR IGNORE INTO reminder_deliveries(reminder_id,channel_key,scheduled_at,recorded_at,content,state)"
+            " VALUES(?,?,?,?,?,?)", (row["id"], row["channel_key"], at, now, row["content"], state),
+        )
+        if not claimed:
+            return False
+        day = from_ts(at).date().isoformat()
+        if row["kind"] == "daily" and state != "skipped":
+            await self.db.execute("UPDATE scheduled_tasks SET last_fired_date=? WHERE id=?", (day, row["id"]))
+        elif row["kind"] != "once" and following is not None:
+            await self.db.execute(
+                "UPDATE scheduled_tasks SET kind='recurring',run_at=?,weekdays=?,last_fired_date=? WHERE id=?",
+                (following, row["weekdays"] or _EVERY_DAY, day, row["id"]),
+            )
+        else:
+            await self.db.execute("UPDATE scheduled_tasks SET status='done' WHERE id=?", (row["id"],))
+        return True
+
     async def _fire_due(self) -> None:
         now = time.time()
-        today = datetime.now().strftime("%Y-%m-%d")
-        hm_now = datetime.now().strftime("%H:%M")
-        # once：到期即发
-        once_rows = await self.db.query(
-            "SELECT id, channel_key, content FROM scheduled_tasks"
-            " WHERE status='active' AND kind='once' AND run_at<=?",
-            (now,),
+        today = from_ts(now).date().isoformat()
+        rows = await self.db.query(
+            _ACTIVE_TASKS + " AND ((kind='daily' AND last_fired_date!=?) OR (kind IN ('once','recurring','source') AND run_at<=?))",
+            (today, now),
         )
-        # daily：今日未到点或已触发则跳过
-        daily_rows = await self.db.query(
-            "SELECT id, channel_key, time_of_day, content FROM scheduled_tasks"
-            " WHERE status='active' AND kind='daily' AND time_of_day<=? AND last_fired_date!=?",
-            (hm_now, today),
-        )
-        for row in once_rows:
-            await self._deliver(row["channel_key"], row["content"])
-            await self.db.execute("UPDATE scheduled_tasks SET status='done' WHERE id=?", (row["id"],))
-        for row in daily_rows:
-            await self._deliver(row["channel_key"], row["content"])
-            await self.db.execute(
-                "UPDATE scheduled_tasks SET last_fired_date=? WHERE id=?", (today, row["id"])
-            )
+        for entry in rows:
+            candidate_at = _pending_at(entry, now)
+            if candidate_at is None or candidate_at > now:
+                continue
+            await self._fire_occurrence(entry['id'], candidate_at, now, today)
 
-    async def _deliver(self, channel_key: str, content: str) -> None:
-        """按 channel_key 还原通道并发送提醒文本。"""
+    async def _fire_occurrence(self, task_id: str, candidate_at: float, now: float, today: str) -> None:
+        dispatch = False
+        try:
+            async with self.db.transaction():
+                row = await self.db.query_one(_ACTIVE_TASKS + ' AND id=?', (task_id,))
+                if row is None or task_id in self._in_flight:
+                    return
+                at = _pending_at(row, now)
+                if at != candidate_at:
+                    return
+                origin = row['origin']
+                channel_key = row['channel_key']
+                stale = (now > row['valid_until'] or now - at > 120) if origin else (
+                    now - at >= _DELIVERY_RETRY_SECONDS
+                )
+                expired = row['until_date'] and today > row['until_date']
+                claim_state = 'stale' if stale else 'expired' if expired else 'unknown'
+                if not origin and claim_state == 'unknown':
+                    state, channel, adapter = await self._delivery_target(channel_key)
+                    if state:
+                        return
+                    # Production network adapters expose their live connection state locally.
+                    connected = getattr(adapter, 'connected', None)
+                    if connected is None:
+                        connected = (await adapter.get_profile()).connected
+                    if not connected:
+                        return
+                    # Keep this target for dispatch. The gate and durable claim share the write lock.
+                following = None
+                if row['kind'] == 'recurring' and not expired:
+                    following = _next_at(row['time_of_day'], row['weekdays'], row['until_date'], now)
+                if not await self._record_occurrence(row, at, now, claim_state, following) or claim_state != 'unknown':
+                    return
+                # The claim advances a recurring rule, so its active status alone cannot exclude cancellation.
+                self._in_flight.add(task_id)
+                dispatch = True
+
+            if origin:
+                permission = self.source_permissions.get(origin)
+                if permission is None or not await permission(channel_key):
+                    state, channel, adapter = 'blocked', None, None
+                else:
+                    state, channel, adapter = await self._delivery_target(channel_key)
+            receipt = ''
+            if not state:
+                content = row['content']
+                if not origin and now - at > 300:
+                    content = f'（原定 {from_ts(at):%H:%M}，迟到）{content}'
+                state, receipt = await self._deliver(adapter, channel, content)
+            await self.db.execute(
+                'UPDATE reminder_deliveries SET state=?,receipt=?,recorded_at=? WHERE reminder_id=? AND scheduled_at=?',
+                (state, receipt, time.time(), task_id, at),
+            )
+        finally:
+            if dispatch:
+                self._in_flight.remove(task_id)
+
+    async def _delivery_target(self, channel_key: str):
         try:
             platform_s, ctype_s, cid = channel_key.split(":", 2)
-            channel = ChatChannel(
-                platform=Platform(platform_s),
-                channel_type=ChannelType(ctype_s),
-                channel_id=cid,
-            )
+            channel = ChatChannel(platform=Platform(platform_s), channel_type=ChannelType(ctype_s), channel_id=cid)
         except ValueError:
-            log.warning("提醒任务的通道 key 无法解析: %s", channel_key)
-            return
+            return 'failed', None, None
+        if channel.platform != Platform.CONSOLE and await self.db.kv_get(channel_key) != "0":
+            return 'blocked', None, None
         adapter = self.adapters.get(channel.platform) if self.adapters else None
         if adapter is None:
-            log.warning("提醒无可用适配器，丢弃: %s", channel_key)
-            return
+            return 'failed', None, None
+        return '', channel, adapter
+
+    async def _deliver(self, adapter, channel: ChatChannel, content: str) -> tuple[str, str]:
+        text = f"⏰ 提醒：{content}"
         try:
-            await adapter.send(channel, [text_segment(f"⏰ 提醒：{content}")])
+            response = await adapter.send(channel, [text_segment(text)])
         except Exception:
-            # 发送失败不标记完成（下个周期重试），且不中断本批其余到期提醒
-            # （否则异常穿透 _fire_due，同批其余提醒被跳过、status 不更新造成重发循环）
-            log.warning("提醒发送失败 %s: %s", channel_key, content[:40], exc_info=True)
-            return
-        log.info("提醒已送达 %s: %s", channel_key, content[:40])
+            log.warning('提醒发送结果未知: %s', channel.key(), exc_info=True)
+            return "unknown", ""
+        receipt = getattr(response, "group_msg_id", "") or ""
+        if extract_text(getattr(response, "segments", [])) == text.strip() and (receipt or channel.platform == Platform.CONSOLE):
+            await record_feature_message(self.db, channel, text, [text_segment(text)], str(receipt), origin='reminder')
+            return "sent", receipt
+        return "unknown", receipt

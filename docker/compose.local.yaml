@@ -1,0 +1,47 @@
+name: botheart-local-baseline
+
+services:
+  botheart:
+    image: ${BOTHEART_LOCAL_IMAGE:-botheart-release-baseline:local}
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    entrypoint: ["/opt/venv/bin/python", "-m", "botheart.main"]
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    environment:
+      BOTHEART_DATA_DIR: /app/data
+      BOTHEART_WEB_HOST: 0.0.0.0
+      BOTHEART_WEB_PORT: "8080"
+      BOTHEART_ADMIN_TOKEN: ${BOTHEART_LOCAL_ADMIN_TOKEN:-}
+      BOTHEART_LLM_MOCK: "true"
+      BOTHEART_NAPCAT_ENABLED: "false"
+      BOTHEART_QQBOT_ENABLED: "false"
+      BOTHEART_SANDBOX_ENABLED: "false"
+      BOTHEART_INITIATOR_ENABLED: "false"
+      BOTHEART_QDRANT_URL: http://qdrant:6333
+    ports:
+      - "127.0.0.1:${BOTHEART_LOCAL_PORT:-18080}:8080"
+    volumes:
+      - app-data:/app/data
+
+  qdrant:
+    image: ${BOTHEART_LOCAL_IMAGE:-botheart-release-baseline:local}
+    platform: linux/amd64
+    pull_policy: never
+    entrypoint: ["/usr/local/bin/qdrant"]
+    environment:
+      QDRANT__STORAGE__STORAGE_PATH: /qdrant/storage
+    volumes:
+      - vector-data:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:6333/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  app-data:
+  vector-data:

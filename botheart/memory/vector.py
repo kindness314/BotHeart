@@ -3,24 +3,31 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import Any, Awaitable, Callable
+from time import monotonic
+from typing import Awaitable, Callable
 
-from botheart.logging import get_logger
+from httpx import TransportError
+
 from botheart.guardrails import GuardrailBlocked
+from botheart.logging import get_logger
 
 log = get_logger(__name__)
+
+_QDRANT_TIMEOUT = 3.0
+_RETRY_INITIAL_DELAY = 60.0
+_RETRY_MAX_DELAY = 600.0
 
 # qdrant-client 为可选依赖；未安装时整个向量层降级为 no-op，不影响主流程。
 try:
     from qdrant_client import AsyncQdrantClient
-    from qdrant_client.models import Distance, PointStruct, VectorParams
+    from qdrant_client.models import Distance, FieldCondition, Filter, MatchAny, PointStruct, UpdateStatus, VectorParams
 except ImportError:  # pragma: no cover
     AsyncQdrantClient = None  # type: ignore[assignment,misc]
     Distance = None  # type: ignore[assignment,misc]
     VectorParams = None  # type: ignore[assignment,misc]
     PointStruct = None  # type: ignore[assignment,misc]
 
-EmbedFn = Callable[[list[str]], Awaitable[list[list[float]]]]
+EmbedFn = Callable[[list[str]], Awaitable[list[list[float]] | None]]
 
 
 def _point_id(memory_id: str) -> uuid.UUID:
@@ -47,136 +54,170 @@ class VectorStore:
         self.url = url
         self.embed_fn = embed_fn
         self.probe_timeout = probe_timeout
-        self.client: Any = None
+        self.client: AsyncQdrantClient | None = None
         self.available = False
         self._dim = 0
-        self._init_done = False
+        self._initializing = False
+        self._next_retry_at = 0.0
+        self._retry_delay = _RETRY_INITIAL_DELAY
 
     async def init(self) -> None:
-        """连接 Qdrant 并确保集合存在；任何失败都降级为不可用（只尝试一次）。"""
-        if self._init_done:
+        """确认集合与嵌入维度兼容后启用语义检索。"""
+        if self.available or self._initializing or monotonic() < self._next_retry_at:
             return
-        self._init_done = True
         if AsyncQdrantClient is None:
+            self._next_retry_at = float("inf")
             log.warning("qdrant-client 未安装，向量记忆不可用（降级为纯 SQLite）")
             return
-        client: Any = None
+        self._initializing = True
+        client: AsyncQdrantClient | None = None
         try:
-            client = AsyncQdrantClient(url=self.url, timeout=3.0)
-            collections = await asyncio.wait_for(client.get_collections(), timeout=3.0)
+            client = AsyncQdrantClient(url=self.url, timeout=_QDRANT_TIMEOUT)
+            collections = await asyncio.wait_for(client.get_collections(), timeout=_QDRANT_TIMEOUT)
             probe = await asyncio.wait_for(self.embed_fn(["记忆维度探针"]), timeout=self.probe_timeout)
             dim = len(probe[0]) if probe else 0
             if dim <= 0:
                 raise RuntimeError("embed 探针返回空向量")
             names = {c.name for c in collections.collections}
             if self.collection not in names:
-                await asyncio.wait_for(
+                created = await asyncio.wait_for(
                     client.create_collection(
                         collection_name=self.collection,
                         vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
                     ),
-                    timeout=3.0,
+                    timeout=_QDRANT_TIMEOUT,
                 )
+                if not created:
+                    raise RuntimeError("Qdrant 未确认创建向量集合")
             else:
-                # 嵌入引擎切换（mock→local/api）后集合维度可能不匹配：旧维度会拒绝写入，
-                # 且旧向量对当前引擎不可检索。检测到不匹配则删除重建（旧向量作废）。
-                try:
-                    info = await asyncio.wait_for(client.get_collection(self.collection), timeout=3.0)
-                    existing = info.config.params.vectors
-                    old_dim = existing.size if isinstance(existing, VectorParams) else None
-                    if old_dim is not None and old_dim != dim:
-                        log.warning(
-                            "集合 %s 维度 %d 与当前嵌入维度 %d 不匹配，删除重建（旧引擎向量作废）",
-                            self.collection,
-                            old_dim,
-                            dim,
-                        )
-                        await asyncio.wait_for(client.delete_collection(self.collection), timeout=3.0)
-                        await asyncio.wait_for(
-                            client.create_collection(
-                                collection_name=self.collection,
-                                vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
-                            ),
-                            timeout=3.0,
-                        )
-                except Exception:
-                    log.warning("检查集合维度失败，沿用现有集合", exc_info=True)
+                info = await asyncio.wait_for(client.get_collection(self.collection), timeout=_QDRANT_TIMEOUT)
+                existing = info.config.params.vectors
+                old_dim = existing.size if isinstance(existing, VectorParams) else None
+                if old_dim != dim:
+                    log.warning(
+                        "向量集合 %s 配置不匹配（已有 %s，当前嵌入 %d 维）；保留集合，向量记忆降级为纯 SQLite",
+                        self.collection, old_dim if old_dim is not None else "命名向量或无普通向量", dim,
+                    )
+                    self._defer_retry()
+                    return
             self.client = client
             self._dim = dim
             self.available = True
-            log.info("向量库就绪：%s（集合 %s，维度 %d）", self.url, self.collection, dim)
+            self._retry_delay = _RETRY_INITIAL_DELAY
+            self._next_retry_at = 0.0
+            log.info("向量库就绪（集合 %s，维度 %d）", self.collection, dim)
         except GuardrailBlocked:
-            self._init_done = False
-            if client is not None:
-                await client.close()
             raise
         except Exception:
+            self._defer_retry()
             log.warning(
                 "向量库不可用，向量记忆降级为纯 SQLite；"
                 "若已配置 API Key 仍如此，请检查嵌入模型是否被服务商支持（如无向量模型的服务需另配嵌入模型）"
             )
-            if client is not None:
-                try:
-                    await client.close()
-                except Exception:
-                    pass
+        finally:
+            try:
+                if not self.available and client is not None:
+                    await self._close_client(client)
+            finally:
+                self._initializing = False
 
-    async def upsert(self, id: str, vector: list[float], payload: dict) -> None:
-        """写入一个向量点；失败仅告警，不抛异常。"""
-        if not self.available or self.client is None:
-            return
+    def _defer_retry(self) -> None:
+        self._next_retry_at = monotonic() + self._retry_delay
+        self._retry_delay = min(self._retry_delay * 2, _RETRY_MAX_DELAY)
+
+    async def _close_client(self, client: AsyncQdrantClient) -> None:
         try:
-            point = PointStruct(
-                id=_point_id(id),
-                vector=vector,
-                payload={**payload, "memory_id": id},
-            )
-            await self.client.upsert(collection_name=self.collection, points=[point])
+            await asyncio.wait_for(client.close(), timeout=_QDRANT_TIMEOUT)
         except Exception:
-            log.warning("向量写入失败: %s", id, exc_info=True)
+            log.debug("关闭向量连接失败", exc_info=True)
 
-    async def search(self, vector: list[float], limit: int) -> list[dict]:
-        """余弦相似检索，返回 [{"id": 记忆id, "score": 相似度, ...payload}]。"""
-        if not self.available or self.client is None:
+    async def _handle_operation_failure(self, client: AsyncQdrantClient, exc: Exception) -> None:
+        if self.client is not client:
+            return
+        # Qdrant 的 HTTP 客户端会包装底层网络异常。
+        cause = getattr(exc, "source", exc)
+        status = getattr(exc, "status_code", None)
+        if isinstance(cause, (OSError, TransportError)) or (isinstance(status, int) and 500 <= status < 600):
+            self.available = False
+            self.client = None
+            self._defer_retry()
+            await self._close_client(client)
+
+    async def upsert(self, id: str, vector: list[float], payload: dict[str, str]) -> bool:
+        """只有 Qdrant 确认写入完成才返回 True。"""
+        client = self.client
+        if not self.available or client is None:
+            return False
+        try:
+            if len(vector) != self._dim:
+                return False
+            point = PointStruct(
+                id=str(_point_id(id)),
+                vector=vector,
+                payload={"person_id": payload["person_id"], "memory_id": id},
+            )
+            result = await client.upsert(collection_name=self.collection, points=[point], wait=True)
+            return result.status == UpdateStatus.COMPLETED
+        except Exception as exc:
+            log.warning("向量写入失败")
+            await self._handle_operation_failure(client, exc)
+            return False
+
+    async def search(
+        self, vector: list[float], limit: int, *, person_ids: list[str] | None = None,
+    ) -> list[dict]:
+        """按归属缩小向量候选范围，仅返回记忆 ID 和相似度。"""
+        client = self.client
+        if not self.available or client is None or person_ids == []:
             return []
         try:
-            # qdrant-client 1.12+ 移除 search，改用 query_points；旧版本保留兼容
-            if hasattr(self.client, "query_points"):
-                resp = await self.client.query_points(
+            if len(vector) != self._dim:
+                return []
+            query_filter = None
+            if person_ids is not None:
+                query_filter = Filter(must=[FieldCondition(key="person_id", match=MatchAny(any=person_ids))])
+            # 新版客户端用 query_points，旧版用 search，二者过滤参数相同。
+            if hasattr(client, "query_points"):
+                resp = await client.query_points(
                     collection_name=self.collection,
                     query=vector,
+                    query_filter=query_filter,
                     limit=limit,
+                    with_payload=["memory_id"],
                 )
                 hits = resp.points
             else:
-                hits = await self.client.search(
+                hits = await client.search(
                     collection_name=self.collection,
                     query_vector=vector,
+                    query_filter=query_filter,
                     limit=limit,
+                    with_payload=["memory_id"],
                 )
-            results: list[dict] = []
-            for h in hits:
-                payload = dict(h.payload or {})
-                results.append(
-                    {
-                        "id": payload.get("memory_id", str(h.id)),
-                        "score": float(h.score or 0.0),
-                        **payload,
-                    }
-                )
-            return results
-        except Exception:
-            log.warning("向量检索失败", exc_info=True)
+            return [
+                {"id": (hit.payload or {}).get("memory_id", str(hit.id)), "score": float(hit.score or 0.0)}
+                for hit in hits
+            ]
+        except Exception as exc:
+            log.warning("向量检索失败")
+            await self._handle_operation_failure(client, exc)
             return []
 
-    async def delete(self, ids: list[str]) -> None:
-        """按记忆 id 批量删除向量点；失败仅告警。"""
-        if not self.available or self.client is None or not ids:
-            return
+    async def delete(self, ids: list[str]) -> bool:
+        """只有 Qdrant 确认删除完成或没有待删 ID 才返回 True。"""
+        if not ids:
+            return True
+        client = self.client
+        if not self.available or client is None:
+            return False
         try:
-            await self.client.delete(
+            result = await client.delete(
                 collection_name=self.collection,
-                points_selector=[_point_id(i) for i in ids],
+                points_selector=[str(_point_id(id)) for id in ids],
+                wait=True,
             )
-        except Exception:
-            log.warning("向量删除失败: %s", ids, exc_info=True)
+            return result.status == UpdateStatus.COMPLETED
+        except Exception as exc:
+            log.warning("向量删除失败（%d 条）", len(ids))
+            await self._handle_operation_failure(client, exc)
+            return False

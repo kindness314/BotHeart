@@ -157,6 +157,9 @@ def parse_import_markdown(text: str) -> tuple[list[dict], list[str]]:
                 current["id"] = value.upper()
             elif key == "title":
                 current["title"] = value
+            elif key == "description":
+                desc = current["fields"].get("description", "")
+                current["fields"]["description"] = (desc + "\n" + value).strip()
             else:
                 current["fields"][key] = value
             in_description = key == "description"

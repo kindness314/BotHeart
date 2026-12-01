@@ -1,0 +1,186 @@
+"""Short-lived CAS login challenges, held only by the Fedora relay."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import re
+import subprocess
+from pathlib import Path
+from time import monotonic
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from botheart.ysu.cas_storage import credential_generation, read_cas_file, save_cas_file
+from botheart.ysu.queries import _bounded
+
+log = logging.getLogger(__name__)
+CREDENTIAL_NAME = 'botheart-ysu-login'
+_TTL = 180
+_COOLDOWN = 300
+
+
+class CASIPFrozen(Exception):
+    pass
+
+
+def _check_frozen_page(response, *args, **kwargs):
+    destination = urlsplit(response.url)
+    if (destination.scheme == 'https' and destination.hostname == 'cer.ysu.edu.cn'
+            and destination.path.startswith('/authserver/')):
+        if re.search(r'<title>\s*统一身份认证\s*IP\s*被\s*冻结\s*</title>', response.text, re.IGNORECASE):
+            raise CASIPFrozen
+
+
+class CASReauthentication:
+    def __init__(self, cookie_path: Path, encrypted_path: Path):
+        self.cookie_path = cookie_path
+        self.frozen_file = cookie_path.with_suffix('.ip-frozen')
+        self.encrypted_path = encrypted_path
+        self.client = None
+        self.challenge = None
+        self.original = b''
+        self.view = {'state': 'idle'}
+        self.next_attempt = 0.0
+        self.expiry: asyncio.TimerHandle | None = None
+        self.task: asyncio.Task | None = None
+        self.lock = asyncio.Lock()
+
+    def _credentials(self) -> tuple[str, str, str]:
+        output = subprocess.run(
+            ['systemd-creds', 'decrypt', '--user', f'--name={CREDENTIAL_NAME}', str(self.encrypted_path), '-'],
+            check=True, capture_output=True, timeout=5,
+        ).stdout
+        data = json.loads(output)
+        method = data['method']
+        if method not in {'sms', 'cpdaily'}:
+            raise ValueError('Unsupported verification method')
+        return data['username'], data['password'], method
+    def _start(self) -> dict:
+        from requests import Session
+        from ysu_sdk.cas import CASClient
+
+        self.original = read_cas_file(self.cookie_path)
+        credentials = self._credentials()
+        session = Session()
+        session.hooks['response'].append(_check_frozen_page)
+        try:
+            self.client = CASClient(session=_bounded(session, monotonic() + 20, https_hosts=('cer.ysu.edu.cn',)), timeout=6)
+        except BaseException:
+            session.close()
+            raise
+        captcha = self.client.fetch_captcha(credentials[0])
+        if captcha is not None:
+            if len(captcha.image_png) > 96 * 1024 or not captcha.image_png.startswith(b'\x89PNG\r\n\x1a\n'):
+                raise ValueError('Invalid CAPTCHA image')
+            return {'state': 'captcha', 'id': uuid4().hex, 'image': base64.b64encode(captcha.image_png).decode('ascii')}
+        return self._password_step('', credentials)
+
+    def _password_step(self, code: str, credentials: tuple[str, str, str] | None = None) -> dict:
+        username, password, method = credentials if credentials is not None else self._credentials()
+        _bounded(self.client.session, monotonic() + 20, https_hosts=('cer.ysu.edu.cn',))
+        try:
+            result = self.client.login_step1(username, password, captcha=code)
+        finally:
+            del password
+        if result.authenticated:
+            return self._save(self.client.credential())
+        if not result.needs_mfa:
+            raise ValueError('CAS did not describe the next login step')
+        self.challenge = self.client.request_mfa_code(username, method=method)
+        return {'state': 'mfa', 'id': uuid4().hex, 'method': method}
+
+    def _mfa_step(self, code: str) -> dict:
+        _bounded(self.client.session, monotonic() + 20, https_hosts=('cer.ysu.edu.cn',))
+        return self._save(self.client.submit_mfa_code(self.challenge, code))
+
+    def _save(self, credential) -> dict:
+        if not any(c.name == 'CASTGC' and c.domain == 'cer.ysu.edu.cn' and c.value for c in credential.cookies):
+            raise ValueError('CAS did not issue a login cookie')
+        save_cas_file(self.cookie_path, credential.to_json(), expected=self.original)
+        return {'state': 'ready'}
+
+    def _close(self) -> None:
+        if self.expiry is not None:
+            self.expiry.cancel()
+            self.expiry = None
+        if self.client is not None:
+            self.client.session.close()
+            self.client = None
+        self.challenge = None
+        self.original = b''
+
+    def _expire(self) -> None:
+        self._close()
+        self.view = {'state': 'expired'}
+
+    async def _advance(self, step, *args) -> dict:
+        if self.expiry is not None:
+            self.expiry.cancel()
+            self.expiry = None
+        self.view = {'state': 'processing'}
+        generation = credential_generation(self.cookie_path)
+        try:
+            self.view = await asyncio.to_thread(step, *args)
+        except CASIPFrozen:
+            save_cas_file(self.frozen_file, generation)
+            log.warning('YSU CAS reported that the relay IP is frozen')
+            self.view = {'state': 'idle'}
+        except Exception as exc:
+            log.warning('YSU interactive authentication failed (%s)', type(exc).__name__)
+            self.view = {'state': 'failed'}
+        if self.view['state'] in {'captcha', 'mfa'}:
+            self.expiry = asyncio.get_running_loop().call_later(_TTL, self._expire)
+        else:
+            self._close()
+        return await self.status()
+
+    async def on_cas_rejected(self) -> None:
+        if self.is_frozen():
+            return
+        await self.start()
+
+    async def start(self) -> dict:
+        if self.lock.locked() or (self.task is not None and not self.task.done()):
+            return await self.status()
+        if self.view['state'] in {'captcha', 'mfa'} or monotonic() < self.next_attempt:
+            return await self.status()
+        if not self.encrypted_path.is_file():
+            self.view = {'state': 'unconfigured'}
+            return self.view
+        self.next_attempt = monotonic() + _COOLDOWN
+        self.view = {'state': 'processing'}
+        self.task = asyncio.create_task(self._begin())
+        return self.view
+
+    async def _begin(self) -> None:
+        async with self.lock:
+            await self._advance(self._start)
+
+    def is_frozen(self) -> bool:
+        try:
+            frozen_generation = self.frozen_file.read_text(encoding='ascii')
+        except FileNotFoundError:
+            return False
+        return frozen_generation == credential_generation(self.cookie_path)
+
+    async def status(self) -> dict:
+        if self.view['state'] in {'processing', 'captcha', 'mfa'}:
+            return self.view
+        return {'state': 'ip_frozen'} if self.is_frozen() else self.view
+
+    async def submit(self, challenge_id: str, code: str) -> dict:
+        if (await self.status())['state'] == 'ip_frozen':
+            return {'state': 'ip_frozen'}
+        if self.lock.locked():
+            return {'state': 'processing'}
+        async with self.lock:
+            if self.view.get('id') != challenge_id:
+                return {'state': 'stale'}
+            step = self._password_step if self.view['state'] == 'captcha' else self._mfa_step
+            return await self._advance(step, code)
+
+    async def shutdown(self) -> None:
+        async with self.lock:
+            self._close()

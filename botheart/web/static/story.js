@@ -6,7 +6,7 @@
  *
  * 这里只管事实、世界轴与主循环；画面由 story-art.js（BHStoryArt.drawWorld）绘制。
  * 六层只由真实事实累积：机器 → 人 → 成长 → 陪伴（不同日期互动）→ 爱（偏好/修正）→ 心。
- * page 是 13 屏之一的页键（默认 status），只记录当前页，不新增路由、不推进世界轴。
+ * page 是 16 屏之一的页键（默认 status），只记录当前页，不新增路由、不推进世界轴。
  */
 (function () {
   "use strict";
@@ -16,8 +16,8 @@
 
   var SCENES = ["status", "session", "memory", "config"];
   var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
-  /* 13 屏页键：只用于世界构图，不新增路由；未知页键保持上一个已知页面。 */
-  var PAGES = ["status", "chat", "history", "tasks", "logs", "memories", "persons", "persona", "settings", "qq", "qqadmin", "plugins", "approvals"];
+  /* 16 屏页键：只用于世界构图，不新增路由；未知页键保持上一个已知页面。 */
+  var PAGES = ["status", "sandbox", "chat", "history", "tasks", "logs", "memories", "persons", "reading", "persona", "settings", "qq", "qqadmin", "plugins", "guardrails", "approvals"];
   /* 跨组镜头与 navigation.js 的 DURATION_CROSS_GROUP 同步：1200ms 走完四段长卷的换组位移。 */
   var WORLD_MOVE_MS = 1200;
   /* 边缘短动作 800ms 一次：只由页键变化触发，不参与世界轴与时间层。 */

@@ -1,125 +1,90 @@
-# ============================================================
-# BotHeart all-in-one 镜像:QQ NT + NapCat + BotHeart + Qdrant + 内嵌 dockerd(沙箱 DinD) 单容器
-#
-# 基础镜像 mlikiowa/napcat-docker(Ubuntu 22.04)内置:
-#   - QQ NT Linux(/opt/QQ/qq)+ Xvfb 虚拟显示
-#   - NapCat.Shell.zip(/app/NapCat.Shell.zip,首次启动解压到 /app/napcat)
-#   - gosu / ffmpeg / curl / unzip 等运行时
-# 本层追加:Python 3.12(uv 安装,规避镜像内 apt 依赖冲突)+ BotHeart + Qdrant
-#   + dockerd 静态二进制 + 沙箱 rootfs(阶段一)。
-#
-# 构建(国内网络可切换镜像源):
-#   docker build -f docker/Dockerfile \
-#     --build-arg NAPCAT_IMAGE=docker.m.daocloud.io/mlikiowa/napcat-docker:latest \
-#     --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
-#     --build-arg GITHUB_MIRROR=https://gh.m.daocloud.io/https://github.com \
-#     --build-arg APT_MIRROR=http://mirrors.aliyun.com \
-#     --build-arg DOCKER_CE_MIRROR=https://mirrors.aliyun.com/docker-ce/linux/static \
-#     -t botheart:latest .
-# ============================================================
-# FROM 引用的 ARG 必须在首个 FROM 之前(全局作用域)声明
-ARG NAPCAT_IMAGE=mlikiowa/napcat-docker:latest
+ARG NAPCAT_IMAGE=docker.m.daocloud.io/mlikiowa/napcat-docker@sha256:02ddf329894887552bc6207a41e471bcf51ef0f04751804905aeb8cf1f737d4f
+ARG SANDBOX_PYTHON_IMAGE=python:3.12-slim@sha256:12316debbfb86890f6b2d825820612741ba527ad5a44e3902759141d572bfe8f
+ARG UV_IMAGE=ghcr.io/astral-sh/uv@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff
 
-# ============================================================
-# 阶段一:沙箱 rootfs(与 docker/Dockerfile.sandbox 内容一致,供原生运行单独构建)
-# Docker 部署下不构建独立沙箱镜像,而是把 rootfs 打成 tar 烤进主镜像,
-# 由容器内嵌套的 dockerd(DinD)在首启时 docker import 为 botheart-sandbox:latest。
-# ============================================================
-FROM python:3.12-slim AS sandbox-rootfs
-
-# 沙箱 rootfs 的 Debian 源(只给主机部分,如 http://mirrors.aliyun.com;/debian 与 /debian-security 路径自动保留)
-# 注:Docker Desktop NAT 下 apt 默认 HTTP 管道化会假死,必须 Pipeline-Depth=0
-ARG APT_MIRROR=""
-RUN if [ -n "${APT_MIRROR}" ]; then \
-        sed -i "s|http://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
-    fi \
-    && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0 update \
-    && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0 \
-        install -y --no-install-recommends fonts-noto-cjk \
-    && rm -rf /var/lib/apt/lists/*
-
-ARG PIP_INDEX_URL=""
-RUN if [ -n "${PIP_INDEX_URL}" ]; then pip config set global.index-url "${PIP_INDEX_URL}"; fi \
-    && pip install --no-cache-dir numpy pandas matplotlib
-
+FROM ${SANDBOX_PYTHON_IMAGE} AS sandbox-rootfs
+ARG PIP_INDEX_URL=https://pypi.org/simple
+COPY docker/install-debian-packages.sh /tmp/install-debian-packages.sh
+RUN sh /tmp/install-debian-packages.sh fonts-noto-cjk && rm /tmp/install-debian-packages.sh
+COPY docker/task-requirements.txt /tmp/task-requirements.txt
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r /tmp/task-requirements.txt \
+    && rm /tmp/task-requirements.txt
 WORKDIR /app
 COPY botheart/sandbox/runner.py /app/runner.py
+CMD ["python", "/app/runner.py"]
 
-# 导出 rootfs tar:排除运行时挂载点内容(保留空目录,/tmp 是 runner 的 HOME)
 FROM sandbox-rootfs AS sandbox-export
 RUN tar --exclude='./proc/*' --exclude='./sys/*' --exclude='./dev/*' --exclude='./run/*' \
         --exclude='./tmp/*' --exclude='./sandbox-rootfs.tar' \
         -C / -cf /sandbox-rootfs.tar .
 
-FROM ${NAPCAT_IMAGE}
+FROM ubuntu:22.04 AS ocr
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng \
+    && mkdir -p /opt/ocr/bin /opt/ocr/lib /opt/ocr/share \
+    && cp /usr/bin/tesseract /opt/ocr/bin/ \
+    && cp -L $(ldd /usr/bin/tesseract | grep -oE '/[^ ]+\.so[^ ]*' | sort -u) /opt/ocr/lib/ \
+    && cp -r /usr/share/tesseract-ocr/*/tessdata /opt/ocr/share/
 
-ARG GITHUB_MIRROR="https://github.com"
+FROM ${UV_IMAGE} AS uv
+FROM ${NAPCAT_IMAGE} AS app
+COPY --from=uv /uv /usr/local/bin/uv
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64
+COPY --from=ocr /opt/ocr /opt/botheart-ocr
+RUN printf '%s\n' '#!/bin/sh' \
+    'export TESSDATA_PREFIX=/opt/botheart-ocr/share/tessdata' \
+    'exec /opt/botheart-ocr/lib/ld-linux-x86-64.so.2 --library-path /opt/botheart-ocr/lib /opt/botheart-ocr/bin/tesseract "$@"' \
+    > /usr/local/bin/tesseract \
+    && chmod 755 /usr/local/bin/tesseract \
+    && tesseract --list-langs | grep -x chi_sim \
+    && tesseract --list-langs | grep -x eng
 
-# ---------- uv（装 Python + 装依赖；镜像内 apt 状态与 linuxqq 冲突，不可用） ----------
-# GitHub 镜像偶发 SSL 断流(与 qdrant 同款问题),加外层重试;全部失败则构建失败
-RUN ok=0; for i in 1 2 3 4 5; do \
-        curl -fSL --retry 3 --retry-all-errors "${GITHUB_MIRROR}/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz" \
-            -o /tmp/uv.tar.gz && ok=1 && break; \
-        echo "uv 下载失败(第 ${i} 次),5s 后重试"; sleep 5; \
-    done; [ "${ok}" = 1 ] \
-    && tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1 \
-    && rm /tmp/uv.tar.gz
-
-# ---------- Python 3.12（python-build-standalone，glibc 2.17+ 兼容） ----------
-ENV UV_PYTHON_INSTALL_MIRROR="${GITHUB_MIRROR}/astral-sh/python-build-standalone/releases/download"
-RUN uv python install 3.12 \
-    && uv venv /opt/venv --python 3.12
+ARG UV_PYTHON_INSTALL_MIRROR=https://github.com/astral-sh/python-build-standalone/releases/download
+ARG PIP_INDEX_URL=https://pypi.org/simple
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
+RUN uv python install 3.12.15 && uv venv /opt/venv --python 3.12.15
+COPY docker/app-requirements.txt /tmp/app-requirements.txt
+RUN uv pip sync --python /opt/venv/bin/python --no-cache --default-index "$PIP_INDEX_URL" /tmp/app-requirements.txt \
+    && rm /tmp/app-requirements.txt
 
-# ---------- BotHeart ----------
-# 先拷依赖声明再拷源码，利用 Docker 层缓存
-WORKDIR /app
-COPY pyproject.toml ./
-COPY botheart/ ./botheart/
-COPY docker/ ./docker/
-ARG PIP_INDEX_URL=""
-ENV UV_INDEX_URL="${PIP_INDEX_URL}"
-RUN uv pip install --python /opt/venv/bin/python --no-cache .
+ARG YSU_SDK_ARCHIVE_URL=https://codeload.github.com/Youwenqwq/ysu-sdk/tar.gz/ee07091873bad400a3de96b72cb4126400446318
+RUN curl -fLSs --retry 3 "$YSU_SDK_ARCHIVE_URL" -o /tmp/ysu-sdk.tar.gz \
+    && echo 'a7a8f158a527d98afeb98778b370539dfde5c531bd2d25270949902c1a94d468  /tmp/ysu-sdk.tar.gz' | sha256sum -c - \
+    && uv pip install --offline --python /opt/venv/bin/python --no-deps --no-build-isolation /tmp/ysu-sdk.tar.gz \
+    && rm /tmp/ysu-sdk.tar.gz
 
-# ---------- Qdrant 静态二进制(向量库,容器内 127.0.0.1:6333) ----------
-# QDRANT_MIRROR 独立开关:GitHub 直连抖断时单独切镜像,不影响 uv 层缓存
-ARG QDRANT_MIRROR="${GITHUB_MIRROR}"
-ARG QDRANT_VERSION=v1.19.1
-# GitHub 直连偶发 SSL 断流(实测),加外层重试;全部失败则构建失败
-RUN ok=0; for i in 1 2 3 4 5; do \
-        curl -fSL --retry 3 --retry-all-errors "${QDRANT_MIRROR}/qdrant/qdrant/releases/download/${QDRANT_VERSION}/qdrant-x86_64-unknown-linux-musl.tar.gz" \
-            -o /tmp/qdrant.tar.gz && ok=1 && break; \
-        echo "qdrant 下载失败(第 ${i} 次),5s 后重试"; sleep 5; \
-    done; [ "${ok}" = 1 ] \
+ARG QDRANT_MIRROR=https://github.com
+RUN curl -fLSs --retry 3 "$QDRANT_MIRROR/qdrant/qdrant/releases/download/v1.19.1/qdrant-x86_64-unknown-linux-musl.tar.gz" -o /tmp/qdrant.tar.gz \
+    && echo '70a40529e2ebe0a2787d574d3a2e28437cfe94f26f24fa419f6ac57b4ae817c9  /tmp/qdrant.tar.gz' | sha256sum -c - \
     && tar -xzf /tmp/qdrant.tar.gz -C /usr/local/bin qdrant \
     && rm /tmp/qdrant.tar.gz
 
-# ---------- 内嵌 dockerd(沙箱 DinD;镜像内 apt 不可用,用官方静态二进制) ----------
-# 沙箱容器全部 network=none 且由容器内 dockerd 管理,不依赖宿主机 Docker socket
-ARG DOCKER_CE_MIRROR="https://download.docker.com/linux/static"
-ARG DOCKER_CE_VERSION=27.5.1
-# 与 uv/qdrant 同款问题：镜像源偶发 SSL 断流，加外层重试
-RUN ok=0; for i in 1 2 3 4 5; do \
-        curl -fSL --retry 3 --retry-all-errors "${DOCKER_CE_MIRROR}/stable/x86_64/docker-${DOCKER_CE_VERSION}.tgz" \
-            -o /tmp/docker.tgz && ok=1 && break; \
-        echo "dockerd 下载失败(第 ${i} 次),5s 后重试"; sleep 5; \
-    done; [ "${ok}" = 1 ] \
+ARG DOCKER_CE_MIRROR=https://download.docker.com/linux/static
+RUN curl -fLSs --retry 3 "$DOCKER_CE_MIRROR/stable/x86_64/docker-27.5.1.tgz" -o /tmp/docker.tgz \
+    && echo '4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640  /tmp/docker.tgz' | sha256sum -c - \
     && tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1 \
     && rm /tmp/docker.tgz
 
-# ---------- 沙箱 rootfs(首启时由 entrypoint docker import 为沙箱镜像) ----------
 COPY --from=sandbox-export /sandbox-rootfs.tar /opt/sandbox-rootfs.tar
+WORKDIR /app
+COPY pyproject.toml ./
+COPY botheart/ ./botheart/
+COPY --chmod=755 docker/entrypoint.sh /app/docker/entrypoint.sh
+RUN uv pip install --offline --python /opt/venv/bin/python --no-deps --no-build-isolation . \
+    && uv pip check --python /opt/venv/bin/python \
+    && test -x /opt/QQ/qq && test -s /app/NapCat.Shell.zip \
+    && command -v Xvfb && command -v gosu && command -v ffmpeg \
+    && command -v tesseract \
+    && command -v qdrant && command -v dockerd
 
-# ---------- 运行时环境 ----------
-ENV BOTHEART_DOCKER=1 \
+ENV TZ=Asia/Shanghai \
+    BOTHEART_DOCKER=1 \
     BOTHEART_NAPCAT_WS_URL=ws://127.0.0.1:3001 \
     BOTHEART_QDRANT_URL=http://127.0.0.1:6333 \
     FASTEMBED_CACHE_PATH=/app/data/fastembed_cache \
     QDRANT__STORAGE__STORAGE_PATH=/app/data/qdrant/storage
-
-# 仅暴露管理面板；3001/6333/6099 均容器内回环，不对外
 EXPOSE 8080
-
 ENTRYPOINT ["/bin/bash", "/app/docker/entrypoint.sh"]

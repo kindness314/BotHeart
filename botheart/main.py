@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -16,11 +17,15 @@ from fastapi import FastAPI
 from botheart.adapters.base import AdapterRegistry
 from botheart.adapters.console import ConsoleAdapter
 from botheart.adapters.onebot11 import OneBot11Adapter
+from botheart.adapters.qqbot import QQBotAdapter
 from botheart.agent.emotion import EmotionEngine
 from botheart.agent.growth import GrowthService
 from botheart.agent.initiator import Initiator
 from botheart.agent.orchestrator import AgentOrchestrator
 from botheart.agent.persona import PersonaManager
+from botheart.agent.reading.service import ReadingService
+from botheart.agent.reading.autonomous_runner import run_autonomous_reading
+from botheart.agent.reading.autonomous_scheduler import AutonomousReadingScheduler
 from botheart.config import settings
 from botheart.core.approval import ApprovalService
 from botheart.core.bus import EVENT_MESSAGE_RECEIVED, EVENT_MESSAGE_SENT, EventBus
@@ -28,18 +33,24 @@ from botheart.core.db import DB
 from botheart.core.llm import LLMClient
 from botheart.core.scheduler import SchedulerService
 from botheart.guardrails import GuardrailBlocked, get_guardrails
+from botheart.guardrails.auto_pricing import AutoPricingService
 from botheart.identity import IdentityResolver
+from botheart.identity.companion import CompanionBusy, CompanionReceipt
 from botheart.logging import get_logger, setup_chat_log, setup_logging
 from botheart.memory import MemoryConsolidator, MemoryRecallService, MemoryStore, VectorStore
+from botheart.memory.continuity_lifecycle import drain_growth_retirements
 from botheart.memory.experience import ExperienceStore
 from botheart.plugins import PluginLoader
 from botheart.sandbox import SandboxManager
-from botheart.schemas.message import Platform
+from botheart.schemas.message import ChatChannel, ChannelType, Platform, text_segment
 from botheart.tasks import TaskStore
 from botheart.web import WebDeps, create_web_app
+from botheart.web.body_limits import BodyLimit
+from botheart.web.companion import companion_router
 
 setup_logging(settings.data_dir)
 log = get_logger("main")
+_SHUTDOWN_TIMEOUT = 10.0
 
 
 class ServiceStatus:
@@ -106,6 +117,8 @@ class AppContext:
         self.bus = EventBus()
         self.db = DB(settings.data_dir / "botheart.db")
         self.guardrails = get_guardrails()
+        # 官方报价自动刷新：只写已核验来源的托管条目，人工价格与门禁开关不动。
+        self.auto_pricing = AutoPricingService(self.guardrails, settings)
         self.llm = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_mock, session_id=_ensure_llm_session())
         self.persona = PersonaManager(settings.persona_path)
         self.emotion = EmotionEngine(db=self.db)
@@ -133,6 +146,11 @@ class AppContext:
             if settings.growth_enabled
             else None
         )
+        # 阅读：人工采纳的读书所得作为人格第四层（根基 → 初始 → 阅读 → 成长）。
+        # 启动时关闭则不装配：不读书、不注入；运行中关闭由 select_context 读开关短路。
+        self.reading = (
+            ReadingService(self.db, self.llm) if settings.reading_enabled else None
+        )
         self.consolidator = MemoryConsolidator(
             self.db, self.memory_store, self.llm, experience=self.experience, growth=self.growth
         )
@@ -150,6 +168,9 @@ class AppContext:
         self.tasks = TaskStore(self.db, settings.data_dir / "tasks" / "BOARD.md")
         self.orchestrator: AgentOrchestrator | None = None
         self.initiator: Initiator | None = None
+        self.reading_scheduler: AutonomousReadingScheduler | None = None
+        self.napcat_manager = None
+        self._usage_restored = False
         self._tasks: list[asyncio.Task] = []
 
     async def recover_guarded_services(self) -> None:
@@ -176,6 +197,34 @@ class AppContext:
             tasks=self.tasks,
         )
 
+    async def _notify_guardrail_incident(self) -> None:
+        incident = self.guardrails.active_incident()
+        if incident is None:
+            return
+        reason = {
+            'over_threshold': '单次费用超过限制', 'unknown_usage': '本次计费用量无法核实',
+            'interrupted_requests': '上次退出时仍有请求未结算', 'storage_failure': '禁令存储故障',
+        }.get(incident.get('reason'), '费用禁令已触发')
+        for platform_name, account in settings.owner_bindings():
+            if platform_name not in (Platform.QQ.value, Platform.QQBOT.value):
+                continue
+            platform = Platform(platform_name)
+            adapter = self.adapters.get(platform)
+            if adapter is None or not adapter.connected:
+                continue
+            channel = ChatChannel(platform=platform, channel_type=ChannelType.PRIVATE, channel_id=account)
+            claimed = await self.db.execute_mod(
+                'INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value '
+                'WHERE kv.value<>excluded.value', (f'guardrail-notice:{channel.key()}', incident['id']),
+            )
+            if claimed:
+                try:
+                    await adapter.send(channel, [text_segment(
+                        f'对外 API 已暂停：{reason}。事故编号 {incident["id"]}。请在管理面板的禁令页核实。',
+                    )])
+                except Exception:
+                    log.warning('费用事故通知结果未确认：%s', incident['id'], exc_info=True)
+
     async def _status_watcher(self) -> None:
         """周期性刷新服务状态缓存。"""
         while True:
@@ -191,6 +240,7 @@ class AppContext:
                 self.status.qdrant_available = self.vector.available
                 self.status.sandbox_available = self.sandbox.available
                 self.status.persona_name = self.persona.get().name
+                await self._notify_guardrail_incident()
             except Exception:
                 log.debug("状态刷新失败", exc_info=True)
             await asyncio.sleep(10)
@@ -233,6 +283,7 @@ class AppContext:
             row = await self.db.query_one("SELECT value FROM kv WHERE key='sandbox_usage'")
             if row and row["value"]:
                 self.sandbox.load_usage(json.loads(row["value"]))
+            self._usage_restored = True
         except Exception:
             log.debug("用量恢复失败", exc_info=True)
 
@@ -265,6 +316,43 @@ def _ensure_admin_token() -> None:
     )
 
 
+async def _initialize_vector(ctx: AppContext) -> None:
+    while True:
+        if not ctx.vector.available:
+            try:
+                await ctx.vector.init()
+            except GuardrailBlocked:
+                log.info("向量初始化暂停，待费用门禁恢复")
+        await asyncio.sleep(60)
+
+
+async def _maintain_memory(ctx: AppContext) -> None:
+    while True:
+        if ctx.growth is not None:
+            try:
+                await drain_growth_retirements(ctx.db, ctx.growth)
+            except Exception:
+                log.exception('后台成长清理失败')
+        if ctx.vector.available:
+            try:
+                await ctx.memory_store.drain_vector_deletions()
+                await ctx.memory_store.backfill_vectors()
+            except GuardrailBlocked:
+                pass
+            except Exception:
+                log.exception('后台向量维护失败')
+        await asyncio.sleep(60)
+
+
+async def _backup_database(ctx: AppContext) -> None:
+    while True:
+        try:
+            await ctx.db.backup_daily(settings.data_dir / 'backups')
+        except Exception:
+            log.exception('数据库快照失败')
+        await asyncio.sleep(3600)
+
+
 async def _build(ctx: AppContext) -> None:
     """异步初始化所有组件。"""
     # 收紧运行时数据目录权限（POSIX 生效；Windows 忽略），防止同机其他用户读取数据库
@@ -284,12 +372,7 @@ async def _build(ctx: AppContext) -> None:
     await ctx._restore_usage()
     _ensure_admin_token()
     await ctx.identity.init()
-    try:
-        await ctx.vector.init()
-    except GuardrailBlocked as exc:
-        log.warning("向量初始化被禁令暂停，管理面板仍可人工处理: %s", exc)
     ctx.plugins.ctx_builder = ctx.make_plugin_ctx
-    await ctx.plugins.load_all()
     ctx.orchestrator = AgentOrchestrator(
         bus=ctx.bus,
         db=ctx.db,
@@ -306,11 +389,13 @@ async def _build(ctx: AppContext) -> None:
         approval=ctx.approval,
         experience=ctx.experience,
         growth=ctx.growth,
+        reading=ctx.reading,
     )
     await ctx.orchestrator.start()
+    await ctx.plugins.load_all()
 
     # 聊天记录：订阅收发事件写入 data/logs/chat.log（含戳一戳）
-    chat_log = setup_chat_log(settings.data_dir)
+    chat_log = setup_chat_log(settings.data_dir, settings.chat_log_retention_days)
     bot_name = ctx.persona.get().name
 
     async def _on_chat_received(msg) -> None:
@@ -328,15 +413,22 @@ async def _build(ctx: AppContext) -> None:
         wake_hour=settings.initiator_wake_hour,
         sleep_hour=settings.initiator_sleep_hour,
         db=ctx.db,
+        runtime_settings=settings,
     )
 
     # 适配器
     ctx.adapters.register(ConsoleAdapter(ctx.bus))
+    if settings.napcat_enabled:
+        try:
+            ctx.adapters.register(OneBot11Adapter(ctx.bus))
+            log.info("OneBot v11 适配器已注册: %s", settings.napcat_ws_url)
+        except Exception:
+            log.exception("OneBot v11 适配器注册失败")
     try:
-        ctx.adapters.register(OneBot11Adapter(ctx.bus))
-        log.info("OneBot v11 适配器已注册: %s", settings.napcat_ws_url)
+        ctx.adapters.register(QQBotAdapter(ctx.bus, db=ctx.db))
+        log.info("QQ 官方 bot 适配器已注册（enabled=%s）", settings.qqbot_enabled)
     except Exception:
-        log.exception("OneBot v11 适配器注册失败")
+        log.exception("QQ 官方 bot 适配器注册失败")
     for adapter in ctx.adapters.all():
         ctx._tasks.append(asyncio.create_task(_adapter_runner(adapter)))
 
@@ -345,7 +437,7 @@ async def _build(ctx: AppContext) -> None:
     # - Windows native：native 模式，BotHeart 管理 NapCat Shell 进程
     # - BOTHEART_DOCKER 且无内置 QQ：旧三容器模式，NapCat 由独立容器托管，manager 为 None
     _embedded_qq = Path("/opt/QQ/qq").exists()
-    if _embedded_qq or not os.environ.get("BOTHEART_DOCKER"):
+    if settings.napcat_enabled and (_embedded_qq or not os.environ.get("BOTHEART_DOCKER")):
         try:
             from botheart.napcat import NapCatManager
 
@@ -368,8 +460,7 @@ async def _build(ctx: AppContext) -> None:
         except Exception:
             log.exception("NapCat 管理器初始化失败")
             ctx.napcat_manager = None
-    else:
-        ctx.napcat_manager = None
+    elif settings.napcat_enabled:
         log.info("Docker 模式：NapCat 由独立容器托管")
 
     # 沙箱
@@ -379,16 +470,34 @@ async def _build(ctx: AppContext) -> None:
         except Exception:
             log.exception("沙箱启动失败（可禁用 BOTHEART_SANDBOX_ENABLED）")
     # 主动对话
-    if settings.initiator_enabled:
-        await ctx.initiator.start()
+    await ctx.initiator.start()
 
     # 定时提醒
     await ctx.scheduler.start()
+    if settings.reading_autonomous_enabled and ctx.reading is not None:
+        ctx.reading_scheduler = AutonomousReadingScheduler(
+            lambda: run_autonomous_reading(ctx.make_plugin_ctx()), interval_seconds=60
+        )
+        await ctx.reading_scheduler.start()
+
+    def approval_platform_ready(platform: str) -> bool:
+        if platform in (Platform.CONSOLE.value, Platform.COMPANION.value):
+            return True
+        try:
+            adapter = ctx.adapters.get(Platform(platform))
+        except ValueError:
+            return False
+        return adapter is not None and adapter.connected
 
     # 后台任务
+    ctx._tasks.append(asyncio.create_task(ctx.approval.run(approval_platform_ready)))
+    ctx._tasks.append(asyncio.create_task(_initialize_vector(ctx)))
+    ctx._tasks.append(asyncio.create_task(_maintain_memory(ctx)))
+    ctx._tasks.append(asyncio.create_task(_backup_database(ctx)))
     ctx._tasks.append(asyncio.create_task(ctx._status_watcher()))
     ctx._tasks.append(asyncio.create_task(ctx._consolidation_loop()))
     ctx._tasks.append(asyncio.create_task(ctx._usage_persist_loop()))
+    ctx._tasks.append(asyncio.create_task(ctx.auto_pricing.run()))
     # 模型自检：换供应商后模型名失效时自动适配（后台跑，不阻塞启动）
     if not ctx.llm.mock:
         ctx._tasks.append(asyncio.create_task(_probe_models(ctx)))
@@ -432,35 +541,71 @@ async def _probe_models(ctx: AppContext) -> None:
     ctx.status.llm_model = settings.llm_chat_model
     for w in report.get("warnings") or []:
         log.warning("模型自检: %s", w)
+    # 自检可能把失效模型换成端点上的实际模型，随后按新配置刷新报价，
+    # 避免只给旧模型留价格而让真实请求撞上缺价门禁。
+    try:
+        pricing_report = await ctx.auto_pricing.refresh(reason="model_probe")
+        for w in pricing_report.get("warnings") or []:
+            log.warning("自动报价: %s", w)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("模型自检后的自动报价刷新失败（保留原价格）", exc_info=True)
 
 
 async def _teardown(ctx: AppContext) -> None:
-    for t in ctx._tasks:
-        t.cancel()
-    # await 被取消的任务收尾：否则它们的 finally 可能在 db/adapter 关闭后才执行
-    if ctx._tasks:
-        await asyncio.gather(*ctx._tasks, return_exceptions=True)
-        ctx._tasks.clear()
-    if ctx.initiator:
-        await ctx.initiator.stop()
-    await ctx.scheduler.stop()
-    if ctx.sandbox:
+    async def finish(name: str, step: Callable[[], Awaitable[None]]) -> bool:
         try:
-            await ctx.sandbox.stop()
+            await asyncio.wait_for(step(), timeout=_SHUTDOWN_TIMEOUT)
+        except TimeoutError:
+            log.error("关停步骤超时：%s", name)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            log.warning("关停步骤被取消：%s", name)
         except Exception:
-            log.debug("沙箱停止异常", exc_info=True)
-    for adapter in ctx.adapters.all():
+            log.exception("关停步骤失败：%s", name)
+        else:
+            return True
+        return False
+
+    async def stop_background_tasks() -> None:
+        tasks = tuple(ctx._tasks)
+        for task in tasks:
+            task.cancel()
         try:
-            await adapter.stop()
-        except Exception:
-            log.debug("适配器停止异常", exc_info=True)
-    if ctx.napcat_manager is not None:
-        try:
-            await ctx.napcat_manager.stop()
-        except Exception:
-            log.debug("NapCat 停止异常", exc_info=True)
-    await ctx._persist_usage()  # 关停前最后落盘一次
-    await ctx.db.close()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            ctx._tasks.clear()
+
+    try:
+        if ctx._tasks:
+            await finish('后台任务', stop_background_tasks)
+        if ctx.reading_scheduler is not None:
+            if not await finish('阅读调度', ctx.reading_scheduler.stop):
+                await finish('取消本轮阅读', ctx.reading_scheduler.cancel)
+        for name, component in (
+            ('主动联系', ctx.initiator),
+            ('提醒调度', ctx.scheduler),
+            ('会话调度', ctx.orchestrator),
+            ('审批派发', ctx.approval),
+        ):
+            if component is not None:
+                await finish(name, component.stop)
+        if ctx.plugins is not None:
+            await finish('插件', ctx.plugins.shutdown)
+        if ctx.sandbox is not None:
+            await finish('沙箱', ctx.sandbox.stop)
+        if ctx.adapters is not None:
+            for adapter in ctx.adapters.all():
+                await finish('接入适配器', adapter.stop)
+        if ctx.napcat_manager is not None:
+            await finish('NapCat', ctx.napcat_manager.stop)
+        if ctx._usage_restored:
+            await finish('使用记录', ctx._persist_usage)
+    finally:
+        if ctx.db is not None:
+            await finish('数据库', ctx.db.close)
 
 
 class _OrchestratorRef:
@@ -475,6 +620,20 @@ class _OrchestratorRef:
         if orch is None:
             return "(未就绪)"
         return await orch.handle_text(text)
+
+    async def handle_companion(
+        self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
+    ) -> str:
+        orch = self._ctx.orchestrator
+        if orch is None:
+            raise CompanionBusy('编排器尚未就绪')
+        return await orch.handle_companion(channel, person_id, text, receipt=receipt)
+
+    async def compaction_recovery(self, channel_key: str, *, preview_token: str | None = None) -> dict:
+        orch = self._ctx.orchestrator
+        if orch is None:
+            raise RuntimeError('编排器尚未就绪')
+        return await orch.compaction_recovery(channel_key, preview_token=preview_token)
 
 
 class _NapCatManagerRef:
@@ -495,9 +654,13 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        await _build(ctx)
-        yield
-        await _teardown(ctx)
+        try:
+            await _build(ctx)
+            deps.initiator = ctx.initiator
+            yield
+        finally:
+            deps.initiator = None
+            await _teardown(ctx)
 
     deps = WebDeps(
         db=ctx.db,
@@ -517,17 +680,24 @@ def create_app() -> FastAPI:
         tasks=ctx.tasks,
         guardrails=ctx.guardrails,
         guardrail_recover_fn=ctx.recover_guarded_services,
+        auto_pricing=ctx.auto_pricing,
         growth=ctx.growth,
+        reading=ctx.reading,
         experience=ctx.experience,
+        consolidator=ctx.consolidator,
     )
     app = create_web_app(deps)
+    app.state.ctx = ctx
+    app.include_router(companion_router(ctx.db, deps.orchestrator, ctx.scheduler))
+    app.add_middleware(BodyLimit, admin_token=lambda: settings.admin_token)
 
     @app.middleware("http")
     async def _security_headers(request, call_next):
         """面板安全响应头:CSP 抬高度存储型 XSS 利用门槛(纵深防御)。"""
         resp = await call_next(request)
         resp.headers.setdefault("Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'")
+            "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")

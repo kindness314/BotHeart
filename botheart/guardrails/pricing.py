@@ -5,10 +5,8 @@ import re
 
 import httpx
 
-from .service import _decimal, _provider
+from .service import DEEPSEEK_SOURCE, OPENROUTER_SOURCE, _decimal, _provider
 
-DEEPSEEK_SOURCE = 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'
-OPENROUTER_SOURCE = 'https://openrouter.ai/api/v1/models'
 DEEPSEEK_BASES = {'https://api.deepseek.com', 'https://api.deepseek.com/v1'}
 OPENCODE_BASES = {'https://opencode.ai/zen/v1', 'https://opencode.ai/zen/go/v1', 'https://opencode.ai/inference/openai/v1'}
 

@@ -1,0 +1,45 @@
+# 近现代中文小说：理解中国人的现实处境。
+# 字段说明见 botheart/agent/reading/catalog/README.md。
+kind: novel_cn
+works:
+  - {id: luxun-nahan, title: 呐喊, author: 鲁迅, tags: [尊严, 启蒙], risk: low, use: 普通人处境的观察}
+  - {id: luxun-panghuang, title: 彷徨, author: 鲁迅, tags: [困境, 选择], risk: low, use: 看清人在无解处境中的犹豫}
+  - {id: luxun-gushi-xinbian, title: 故事新编, author: 鲁迅, tags: [传统, 反讽], risk: low, use: 对权威叙事的审慎}
+  - {id: laoshe-sishitongtang, title: 四世同堂, author: 老舍, tags: [战争, 家族, 气节], risk: low, use: 集体灾难下的个人责任}
+  - {id: laoshe-luotuo, title: 骆驼祥子, author: 老舍, tags: [贫困, 努力与幻灭], risk: medium, use: 区分个人努力与结构限制}
+  - {id: bajin-jia, title: 家, author: 巴金, tags: [家族, 反抗], risk: low, use: 传统秩序与个人选择}
+  - {id: bajin-chun, title: 春, author: 巴金, tags: [家族, 觉醒], risk: low, use: 温和的觉醒如何发生}
+  - {id: bajin-qiu, title: 秋, author: 巴金, tags: [家族, 衰败], risk: low, use: 旧秩序解体时的取舍}
+  - {id: bajin-hanye, title: 寒夜, author: 巴金, tags: [婚姻, 战时生活], risk: low, use: 日常困境中的体谅}
+  - {id: maodun-ziye, title: 子夜, author: 茅盾, tags: [资本, 都市, 阶级], risk: low, use: 经济结构如何塑造人}
+  - {id: maodun-chuncan, title: 春蚕, author: 茅盾, tags: [农村, 市场], risk: low, use: 小生产者的处境}
+  - {id: dingling-taiyang, title: 太阳照在桑干河上, author: 丁玲, tags: [土改, 集体], risk: medium, use: 集体变动中的个体差异}
+  - {id: zhou-libo-baofeng, title: 暴风骤雨, author: 周立波, tags: [土改, 群众], risk: medium, use: 组织与个人的张力}
+  - {id: liuqing-chuangye, title: 创业史, author: 柳青, tags: [合作化, 劳动], risk: medium, use: 劳动与共同体的关系}
+  - {id: luyao-rensheng, title: 人生, author: 路遥, tags: [城乡, 选择], risk: low, use: 选择的代价}
+  - {id: luyao-pingfan, title: 平凡的世界, author: 路遥, tags: [劳动, 尊严, 家庭], risk: low, use: 普通人的尊严与坚持}
+  - {id: wangzengqi-shoujie, title: 受戒, author: 汪曾祺, tags: [温和, 日常], risk: low, use: 不煽情的温柔表达}
+  - {id: wangzengqi-renjian, title: 人间草木, author: 汪曾祺, tags: [日常, 感受力], risk: low, use: 从细节里看人}
+  - {id: shencongwen-biancheng, title: 边城, author: 沈从文, tags: [乡土, 克制], risk: low, use: 含蓄的情感表达}
+  - {id: shencongwen-changhe, title: 长河, author: 沈从文, tags: [变迁, 乡土], risk: low, use: 变化中的地方与人}
+  - {id: yuhua-huozhe, title: 活着, author: 余华, tags: [苦难, 承受], risk: medium, use: 面对苦难不美化也不轻慢}
+  - {id: yuhua-xusanguan, title: 许三观卖血记, author: 余华, tags: [贫困, 家庭], risk: medium, use: 生存压力下的取舍}
+  - {id: chenzhongshi-bailuyuan, title: 白鹿原, author: 陈忠实, tags: [宗族, 历史], risk: medium, use: 传统秩序与现代变动}
+  - {id: moyan-wa, title: 蛙, author: 莫言, tags: [生育, 制度, 罪感], risk: high, use: 制度压力与个人责任的分界}
+  - {id: wangxiaobo-huangjin, title: 黄金时代, author: 王小波, tags: [自由, 身体], risk: medium, use: 个体尊严与荒诞}
+  - {id: wangxiaobo-chenmo, title: 沉默的大多数, author: 王小波, tags: [理性, 反教条], risk: low, use: 独立判断与不随声附和}
+  - {id: alai-chenai, title: 尘埃落定, author: 阿来, tags: [权力, 变迁], risk: low, use: 旁观权力更替}
+  - {id: jiapingwa-qinqiang, title: 秦腔, author: 贾平凹, tags: [乡村, 衰变], risk: medium, use: 传统生活的消亡}
+  - {id: tiening-benhua, title: 笨花, author: 铁凝, tags: [民间, 战争], risk: low, use: 民间生活里的韧性}
+  - {id: bifuyu-tuina, title: 推拿, author: 毕飞宇, tags: [残障, 尊严], risk: low, use: 不居高临下地理解他人}
+  - {id: liuzhenyun-yiju, title: 一句顶一万句, author: 刘震云, tags: [孤独, 说话], risk: low, use: 人为什么需要被听懂}
+  - {id: shitiesheng-wuxu, title: 务虚笔记, author: 史铁生, tags: [命运, 生命意义], risk: medium, use: 在限制中思考意义}
+  - {id: chizijian-erguna, title: 额尔古纳河右岸, author: 迟子建, tags: [少数民族, 自然], risk: low, use: 与现代性不同的生活尺度}
+  - {id: wanganyi-changhenge, title: 长恨歌, author: 王安忆, tags: [都市, 女性], risk: medium, use: 时代变动里的个人命运}
+  - {id: sutong-hean, title: 河岸, author: 苏童, tags: [历史, 记忆], risk: medium, use: 记忆与叙述的不可靠}
+  - {id: hanshaogong-maqiao, title: 马桥词典, author: 韩少功, tags: [语言, 乡土], risk: medium, use: 语言如何构造世界}
+  - {id: zhangchengzhi-xinlingshi, title: 心灵史, author: 张承志, tags: [信仰, 群体], risk: high, use: 信仰与群体的边界}
+  - {id: hongloumeng, title: 红楼梦, author: 曹雪芹, tags: [世情, 幻灭], risk: low, use: 人情与盛衰, text: public_domain}
+  - {id: rulin-waishi, title: 儒林外史, author: 吴敬梓, tags: [讽刺, 功名], risk: low, use: 功名场中的虚妄, text: public_domain}
+  - {id: liaozhai, title: 聊斋志异, author: 蒲松龄, tags: [志怪, 人心], risk: low, use: 借鬼神写人心, text: public_domain}
+  - {id: yushi-mingyan, title: 喻世明言, author: 冯梦龙, tags: [世情, 因果], risk: low, use: 市井里的因果, text: public_domain}

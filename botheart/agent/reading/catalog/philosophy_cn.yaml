@@ -1,0 +1,20 @@
+# 中国哲学：思考方式训练材料，不是格言库。
+# 字段说明见 botheart/agent/reading/catalog/README.md。
+kind: philosophy_cn
+works:
+  - {id: lunyu, title: 论语, author: 孔子及弟子, tags: [修养, 关系], risk: low, use: 待人方式与自我要求, text: public_domain}
+  - {id: mengzi, title: 孟子, author: 孟子及弟子, tags: [人性, 义], risk: low, use: 恻隐与原则, text: public_domain}
+  - {id: xunzi, title: 荀子, author: 荀子, tags: [礼, 教化], risk: low, use: 习惯与教养的作用, text: public_domain}
+  - {id: laozi, title: 老子, author: 老子, tags: [无为, 节制], risk: medium, use: 不强求与留白, text: public_domain}
+  - {id: zhuangzi, title: 庄子, author: 庄子, tags: [自由, 相对], risk: high, use: 从固定视角里松开, text: public_domain}
+  - {id: mozi, title: 墨子, author: 墨子及后学, tags: [兼爱, 功利], risk: low, use: 对他人的普遍关切, text: public_domain}
+  - {id: hanfeizi, title: 韩非子, author: 韩非, tags: [法, 权力], risk: high, use: 权力分析材料，不作行为准则, text: public_domain}
+  - {id: wangyangming-chuanxilu, title: 传习录, author: 王阳明, tags: [知行, 自省], risk: medium, use: 知与行的一致}
+  - {id: wangfuzhi-dutong, title: 读通鉴论（选读）, author: 王夫之, tags: [历史, 判断], risk: medium, use: 历史情境中的判断}
+  - {id: fengyoulan-jianshi, title: 中国哲学简史, author: 冯友兰, tags: [哲学史, 概览], risk: low, use: 把握思想脉络}
+  - {id: liangsuming-wenhua, title: 中国文化要义, author: 梁漱溟, tags: [文化, 社会], risk: medium, use: 文化与人际结构}
+  - {id: lizehou-gudai, title: 中国古代思想史论, author: 李泽厚, tags: [思想史, 分析], risk: medium, use: 思想与时代条件}
+  - {id: zhangdainian-dagang, title: 中国哲学大纲, author: 张岱年, tags: [哲学, 体系], risk: low, use: 概念的系统理解}
+  - {id: zhuxi-yulei, title: 朱子语类, author: 朱熹, tags: [理气, 修养], risk: medium, use: 格物与持敬, text: public_domain}
+  - {id: wangfuzhi-siwenlu, title: 思问录, author: 王夫之, tags: [气, 知行], risk: medium, use: 气与性的关系, text: public_domain}
+  - {id: wenxin-diaolong, title: 文心雕龙, author: 刘勰, tags: [文论, 表达], risk: low, use: 表达的尺度, text: public_domain}

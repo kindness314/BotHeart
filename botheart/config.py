@@ -11,6 +11,9 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+APPROVAL_PREVIEW_CHARS = 1500
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="BOTHEART_",
@@ -41,11 +44,18 @@ class Settings(BaseSettings):
 
     # ---- 基础 ----
     data_dir: Path = Path("data")
+    timezone: str = "Asia/Shanghai"
+    chat_log_retention_days: int = Field(14, ge=7)
     web_port: int = Field(8080, ge=1, le=65535)
     # Web 面板鉴权 token；为空表示不鉴权
     admin_token: str = ""
-    # 拥有者绑定，格式 "platform:external_id"，例如 "qq:12345678"
+    companion_device_idle_days: int = Field(90, ge=1)
+    # 拥有者绑定，格式 "platform:external_id"，例如 "qq:12345678"；
+    # 主人在多个平台各有身份时用逗号分隔，例如 "qq:12345678,weixin:abc@im.wechat"
     owner_binding: str = ""
+
+    # 任务板图片中文字体；可用 BOTHEART_TASK_BOARD_FONT 覆盖，缺失时明确报错。
+    task_board_font: Path = Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc")
 
     # ---- LLM（OpenAI 兼容接口）----
     llm_base_url: str = "https://api.openai.com/v1"
@@ -68,6 +78,46 @@ class Settings(BaseSettings):
     # ---- NapCat OneBot v11 ----
     napcat_ws_url: str = "ws://127.0.0.1:3001"
     napcat_token: str = ""
+    # 是否启用 NapCat/OneBot 适配器（只用官方 bot 或微信时可关）
+    napcat_enabled: bool = True
+
+    # ---- QQ 官方机器人（开放平台）----
+    qqbot_enabled: bool = False
+    qqbot_app_id: str = ""
+    qqbot_app_secret: str = ""
+    qqbot_api_base: str = "https://api.bot.qq.com"
+    # 被动回复窗口（秒）与窗口内可回复条数：超出后平台拒收
+    qqbot_passive_window_s: int = Field(300, ge=10, le=3600)
+    qqbot_passive_max_c2c: int = Field(4, ge=1, le=5)
+    qqbot_passive_max_group: int = Field(5, ge=1, le=5)
+    qqbot_text_chunk_limit: int = Field(5000, ge=200, le=5000)
+    # 不超过该字节数的媒体走 base64 内联上传
+    qqbot_media_inline_max: int = Field(3 * 1024 * 1024, ge=0)
+
+    video_channels: str = ""
+    video_asr_model: str = ""
+    bili_resolver_url: str = ""
+    bili_resolver_socket: str = ""
+    bili_resolver_token: str = ""
+    ysu_owner_channel: str = ""
+    ysu_relay_socket: str = ""
+    ysu_relay_token: str = ""
+    ysu_credential_file: str = ""
+    ysu_meter_account: str = ""
+    ysu_allow_legacy_http: bool = False
+
+    # ---- 微信 ClawBot ----
+    weixin_enabled: bool = False
+    weixin_api_base: str = "https://ilinkai.weixin.qq.com"
+    weixin_cdn_base: str = "https://novac2c.cdn.weixin.qq.com/c2c"
+    weixin_channel_version: str = "2.4.10/botheart-0.1.0"
+    weixin_bot_agent: str = "BotHeart/0.1.0"
+    # 登录态与入站媒体目录（相对 data_dir 或绝对路径）
+    weixin_state_dir: Path = Path("weixin")
+    weixin_media_dir: Path = Path("weixin/media")
+    weixin_text_chunk_limit: int = Field(4000, ge=200, le=4000)
+    weixin_max_media_bytes: int = Field(10 * 1024 * 1024, ge=0)
+    weixin_poll_timeout_ms: int = Field(35000, ge=1000, le=60000)
 
     # ---- 向量记忆 ----
     qdrant_url: str = "http://127.0.0.1:6333"
@@ -96,6 +146,8 @@ class Settings(BaseSettings):
     github_repos: str = ""
     # 可选 GitHub Token（私有仓库或提高 API 限额；公开仓库可留空）
     github_token: str = ""
+    # 开发部自动邀请专用组织凭据；不复用只读 GitHub Token。
+    github_invite_token: str = Field("", repr=False)
     # 轮询间隔（分钟）
     github_poll_min: int = Field(5, ge=1, le=1440)
     # 通知目标：qq:private:123 / qq:group:456；留空则发给 owner_binding
@@ -107,12 +159,16 @@ class Settings(BaseSettings):
     web_host: str = "127.0.0.1"
     # 入站消息文本最大长度（防超长消息打爆上下文/消耗额度）
     max_message_chars: int = Field(3000, ge=100)
+    agent_max_concurrent_turns: int = Field(4, ge=1, le=16)
+    agent_channel_queue_max: int = Field(200, ge=1)
     # 同通道连续回复最小间隔（秒）：间隔内新消息静默忽略（防刷额度）
     rate_cool_down_s: float = Field(3.0, ge=0.0)
     # 同通道每分钟 LLM 回复上限（0=不限制）
     rate_limit_per_min: int = Field(10, ge=0)
     # 限流统计窗口（秒）：rate_limit_per_min 在窗口内生效
     rate_window_s: int = Field(60, ge=1)
+    poke_cooldown_s: float = Field(10.0, ge=0.0)
+    poke_limit_per_min: int = Field(6, ge=0)
     # ---- 会话策略 ----
     # 群聊白名单：逗号分隔群号，空=全部群允许回复；黑名单优先级更高
     group_allow: str = ""
@@ -129,12 +185,13 @@ class Settings(BaseSettings):
     sandbox_executor_url: str = "http://sandbox-executor:8099"
     sandbox_executor_token_file: Path = Path("/run/secrets/sandbox_token")
     sandbox_exec_timeout: int = Field(120, ge=1, le=1800)
-    sandbox_net_requires_approval: bool = True
     sandbox_max_concurrent: int = Field(1, ge=1, le=4)
     sandbox_image: str = "botheart-sandbox:latest"
+    # 仅在确认 DinD 不支持嵌套 cgroup 时显式关闭，保留进程级 rlimit。
+    sandbox_docker_cgroup_limits: bool = True
     sandbox_pool_size: int = Field(2, ge=0, le=20)
     sandbox_timeout: int = Field(30, ge=1, le=300)
-    # 仅无网 Docker 执行失败后的重试次数；联网执行始终不重试
+    # 仅无网 Docker 基础设施失败后的重试次数；gVisor 执行始终不重试。
     sandbox_retry_attempts: int = Field(1, ge=0, le=5)
 
     # ---- 主动对话 ----
@@ -155,9 +212,9 @@ class Settings(BaseSettings):
     memory_consolidate_interval_min: int = Field(10, ge=1)
     # 记忆召回的新鲜度半衰期（天）：越旧的记忆新鲜度越低
     memory_recency_halflife_days: float = Field(7.0, ge=0.01)
-    # 非 CORE 记忆衰减后低于该重要性的清理阈值
+    # 非 CORE 记忆低于该重要性且长期未访问时归档（配置名保留兼容）
     memory_delete_importance: float = Field(0.12, ge=0.0, le=1.0)
-    # 记忆清理的年龄门槛（天）：重要性过低且超过该年龄才删除
+    # 距创建或最后召回的时间门槛（天）
     memory_delete_age_days: float = Field(30.0, ge=0.0)
     # 对话摄取时记忆内容截断上限（字符）
     memory_content_max_chars: int = Field(300, ge=50)
@@ -167,16 +224,44 @@ class Settings(BaseSettings):
     # 运行中切换即时生效；启动时关闭则本轮不装配成长服务（改回开启需重启装配）。
     growth_enabled: bool = True
 
+    # ---- 阅读塑造初始气质 ----
+    # 总开关：关闭时不注入阅读段；plan/ingest/propose 不受它约束（启动时关闭则不装配服务）
+    reading_enabled: bool = False
+    # 允许后台由心自行选择是否阅读已有材料；回应仍待复核。
+    reading_autonomous_enabled: bool = False
+    # 注入 prompt 的已采纳倾向上限
+    reading_select_limit: int = Field(4, ge=1, le=10)
+    # 每次生成候选的上限
+    reading_candidate_limit: int = Field(3, ge=1, le=10)
+    # 单条短引文字符上限（版权边界）
+    reading_quote_max_chars: int = Field(300, ge=50, le=1000)
+    # 单次抽取的观点条数上限
+    reading_viewpoint_max: int = Field(40, ge=1, le=200)
+    # 观点数低于该值的作品不参与归纳取证（贡献噪声多、判别力低）；1 表示不启用该过滤
+    reading_min_evidence_viewpoints: int = Field(1, ge=1)
+    # 把已确认的自我总结并入「读书形成的倾向」段（默认关；开启由心自己决定）
+    reading_inject_summary: bool = Field(False)
+    # 用户自备原文目录（相对 data_dir 或绝对路径）：只读 <reading_dir>/<work_id>/*.txt
+    # 的直接子文件，仅对书目 text: user_provided 的作品可用
+    reading_dir: Path = Path("reading")
+
     # ---- 对话行为 ----
-    reply_max_len: int = Field(400, ge=1)
+    # 心自行归纳且经用户采纳的沟通参考，只读，不改人格或注入原文。
+    communication_learning_enabled: bool = False
+    communication_learning_file: Path = Path("communication/learning.json")
+    # 当前会话明确反馈的持续执行；独立于长期人格和沟通总结。
+    communication_feedback_enabled: bool = False
     # 超过该长度的人话回复会被拆成多条发送
-    reply_split_len: int = Field(60, ge=1)
+    reply_split_len: int = Field(240, ge=1)
     # 两条回复之间的最小间隔（人话化节奏）
     reply_min_interval_s: float = Field(1.2, ge=0.0)
     # 上下文携带的完整历史轮数（大上下文：更多完整消息）
     history_turns: int = Field(20, ge=1)
     # 工具/思考轮数上限：LLM 调用工具后最多重入几轮（0=禁用工具循环）
     agent_tool_rounds: int = Field(6, ge=0, le=10)
+    agent_tool_result_max_chars: int = Field(8000, ge=500, le=60000)
+    agent_tool_calls_per_round: int = Field(4, ge=1, le=8)
+    agent_turn_timeout_s: int = Field(300, ge=30, le=1800)
     # ---- 掉线恢复 ----
     # 适配器重连后补拉本次掉线窗口内漏收的消息并补回（仅私聊/被触发的群消息）
     recovery_enabled: bool = True
@@ -195,6 +280,9 @@ class Settings(BaseSettings):
     # ---- 敏感操作审批 ----
     # 审批超时（分钟），超时自动拒绝
     approval_timeout_min: int = Field(10, ge=1)
+    approval_qq_max_args_chars: int = Field(APPROVAL_PREVIEW_CHARS, ge=1)
+    approval_max_pending_per_requester: int = Field(3, ge=0)
+    approval_max_pending_per_channel: int = Field(5, ge=0)
     # 沙箱执行代码是否默认需要主人审批（安全默认开）
     sandbox_requires_approval: bool = True
 
@@ -221,6 +309,25 @@ class Settings(BaseSettings):
     def persona_path(self) -> Path:
         p = self.persona_file
         return p if p.is_absolute() else self.data_dir / p
+
+    @property
+    def reading_path(self) -> Path:
+        p = self.reading_dir
+        return p if p.is_absolute() else self.data_dir / p
+
+    def owner_bindings(self) -> list[tuple[str, str]]:
+        """把 owner_binding 拆成 [(platform, external_id), ...]；忽略空段与格式错误项。"""
+        out: list[tuple[str, str]] = []
+        for part in (self.owner_binding or "").replace("，", ",").split(","):
+            platform, sep, external_id = part.strip().partition(":")
+            platform, external_id = platform.strip(), external_id.strip()
+            if sep and platform and external_id and (platform, external_id) not in out:
+                out.append((platform, external_id))
+        return out
+
+    def matches_owner(self, platform_value: str, external_id: str) -> bool:
+        """该平台账号是否是配置里声明的主人（只比字符串，不依赖 schemas）。"""
+        return (platform_value, external_id) in self.owner_bindings()
 
 
 settings = Settings()

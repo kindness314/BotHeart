@@ -12,9 +12,12 @@ from botheart.schemas.face_map import face_text
 
 class Platform(str, Enum):
     QQ = "qq"
+    QQBOT = "qqbot"  # QQ 官方机器人开放平台
+    WEIXIN = "weixin"  # 微信 ClawBot
     DISCORD = "discord"
     TELEGRAM = "telegram"
     CONSOLE = "console"  # 终端调试平台
+    COMPANION = "companion"
 
 
 class ChannelType(str, Enum):
@@ -73,6 +76,7 @@ class OutgoingMessage(BaseModel):
     channel: ChatChannel
     segments: list[Segment] = Field(default_factory=list)
     group_msg_id: str = ""  # 平台回复链 id，用于连续拆分消息保持回复串
+    delivery_uncertain: bool = False
 
 
 class PlatformProfile(BaseModel):

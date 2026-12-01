@@ -1,0 +1,42 @@
+ARG SANDBOX_PYTHON_IMAGE=python:3.12-slim@sha256:12316debbfb86890f6b2d825820612741ba527ad5a44e3902759141d572bfe8f
+
+FROM ${SANDBOX_PYTHON_IMAGE} AS task-rootfs
+ARG PIP_INDEX_URL=https://pypi.org/simple
+COPY docker/install-debian-packages.sh /tmp/install-debian-packages.sh
+RUN sh /tmp/install-debian-packages.sh bash git curl build-essential fonts-noto-cjk ca-certificates \
+    && rm /tmp/install-debian-packages.sh
+COPY docker/task-requirements.txt /tmp/task-requirements.txt
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r /tmp/task-requirements.txt \
+    && rm /tmp/task-requirements.txt \
+    && mkdir -p /workspace/out \
+    && tar --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./tmp/task-rootfs.tar \
+        -C / -cf /tmp/task-rootfs.tar .
+
+FROM ${SANDBOX_PYTHON_IMAGE}
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64
+ARG PIP_INDEX_URL=https://pypi.org/simple
+COPY docker/install-debian-packages.sh /tmp/install-debian-packages.sh
+RUN sh /tmp/install-debian-packages.sh curl ca-certificates bzip2 iproute2 nftables util-linux procps \
+    && rm /tmp/install-debian-packages.sh
+COPY docker/executor-requirements.txt /tmp/executor-requirements.txt
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r /tmp/executor-requirements.txt \
+    && rm /tmp/executor-requirements.txt \
+    && mkdir -p /opt/gvisor /opt/sandbox-rootfs /var/lib/sandbox/work
+ARG GVISOR_ARCHIVE_URL=https://storage.googleapis.com/gvisor/releases/release/20261026.0/x86_64/gvisor.tar.bz2
+RUN curl -fLSs --retry 3 "$GVISOR_ARCHIVE_URL" -o /tmp/gvisor.tar.bz2 \
+    && echo '26e4a327565f5da0f73261a6387e2c20f4695a232e330095a3111b70efd604fdf09d734e8cc8f714dbb5c5607ce8c87ea80b26df549d83a146f2efd5a1af448a  /tmp/gvisor.tar.bz2' | sha512sum -c - \
+    && tar -xjf /tmp/gvisor.tar.bz2 -C /opt/gvisor \
+    && rm /tmp/gvisor.tar.bz2
+RUN --mount=from=task-rootfs,source=/tmp/task-rootfs.tar,target=/tmp/task-rootfs.tar \
+    tar -xf /tmp/task-rootfs.tar -C /opt/sandbox-rootfs \
+    && mkdir -p /opt/sandbox-rootfs/proc /opt/sandbox-rootfs/sys /opt/sandbox-rootfs/dev
+WORKDIR /app
+COPY botheart/sandbox/executor.py botheart/sandbox/executor_network.py /app/botheart/sandbox/
+COPY --chmod=755 docker/executor-entrypoint.sh /app/executor-entrypoint.sh
+ENV SANDBOX_RUNSC=/opt/gvisor/runsc \
+    SANDBOX_ROOTFS=/opt/sandbox-rootfs \
+    SANDBOX_WORK=/var/lib/sandbox/work \
+    SANDBOX_TOKEN_FILE=/run/secrets/sandbox_token
+EXPOSE 8099
+ENTRYPOINT ["/bin/sh", "/app/executor-entrypoint.sh"]

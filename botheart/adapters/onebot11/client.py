@@ -88,13 +88,14 @@ class OneBot11Client:
             except Exception as exc:
                 log.warning("连接断开（%s），%.0fs 后重连", exc, backoff)
             finally:
+                was_connected = self.connected
                 self.connected = False
                 self._ws = None
                 for fut in self._pending.values():
                     if not fut.done():
                         fut.set_exception(ConnectionClosed(None, None))
                 self._pending.clear()
-                if self.on_disconnect is not None:
+                if was_connected and self.on_disconnect is not None:
                     try:
                         self.on_disconnect()
                     except Exception:

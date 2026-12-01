@@ -13,6 +13,13 @@ class AgentTurn:
     content: str
     ts: float = 0.0
     sender_name: str = ""  # 群聊中区分说话人（私聊为空）
+    id: str = ""
+    sender_id: str = ""
+    platform_msg_id: str = ""
+    reply_to_name: str = ""
+    reply_to_id: str = ""
+    origin: str = ''
+    attachment_evidence: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass

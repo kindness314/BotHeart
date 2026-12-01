@@ -1,0 +1,12 @@
+**
+!pyproject.toml
+!botheart/**/*.py
+!botheart/agent/reading/catalog/*.yaml
+!botheart/web/static/**/*.html
+!botheart/web/static/**/*.css
+!botheart/web/static/**/*.js
+!botheart/web/static/**/*.woff2
+!docker/app-requirements.txt
+!docker/task-requirements.txt
+!docker/install-debian-packages.sh
+!docker/entrypoint.sh

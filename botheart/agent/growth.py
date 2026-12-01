@@ -22,20 +22,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import re
 import time
 import unicodedata
 import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from botheart.config import settings
 from botheart.core.db import DB
+from botheart.core.llm import is_transient_llm_error
 from botheart.guardrails import GuardrailBlocked
 from botheart.logging import get_logger
-from botheart.memory.consolidate import claim_generation, generation_fingerprint
-from botheart.memory.experience import ExperienceStore, valid_experience_sql
+from botheart.memory.consolidate import claim_generation, generation_fingerprint, release_generation
+from botheart.memory.experience import ExperienceStore, experience_from_row, valid_experience_sql
 from botheart.schemas.growth import (
     Experience,
     ExperienceActor,
@@ -55,6 +59,21 @@ MAX_PROPOSALS = 2  # 单轮最多 0–2 条候选
 REFLECTION_KIND = "reflection"
 REVIEW_KIND = "growth_review"  # 审查请求的生成指纹类型（同输入不重付）
 ENABLED_SCOPES = frozenset({"relation"})  # 全局晋升未开放，本轮只写关系内认识
+
+# 经历处理进度（growth_progress.state）：以经历 id 为身份，不用消息水位。
+# pending   = 未执行或瞬时失败后仍可重试：下一轮仍会被取到
+# attempted = 已登记生成请求但没有可用结局（供应商错误/无效输出/重复输入）：终态，不自动重试
+# done      = 已得到确定结局（候选写入、模型明确空数组、提案全部被拒）：终态
+# partial   = 单条经历超过单批字数上限，只装入截断后的内容：终态，不声称全文已反思，
+#             也不做自动补偿重试（原文超出任何单次请求可容纳的范围）
+PROGRESS_PENDING = "pending"
+PROGRESS_ATTEMPTED = "attempted"
+PROGRESS_DONE = "done"
+PROGRESS_PARTIAL = "partial"
+# 终态：不再被待处理批次取到
+_SETTLED_STATES = (PROGRESS_DONE, PROGRESS_ATTEMPTED, PROGRESS_PARTIAL)
+_SETTLED_SQL = ",".join(f"'{s}'" for s in _SETTLED_STATES)
+MAX_PENDING_CONTEXTS = 8  # 单轮固化最多驱动多少个一对一关系（每关系仍只发一次反思）
 
 KIND_INSIGHT = "insight"  # 暂时认识：不注入
 KIND_TRAIT = "trait"  # 生效的成长倾向（active）
@@ -270,12 +289,39 @@ def _parse_decisions(
     return decisions, ";".join(rejects)
 
 
+@dataclass(frozen=True)
+class _Batch:
+    """一批真正装入反思提示词的经历。
+
+    `truncated` 是其中内容被截到 MAX_BATCH_CHARS 的经历 id：它们只有前一段进了
+    提示词，处理进度必须如实记为 partial。未装入的经历不在 experiences 里，因此
+    永远不会被当成已处理。
+    """
+
+    experiences: list[Experience] = field(default_factory=list)
+    truncated: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _ReflectionOutcome:
+    """一次反思的处理结局：items 交回调用方，进度按实际装入的经历登记。"""
+
+    items: list[GrowthItem] = field(default_factory=list)
+    processed: tuple[str, ...] = ()
+    truncated: tuple[str, ...] = ()
+    state: str = ""
+    reason: str = ""
+
+
 class GrowthService:
     """成长服务：经历 -> 候选认识 -> 经审查生效/退役的关系内倾向。
 
-    只写成长四表；不写 memories、不改人格文件与 principles。对话路径通过
-    `select_context` 取本上下文仍有效的 active trait，作为可修正的经历认识注入
-    system prompt（不高于人格根基，也不是工具指令）。
+    只写成长表与经历处理进度（growth_progress）；不写 memories、不改人格文件与
+    principles。处理进度以经历 id 为身份登记（pending/attempted/done/partial），
+    由 `review_pending` 驱动时据此挑选尚未处理的经历——迟到、积压与重启后都能
+    走到，已登记生成请求的批次仅在瞬时失败且未超重试上限时再次提交。对话路径通过 `select_context` 取
+    本上下文仍有效的 active trait，作为可修正的经历认识注入 system prompt
+    （不高于人格根基，也不是工具指令）。
     """
 
     def __init__(self, db: DB, llm: Any, experience: ExperienceStore | None = None) -> None:
@@ -298,11 +344,103 @@ class GrowthService:
             return await self._reflect_locked(context, wanted)
 
     async def _reflect_locked(self, context: GrowthContext, episode_ids: list[str]) -> list[GrowthItem]:
-        batch_list = await self._load_batch(context, episode_ids)
+        batch = await self._load_batch(context, episode_ids)
+        return (await self._reflect_batch(context, batch)).items
+
+    async def pending_contexts(
+        self,
+        limit: int = MAX_PENDING_CONTEXTS,
+        *,
+        channel_enabled: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> list[GrowthContext]:
+        """优先处理有未处理经历的一对一关系，其次处理仍有可审条目的关系。
+
+        待处理 = 该上下文可见、未撤回、尚无终态进度的经历。只看经历身份，不看消息
+        水位或本轮消息分组，因此迟到消息、超过单轮摄取上限的积压、进程重启后的
+        未处理经历都会被带上；群聊与没有人物归属的经历没有可注入的对象，不进队列。
+        提供通道判据时，关闭的会话不占用单轮配额。
+        """
+        if limit == 0:
+            return []
+        rows = await self.db.query(
+            "SELECT e.channel_key AS channel_key, e.person_id AS person_id,"
+            " MIN(e.occurred_at) AS pending_since"
+            " FROM experiences e"
+            " LEFT JOIN growth_progress p ON p.experience_id = e.id"
+            " WHERE e.person_id <> ''"
+            " AND instr(e.channel_key, ':private:') > 0"
+            f" AND (p.experience_id IS NULL OR p.state = '{PROGRESS_PENDING}')"
+            f" AND{_EVIDENCE_VALID}"
+            " GROUP BY e.channel_key, e.person_id"
+            " ORDER BY pending_since ASC, e.channel_key ASC, e.person_id ASC"
+            " LIMIT ?",
+            (limit if channel_enabled is None else -1,),
+        )
+        contexts = []
+        for row in rows:
+            channel_key = row['channel_key']
+            if channel_enabled is not None and not await channel_enabled(channel_key):
+                continue
+            contexts.append(GrowthContext(channel_key=channel_key, person_id=row['person_id']))
+            if len(contexts) == limit:
+                return contexts
+        if limit < 0:
+            return contexts
+        scheduled = {(context.channel_key, context.person_id) for context in contexts}
+        review_contexts = await self.db.query(
+            "SELECT channel_key, person_id FROM growth_items"
+            " WHERE person_id <> '' AND instr(channel_key, ':private:') > 0 AND status IN (?,?)"
+            " GROUP BY channel_key, person_id ORDER BY MIN(created_at), channel_key, person_id",
+            (STATUS_CANDIDATE, STATUS_ACTIVE),
+        )
+        for row in review_contexts:
+            channel_key, person_id = row["channel_key"], row["person_id"]
+            if (channel_key, person_id) in scheduled:
+                continue
+            if channel_enabled is not None and not await channel_enabled(channel_key):
+                continue
+            context = GrowthContext(channel_key=channel_key, person_id=person_id)
+            targets = await self._review_targets(context)
+            if not targets:
+                continue
+            fingerprint = generation_fingerprint(self.llm, self._review_prompt(targets))
+            attempted = await self.db.query_one(
+                "SELECT 1 FROM memory_generation_attempts"
+                " WHERE kind=? AND scope=? AND fingerprint=? AND state='attempted'",
+                (REVIEW_KIND, self._scope(context), fingerprint),
+            )
+            if attempted:
+                continue
+            contexts.append(context)
+            if len(contexts) >= limit:
+                break
+        return contexts
+
+    async def review_pending(self, context: GrowthContext) -> list[GrowthItem]:
+        """处理该关系尚未进入成长请求的经历（有界批次），再审查该上下文的条目。
+
+        与 reflect/review 的区别：取哪些经历由持久化进度（growth_progress）决定，
+        不看消息水位、也不看本轮是否有新的 role=user 消息，因此迟到、积压、重启后、
+        只有 assistant/tool 新增的互动都能走到。批次上限之外的经历保持未处理，下一
+        轮继续；没有未处理经历时，只审查输入有变化或尚未审过的条目。
+        """
+        key = (context.channel_key, context.person_id)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            batch = await self._pending_batch(context)
+            touched = (await self._reflect_batch(context, batch)).items if batch.experiences else []
+            changed = await self._review_locked(context)
+        merged = {item.id: item for item in touched}
+        for item in changed:
+            merged[item.id] = item
+        return list(merged.values())
+
+    async def _reflect_batch(self, context: GrowthContext, batch: _Batch) -> _ReflectionOutcome:
+        batch_list = batch.experiences
         if not batch_list:
             await self._record(context, "", "skipped", "no_visible_experience", 0, 0)
-            return []
-        batch = {e.id: e for e in batch_list}
+            return _ReflectionOutcome()
+        batch_map = {e.id: e for e in batch_list}
         render = self._render(batch_list)
         # 生成指纹只由「本批经历」决定：已有认识段是去重上下文，若把它算进指纹，
         # 同一批经历在候选写入后就会被当成新请求重复付费。同一批经历重放仍是
@@ -319,15 +457,19 @@ class GrowthService:
                 self.db, self.llm, REFLECTION_KIND, self._scope(context), fingerprint_prompt
             )
         except GuardrailBlocked as exc:
-            await self._record(context, "", "failed", f"guardrail: {exc}", len(batch), 0)
+            # 门禁在登记生成请求之前阻塞：没花钱，也没执行 → 仍是未处理
+            await self._record(context, "", "failed", f"guardrail: {exc}", len(batch_map), 0)
+            await self._settle(context, batch, PROGRESS_PENDING, f"guardrail: {exc}")
             raise
         if not claimed:
             # 同一输入已经请求过：不重付，也不把重复请求当成新证据
             existing = await self._items_by_fingerprint(context, fingerprint)
             await self._record(
-                context, fingerprint, "duplicate", "same_input_already_attempted", len(batch), len(existing)
+                context, fingerprint, "duplicate", "same_input_already_attempted", len(batch_map), len(existing)
             )
-            return existing
+            return await self._settle(
+                context, batch, PROGRESS_ATTEMPTED, "same_input_already_attempted", existing
+            )
 
         try:
             raw = await self.llm.chat(
@@ -336,17 +478,25 @@ class GrowthService:
                 temperature=settings.llm_temperature,
             )
         except GuardrailBlocked as exc:
-            await self._record(context, fingerprint, "failed", f"guardrail: {exc}", len(batch), 0)
+            # 请求已登记（指纹已占用）：不自动重试同一输入
+            await self._record(context, fingerprint, "failed", f"guardrail: {exc}", len(batch_map), 0)
+            await self._settle(context, batch, PROGRESS_ATTEMPTED, f"guardrail: {exc}")
             raise
         except Exception as exc:
-            await self._record(context, fingerprint, "failed", f"llm_error: {exc}", len(batch), 0)
             log.warning("候选反思生成失败（%s）", context.channel_key, exc_info=True)
-            return []
+            async with self.db.transaction():
+                retry = is_transient_llm_error(exc) and await release_generation(
+                    self.db, REFLECTION_KIND, self._scope(context), fingerprint
+                )
+                state = PROGRESS_PENDING if retry else PROGRESS_ATTEMPTED
+                reason = f"llm_transient: {exc}" if retry else f"llm_error: {exc}"
+                await self._record(context, fingerprint, "failed", reason, len(batch_map), 0)
+                return await self._settle(context, batch, state, reason)
 
         parsed, parse_reason = _parse_json_array(raw)
         if parsed is None:
-            await self._record(context, fingerprint, "invalid", parse_reason, len(batch), 0)
-            return []
+            await self._record(context, fingerprint, "invalid", parse_reason, len(batch_map), 0)
+            return await self._settle(context, batch, PROGRESS_ATTEMPTED, parse_reason)
 
         items: list[GrowthItem] = []
         reasons: list[str] = []
@@ -354,7 +504,7 @@ class GrowthService:
             if len(items) >= MAX_PROPOSALS:
                 reasons.append(f"too_many_proposals:{index + 1}")
                 break
-            item, reason = await self._accept(context, batch, raw_proposal, fingerprint)
+            item, reason = await self._accept(context, batch_map, raw_proposal, fingerprint)
             if item is not None:
                 items.append(item)
             if reason:
@@ -366,8 +516,61 @@ class GrowthService:
             status = "invalid"
         else:
             status = "completed"  # 模型明确给出空数组：合法结果
-        await self._record(context, fingerprint, status, ";".join(reasons)[:500], len(batch), len(items))
-        return items
+        reason = ";".join(reasons)[:500]
+        await self._record(context, fingerprint, status, reason, len(batch_map), len(items))
+        return await self._settle(context, batch, PROGRESS_DONE, reason, items)
+
+    async def _settle(
+        self,
+        context: GrowthContext,
+        batch: _Batch,
+        state: str,
+        reason: str,
+        items: list[GrowthItem] | None = None,
+    ) -> _ReflectionOutcome:
+        """在确定处理结局之后登记进度；异常向上抛出时不越过未处理记录。"""
+        truncated = set(batch.truncated)
+        plain = [e for e in batch.experiences if e.id not in truncated]
+        await self._mark_progress(plain, state, reason)
+        if batch.truncated:
+            if state == PROGRESS_PENDING:
+                await self._mark_progress(
+                    [e for e in batch.experiences if e.id in truncated], PROGRESS_PENDING, f"{reason}|truncated"
+                )
+            else:
+                await self._mark_progress(
+                    [e for e in batch.experiences if e.id in truncated],
+                    PROGRESS_PARTIAL,
+                    f"{state}|truncated|{reason}",
+                )
+        return _ReflectionOutcome(
+            items=items or [],
+            processed=tuple(e.id for e in batch.experiences),
+            truncated=batch.truncated,
+            state=state,
+            reason=reason,
+        )
+
+    async def _mark_progress(
+        self, experiences: list[Experience], state: str, reason: str
+    ) -> None:
+        """按经历身份写处理状态；已 done/partial 的不会被后来的重复输入降级。"""
+        unique = {e.id: e for e in experiences}
+        if not unique:
+            return
+        now = time.time()
+        await self.db.execute_many(
+            "INSERT INTO growth_progress"
+            "(experience_id, channel_key, person_id, state, reason, updated_at)"
+            " VALUES(?,?,?,?,?,?)"
+            " ON CONFLICT(experience_id) DO UPDATE SET"
+            " state=excluded.state, reason=excluded.reason, updated_at=excluded.updated_at"
+            f" WHERE growth_progress.state NOT IN ({_SETTLED_SQL})",
+            [
+                (e.id, e.channel_key, e.person_id, state, (reason or "")[:500], now)
+                for e in unique.values()
+            ],
+        )
 
     # ---- 审查与选取 ----
     async def review(self, context: GrowthContext, episode_ids: list[str]) -> list[GrowthItem]:
@@ -793,10 +996,11 @@ class GrowthService:
 
     async def _review_locked(self, context: GrowthContext) -> list[GrowthItem]:
         """对够资格晋升或出现反例的条目请求一次审查；同输入不重付。"""
-        targets = await self._review_targets(context)
-        if not targets:
+        review_targets = await self._review_targets(context)
+        if not review_targets:
             return []
-        prompt = _REVIEW_PROMPT.format(items=json.dumps(targets, ensure_ascii=False))
+        prompt = self._review_prompt(review_targets)
+        targets = [target for target, _ in review_targets]
         try:
             fingerprint = generation_fingerprint(self.llm, prompt)
             claimed = await claim_generation(
@@ -821,9 +1025,12 @@ class GrowthService:
             await self._record(context, fingerprint, "failed", f"review_guardrail: {exc}", len(targets), 0)
             raise
         except Exception as exc:
-            await self._record(
-                context, fingerprint, "failed", f"review_llm_error: {exc}", len(targets), 0
-            )
+            async with self.db.transaction():
+                retry = is_transient_llm_error(exc) and await release_generation(
+                    self.db, REVIEW_KIND, self._scope(context), fingerprint
+                )
+                reason = f"review_llm_transient: {exc}" if retry else f"review_llm_error: {exc}"
+                await self._record(context, fingerprint, "failed", reason, len(targets), 0)
             log.warning("成长审查生成失败（%s）", context.channel_key, exc_info=True)
             return []
 
@@ -834,9 +1041,14 @@ class GrowthService:
 
         changed: list[GrowthItem] = []
         reasons = [parse_reason] if parse_reason else []
-        for decision in decisions:
-            if await self._apply_decision(decision, reasons):
-                changed.append(await self._item(decision.item_id))
+        async with self.db.transaction():
+            for decision in decisions:
+                if await self._apply_decision_locked(decision, reasons):
+                    changed.append(await self._item(decision.item_id))
+            await self.db.execute_many(
+                "UPDATE growth_items SET review_sig=? WHERE id=?",
+                [(sig, target["item_id"]) for target, sig in review_targets],
+            )
         if not reasons and not changed:
             reasons.append("no_state_change")
         await self._record(
@@ -849,14 +1061,18 @@ class GrowthService:
         )
         return changed
 
-    async def _review_targets(self, context: GrowthContext) -> list[dict[str, Any]]:
+    @staticmethod
+    def _review_prompt(targets: list[tuple[dict[str, Any], str]]) -> str:
+        return _REVIEW_PROMPT.format(items=json.dumps([target for target, _ in targets], ensure_ascii=False))
+
+    async def _review_targets(self, context: GrowthContext) -> list[tuple[dict[str, Any], str]]:
         """只有「够资格晋升」或「出现有效反例」的条目才交给模型判断，避免无谓付费。"""
         rows = await self.db.query(
             "SELECT * FROM growth_items WHERE channel_key=? AND person_id=? AND status IN (?,?)"
             " ORDER BY created_at ASC, id ASC",
             (context.channel_key, context.person_id, STATUS_CANDIDATE, STATUS_ACTIVE),
         )
-        targets: list[dict[str, Any]] = []
+        targets: list[tuple[dict[str, Any], str]] = []
         for row in rows:
             details = await self._evidence_detail(row["id"])
             support = [d for d in details if d["role"] == "support"]
@@ -868,17 +1084,20 @@ class GrowthService:
             )
             if not eligible and not counter:
                 continue
-            targets.append(
-                {
-                    "item_id": row["id"],
-                    "status": row["status"],
-                    "content": row["content"],
-                    "condition": row["condition"] or "",
-                    "eligibility": "met" if eligible else why,
-                    "support": support,
-                    "counter": counter,
-                }
-            )
+            target = {
+                "item_id": row["id"],
+                "status": row["status"],
+                "content": row["content"],
+                "condition": row["condition"] or "",
+                "eligibility": "met" if eligible else why,
+                "support": support,
+                "counter": counter,
+            }
+            encoded = json.dumps(target, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            sig = hashlib.sha256(encoded).hexdigest()
+            if sig == row["review_sig"]:
+                continue
+            targets.append((target, sig))
             if len(targets) >= MAX_REVIEW_TARGETS:
                 # 其余条目下一轮再审：不同输入（证据变化）会重新请求，不丢状态
                 log.info("审查条目超过单轮上限，其余留待下一轮（%s）", context.channel_key)
@@ -952,15 +1171,6 @@ class GrowthService:
                 }
             )
         return details
-
-    async def _apply_decision(self, decision: ReviewDecision, reasons: list[str]) -> bool:
-        """应用一条审查结论。状态变更用条件更新，旧 revision 不会覆盖新状态。
-
-        状态、revision 与事件在同一事务内提交：事件写失败时状态回滚，不会出现
-        "已晋升但没有变更记录"的半截状态。事务体内不调用模型（结论已在此前取得）。
-        """
-        async with self.db.transaction():
-            return await self._apply_decision_locked(decision, reasons)
 
     async def _apply_decision_locked(
         self, decision: ReviewDecision, reasons: list[str]
@@ -1053,30 +1263,56 @@ class GrowthService:
             return ""
         return "已有认识（只有内容与适用条件；不含证据、来源或人物/通道）：\n" + "\n".join(lines) + "\n\n"
 
-    async def _load_batch(self, context: GrowthContext, episode_ids: list[str]) -> list[Experience]:
+    async def _load_batch(self, context: GrowthContext, episode_ids: list[str]) -> _Batch:
         """按 episode 取该上下文可见且未撤回的经历，并受条数/字数上限约束。
 
         先取最近的部分（成长更关心新互动），再逐条装入直到 8000 字；没装入的
-        经历不会被标记为已处理。
+        经历不会被标记为已处理。单条本身超预算时按原行为截断装入，并记进
+        `truncated`（进度记为 partial，不声称全文已反思）。
         """
         experiences = await self.experience.visible_episodes(
             context, episode_ids, limit=MAX_BATCH_EXPERIENCES
         )
-        if not experiences:
-            return []
+        return self._fit_budget(experiences, newest_first=True)
+
+    async def _pending_batch(self, context: GrowthContext) -> _Batch:
+        """该关系尚未处理的经历（时间正序，条数与字数上限同反思批量）。
+
+        只取该上下文可见、未撤回、归属该关系的经历，跳过已 done/partial/attempted
+        的记录，因此批次上限之外的经历保持未处理、下一轮继续，不会被水位或
+        “同批已请求”永久挡住。
+        """
+        rows = await self.db.query(
+            "SELECT e.* FROM experiences e"
+            " LEFT JOIN growth_progress p ON p.experience_id = e.id"
+            " WHERE e.channel_key = ? AND e.person_id = ?"
+            " AND (p.experience_id IS NULL OR p.state = ?)"
+            f" AND{_EVIDENCE_VALID}"
+            " ORDER BY e.occurred_at ASC, e.id ASC LIMIT ?",
+            (context.channel_key, context.person_id, PROGRESS_PENDING, MAX_BATCH_EXPERIENCES),
+        )
+        return self._fit_budget([experience_from_row(r) for r in rows], newest_first=False)
+
+    @staticmethod
+    def _fit_budget(experiences: list[Experience], *, newest_first: bool) -> _Batch:
+        """按 8000 字预算逐条装入；超预算即停，未装入的不算已处理。"""
+        order = list(reversed(experiences)) if newest_first else list(experiences)
         loaded: list[Experience] = []
         used = 0
-        for exp in reversed(experiences):
+        truncated: tuple[str, ...] = ()
+        for exp in order:
             cost = len(exp.content)
             if used + cost > MAX_BATCH_CHARS:
                 if not loaded:
                     # 单条就超预算：只装入截断后的这一条，并让它成为唯一输入
                     loaded.append(exp.model_copy(update={"content": exp.content[:MAX_BATCH_CHARS]}))
+                    truncated = (exp.id,)
                 break
             loaded.append(exp)
             used += cost
-        loaded.reverse()
-        return loaded
+        if newest_first:
+            loaded.reverse()
+        return _Batch(experiences=loaded, truncated=truncated)
 
     @staticmethod
     def _render(experiences: list[Experience]) -> str:
