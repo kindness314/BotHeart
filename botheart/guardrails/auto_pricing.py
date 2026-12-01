@@ -267,4 +267,3 @@ class AutoPricingService:
             except Exception:
                 log.warning("自动报价周期刷新失败（保留现有价格与门禁状态）", exc_info=True)
             await asyncio.sleep(self.check_interval_s)
-
