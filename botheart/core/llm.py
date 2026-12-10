@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from openai import APIConnectionError, AsyncOpenAI, BadRequestError
 
 from botheart.config import settings
-from botheart.core.tool_policy import parse_tool_arguments
+from botheart.core.tool_policy import parse_tool_arguments, repair_tool_arguments
 from botheart.guardrails import GuardrailBlocked, get_guardrails
 
 log = logging.getLogger(__name__)
@@ -379,21 +379,20 @@ class LLMClient:
                 raise ToolCallStreamError('工具调用流未完整结束')
             if pending:
                 ids = set()
+                parsed_calls: list[dict[str, str]] = []
                 for call in pending.values():
                     if not call['id'] or not call['name'] or call['id'] in ids:
                         raise ToolCallStreamError('工具调用缺少唯一 ID 或工具名')
                     ids.add(call['id'])
+                    repaired = repair_tool_arguments(call['arguments'])
+                    item: dict[str, str] = {"id": call["id"], "name": call["name"], "arguments": repaired}
                     try:
-                        parse_tool_arguments(call['arguments'])
+                        parse_tool_arguments(repaired)
                     except (ValueError, TypeError) as exc:
-                        raise ToolCallStreamError('工具调用参数必须是 JSON 对象') from exc
-                yield (
-                    "tool_calls",
-                    [
-                        {"id": s["id"], "name": s["name"], "arguments": s["arguments"]}
-                        for s in pending.values()
-                    ],
-                )
+                        # 标记参数无效交由编排器以 tool error 回传，允许模型在同轮内自愈重试
+                        item["invalid_arguments"] = str(exc)[:200]
+                    parsed_calls.append(item)
+                yield ("tool_calls", parsed_calls)
             self._record_success(used_model)
         except GuardrailBlocked:
             raise

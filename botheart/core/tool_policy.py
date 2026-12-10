@@ -1,5 +1,9 @@
 """执行入口使用的内置工具能力清单。"""
 import json
+import re
+
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 _AUTO = {
     "calc": frozenset({"calculate"}),
@@ -26,6 +30,33 @@ def classify_tool(plugin: str, name: str, sensitive: bool) -> str:
 
 def _reject_constant(value: str) -> None:
     raise ValueError(value)
+
+
+def repair_tool_arguments(arguments: str | None) -> str:
+    """对模型常见的轻量 JSON 瑕疵做保守修复（空白→{}、代码围栏、尾逗号）。
+
+    若原字符串已是合法 JSON 对象则原样返回；仅在修复后可解析为合法 JSON 对象时
+    返回规范化 JSON，否则返回原字符串交由上层校验。
+    """
+    raw = "" if arguments is None else str(arguments)
+    stripped = raw.strip()
+    if not stripped:
+        return "{}"
+    try:
+        existing = json.loads(raw, parse_constant=_reject_constant)
+        if isinstance(existing, dict):
+            return raw
+    except (ValueError, TypeError):
+        pass
+    cleaned = _FENCE_RE.sub("", stripped).strip()
+    cleaned = _TRAILING_COMMA_RE.sub(r"\1", cleaned)
+    try:
+        value = json.loads(cleaned, parse_constant=_reject_constant)
+    except (ValueError, TypeError):
+        return raw
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return raw
 
 
 def parse_tool_arguments(arguments: str) -> dict:

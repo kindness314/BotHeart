@@ -486,11 +486,17 @@ class PluginLoader:
         """当前启用的插件实例列表。"""
         return [p for name, p in self._plugins.items() if self._enabled.get(name, True)]
 
-    def get_tools(self, channel_key: str | None = None) -> list[dict]:
-        """仅暴露指定会话可用的工具；无上下文不暴露受限制插件。"""
+    _OWNER_ONLY_TOOL_PLUGINS = frozenset({"agenda", "github_watch", "ysu"})
+
+    def get_tools(
+        self, channel_key: str | None = None, *, is_owner: bool | None = None
+    ) -> list[dict]:
+        """仅暴露指定会话（及角色）可用的工具；按会话/角色静态稳定，不破坏 KV Prefix Cache。"""
         tools: list[dict] = []
         for plugin in self._plugins.values():
             if not self.is_allowed(plugin.name, channel_key):
+                continue
+            if is_owner is False and plugin.name in self._OWNER_ONLY_TOOL_PLUGINS:
                 continue
             if plugin.name == 'ysu' and (not channel_key or channel_key != settings.ysu_owner_channel):
                 continue
@@ -572,6 +578,8 @@ class PluginLoader:
             if not self.is_allowed(name, channel_key):
                 continue
             if name == 'ysu' and (not owner or channel_key != settings.ysu_owner_channel):
+                continue
+            if not owner and name in self._OWNER_ONLY_TOOL_PLUGINS:
                 continue
             commands = [
                 {'name': cmd.name, 'aliases': cmd.aliases, 'description': cmd.description}

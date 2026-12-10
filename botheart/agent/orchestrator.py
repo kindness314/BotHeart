@@ -681,7 +681,9 @@ class AgentOrchestrator:
         finally:
             CURRENT_TURN.reset(token)
 
-    async def _growth_context(self, channel_key: str, person_id: str) -> str:
+    async def _growth_context(
+        self, channel_key: str, person_id: str, *, query_text: str = "", record_turn: bool = False
+    ) -> str:
         """本上下文可注入的成长段正文；未装配或读取失败时为空（不阻断回复）。
 
         与 `select` 同口径：只取该 (channel_key, person_id) 仍有效证据的 active
@@ -699,9 +701,17 @@ class AgentOrchestrator:
                 log.warning("成长服务未装配：对话不会注入成长倾向（后续轮次不再提示）")
             return ""
         try:
-            return await growth.select_context(
-                GrowthContext(person_id=person_id or "", channel_key=channel_key)
-            )
+            ctx = GrowthContext(person_id=person_id or "", channel_key=channel_key)
+            if hasattr(growth, "select_context_with_provenance"):
+                text, items = await growth.select_context_with_provenance(ctx, query_text=query_text)
+                if record_turn and items:
+                    turn = CURRENT_TURN.get()
+                    if turn is not None:
+                        turn["injected_traits"] = [it.id for it in items]
+                    if hasattr(growth, "record_injected"):
+                        growth.record_injected(ctx, items)
+                return text
+            return await growth.select_context(ctx)
         except Exception:
             log.warning("成长倾向读取失败，本轮不注入: %s", channel_key, exc_info=True)
             return ""
@@ -904,7 +914,11 @@ class AgentOrchestrator:
         # 3. 工具定义先装配，确保静态 system prompt 前缀字节级稳定以最大化 KV Prefix Cache 命中
         tools: list[dict] = []
         if msg.trigger != 'poke':
-            tools.extend(self.plugins.get_tools(channel_key=msg.channel.key()))
+            is_owner = await self.plugins._is_owner(msg) if hasattr(self.plugins, "_is_owner") else None
+            try:
+                tools.extend(self.plugins.get_tools(channel_key=msg.channel.key(), is_owner=is_owner))
+            except TypeError:
+                tools.extend(self.plugins.get_tools(channel_key=msg.channel.key()))
             if self.sandbox.available:
                 tools.extend(self.sandbox.as_tools())
         if turn is not None:
@@ -914,7 +928,9 @@ class AgentOrchestrator:
         card = self.persona.get()
         emo = self.emotion.get_state(msg.channel.key())
         now_str = datetime.now().astimezone().isoformat(timespec='minutes')
-        growth_context = await self._growth_context(msg.channel.key(), person.id)
+        growth_context = await self._growth_context(
+            msg.channel.key(), person.id, query_text=msg.raw_text or "", record_turn=True
+        )
         reading_context = await self._reading_context(msg.channel)
         reading_notes = await self._reading_notes(msg.channel)
         system = self.persona.build_system_prompt(
@@ -1192,10 +1208,29 @@ class AgentOrchestrator:
                                          'content': '本轮工具调用超出预算，未执行。'})
                         continue
                     name = tc['name']
-                    try:
-                        args = parse_tool_arguments(tc['arguments'])
-                    except (ValueError, TypeError):
+                    invalid_reason = tc.get('invalid_arguments')
+                    if invalid_reason:
                         args = None
+                    else:
+                        try:
+                            args = parse_tool_arguments(tc['arguments'])
+                        except (ValueError, TypeError) as exc:
+                            args = None
+                            invalid_reason = str(exc)[:200]
+                    if invalid_reason:
+                        tool_calls_total += 1
+                        messages.append({
+                            'role': 'tool',
+                            'tool_call_id': tc['id'],
+                            'content': json.dumps(
+                                {
+                                    'error': '工具参数 JSON 格式无效，请仅输出合法 JSON 对象并核对字段后重试。',
+                                    'detail': invalid_reason,
+                                },
+                                ensure_ascii=False,
+                            ),
+                        })
+                        continue
                     kind = classify_call(name, args) if args is not None else 'other'
                     key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False)) if args is not None else None
                     cache = read_results if kind == 'read' else write_results

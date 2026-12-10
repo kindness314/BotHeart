@@ -166,6 +166,9 @@ _REVIEW_PROMPT = """你是 BotHeart 的成长审查助手。下方条目与经�
 
 
 _EDGE_PUNCT = re.compile(r"^[\s。\.！!？\?，,；;：:、\"'“”‘’]+|[\s。\.！!？\?，,；;：:、\"'“”‘’]+$")
+_RELEVANCE_TOKEN = re.compile(r"[a-z0-9_]{2,}|[\u4e00-\u9fff]{2,}")
+_INJECTION_ECHO_WINDOW_S = 600.0
+_ECHO_SHORT_LEN = 24
 
 
 def _content_key(text: str) -> str:
@@ -174,6 +177,23 @@ def _content_key(text: str) -> str:
     collapsed = _WHITESPACE.sub(" ", normalized).strip().casefold()
     stripped = _EDGE_PUNCT.sub("", collapsed).strip()
     return stripped or collapsed
+
+
+def _relevance_terms(text: str) -> set[str]:
+    """抽取中英文主题词（含 2~3 字 CJK 片段），用于当前话题相关的 trait 排序。"""
+    norm = unicodedata.normalize("NFKC", text or "").casefold()
+    terms: set[str] = set()
+    for tok in _RELEVANCE_TOKEN.findall(norm):
+        if tok.isascii():
+            terms.add(tok)
+            continue
+        if len(tok) <= 4:
+            terms.add(tok)
+        for n in (2, 3):
+            if len(tok) >= n:
+                for i in range(len(tok) - n + 1):
+                    terms.add(tok[i : i + n])
+    return terms
 
 
 def _utc(ts: float) -> str:
@@ -335,6 +355,62 @@ class GrowthService:
         self.experience = experience or ExperienceStore(db)
         # 每上下文一把锁：同一上下文不会同时跑两次反思（并发来源只留一份候选）
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        # 记录近期注入到对话 prompt 的 trait 内容键及时间，用于抑制短期自我回声放大
+        self._recent_injections: dict[tuple[str, str], dict[str, float]] = {}
+
+    def record_injected(
+        self, context: GrowthContext, items: list[GrowthItem], *, now: float | None = None
+    ) -> None:
+        """登记本轮注入到 prompt 的 active trait，供反思阶段识别短期自激回声。"""
+        if not items or not context.channel_key or not (context.person_id or "").strip():
+            return
+        ts = float(now if now is not None else time.time())
+        key = (context.channel_key, context.person_id)
+        bucket = self._recent_injections.setdefault(key, {})
+        cutoff = ts - _INJECTION_ECHO_WINDOW_S
+        for old_k in [k for k, v in bucket.items() if v < cutoff]:
+            bucket.pop(old_k, None)
+        for item in items:
+            ckey = _content_key(item.content)
+            if ckey:
+                bucket[ckey] = ts
+        if len(self._recent_injections) > 256:
+            oldest_key = min(
+                self._recent_injections.items(),
+                key=lambda kv: max(kv[1].values()) if kv[1] else 0.0,
+            )[0]
+            if oldest_key != key:
+                self._recent_injections.pop(oldest_key, None)
+
+    def _is_self_excited_echo(
+        self, context: GrowthContext, content: str, support: list[Experience]
+    ) -> bool:
+        """若提案与近期刚注入的 trait 同键，且全部支持经历均为注入后的简短附和，判为自激回声。"""
+        bucket = self._recent_injections.get((context.channel_key, context.person_id))
+        if not bucket or not support:
+            return False
+        injected_ts = bucket.get(_content_key(content))
+        if injected_ts is None:
+            return False
+        for exp in support:
+            occ = float(exp.occurred_at or 0.0)
+            if occ < injected_ts or (occ - injected_ts) > _INJECTION_ECHO_WINDOW_S:
+                return False
+            cleaned = _EDGE_PUNCT.sub("", _WHITESPACE.sub(" ", exp.content or "").strip())
+            if exp.actor != ExperienceActor.USER or len(cleaned) > _ECHO_SHORT_LEN:
+                return False
+        return True
+
+    async def reconcile_merged_episodes(
+        self, channel_key: str, retained_id: str, absorbed_id: str
+    ) -> int:
+        """当两条 episode 合并时同步归并 experiences.episode_id，避免晋升计数重复统计。"""
+        if not channel_key or not retained_id or not absorbed_id or retained_id == absorbed_id:
+            return 0
+        return await self.db.execute_mod(
+            "UPDATE experiences SET episode_id=? WHERE channel_key=? AND episode_id=?",
+            (retained_id, channel_key, absorbed_id),
+        )
 
     async def reflect(self, context: GrowthContext, episode_ids: list[str]) -> list[GrowthItem]:
         """对给定 episode 做一次反思，返回本次写入（或命中已有）的候选条目。
@@ -597,11 +673,14 @@ class GrowthService:
             merged[item.id] = item
         return list(merged.values())
 
-    async def select(self, context: GrowthContext, limit: int = MAX_SELECTED) -> list[GrowthItem]:
+    async def select(
+        self, context: GrowthContext, limit: int = MAX_SELECTED, *, query_text: str = ""
+    ) -> list[GrowthItem]:
         """本次 prompt 可用的有效 active trait（最多 limit 条，硬上限 6）。
 
         只取本上下文的 active trait，且至少有一条仍有效的支持经历（未撤回/未失效）；
-        insight、candidate、retired 都不返回。只读：未入选的条目不会退役，也不会
+        insight、candidate、retired 都不返回。提供 `query_text` 时优先按当前话题重叠度
+        排序（重叠度相同时退回按最近更新时间倒序）。只读：未入选的条目不会退役，也不会
         因为被查看而增加支持。
         """
         try:
@@ -611,6 +690,8 @@ class GrowthService:
         count = min(max(count, 0), MAX_SELECTED)
         if count == 0:
             return []
+        q_terms = _relevance_terms(query_text) if query_text else set()
+        fetch_limit = max(count * 4, 24) if q_terms else count
         rows = await self.db.query(
             "SELECT i.id FROM growth_items i"
             " WHERE i.channel_key=? AND i.person_id=? AND i.status=? AND i.kind=?"
@@ -618,11 +699,40 @@ class GrowthService:
             "   WHERE ev.item_id = i.id AND ev.role = 'support' AND e.channel_key = i.channel_key"
             f"   AND{_EVIDENCE_VALID})"
             " ORDER BY i.updated_at DESC, i.created_at DESC, i.id LIMIT ?",
-            (context.channel_key, context.person_id, STATUS_ACTIVE, KIND_TRAIT, count),
+            (context.channel_key, context.person_id, STATUS_ACTIVE, KIND_TRAIT, fetch_limit),
         )
-        return [await self._item(r["id"]) for r in rows]
+        items = [await self._item(r["id"]) for r in rows]
+        if q_terms and len(items) > count:
+            items.sort(
+                key=lambda it: (
+                    len(q_terms & _relevance_terms(f"{it.content} {it.condition}")),
+                    float(it.updated_at or 0.0),
+                    float(it.created_at or 0.0),
+                ),
+                reverse=True,
+            )
+        return items[:count]
 
-    async def select_context(self, context: GrowthContext, limit: int = MAX_SELECTED) -> str:
+    async def select_context_with_provenance(
+        self, context: GrowthContext, limit: int = MAX_SELECTED, *, query_text: str = ""
+    ) -> tuple[str, list[GrowthItem]]:
+        """返回 `(成长段正文, 实际入选的 active trait 列表)`，供编排器记录注入溯源与防自激。"""
+        if not (context.person_id or "").strip():
+            return "", []
+        lines: list[str] = []
+        selected: list[GrowthItem] = []
+        for item in await self.select(context, limit, query_text=query_text):
+            content = _WHITESPACE.sub(" ", item.content or "").strip()
+            if not content:
+                continue
+            condition = _WHITESPACE.sub(" ", item.condition or "").strip()
+            lines.append(f"{content}（适用条件：{condition}）" if condition else content)
+            selected.append(item)
+        return "\n".join(lines), selected
+
+    async def select_context(
+        self, context: GrowthContext, limit: int = MAX_SELECTED, *, query_text: str = ""
+    ) -> str:
         """本次提示词可用的成长段正文：逐行一条抽象认识，不含来源原文与标识。
 
         与 `select` 同口径（只含本上下文仍有效的 active trait），额外做两件事：
@@ -632,16 +742,8 @@ class GrowthService:
         person_id 为空（群级历史条目）时直接返回空：成长以一对一关系为粒度，
         群聊不是一个人，这类条目永不注入。
         """
-        if not (context.person_id or "").strip():
-            return ""
-        lines: list[str] = []
-        for item in await self.select(context, limit):
-            content = _WHITESPACE.sub(" ", item.content or "").strip()
-            if not content:
-                continue
-            condition = _WHITESPACE.sub(" ", item.condition or "").strip()
-            lines.append(f"{content}（适用条件：{condition}）" if condition else content)
-        return "\n".join(lines)
+        text, _ = await self.select_context_with_provenance(context, limit, query_text=query_text)
+        return text
 
     # ---- 管理端读取（只读：查看不改变状态、不增加支持） ----
     async def list_items(
@@ -1380,6 +1482,9 @@ class GrowthService:
             not _is_user_directive(exp) for exp in support
         ):
             reasons.append("command_only_support")
+            return None, ";".join(reasons)
+        if self._is_self_excited_echo(context, content, support):
+            reasons.append("self_excited_echo")
             return None, ";".join(reasons)
 
         item = await self._merge(context, content, proposal.subject, scope, support, counter, fingerprint)

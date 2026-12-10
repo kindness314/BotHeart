@@ -27,6 +27,14 @@ ANGER_WORDS = ("生气", "气死", "讨厌", "烦", "愤怒", "恼", "火大")
 FEAR_WORDS = ("担心", "焦虑", "紧张", "害怕", "怕", "慌")
 SURPRISE_WORDS = ("哇", "惊", "天哪", "竟然", "没想到", "惊喜")
 
+# 隐性低落/疲惫表达（中文日常里不直说"难过"但明显低能量）
+IMPLICIT_DISTRESS_WORDS = (
+    "算了", "好累", "累死", "不想说", "唉", "哎", "没劲", "崩溃", "心态崩",
+    "受不了", "好烦", "有点难受", "睡不着", "好孤独", "想一个人静静", "无力",
+)
+# 反讽/敷衍/冷淡线索（命中时不计正向，给轻微负向与低落提示）
+SARCASM_PASSIVE_WORDS = ("呵呵", "行吧", "随便吧", "随便你", "算了吧", "就这样吧")
+
 # 单次观察允许的最大变化幅度（有界变化）
 VALENCE_STEP_MAX = 0.25
 AROUSAL_STEP_MAX = 0.2
@@ -211,20 +219,36 @@ class EmotionEngine:
         self.decay(now, channel_key=channel_key)
         s = self._current(channel_key)
 
-        # valence / arousal（沿用两维逻辑）
+        # valence / arousal（沿用两维逻辑 + 隐性低落与反讽线索）
         pos_hits = _scan(text, POSITIVE_WORDS)
         neg_hits = _scan(text, NEGATIVE_WORDS)
-        d_valence = VALENCE_PER_WORD * (pos_hits - neg_hits)
+        distress_hits = _scan(text, IMPLICIT_DISTRESS_WORDS)
+        sarcasm_hits = _scan(text, SARCASM_PASSIVE_WORDS)
+        stripped = (text or "").strip()
+        short_ellipsis = (
+            len(stripped) <= 12
+            and ("..." in stripped or "……" in stripped)
+            and pos_hits == 0
+        )
+        # 反讽/冷淡词命中时抑制正面词误判（如“呵呵太棒了”“行吧开心”）
+        effective_pos = 0 if sarcasm_hits > 0 else pos_hits
+        effective_neg = neg_hits + distress_hits + sarcasm_hits
+        d_valence = VALENCE_PER_WORD * (effective_pos - effective_neg)
         d_arousal = AROUSAL_PER_WORD * _scan(text, EXCITED_WORDS)
-        if is_user and neg_hits > 0:
-            d_valence -= EMPATHY_DROP  # 用户负面时共情
+        if distress_hits > 0 or short_ellipsis:
+            d_valence -= 0.03
+            d_arousal -= 0.03
+        if is_user and effective_neg > 0:
+            d_valence -= EMPATHY_DROP  # 用户负面/隐性低落时共情
 
         # 多维护度（每维度单次步长上限 DIM_STEP_MAX，防堆词瞬间打满 1.0）
+        joy_hits = 0 if sarcasm_hits > 0 else _scan(text, JOY_WORDS)
+        sad_hits = _scan(text, SAD_WORDS) + distress_hits + (1 if short_ellipsis else 0)
         updated = EmotionState(
             valence=_clamp(s.valence + _clamp(d_valence, -VALENCE_STEP_MAX, VALENCE_STEP_MAX), -1.0, 1.0),
             arousal=_clamp(s.arousal + _clamp(d_arousal, -AROUSAL_STEP_MAX, AROUSAL_STEP_MAX), 0.0, 1.0),
-            joy=_clamp(s.joy + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, JOY_WORDS)), 0.0, 1.0),
-            sadness=_clamp(s.sadness + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, SAD_WORDS)), 0.0, 1.0),
+            joy=_clamp(s.joy + min(DIM_STEP_MAX, DIM_PER_WORD * joy_hits), 0.0, 1.0),
+            sadness=_clamp(s.sadness + min(DIM_STEP_MAX, DIM_PER_WORD * sad_hits), 0.0, 1.0),
             anger=_clamp(s.anger + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, ANGER_WORDS)), 0.0, 1.0),
             fear=_clamp(s.fear + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, FEAR_WORDS)), 0.0, 1.0),
             surprise=_clamp(s.surprise + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, SURPRISE_WORDS)), 0.0, 1.0),
