@@ -494,6 +494,8 @@ class PluginLoader:
                 continue
             if plugin.name == 'ysu' and (not channel_key or channel_key != settings.ysu_owner_channel):
                 continue
+            if plugin.name == 'autonomous_reading' and not settings.reading_enabled:
+                continue
             for tool in plugin.tools:
                 tools.append(
                     {

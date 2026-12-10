@@ -30,6 +30,7 @@ SURPRISE_WORDS = ("哇", "惊", "天哪", "竟然", "没想到", "惊喜")
 # 单次观察允许的最大变化幅度（有界变化）
 VALENCE_STEP_MAX = 0.25
 AROUSAL_STEP_MAX = 0.2
+DIM_STEP_MAX = 0.28
 # 单次多维情绪关键词的贡献
 DIM_PER_WORD = 0.14
 # 单个关键词的贡献值（valence/arousal）
@@ -40,8 +41,23 @@ EMPATHY_DROP = 0.03
 # 各维度的基线（bot 默认略带愉悦）
 DIM_BASELINE = {"joy": 0.1, "sadness": 0.0, "anger": 0.0, "fear": 0.0, "surprise": 0.0}
 
-# k 保存到 kv 表的键
+# kv 表前缀（无 channel_key 时兼容旧键 emotion_state，有 channel_key 时按会话隔离）
 KV_EMOTION_KEY = "emotion_state"
+
+# 常见否定前缀：词前 1~2 字含否定词时跳过该情绪词，避免“不开心/没生气”误加正/负分
+_NEGATION_PREFIXES = ("不", "没", "别", "非", "无", "并非", "不算", "未")
+# 单字情绪词常见中性复合词排除表，减少子串误命中
+_FALSE_COMPOUNDS: dict[str, tuple[str, ...]] = {
+    "爱": ("爱好", "可爱", "心爱", "热爱"),
+    "快": ("很快", "快递", "尽快", "愉快", "快要", "快到", "快点"),
+    "急": ("不急", "紧急", "应急", "急救", "急性"),
+    "怕": ("哪怕", "恐怕", "生怕"),
+    "烦": ("麻烦", "不烦"),
+    "恼": ("苦恼", "电脑"),
+    "棒": ("棒球", "接力棒", "荧光棒"),
+    "惊": ("惊艳", "惊叹", "吃惊", "震惊"),
+    "哭": ("哭笑不得",),
+}
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -49,13 +65,40 @@ def _clamp(value: float, lo: float, hi: float) -> float:
 
 
 def _scan(text: str, words: tuple[str, ...]) -> int:
-    return sum(1 for w in words if w in text)
+    """关键词计数：过滤紧邻否定前缀及常见中性复合词误命中。"""
+    if not text:
+        return 0
+    hits = 0
+    for w in words:
+        compounds = _FALSE_COMPOUNDS.get(w, ())
+        start = 0
+        matched = False
+        while True:
+            idx = text.find(w, start)
+            if idx < 0:
+                break
+            start = idx + len(w)
+            # 跳过紧邻否定词（如“不开心”“没生气”）
+            prefix = text[max(0, idx - 2) : idx]
+            if any(prefix.endswith(neg) for neg in _NEGATION_PREFIXES):
+                continue
+            # 跳过单字词落在中性复合词内的情况（如“可爱”“快递”“麻烦”）
+            if compounds:
+                win = text[max(0, idx - 2) : idx + len(w) + 2]
+                if any(comp in win for comp in compounds):
+                    continue
+            matched = True
+            break
+        if matched:
+            hits += 1
+    return hits
 
 
 class EmotionEngine:
-    """多维情感引擎：关键词观察、时间衰减、可跨会话持久化。
+    """多维情感引擎：关键词观察、时间衰减、按会话隔离持久化。
 
     db 为可选（core.db.DB）：提供时情绪状态读写 kv 表，跨聊天/重启保持。
+    传 channel_key 时按会话隔离（不同人/群的情绪互不串味）；留空时保持旧全局状态兼容。
     """
 
     def __init__(
@@ -67,57 +110,88 @@ class EmotionEngine:
         self.base_valence = base_valence
         self.base_arousal = base_arousal
         self.db = db
-        self._loaded = False
-        self.state = EmotionState(
-            valence=base_valence,
-            arousal=base_arousal,
+        self._loaded_keys: set[str] = set()
+        self.state = self._default_state()
+        self._channel_states: dict[str, EmotionState] = {}
+
+    def _default_state(self) -> EmotionState:
+        return EmotionState(
+            valence=self.base_valence,
+            arousal=self.base_arousal,
             joy=DIM_BASELINE["joy"],
             label="平静",
         )
 
+    @staticmethod
+    def _kv_key(channel_key: str) -> str:
+        return f"{KV_EMOTION_KEY}:{channel_key}" if channel_key else KV_EMOTION_KEY
+
+    def _current(self, channel_key: str = "") -> EmotionState:
+        if not channel_key:
+            return self.state
+        st = self._channel_states.get(channel_key)
+        if st is None:
+            st = self._default_state()
+            self._channel_states[channel_key] = st
+        return st
+
+    def _set_current(self, state: EmotionState, channel_key: str = "") -> None:
+        if not channel_key:
+            self.state = state
+        else:
+            self._channel_states[channel_key] = state
+            # 防止超多通道内存无限增长
+            if len(self._channel_states) > 512:
+                oldest = min(self._channel_states.items(), key=lambda kv: kv[1].updated_at or 0.0)[0]
+                if oldest != channel_key:
+                    self._channel_states.pop(oldest, None)
+
     # ---------------------------------------------------------------- 持久化
 
-    async def _load(self) -> None:
-        """首次使用时从 kv 恢复上次情绪（跨会话记忆）。"""
-        if self._loaded:
+    async def _load(self, channel_key: str = "") -> None:
+        """首次使用时从 kv 恢复上次情绪（按 channel_key 隔离持久化）。"""
+        kv_key = self._kv_key(channel_key)
+        if kv_key in self._loaded_keys:
             return
-        self._loaded = True
+        self._loaded_keys.add(kv_key)
         if not self.db:
             return
         try:
-            row = await self.db.query_one("SELECT value FROM kv WHERE key=?", (KV_EMOTION_KEY,))
+            row = await self.db.query_one("SELECT value FROM kv WHERE key=?", (kv_key,))
             if row and row.get("value"):
-                self.state = EmotionState.from_dict(json.loads(row["value"]))
+                self._set_current(EmotionState.from_dict(json.loads(row["value"])), channel_key)
         except Exception:
             log.warning("读取情绪状态失败，使用默认", exc_info=True)
 
-    async def _save(self) -> None:
+    async def _save(self, channel_key: str = "") -> None:
         """把当前情绪状态写入 kv（跨会话持久化）。"""
         if not self.db:
             return
+        kv_key = self._kv_key(channel_key)
         try:
             await self.db.execute(
                 "INSERT INTO kv(key,value) VALUES(?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (KV_EMOTION_KEY, json.dumps(self.state.to_dict(), ensure_ascii=False)),
+                (kv_key, json.dumps(self._current(channel_key).to_dict(), ensure_ascii=False)),
             )
         except Exception:
             log.warning("保存情绪状态失败", exc_info=True)
 
     # ---------------------------------------------------------------- 状态
 
-    def decay(self, now: float | None = None) -> None:
+    def decay(self, now: float | None = None, channel_key: str = "") -> None:
         """随时间向基线回归：每 10 分钟 *0.95（两维 + 多维护度）。"""
         now = now or time.time()
-        elapsed_min = max(0.0, (now - self.state.updated_at) / 60.0) if self.state.updated_at else 0.0
+        cur_state = self._current(channel_key)
+        elapsed_min = max(0.0, (now - cur_state.updated_at) / 60.0) if cur_state.updated_at else 0.0
         factor = 0.95 ** (elapsed_min / 10.0)
-        valence = self.base_valence + (self.state.valence - self.base_valence) * factor
-        arousal = self.base_arousal + (self.state.arousal - self.base_arousal) * factor
+        valence = self.base_valence + (cur_state.valence - self.base_valence) * factor
+        arousal = self.base_arousal + (cur_state.arousal - self.base_arousal) * factor
         dims = {}
         for key, base in DIM_BASELINE.items():
-            cur = getattr(self.state, key)
+            cur = getattr(cur_state, key)
             dims[key] = round(_clamp(base + (cur - base) * factor, 0.0, 1.0), 4)
-        self.state = EmotionState(
+        updated = EmotionState(
             valence=round(_clamp(valence, -1.0, 1.0), 4),
             arousal=round(_clamp(arousal, 0.0, 1.0), 4),
             joy=dims["joy"],
@@ -127,40 +201,49 @@ class EmotionEngine:
             surprise=dims["surprise"],
             updated_at=now,
         )
-        self.state.label = self.state.dominant()
+        updated.label = updated.dominant()
+        self._set_current(updated, channel_key)
 
-    async def observe(self, text: str, is_user: bool) -> None:
-        """观察一条消息并更新情感状态（观察前先衰减，随后持久化）。"""
-        await self._load()
+    async def observe(self, text: str, is_user: bool, channel_key: str = "") -> None:
+        """观察一条消息并更新对应会话的情感状态（观察前先衰减，随后持久化）。"""
+        await self._load(channel_key)
         now = time.time()
-        self.decay(now)
-        s = self.state
+        self.decay(now, channel_key=channel_key)
+        s = self._current(channel_key)
 
         # valence / arousal（沿用两维逻辑）
-        d_valence = VALENCE_PER_WORD * (_scan(text, POSITIVE_WORDS) - _scan(text, NEGATIVE_WORDS))
+        pos_hits = _scan(text, POSITIVE_WORDS)
+        neg_hits = _scan(text, NEGATIVE_WORDS)
+        d_valence = VALENCE_PER_WORD * (pos_hits - neg_hits)
         d_arousal = AROUSAL_PER_WORD * _scan(text, EXCITED_WORDS)
-        if is_user and _scan(text, NEGATIVE_WORDS) > 0:
+        if is_user and neg_hits > 0:
             d_valence -= EMPATHY_DROP  # 用户负面时共情
 
-        # 多维护度
-        self.state = EmotionState(
+        # 多维护度（每维度单次步长上限 DIM_STEP_MAX，防堆词瞬间打满 1.0）
+        updated = EmotionState(
             valence=_clamp(s.valence + _clamp(d_valence, -VALENCE_STEP_MAX, VALENCE_STEP_MAX), -1.0, 1.0),
             arousal=_clamp(s.arousal + _clamp(d_arousal, -AROUSAL_STEP_MAX, AROUSAL_STEP_MAX), 0.0, 1.0),
-            joy=_clamp(s.joy + DIM_PER_WORD * _scan(text, JOY_WORDS), 0.0, 1.0),
-            sadness=_clamp(s.sadness + DIM_PER_WORD * _scan(text, SAD_WORDS), 0.0, 1.0),
-            anger=_clamp(s.anger + DIM_PER_WORD * _scan(text, ANGER_WORDS), 0.0, 1.0),
-            fear=_clamp(s.fear + DIM_PER_WORD * _scan(text, FEAR_WORDS), 0.0, 1.0),
-            surprise=_clamp(s.surprise + DIM_PER_WORD * _scan(text, SURPRISE_WORDS), 0.0, 1.0),
+            joy=_clamp(s.joy + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, JOY_WORDS)), 0.0, 1.0),
+            sadness=_clamp(s.sadness + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, SAD_WORDS)), 0.0, 1.0),
+            anger=_clamp(s.anger + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, ANGER_WORDS)), 0.0, 1.0),
+            fear=_clamp(s.fear + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, FEAR_WORDS)), 0.0, 1.0),
+            surprise=_clamp(s.surprise + min(DIM_STEP_MAX, DIM_PER_WORD * _scan(text, SURPRISE_WORDS)), 0.0, 1.0),
             updated_at=now,
         )
-        self.state.label = self.state.dominant()
-        log.debug("情感更新: %s", self.describe())
-        await self._save()
+        updated.label = updated.dominant()
+        self._set_current(updated, channel_key)
+        log.debug("情感更新(%s): %s", channel_key or "default", updated.describe())
+        await self._save(channel_key)
 
-    def get_state(self) -> EmotionState:
-        """返回当前情感状态。"""
-        return self.state
+    def get_state(self, channel_key: str = "") -> EmotionState:
+        """返回对应会话的当前情感状态；若距上次更新超过 60s 自动衰减。"""
+        st = self._current(channel_key)
+        now = time.time()
+        if st.updated_at and now - st.updated_at >= 60.0:
+            self.decay(now, channel_key=channel_key)
+            st = self._current(channel_key)
+        return st
 
-    def describe(self) -> str:
+    def describe(self, channel_key: str = "") -> str:
         """情感状态的中文描述（用于注入 prompt）。"""
-        return self.state.describe()
+        return self.get_state(channel_key).describe()

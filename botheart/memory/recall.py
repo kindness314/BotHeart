@@ -1,6 +1,7 @@
 """记忆检索 — 向量 + SQLite 混合召回，按综合分排序。"""
 from __future__ import annotations
 
+import re
 import time
 from collections import OrderedDict
 from typing import Any
@@ -20,6 +21,55 @@ log = get_logger(__name__)
 
 
 _EMBED_CACHE_MAX = 512
+_QUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,}")
+_QUERY_STOPWORDS = frozenset({
+    "什么", "怎么", "为什么", "可以", "一下", "我们", "你们", "他们", "这个", "那个",
+    "就是", "还是", "没有", "已经", "现在", "知道", "觉得", "应该", "如果", "因为",
+    "所以", "但是", "然后", "不过", "请问", "帮忙", "帮我", "今天", "明天", "昨天",
+})
+
+
+def _extract_query_terms(query: str, max_terms: int = 6) -> list[str]:
+    """提取用于 SQLite 离线/精确词法召回的关键词（过滤常见虚词，中文长串切出短词干）。"""
+    text = (query or "").strip()
+    if len(text) < 2:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    for token in _QUERY_TOKEN_RE.findall(text):
+        low = token.lower()
+        if low in _QUERY_STOPWORDS or low in seen:
+            continue
+        if len(low) <= 4 or low.isascii():
+            seen.add(low)
+            terms.append(low)
+        else:
+            # 中文 5 字及以上短语同时保留原词（<=8字）与 2-3 字切分，兼顾精确短语与部分词匹配
+            if len(low) <= 8:
+                seen.add(low)
+                terms.append(low)
+            for size in (3, 2):
+                for i in range(0, len(low) - size + 1, size):
+                    sub = low[i : i + size]
+                    if sub not in _QUERY_STOPWORDS and sub not in seen:
+                        seen.add(sub)
+                        terms.append(sub)
+                        if len(terms) >= max_terms:
+                            return terms
+        if len(terms) >= max_terms:
+            break
+    return terms
+
+
+def _lexical_score(entry: MemoryEntry, terms: list[str]) -> float:
+    """轻量词法相关性打分（0.0~0.75），用于向量离线或专有名词精确召回补强。"""
+    if not terms:
+        return 0.0
+    haystack = f"{entry.subject} {entry.content}".lower()
+    hits = sum(1 for t in terms if t in haystack)
+    if not hits:
+        return 0.0
+    return min(0.75, 0.35 + 0.40 * (hits / len(terms)))
 
 
 class MemoryRecallService:
@@ -67,18 +117,11 @@ class MemoryRecallService:
             )
             params.extend([r.person_id, channel_key, channel_key])
         elif channel_key:
-            # 无通道的内部召回保持原义；有通道时，private 来源 global 仅同一有效私聊可见。
-            parts = channel_key.split(":", 2)
-            private_channel = (
-                channel_key if len(parts) == 3 and all(parts) and parts[1] == "private" else ""
-            )
+            # 无通道的内部召回保持原义；有通道时，其他 private 或 group 来源的 global 不得跨会话泄露。
             where.append(
-                "(person_id!='global' OR NOT (instr(source_channel, ':')>0 AND "
-                "(substr(source_channel, instr(source_channel, ':')+1)='private' OR "
-                "substr(source_channel, instr(source_channel, ':')+1) GLOB 'private:*')) "
-                "OR source_channel=?)"
+                "(person_id!='global' OR source_channel='' OR source_channel=?)"
             )
-            params.append(private_channel)
+            params.append(channel_key)
         if r.min_importance > 0:
             where.append("importance>=?")
             params.append(r.min_importance)
@@ -98,8 +141,21 @@ class MemoryRecallService:
             " ORDER BY importance DESC, created_at DESC LIMIT ?",
             (*params, limit),
         )
+        lexical: list[dict] = []
+        terms = _extract_query_terms(r.query or "")
+        if terms:
+            like_clauses = " OR ".join("(LOWER(content) LIKE ? OR LOWER(subject) LIKE ?)" for _ in terms)
+            like_params: list[Any] = []
+            for t in terms:
+                pat = f"%{t}%"
+                like_params.extend([pat, pat])
+            lexical = await self.db.query(
+                f"SELECT * FROM memories WHERE {cond} AND ({like_clauses})"
+                " ORDER BY importance DESC, created_at DESC LIMIT ?",
+                (*params, *like_params, limit),
+            )
         merged: dict[str, MemoryEntry] = {}
-        for row in [*recent, *important]:
+        for row in [*lexical, *recent, *important]:
             entry = entry_from_row(row)
             merged.setdefault(entry.id, entry)
         return list(merged.values())
@@ -130,14 +186,9 @@ class MemoryRecallService:
             elif entry.source_channel != channel_key:
                 return False
         elif channel_key and entry.person_id == "global":
-            source_parts = entry.source_channel.split(":", 2)
-            if len(source_parts) >= 2 and source_parts[1] == "private":
-                parts = channel_key.split(":", 2)
-                if not (
-                    len(parts) == 3 and all(parts) and parts[1] == "private"
-                    and entry.source_channel == channel_key
-                ):
-                    return False
+            # 有通道时：来自其他私聊或其他群聊的 global 记忆一律隔离，只允许无来源全局或同源通道
+            if entry.source_channel and entry.source_channel != channel_key:
+                return False
         if request.kinds and entry.kind not in request.kinds:
             return False
         return entry.importance >= request.min_importance
@@ -201,8 +252,12 @@ class MemoryRecallService:
             except Exception:
                 log.warning("向量召回失败，退化为 SQLite 候选", exc_info=True)
 
+        query_terms = _extract_query_terms(query_text)
         for entry in await self._sqlite_candidates(r, k, channel_key):
-            pool.setdefault(entry.id, (entry, 0.0))
+            if entry.id not in pool:
+                pool[entry.id] = (entry, _lexical_score(entry, query_terms))
+            elif query_terms and pool[entry.id][1] == 0.0:
+                pool[entry.id] = (entry, _lexical_score(entry, query_terms))
 
         # 向量命中可能带回跨人物/跨通道或已失效的记忆，排名前统一复查召回资格
         pool = {i: v for i, v in pool.items() if self._eligible(v[0], r, channel_key)}
@@ -220,8 +275,10 @@ class MemoryRecallService:
         ranked = sorted(pool.values(), key=rank, reverse=True)[:limit]
         results: list[MemoryEntry] = []
         to_touch: list[str] = []
-        for entry, _sim in ranked:
-            if touched_ids is None or entry.id not in touched_ids:
+        for entry, sim in ranked:
+            # 防止马太效应：带查询词时，无相似度/词法命中且已被访问过的兜底条不反复刷 recency
+            should_touch = (not query_text) or (sim > 0.0) or (entry.access_count == 0)
+            if should_touch and (touched_ids is None or entry.id not in touched_ids):
                 to_touch.append(entry.id)
                 if touched_ids is not None:
                     touched_ids.add(entry.id)

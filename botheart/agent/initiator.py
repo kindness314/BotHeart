@@ -124,10 +124,21 @@ class Initiator:
             return
         daily_cap = current.initiator_max_per_day if current is not None else self.max_per_day
 
-        rows = await self.db.query(
-            "SELECT key, platform, channel_type, channel_id FROM channels "
-            "WHERE last_active > 0 ORDER BY last_active DESC LIMIT 20"
-        )
+        try:
+            rows = await self.db.query(
+                "SELECT c.key, c.platform, c.channel_type, c.channel_id FROM channels c "
+                "WHERE c.last_active > 0 AND c.channel_type = 'private' "
+                "ORDER BY EXISTS("
+                "SELECT 1 FROM workbench_thread_versions w "
+                "WHERE w.channel_key = c.key AND w.deleted = 0 AND w.contact_requested = 1 "
+                "AND w.notified_at = 0 AND w.status IN ('open','blocked')"
+                ") DESC, c.last_active DESC LIMIT 20"
+            )
+        except Exception:
+            rows = await self.db.query(
+                "SELECT key, platform, channel_type, channel_id FROM channels "
+                "WHERE last_active > 0 AND channel_type = 'private' ORDER BY last_active DESC LIMIT 20"
+            )
         now_ts = time.time()
         for row in rows:
             key = row["key"]

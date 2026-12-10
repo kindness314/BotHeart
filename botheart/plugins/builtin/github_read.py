@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from collections import OrderedDict
 
 import httpx
 
@@ -14,6 +16,9 @@ plugin = BotPlugin(name="github_read", description="查询公开 GitHub 仓库�
 _API = "https://api.github.com"
 _TIMEOUT = 15.0
 _MAX_BODY = 1024 * 1024
+_CACHE_TTL_S = 300.0
+_CACHE_MAX = 128
+_GITHUB_CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", re.ASCII)
 _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}", re.ASCII)
 _PARAMETERS = {
@@ -46,6 +51,11 @@ async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, rece
         return _result(error="无效的 GitHub owner 或 repo；只接受仓库名称，不接受 URL。")
 
     url = f"{_API}/repos/{owner}/{repo}" + ("/releases?per_page=3" if recent else "/releases/latest" if release else "")
+    now = time.monotonic()
+    cached = _GITHUB_CACHE.get(url)
+    if cached is not None and now - cached[0] < _CACHE_TTL_S:
+        _GITHUB_CACHE.move_to_end(url)
+        return cached[1]
     try:
         async with ctx.guardrails.request(_API, operation="github_read", billable=False):
             async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
@@ -64,11 +74,16 @@ async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, rece
         if recent:
             if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
                 return _result(source=url, error="GitHub API 返回的发布列表格式非法")
-            return _result(source=url, data=[{key: item[key] for key in _RELEASE_FIELDS if key in item} for item in payload[:3]])
-        if not isinstance(payload, dict):
-            return _result(source=url, error="GitHub API 返回的 JSON 不是对象")
-        fields = _RELEASE_FIELDS if release else _REPOSITORY_FIELDS
-        return _result(source=url, data={key: payload[key] for key in fields if key in payload})
+            res = _result(source=url, data=[{key: item[key] for key in _RELEASE_FIELDS if key in item} for item in payload[:3]])
+        else:
+            if not isinstance(payload, dict):
+                return _result(source=url, error="GitHub API 返回的 JSON 不是对象")
+            fields = _RELEASE_FIELDS if release else _REPOSITORY_FIELDS
+            res = _result(source=url, data={key: payload[key] for key in fields if key in payload})
+        _GITHUB_CACHE[url] = (time.monotonic(), res)
+        if len(_GITHUB_CACHE) > _CACHE_MAX:
+            _GITHUB_CACHE.popitem(last=False)
+        return res
     except GuardrailBlocked:
         raise
     except (httpx.HTTPError, ValueError, UnicodeError) as exc:

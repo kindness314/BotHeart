@@ -45,7 +45,7 @@ async def snapshot(orch, person_id: str, channel_key: str, *, workbench_snapshot
         "recent_tool_failures": failures,
         "limits": "只显示可见记录；工具失败不等于人格缺陷；未载入不等于未保存。",
     }
-    emotion = orch.emotion.get_state()
+    emotion = orch.emotion.get_state(channel_key)
     state["emotional_model"] = {
         "source": "持久化情绪模型，关键词驱动并随时间衰减，不证明主观感受",
         "description": emotion.describe() if emotion is not None else "unavailable",

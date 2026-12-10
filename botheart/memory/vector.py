@@ -164,18 +164,29 @@ class VectorStore:
             return False
 
     async def search(
-        self, vector: list[float], limit: int, *, person_ids: list[str] | None = None,
+        self,
+        vector: list[float],
+        limit: int,
+        *,
+        person_ids: list[str] | None = None,
+        source_channels: list[str] | None = None,
+        kinds: list[str] | None = None,
     ) -> list[dict]:
-        """按归属缩小向量候选范围，仅返回记忆 ID 和相似度。"""
+        """按归属/来源通道/类型缩小向量候选范围，仅返回记忆 ID 和相似度。"""
         client = self.client
         if not self.available or client is None or person_ids == []:
             return []
         try:
             if len(vector) != self._dim:
                 return []
-            query_filter = None
+            must: list = []
             if person_ids is not None:
-                query_filter = Filter(must=[FieldCondition(key="person_id", match=MatchAny(any=person_ids))])
+                must.append(FieldCondition(key="person_id", match=MatchAny(any=person_ids)))
+            if source_channels:
+                must.append(FieldCondition(key="source_channel", match=MatchAny(any=source_channels)))
+            if kinds:
+                must.append(FieldCondition(key="kind", match=MatchAny(any=kinds)))
+            query_filter = Filter(must=must) if must else None
             # 新版客户端用 query_points，旧版用 search，二者过滤参数相同。
             if hasattr(client, "query_points"):
                 resp = await client.query_points(

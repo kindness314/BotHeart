@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import html
 import re
+import time
+from collections import OrderedDict
 
 import httpx
 
@@ -28,6 +30,9 @@ plugin = BotPlugin(
 
 _TIMEOUT = 15.0
 _MAX_RESULTS = 5
+_CACHE_TTL_S = 300.0
+_CACHE_MAX = 64
+_SEARCH_CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 _TAG_RE = re.compile(r"<[^>]+>")
 _BING_BLOCK_RE = re.compile(r'<li class="b_algo".*?</li>', re.DOTALL)
@@ -144,6 +149,12 @@ async def _web_search(ctx: PluginContext, query: str = "") -> str:
     if not q:
         return "缺少搜索关键词"
     provider = settings.search_provider
+    cache_key = (provider, q.lower())
+    now = time.monotonic()
+    cached = _SEARCH_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] < _CACHE_TTL_S:
+        _SEARCH_CACHE.move_to_end(cache_key)
+        return cached[1]
     try:
         if provider == "bocha":
             if not settings.search_api_key:
@@ -159,4 +170,9 @@ async def _web_search(ctx: PluginContext, query: str = "") -> str:
         raise
     except Exception as exc:
         return f"搜索失败：{exc}"
-    return _format(results)
+    formatted = _format(results)
+    if results:
+        _SEARCH_CACHE[cache_key] = (time.monotonic(), formatted)
+        if len(_SEARCH_CACHE) > _CACHE_MAX:
+            _SEARCH_CACHE.popitem(last=False)
+    return formatted

@@ -70,7 +70,16 @@ class MemoryStore:
             return []
         return vectors
 
-    async def _upsert_pending(self, id: str, person_id: str, content: str, vector: list[float]) -> bool:
+    async def _upsert_pending(
+        self,
+        id: str,
+        person_id: str,
+        content: str,
+        vector: list[float],
+        *,
+        source_channel: str = "",
+        kind: str = "",
+    ) -> bool:
         if not vector:
             return False
         params = (id, person_id, content)
@@ -78,7 +87,8 @@ class MemoryStore:
         async with self._vector_write_lock:
             if not await self.db.query_one(f"SELECT 1 FROM memories WHERE {_PENDING_EMBED}", params):
                 return False
-            if not await self.vector.upsert(id, vector, {"person_id": person_id}):
+            payload = {"person_id": person_id, "source_channel": source_channel, "kind": kind}
+            if not await self.vector.upsert(id, vector, payload):
                 return False
             return bool(await self.db.execute_mod(
                 f"UPDATE memories SET embedded_at=? WHERE {_PENDING_EMBED}", (time.time(), *params),
@@ -91,7 +101,9 @@ class MemoryStore:
         if not await self.db.query_one(f"SELECT 1 FROM memories WHERE {_PENDING_EMBED}", params):
             return
         vectors = await self._embed_batch([entry.content])
-        if vectors and await self._upsert_pending(*params, vectors[0]):
+        if vectors and await self._upsert_pending(
+            *params, vectors[0], source_channel=entry.source_channel, kind=entry.kind.value
+        ):
             entry.embedding = vectors[0]
 
     async def backfill_vectors(self, limit: int = _VECTOR_WORK_LIMIT) -> int:
@@ -99,7 +111,7 @@ class MemoryStore:
         if not self.vector.available or self.db.in_transaction or limit <= 0:
             return 0
         rows = await self.db.query(
-            "SELECT id, person_id, content FROM memories WHERE status='active' AND embedded_at=0"
+            "SELECT id, person_id, content, source_channel, kind FROM memories WHERE status='active' AND embedded_at=0"
             " ORDER BY created_at, id LIMIT ?",
             (min(limit, _VECTOR_WORK_LIMIT),),
         )
@@ -110,7 +122,14 @@ class MemoryStore:
             if not vectors:
                 continue
             for row, vector in zip(batch, vectors, strict=True):
-                completed += await self._upsert_pending(row["id"], row["person_id"], row["content"], vector)
+                completed += await self._upsert_pending(
+                    row["id"],
+                    row["person_id"],
+                    row["content"],
+                    vector,
+                    source_channel=row.get("source_channel") or "",
+                    kind=row.get("kind") or "",
+                )
         return completed
 
     # ---- 增删改查 ----

@@ -364,7 +364,7 @@ class LLMClient:
                     delta = choice.delta
                     if delta.tool_calls:
                         for tc in delta.tool_calls:
-                            idx = tc.index
+                            idx = tc.index if tc.index is not None else len(pending)
                             slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                             if tc.id:
                                 slot['id'] += tc.id
@@ -374,7 +374,8 @@ class LLMClient:
                                 slot["arguments"] += tc.function.arguments
                     if delta.content:
                         yield ("content", delta.content)
-            if bool(pending) != (finish_reason == 'tool_calls'):
+            # 部分兼容网关返回完整 tool_calls 时 finish_reason 为 stop/None；仅在截断或空调用时报错
+            if (finish_reason == 'tool_calls' and not pending) or (pending and finish_reason == 'length'):
                 raise ToolCallStreamError('工具调用流未完整结束')
             if pending:
                 ids = set()
