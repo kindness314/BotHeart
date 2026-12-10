@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
@@ -134,6 +135,23 @@ internal fun CompanionStudyBridge(
         LocalSelectExam provides selectExam,
         content = content,
     )
+    val rev = ui.revision
+    if (rev >= 0 && ui.panel.isStartFailedPrompt()) {
+        AlertDialog(
+            onDismissRequest = { ui.panel.dismissStartFailedPrompt() },
+            title = { Text("检测还未开始") },
+            text = { Text("请检查使用情况访问、通知权限和考试剩余时间，再开始检测。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    ui.panel.dismissStartFailedPrompt()
+                    openStudySettings()
+                }) { Text("检测设置") }
+            },
+            dismissButton = {
+                TextButton(onClick = { ui.panel.dismissStartFailedPrompt() }) { Text("稍后") }
+            },
+        )
+    }
 }
 
 private data class CampusExam(

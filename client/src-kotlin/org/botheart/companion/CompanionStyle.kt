@@ -1,15 +1,25 @@
 package org.botheart.companion
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -24,12 +34,14 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-private val CompanionColors = lightColorScheme(
+private val LightCompanionColors = lightColorScheme(
     primary = Color(0xFFA5314F),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFF9E5EB),
@@ -38,6 +50,10 @@ private val CompanionColors = lightColorScheme(
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFF4E9EC),
     onSecondaryContainer = Color(0xFF503841),
+    tertiary = Color(0xFF1F6E7A),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFDCEDF0),
+    onTertiaryContainer = Color(0xFF134850),
     background = Color(0xFFFCFAF7),
     onBackground = Color(0xFF24212A),
     surface = Color.White,
@@ -58,23 +74,104 @@ private val CompanionColors = lightColorScheme(
     scrim = Color(0xFF2D2027),
 )
 
+private val DarkCompanionColors = darkColorScheme(
+    primary = Color(0xFFE06C88),
+    onPrimary = Color(0xFF3E0B1A),
+    primaryContainer = Color(0xFF591B2E),
+    onPrimaryContainer = Color(0xFFFFD9E2),
+    secondary = Color(0xFFCBB4BC),
+    onSecondary = Color(0xFF36252B),
+    secondaryContainer = Color(0xFF2B2429),
+    onSecondaryContainer = Color(0xFFEEDBE1),
+    tertiary = Color(0xFF5AC4D4),
+    onTertiary = Color(0xFF0A3238),
+    tertiaryContainer = Color(0xFF164750),
+    onTertiaryContainer = Color(0xFFC7EFF5),
+    background = Color(0xFF121418),
+    onBackground = Color(0xFFECEAE6),
+    surface = Color(0xFF191C22),
+    onSurface = Color(0xFFECEAE6),
+    surfaceVariant = Color(0xFF232730),
+    onSurfaceVariant = Color(0xFFA7A3AC),
+    surfaceContainerLowest = Color(0xFF0F1115),
+    surfaceContainerLow = Color(0xFF171A20),
+    surfaceContainer = Color(0xFF1D2028),
+    surfaceContainerHigh = Color(0xFF252932),
+    surfaceContainerHighest = Color(0xFF2E333E),
+    outline = Color(0xFF6B6E78),
+    outlineVariant = Color(0xFF2F3440),
+    error = Color(0xFFFF7A85),
+    onError = Color(0xFF4F0914),
+    errorContainer = Color(0xFF5C1722),
+    onErrorContainer = Color(0xFFFFD9DD),
+    scrim = Color(0xFF000000),
+)
+
 private val CompanionTypography = Typography(
-    headlineLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 32.sp, lineHeight = 40.sp),
-    headlineMedium = TextStyle(fontWeight = FontWeight.Bold, fontSize = 26.sp, lineHeight = 34.sp),
+    displayLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 40.sp, lineHeight = 48.sp, fontFeatureSettings = "tnum"),
+    displayMedium = TextStyle(fontWeight = FontWeight.Bold, fontSize = 36.sp, lineHeight = 44.sp, fontFeatureSettings = "tnum"),
+    displaySmall = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 32.sp, lineHeight = 40.sp, fontFeatureSettings = "tnum"),
+    headlineLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 30.sp, lineHeight = 38.sp, fontFeatureSettings = "tnum"),
+    headlineMedium = TextStyle(fontWeight = FontWeight.Bold, fontSize = 24.sp, lineHeight = 32.sp, fontFeatureSettings = "tnum"),
+    headlineSmall = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 21.sp, lineHeight = 28.sp, fontFeatureSettings = "tnum"),
     titleLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 20.sp, lineHeight = 28.sp),
     titleMedium = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 23.sp),
+    titleSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 14.sp, lineHeight = 20.sp),
     bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp),
     bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
-    bodySmall = TextStyle(fontSize = 13.sp, lineHeight = 19.sp),
-    labelLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 22.sp),
-    labelMedium = TextStyle(fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 19.sp),
+    bodySmall = TextStyle(fontSize = 13.sp, lineHeight = 19.sp, fontFeatureSettings = "tnum"),
+    labelLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 22.sp, fontFeatureSettings = "tnum"),
+    labelMedium = TextStyle(fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 19.sp, fontFeatureSettings = "tnum"),
+    labelSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 11.sp, lineHeight = 16.sp, fontFeatureSettings = "tnum"),
+)
+
+private val CompanionShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 internal val CompanionCardShape = RoundedCornerShape(24.dp)
 
 @Composable
-internal fun CompanionTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = CompanionColors, typography = CompanionTypography, content = content)
+internal fun CompanionTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    content: @Composable () -> Unit,
+) {
+    MaterialTheme(
+        colorScheme = if (darkTheme) DarkCompanionColors else LightCompanionColors,
+        typography = CompanionTypography,
+        shapes = CompanionShapes,
+        content = content,
+    )
+}
+
+@Composable
+internal fun CompanionSection(
+    title: String,
+    modifier: Modifier = Modifier,
+    danger: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            title,
+            modifier = Modifier.padding(start = 4.dp).semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+            color = if (danger) colors.error else colors.onSurface,
+        )
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CompanionCardShape,
+            color = colors.surface,
+            border = BorderStroke(1.dp, if (danger) colors.error.copy(alpha = 0.4f) else colors.outlineVariant),
+        ) {
+            Column { content() }
+        }
+    }
 }
 
 internal const val CHAT_ASSISTANT_NAME = "心"

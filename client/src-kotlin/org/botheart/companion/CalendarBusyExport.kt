@@ -199,7 +199,7 @@ internal fun CalendarBusySection(connection: ChatConnection) {
     val feedback = CalendarBusyExport.feedbackFor(connection)
     MonitorSection("系统日历忙碌时段") {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("手动上传未来 7 天的忙碌时段，最多 200 段。QQ 生活计划仅接收区间起止时间。",
+            Text("手动上传未来 7 天的忙碌时段，最多 200 段。BotHeart 日程服务仅接收区间起止时间。",
                 style = MaterialTheme.typography.bodyMedium)
             if (working) Text("正在更新服务端忙碌时段…", style = MaterialTheme.typography.bodySmall)
             feedback.confirmed?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -224,7 +224,7 @@ internal fun CalendarBusySection(connection: ChatConnection) {
     }
     if (confirmingClear) {
         AlertDialog(onDismissRequest = { confirmingClear = false }, title = { Text("清除已上传的忙碌时段？") },
-            text = { Text("QQ 生活计划将移除这份系统日历忙闲快照。") },
+            text = { Text("BotHeart 日程服务将移除这份系统日历忙闲快照。") },
             confirmButton = { TextButton(enabled = !working, onClick = {
                 confirmingClear = false
                 CalendarBusyExport.update(context, connection, remove = true)

@@ -5,12 +5,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,6 +59,7 @@ internal fun MonitorAppPicker(
     var loading by remember { mutableStateOf(true) }
     var draft by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     var sortFirst by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(store, mode) {
         options = withContext(Dispatchers.IO) {
             try {
@@ -88,40 +91,65 @@ internal fun MonitorAppPicker(
             .sortedWith(compareByDescending<String> { it in initial }
                 .thenBy(collator) { labels[it] ?: it }.thenBy { it })
     }
+    val filteredApps = remember(apps, query, data) {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) apps
+        else apps.filter { pkg ->
+            pkg.lowercase().contains(needle) || (data?.labels?.get(pkg)?.lowercase()?.contains(needle) == true)
+        }
+    }
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text(mode.title) },
+        title = { Text("${mode.title}（已选 ${selected.size}）") },
         text = {
             when {
                 loading -> Text("正在读取应用…")
                 data == null -> Text("无法读取应用列表。")
                 apps.isEmpty() -> Text("没有找到可选择的应用。")
-                else -> Column {
+                else -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it.take(60) },
+                        label = { Text("搜索应用名称或包名") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     if (!manual) {
                         TextButton(onClick = {
                             draft = ArrayList(data.defaults)
                             sortFirst = draft
                         }) { Text("恢复默认") }
                     }
-                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-                        items(apps, key = { it }) { pkg ->
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
-                                    value = pkg in selected,
-                                    role = Role.Checkbox,
-                                    onValueChange = { checked ->
-                                        val next = ArrayList(draft ?: data.saved)
-                                        if (checked) next.add(pkg) else next.remove(pkg)
-                                        draft = next
-                                    },
-                                ),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Checkbox(checked = pkg in selected, onCheckedChange = null)
-                                Column {
-                                    Text(data.labels[pkg] ?: pkg)
-                                    Text(pkg, style = MaterialTheme.typography.bodySmall)
+                    if (filteredApps.isEmpty()) {
+                        Text(
+                            "没有匹配「${query.trim()}」的应用。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    } else {
+                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                            items(filteredApps, key = { it }) { pkg ->
+                                Row(
+                                    Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                                        value = pkg in selected,
+                                        role = Role.Checkbox,
+                                        onValueChange = { checked ->
+                                            val next = ArrayList(draft ?: data.saved)
+                                            if (checked) {
+                                                if (!next.contains(pkg)) next.add(pkg)
+                                            } else next.remove(pkg)
+                                            draft = next
+                                        },
+                                    ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Checkbox(checked = pkg in selected, onCheckedChange = null)
+                                    Column {
+                                        Text(data.labels[pkg] ?: pkg)
+                                        Text(pkg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
                             }
                         }

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -19,6 +18,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
@@ -143,7 +143,11 @@ internal fun CompanionManualModePage(
     val dateLabel = remember(exam) {
         if (exam == 0L) null else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(exam))
     }
-    MonitorPage(Modifier.imePadding()) {
+    val beforeParsed = window.trim().toIntOrNull()
+    val limitParsed = threshold.trim().toIntOrNull()
+    val windowInvalid = beforeParsed == null || beforeParsed !in 2..1440
+    val thresholdInvalid = limitParsed == null || limitParsed < 1 || (beforeParsed != null && limitParsed >= beforeParsed)
+    MonitorPage {
         MonitorSection("手动考前提醒") {
             MonitorRow(when (status) {
                 FocusStore.PENDING -> "正在启动"
@@ -165,22 +169,29 @@ internal fun CompanionManualModePage(
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = window,
-                    onValueChange = { window = it },
+                    onValueChange = { window = it.filter(Char::isDigit).take(4); message = null },
                     label = { Text("考前监测时长（分钟）") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     enabled = !active,
+                    isError = windowInvalid,
+                    supportingText = { Text(if (windowInvalid) "须为 2 至 1440 分钟" else "例如 120 表示开考前 2 小时开始监测") },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = threshold,
-                    onValueChange = { threshold = it },
+                    onValueChange = { threshold = it.filter(Char::isDigit).take(4); message = null },
                     label = { Text("累计使用多久后提醒（分钟）") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     enabled = !active,
+                    isError = thresholdInvalid,
+                    supportingText = { Text(if (thresholdInvalid) "须至少 1 分钟且短于监测时长" else "达到该时长即触发一次提醒") },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                message?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
             }
             MonitorRow("监测应用", if (apps.isEmpty()) null else "已选择 ${apps.size} 个应用") {
                 TextButton(enabled = !active, onClick = {
@@ -245,13 +256,6 @@ internal fun CompanionManualModePage(
                 }) { Text("前往权限") }
             },
             dismissButton = { TextButton(onClick = { needsPermissions = false }) { Text("取消") } },
-        )
-    }
-    message?.let { text ->
-        AlertDialog(
-            onDismissRequest = { message = null },
-            text = { Text(text) },
-            confirmButton = { TextButton(onClick = { message = null }) { Text("确定") } },
         )
     }
 }

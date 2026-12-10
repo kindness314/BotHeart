@@ -121,8 +121,8 @@ class ComposeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
         )
         session = ChatSession.get(this)
         pickerScope = savedInstanceState?.getString("chat_picker_scope")
@@ -222,6 +222,8 @@ class ComposeActivity : ComponentActivity() {
             checking = session.canCheckPending(),
             busy = session.busy,
             sending = session.sending,
+            openingAttachment = session.openingAttachment,
+            cachedAt = session.cachedAt,
             restoring = session.restoring,
             credentialUnreadable = session.credentialUnreadable,
             status = session.status.displayChatStatus(),
@@ -515,6 +517,7 @@ class ComposeActivity : ComponentActivity() {
                                             },
                                             openSettings = openSettings,
                                             refresh = session::refresh,
+                                            endCheck = { confirmation = DestructiveAction.EndCheck },
                                             loadOlder = session::loadOlder,
                                             retryCredential = session::retryCredential,
                                         )

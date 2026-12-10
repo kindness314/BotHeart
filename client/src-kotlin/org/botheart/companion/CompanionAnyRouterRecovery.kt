@@ -2,17 +2,24 @@ package org.botheart.companion
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -57,6 +64,7 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
     var busy by remember { mutableStateOf(false) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     suspend fun runAction(action: String?, payload: JSONObject? = null) {
@@ -96,9 +104,9 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
                 "ready" -> view.message.ifEmpty { "AnyRouter 已登录。" }
                 "checked_in" -> view.message.ifEmpty { "今日签到成功。" }
                 "already_checked_in" -> view.message.ifEmpty { "今日已签到。" }
-                "login_required" -> view.message.ifEmpty { "Fedora 上的 AnyRouter 需要重新登录。可在此输入账号密码远程重登，或在 Fedora 浏览器使用 GitHub / LinuxDO 登录。" }
+                "login_required" -> view.message.ifEmpty { "服务端的 AnyRouter 需要重新登录。可在此输入账号密码远程重登，或在服务端浏览器使用 GitHub / LinuxDO 登录。" }
                 "invalid_credentials" -> view.message.ifEmpty { "账号或密码不正确，请检查后重试。" }
-                "challenge_required" -> view.message.ifEmpty { "触发站点人机/安全验证，请在 Fedora 浏览器人工完成后刷新状态。" }
+                "challenge_required" -> view.message.ifEmpty { "触发站点人机/安全验证，请在服务端浏览器人工完成后刷新状态。" }
                 "denied" -> "此设备无权管理 AnyRouter 登录。"
                 "unconfigured" -> "AnyRouter 恢复尚未启用。"
                 else -> view.message.ifEmpty { "暂时无法确认 AnyRouter 状态，请稍后重试。" }
@@ -115,8 +123,18 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("AnyRouter 登录与签到") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(statusText)
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (busy) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text("正在处理…")
+                    }
+                } else {
+                    Text(statusText)
+                }
                 if (showLoginForm) {
                     OutlinedTextField(
                         value = username,
@@ -132,8 +150,15 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
                         enabled = !busy,
                         singleLine = true,
                         label = { Text("密码（仅直传登录，不保存）") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        trailingIcon = {
+                            if (password.isNotEmpty()) {
+                                TextButton(onClick = { showPassword = !showPassword }) {
+                                    Text(if (showPassword) "隐藏" else "显示")
+                                }
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

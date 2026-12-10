@@ -3,12 +3,21 @@ package org.botheart.companion
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -18,10 +27,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -149,97 +161,152 @@ internal fun CalendarEditDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!pending) onDismiss() },
-        title = { Text(if (confirmCancel) "取消这项日程？" else if (eventId == null) "新增个人日程" else "编辑个人日程") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (confirmCancel) Text("取消后，Bot 日程表和相关提醒会一并更新。")
-                else {
-                    OutlinedTextField(title, { title = it.take(200) }, label = { Text("事项") }, singleLine = true, enabled = !pending)
-                    if (supportsMetadata) {
-                        OutlinedTextField(category, { category = it.take(40) }, modifier = Modifier.fillMaxWidth(),
-                            label = { Text("日程类型") }, singleLine = true, enabled = !pending)
-                        AgendaChoice("选择预设类型", agendaCategories.map { it to it }, enabled = !pending) { category = it }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            val importance = listOf(null to "重要度未设置", true to "重要", false to "不重要")
-                            val urgency = listOf(null to "紧急度未设置", true to "紧急", false to "不紧急")
-                            AgendaChoice(importance.first { it.first == important }.second, importance, enabled = !pending) { important = it }
-                            AgendaChoice(urgency.first { it.first == urgent }.second, urgency, enabled = !pending) { urgent = it }
+    if (confirmCancel) {
+        AlertDialog(
+            onDismissRequest = { if (!pending) { confirmCancel = false; error = null } },
+            title = { Text("取消这项日程？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("取消后，Bot 日程表和相关提醒会一并更新。")
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !pending, onClick = { submit("cancel") }) {
+                    Text(if (pending) "正在同步…" else "确认取消", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !pending, onClick = { confirmCancel = false; error = null }) { Text("返回编辑") }
+            },
+        )
+    } else {
+        Dialog(
+            onDismissRequest = { if (!pending) onDismiss() },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(enabled = !pending, onClick = onDismiss) { Text("关闭") }
+                        Text(
+                            if (eventId == null) "新增个人日程" else "编辑个人日程",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Button(enabled = !pending, onClick = { submit(if (eventId == null) "add" else "update") }) {
+                            Text(if (pending) "同步中…" else "保存")
                         }
-                    } else Text("类型和优先级需要更新 Bot 服务。")
-                    if (canChooseUndated) {
-                        AgendaChoice(if (undated) "日期待定" else "指定日期", listOf(false to "指定日期", true to "日期待定"),
-                            enabled = !pending) { undated = it }
                     }
-                    if (!undated) {
-                        TextButton(enabled = !pending, onClick = {
-                            focus.clearFocus()
-                            choosingDate = true
-                        }) { Text(if (event?.deadline == true) "选择截止日期" else "选择开始日期") }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            CalendarNumberField(year, { year = it }, "年", 4, !pending, Modifier.weight(1.4f))
-                            CalendarNumberField(month, { month = it }, "月", 2, !pending, Modifier.weight(1f))
-                            CalendarNumberField(day, { day = it }, "日", 2, !pending, Modifier.weight(1f))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(
+                        Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        OutlinedTextField(
+                            title, { title = it.take(200); error = null },
+                            label = { Text("事项") }, singleLine = true, enabled = !pending,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (supportsMetadata) {
+                            OutlinedTextField(
+                                category, { category = it.take(40) }, modifier = Modifier.fillMaxWidth(),
+                                label = { Text("日程类型") }, singleLine = true, enabled = !pending,
+                            )
+                            AgendaChoice("选择预设类型", agendaCategories.map { it to it }, enabled = !pending) { category = it }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                val importance = listOf(null to "重要度未设置", true to "重要", false to "不重要")
+                                val urgency = listOf(null to "紧急度未设置", true to "紧急", false to "不紧急")
+                                AgendaChoice(importance.first { it.first == important }.second, importance, enabled = !pending) { important = it }
+                                AgendaChoice(urgency.first { it.first == urgent }.second, urgency, enabled = !pending) { urgent = it }
+                            }
+                        } else Text("类型和优先级需要更新 Bot 服务。", style = MaterialTheme.typography.bodySmall)
+                        if (canChooseUndated) {
+                            AgendaChoice(if (undated) "日期待定" else "指定日期", listOf(false to "指定日期", true to "日期待定"),
+                                enabled = !pending) { undated = it }
                         }
-                        TextButton(enabled = !pending, onClick = {
-                            focus.clearFocus()
-                            choosingTime = true
-                        }) { Text("选择北京时间") }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            CalendarNumberField(hour, { hour = it }, "小时", 2, !pending, Modifier.weight(1f))
-                            CalendarNumberField(minute, { minute = it }, "分钟", 2, !pending, Modifier.weight(1f))
-                        }
-                        if (endDate == null) {
-                            TextButton(enabled = !pending && date != null && time != null, onClick = {
-                                val suggested = (date ?: initialDate).atTime(time ?: initialTime).plusHours(1)
-                                endDay = suggested.toLocalDate().toString()
-                                endTime = suggested.toLocalTime().truncatedTo(ChronoUnit.MINUTES).toString()
-                            }) { Text("添加结束时间") }
-                        } else {
-                            TextButton(enabled = !pending, onClick = {
-                                focus.clearFocus()
-                                choosingEndDate = true
-                            }) { Text("结束日期 $endDate") }
-                            Row {
-                                TextButton(enabled = !pending, onClick = {
-                                    focus.clearFocus()
-                                    choosingEndTime = true
-                                }) { Text("结束时间 $endTime") }
+                        if (!undated) {
+                            val dateLabel = date?.toString() ?: "$year-$month-$day"
+                            val timeLabel = time?.toString() ?: "$hour:$minute"
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    enabled = !pending,
+                                    onClick = { focus.clearFocus(); choosingDate = true },
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                ) { Text((if (event?.deadline == true) "截止 " else "日期 ") + dateLabel) }
+                                OutlinedButton(
+                                    enabled = !pending,
+                                    onClick = { focus.clearFocus(); choosingTime = true },
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                ) { Text("时间 $timeLabel") }
+                            }
+                            if (endDate == null) {
+                                TextButton(enabled = !pending && date != null && time != null, onClick = {
+                                    val suggested = (date ?: initialDate).atTime(time ?: initialTime).plusHours(1)
+                                    endDay = suggested.toLocalDate().toString()
+                                    endTime = suggested.toLocalTime().truncatedTo(ChronoUnit.MINUTES).toString()
+                                }) { Text("添加结束时间") }
+                            } else {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedButton(
+                                        enabled = !pending,
+                                        onClick = { focus.clearFocus(); choosingEndDate = true },
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    ) { Text("结束 $endDate") }
+                                    OutlinedButton(
+                                        enabled = !pending,
+                                        onClick = { focus.clearFocus(); choosingEndTime = true },
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    ) { Text("时刻 $endTime") }
+                                }
                                 TextButton(enabled = !pending, onClick = { endDay = null }) { Text("清除结束时间") }
                             }
+                            OutlinedTextField(
+                                reminder, { reminder = it.filter(Char::isDigit).take(5); error = null },
+                                label = { Text("固定提前提醒（分钟，可选）") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true,
+                                enabled = !pending && !clearReminders, supportingText = { Text("留空会停用固定提醒。") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
-                        OutlinedTextField(reminder, { reminder = it.take(5) }, label = { Text("固定提前提醒（分钟，可选）") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true,
-                            enabled = !pending && !clearReminders, supportingText = { Text("留空会停用固定提醒。") })
+                        if (event?.reminders?.configured == true) {
+                            if (clearReminders) Text("保存后将取消这项日程的固定提醒及所有提醒规则。")
+                            else {
+                                event.reminders.labels(event.deadline).forEach { Text(it) }
+                                if (event.reminders.rules.isNotEmpty()) Text("提醒规则会保留，并随日期调整。")
+                                if (event.reminders.snoozedUntil != null) Text("更改开始时间或提前分钟数会重新计算固定提醒。")
+                            }
+                            if (supportsPatch) TextButton(enabled = !pending, onClick = { clearReminders = !clearReminders }) {
+                                Text(if (clearReminders) "保留原提醒设置" else "取消全部提醒")
+                            }
+                        }
+                        if (eventId != null) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            TextButton(
+                                onClick = { error = null; confirmCancel = true },
+                                enabled = !pending,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) { Text("取消这项日程", color = MaterialTheme.colorScheme.error) }
+                        }
                     }
-                    if (event?.reminders?.configured == true) {
-                        if (clearReminders) Text("保存后将取消这项日程的固定提醒及所有提醒规则。")
-                        else {
-                            event.reminders.labels(event.deadline).forEach { Text(it) }
-                            if (event.reminders.rules.isNotEmpty()) Text("提醒规则会保留，并随日期调整。")
-                            if (event.reminders.snoozedUntil != null) Text("更改开始时间或提前分钟数会重新计算固定提醒。")
-                        }
-                        if (supportsPatch) TextButton(enabled = !pending, onClick = { clearReminders = !clearReminders }) {
-                            Text(if (clearReminders) "保留原提醒设置" else "取消全部提醒")
+                    error?.let { err ->
+                        Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                err,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                            )
                         }
                     }
-                    if (eventId != null) TextButton(onClick = { error = null; confirmCancel = true }, enabled = !pending) { Text("取消日程") }
                 }
-                error?.let { Text(it) }
             }
-        },
-        confirmButton = {
-            TextButton(enabled = !pending, onClick = { submit(if (confirmCancel) "cancel" else if (eventId == null) "add" else "update") }) {
-                Text(if (pending) "正在同步…" else if (confirmCancel) "确认取消" else "保存")
-            }
-        },
-        dismissButton = {
-            TextButton(enabled = !pending, onClick = { if (confirmCancel) { confirmCancel = false; error = null } else onDismiss() }) {
-                Text(if (confirmCancel) "返回编辑" else "关闭")
-            }
-        },
-    )
+        }
+    }
     if (choosingDate) {
         CompanionDateDialog(date?.takeIf { it.year in 1900..2100 } ?: initialDate, now.toLocalDate(), "确定",
             dismiss = { choosingDate = false }) { millis ->

@@ -1,7 +1,6 @@
 package org.botheart.companion;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -23,6 +22,7 @@ final class StudyPanel {
     private boolean loading;
     private boolean reporting;
     private boolean unavailable;
+    private boolean startFailedPrompt;
     private Runnable observer = () -> {};
     private int taskVersion;
 
@@ -39,6 +39,13 @@ final class StudyPanel {
     boolean isLoading() { return loading; }
     boolean isReporting() { return reporting || preparing != null || requested != null; }
     boolean isUnavailable() { return unavailable; }
+    boolean isStartFailedPrompt() { return startFailedPrompt; }
+    void dismissStartFailedPrompt() {
+        if (startFailedPrompt) {
+            startFailedPrompt = false;
+            observer.run();
+        }
+    }
 
     void connect(ChatConnection next) {
         if (java.util.Objects.equals(next, connection)) return;
@@ -192,9 +199,7 @@ final class StudyPanel {
         requested = candidate.id();
         if (exemptions == null || !StudyMonitor.start(activity, latest.id(), latest.subject(), latest.endsAt(), exemptions)) {
             requested = null;
-            new AlertDialog.Builder(activity).setTitle("检测还未开始")
-                    .setMessage("请检查使用情况访问、通知权限和考试剩余时间，再开始检测。")
-                    .setPositiveButton("检测设置", (d, w) -> openSettings.run()).setNegativeButton("稍后", null).show();
+            startFailedPrompt = true;
             observer.run();
         } else sync();
     }

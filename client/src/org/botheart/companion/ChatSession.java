@@ -22,8 +22,9 @@ final class ChatSession {
     private static final String DEFAULT_ORIGIN = "";
     static final int DEFAULT_TEXT_LIMIT = 3000;
     private static final String PAIRED = "已配对 · BotHeart 私聊";
-    private static final String UNCONFIRMED = "未收到发送回执。请在「更多」中刷新对话。";
+    private static final String UNCONFIRMED = "未收到发送回执。请点击下方「核对发送结果」或顶部刷新。";
     private static final String CREDENTIAL_UNREADABLE = "暂时无法读取设备凭据，请重试。原授权可能仍有效，可在 QQ 撤销。";
+    private static final int MAX_CACHED_LINES = 40;
     private static ChatSession instance;
 
     record Line(String id, boolean mine, String text, List<ChatAttachment> attachments, boolean attachmentRemoved) {}
@@ -46,6 +47,7 @@ final class ChatSession {
     private SharedPreferences conversation;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ExecutorService attachmentWorker = Executors.newSingleThreadExecutor();
     private final Set<Runnable> observers = new HashSet<>();
     private boolean started;
 
@@ -56,8 +58,9 @@ final class ChatSession {
     String scope;
     String pairCode = "";
     String status = "";
-    boolean busy, sending;
+    boolean busy, sending, openingAttachment;
     boolean restoring = true, credentialUnreadable;
+    long cachedAt;
     Pending pending;
     List<Line> rows = new ArrayList<>();
     List<ChatAttachment> staged = List.of();
@@ -153,11 +156,60 @@ final class ChatSession {
         draft = saved.draft();
         staged = saved.staged();
         pending = saved.pending();
+        loadCachedHistory();
         if (pending != null && !saved.postStarted()) {
             restorePendingDraft(pending, "附件发送已中断，消息已放回输入框。");
             return status;
         }
         return readyStatus;
+    }
+
+    private void loadCachedHistory() {
+        if (conversation == null || !rows.isEmpty()) return;
+        String raw = conversation.getString("cached_messages", null);
+        long ts = conversation.getLong("cached_at", 0L);
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            var array = new JSONArray(raw);
+            var restored = new ArrayList<Line>(array.length());
+            for (int i = 0; i < array.length(); i++) {
+                var item = array.optJSONObject(i);
+                if (item != null) {
+                    restored.add(new Line(
+                            item.optString("id", "cached-" + i),
+                            item.optBoolean("mine"),
+                            item.optString("text"),
+                            List.of(),
+                            item.optBoolean("attachment_removed")));
+                }
+            }
+            if (!restored.isEmpty()) {
+                rows = restored;
+                cachedAt = ts;
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void saveCachedHistory() {
+        if (conversation == null) return;
+        try {
+            int start = Math.max(0, rows.size() - MAX_CACHED_LINES);
+            var array = new JSONArray();
+            for (int i = start; i < rows.size(); i++) {
+                var line = rows.get(i);
+                array.put(new JSONObject()
+                        .put("id", line.id())
+                        .put("mine", line.mine())
+                        .put("text", line.text())
+                        .put("attachment_removed", line.attachmentRemoved()));
+            }
+            long now = System.currentTimeMillis();
+            cachedAt = now;
+            conversation.edit()
+                    .putString("cached_messages", array.toString())
+                    .putLong("cached_at", now)
+                    .apply();
+        } catch (Exception ignored) { }
     }
 
     boolean saveOrigin(String origin) {
@@ -256,6 +308,7 @@ final class ChatSession {
             }
             if (before == null) rows = page;
             else rows.addAll(0, page);
+            saveCachedHistory();
             nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
             supportsAttachments = response.optBoolean("supports_attachments");
             supportsAttachmentStorage = response.optBoolean("supports_attachment_storage");
@@ -335,18 +388,37 @@ final class ChatSession {
     void openAttachment(ChatAttachment attachment, Consumer<File> open) {
         boolean sent = rows.stream().anyMatch(line -> line.attachments().contains(attachment));
         boolean picked = staged.contains(attachment) || (pending != null && pending.attachments().contains(attachment));
-        if (busy || connection == null || (!sent && !picked)) return;
+        // 局部锁：发送消息期间仍允许打开/预览附件与听语音，不被长耗时发送冻结
+        if (openingAttachment || restoring || connection == null || (!sent && !picked)) return;
         var current = connection;
         String owner = scope;
-        perform("正在打开附件…", () -> attachment.viewerFile(context, owner, current), file -> {
-            status = pendingStatus(PAIRED);
-            open.accept(file);
-        }, error -> {
-            if (codeOf(error) == 401) authorizationLost();
-            else if (sent && codeOf(error) == 404) {
-                forgetRemoteAttachment(attachment);
-                status = "此附件已无法下载。";
-            } else status = "无法打开附件，请重试。";
+        openingAttachment = true;
+        changed();
+        attachmentWorker.execute(() -> {
+            try {
+                File file = attachment.viewerFile(context, owner, current);
+                main.post(() -> {
+                    openingAttachment = false;
+                    if (connection == current) {
+                        open.accept(file);
+                    }
+                    changed();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    openingAttachment = false;
+                    if (connection == current) {
+                        if (codeOf(error) == 401) authorizationLost();
+                        else if (sent && codeOf(error) == 404) {
+                            forgetRemoteAttachment(attachment);
+                            status = "此附件已无法下载。";
+                        } else if (!sending) {
+                            status = "无法打开附件，请重试。";
+                        }
+                    }
+                    changed();
+                });
+            }
         });
     }
 
@@ -469,6 +541,7 @@ final class ChatSession {
                 if (response.opt("reply") instanceof String reply && !reply.isBlank()) {
                     rows.add(new Line("reply-" + sent.id(), false, reply, List.of(), false));
                 }
+                saveCachedHistory();
             }
         }, error -> {
             int code = codeOf(error);
@@ -621,6 +694,8 @@ final class ChatSession {
         nextBefore = null;
         storage = null;
         supportsAttachments = false;
+        openingAttachment = false;
+        cachedAt = 0L;
         rows.clear();
     }
 

@@ -71,7 +71,7 @@ internal fun CompanionSettingsPage(
             )
             Text("管理连接和本机提醒权限。", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         }
-        SettingsSection("服务连接") {
+        CompanionSection("服务连接") {
             val connection = state.connection
             if (connection == null) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -90,15 +90,10 @@ internal fun CompanionSettingsPage(
                     if (state.status.isNotEmpty()) CompanionStatus(state.status, state.busy)
                 }
                 HorizontalDivider(color = colors.outlineVariant)
-                TextButton(
-                    onClick = revoke,
-                    enabled = !state.busy,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp).heightIn(min = 48.dp),
-                ) {
-                    Text("解除本机配对", color = if (state.busy) colors.onSurfaceVariant else colors.error)
+                Column(Modifier.padding(horizontal = 4.dp, vertical = 4.dp)) {
+                    CompanionDouyinRecovery(connection)
+                    CompanionAnyRouterRecovery(connection)
                 }
-                CompanionDouyinRecovery(connection)
-                CompanionAnyRouterRecovery(connection)
             }
             if (state.pending != null) {
                 HorizontalDivider(color = colors.outlineVariant)
@@ -110,7 +105,7 @@ internal fun CompanionSettingsPage(
                 }
             }
         }
-        SettingsSection("本机权限") {
+        CompanionSection("本机权限") {
             SettingsRow(
                 title = "使用情况访问",
                 detail = if (permissions.usage) "已授权" else "未授权",
@@ -130,6 +125,24 @@ internal fun CompanionSettingsPage(
                 actionLabel = "管理",
                 action = openNotifications,
             )
+        }
+        if (state.connection != null) {
+            CompanionSection("危险操作", danger = true) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "解除配对会清除本机保存的设备密钥、草稿与缓存，服务端聊天记录保留。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                    TextButton(
+                        onClick = revoke,
+                        enabled = !state.busy,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("解除本机配对", color = if (state.busy) colors.onSurfaceVariant else colors.error)
+                    }
+                }
+            }
         }
     }
 }
@@ -181,27 +194,6 @@ private fun OriginEditor(origin: String, busy: Boolean, saveOrigin: (String) -> 
     if (address != origin) {
         Button(onClick = save, enabled = canSave, modifier = Modifier.heightIn(min = 48.dp)) {
             Text("保存地址")
-        }
-    }
-}
-
-@Composable
-private fun SettingsSection(title: String, content: @Composable () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            title,
-            modifier = Modifier.padding(start = 4.dp).semantics { heading() },
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.onSurface,
-        )
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = CompanionCardShape,
-            color = colors.surface,
-            border = BorderStroke(1.dp, colors.outlineVariant),
-        ) {
-            Column { content() }
         }
     }
 }

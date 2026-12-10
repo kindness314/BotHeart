@@ -4,13 +4,25 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -50,6 +62,7 @@ internal fun CompanionDouyinRecovery(connection: ChatConnection) {
 private fun DouyinRecoveryDialog(connection: ChatConnection, dismiss: () -> Unit) {
     var view by remember { mutableStateOf(DouyinRecoveryView("loading")) }
     var busy by remember { mutableStateOf(false) }
+    var remainingSeconds by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     suspend fun update(action: String?) {
         busy = true
@@ -75,8 +88,18 @@ private fun DouyinRecoveryDialog(connection: ChatConnection, dismiss: () -> Unit
     val deadline = view.deadline
     LaunchedEffect(deadline) {
         if (deadline > 0) {
-            delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-            view = DouyinRecoveryView("expired")
+            while (true) {
+                val left = ((deadline - SystemClock.elapsedRealtime()) / 1000L).toInt()
+                if (left <= 0) {
+                    remainingSeconds = 0
+                    view = DouyinRecoveryView("expired")
+                    break
+                }
+                remainingSeconds = left
+                delay(1000L)
+            }
+        } else {
+            remainingSeconds = 0
         }
     }
     val preview = remember(view.image) {
@@ -100,22 +123,41 @@ private fun DouyinRecoveryDialog(connection: ChatConnection, dismiss: () -> Unit
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("抖音登录") },
         text = {
-            Column {
-                Text(if (busy) "正在检查…" else when (state) {
-                    "loading" -> "正在读取登录状态…"
-                    "ready" -> "抖音消息页已恢复。不会自动补发消息。"
-                    "login_required" -> "Fedora 上的抖音需要重新登录。"
-                    "qr" -> if (preview == null) "二维码无法显示，请取消后重试。"
-                        else "用另一台已登录抖音的设备扫码并确认。扫码后回到这里检查登录。"
-                    "checking" -> "恢复服务正在处理，请稍后检查。"
-                    "expired" -> "二维码已失效，请重新获取。"
-                    "account_mismatch" -> "登录账号不匹配，请在 Fedora 上核对。"
-                    "denied" -> "此设备无权恢复抖音登录。"
-                    "unconfigured" -> "抖音恢复尚未启用。"
-                    else -> "暂时无法确认登录状态，请稍后重试。"
-                })
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (busy) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text("正在检查…")
+                    }
+                } else {
+                    Text(when (state) {
+                        "loading" -> "正在读取登录状态…"
+                        "ready" -> "抖音消息页已恢复。不会自动补发消息。"
+                        "login_required" -> "服务端的抖音需要重新登录。"
+                        "qr" -> if (preview == null) "二维码无法显示，请取消后重试。"
+                            else "用另一台已登录抖音的设备扫码并确认。扫码后回到这里检查登录。"
+                        "checking" -> "恢复服务正在处理，请稍后检查。"
+                        "expired" -> "二维码已失效，请重新获取。"
+                        "account_mismatch" -> "登录账号不匹配，请在服务端核对。"
+                        "denied" -> "此设备无权恢复抖音登录。"
+                        "unconfigured" -> "抖音恢复尚未启用。"
+                        else -> "暂时无法确认登录状态，请稍后重试。"
+                    })
+                }
                 if (!busy && preview != null && state == "qr") {
-                    Image(preview, contentDescription = "抖音短时登录二维码")
+                    Surface(color = Color.White, shape = RoundedCornerShape(12.dp)) {
+                        Image(preview, contentDescription = "抖音短时登录二维码", modifier = Modifier.padding(12.dp))
+                    }
+                    if (remainingSeconds > 0) {
+                        Text(
+                            "二维码剩余有效期：${remainingSeconds} 秒",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         },

@@ -31,21 +31,27 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,6 +89,8 @@ internal data class CompanionChatState(
     val checking: Boolean = false,
     val busy: Boolean = false,
     val sending: Boolean = false,
+    val openingAttachment: Boolean = false,
+    val cachedAt: Long = 0L,
     val restoring: Boolean = false,
     val credentialUnreadable: Boolean = false,
     val status: String = "",
@@ -107,6 +115,7 @@ internal fun CompanionChatPage(
     pair: () -> Unit,
     openSettings: () -> Unit,
     refresh: () -> Unit,
+    endCheck: () -> Unit = {},
     loadOlder: () -> Unit,
     retryCredential: () -> Unit,
 ) {
@@ -117,7 +126,7 @@ internal fun CompanionChatPage(
     } else if (state.connection == null) {
         CompanionPairingPage(state, pairCode, onPairCodeChange, pair, openSettings, retryCredential)
     } else {
-        CompanionConversation(state, draft, onDraftChange, send, refresh, loadOlder, recordingControls, pickAttachment,
+        CompanionConversation(state, draft, onDraftChange, send, refresh, endCheck, loadOlder, recordingControls, pickAttachment,
             record, openAttachment, voice, toggleVoice, removeAttachment, deleteSentAttachment)
     }
 }
@@ -211,6 +220,7 @@ private fun CompanionConversation(
     onDraftChange: (String) -> Unit,
     send: () -> Unit,
     refresh: () -> Unit,
+    endCheck: () -> Unit,
     loadOlder: () -> Unit,
     recordingControls: (@Composable () -> Unit)?,
     pickAttachment: (String) -> Unit,
@@ -222,14 +232,23 @@ private fun CompanionConversation(
     deleteSentAttachment: (ChatAttachment) -> Unit,
 ) {
     val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
     var showAttachments by remember { mutableStateOf(false) }
     var deleting by remember(state.scope) { mutableStateOf<ChatAttachment?>(null) }
     val editing = !state.busy && state.pending == null && recordingControls == null
+    // 局部并发：发送消息期间仍允许打开历史附件和听语音，不被 180s 发送阻塞
+    val canOpenHistoryAttachment = !state.openingAttachment && recordingControls == null
     val canAdd = editing && state.supportsAttachments && state.staged.size < ChatAttachment.MAX_COUNT
     BackHandler(enabled = showAttachments && canAdd) { showAttachments = false }
     val pending = state.pending?.takeIf { state.checking }
     val count = state.rows.size + (if (pending == null) 0 else 1) + (if (state.hasOlder) 1 else 0)
     val list = rememberLazyListState()
+    val showScrollBottom by remember(count) {
+        derivedStateOf {
+            val lastVisible = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            count > 3 && lastVisible < count - 2
+        }
+    }
     var viewedCount by rememberSaveable(state.scope) { mutableIntStateOf(0) }
     var viewedTail by rememberSaveable(state.scope) { mutableStateOf<String?>(null) }
     val tail = pending?.let { "pending-${it.id()}" } ?: state.rows.lastOrNull()?.id()
@@ -245,7 +264,12 @@ private fun CompanionConversation(
     }
     Column(Modifier.fillMaxSize()) {
         if (state.status.isNotEmpty()) {
-            CompanionStatus(state.status, state.busy, Modifier.padding(start = 20.dp, top = 12.dp, end = 20.dp))
+            val offlineSnapshot = state.cachedAt > 0L && (state.status.startsWith("无法读取对话") || state.status.startsWith("无法刷新对话"))
+            val bannerText = if (offlineSnapshot) {
+                val mins = ((System.currentTimeMillis() - state.cachedAt) / 60_000L).coerceAtLeast(0L)
+                "${state.status} 当前显示本地缓存（约 ${mins} 分钟前）。"
+            } else state.status
+            CompanionStatus(bannerText, state.busy || state.openingAttachment, Modifier.padding(start = 20.dp, top = 12.dp, end = 20.dp))
         }
         if (count == 0) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -280,38 +304,69 @@ private fun CompanionConversation(
                 }
             }
         } else {
-            LazyColumn(
-                state = list,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(15.dp),
-            ) {
-                if (state.hasOlder) {
-                    item(key = "older") {
-                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            TextButton(onClick = loadOlder, enabled = !state.busy && recordingControls == null) {
-                                Text("加载更早的消息")
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = list,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(15.dp),
+                ) {
+                    if (state.hasOlder) {
+                        item(key = "older") {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                TextButton(onClick = loadOlder, enabled = !state.busy && recordingControls == null) {
+                                    Text("加载更早的消息")
+                                }
                             }
                         }
                     }
+                    items(state.rows, key = { "message-${it.id()}" }) { row ->
+                        ChatBubble(row.mine(), if (row.mine()) "我" else CHAT_ASSISTANT_NAME, row.text(),
+                            row.attachments(), canOpenHistoryAttachment, openAttachment, voice, toggleVoice,
+                            removed = row.attachmentRemoved(),
+                            delete = if (state.supportsAttachmentStorage && !state.busy) ({ deleting = it }) else null)
+                    }
+                    if (pending != null) {
+                        item(key = "待核对") {
+                            ChatBubble(true, if (state.sending) "正在发送" else "发送结果待确认", pending.text(),
+                                pending.attachments(), canOpenHistoryAttachment, openAttachment, voice, toggleVoice,
+                                scope = state.scope)
+                        }
+                    }
                 }
-                items(state.rows, key = { "message-${it.id()}" }) { row ->
-                    ChatBubble(row.mine(), if (row.mine()) "我" else CHAT_ASSISTANT_NAME, row.text(),
-                        row.attachments(), !state.busy && recordingControls == null, openAttachment, voice, toggleVoice,
-                        removed = row.attachmentRemoved(), delete = if (state.supportsAttachmentStorage) ({ deleting = it }) else null)
-                }
-                if (pending != null) {
-                    item(key = "待核对") {
-                        ChatBubble(true, if (state.sending) "正在发送" else "发送结果待确认", pending.text(),
-                            pending.attachments(), !state.busy && recordingControls == null, openAttachment, voice, toggleVoice,
-                            scope = state.scope)
+                if (showScrollBottom) {
+                    SmallFloatingActionButton(
+                        onClick = { scope.launch { list.animateScrollToItem((count - 1).coerceAtLeast(0)) } },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                            .semantics { contentDescription = "回到底部" },
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ) {
+                        Text("↓", style = MaterialTheme.typography.titleMedium)
                     }
                 }
             }
         }
         if (pending != null && !state.busy) {
-            TextButton(onClick = refresh, modifier = Modifier.align(Alignment.End).padding(end = 14.dp)) {
-                Text("核对发送结果")
+            Surface(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "上一条消息待确认，确认后即可继续输入",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = refresh) { Text("核对结果") }
+                    TextButton(onClick = endCheck) { Text("结束核对", color = MaterialTheme.colorScheme.error) }
+                }
             }
         }
         if (state.staged.isNotEmpty()) {
@@ -458,9 +513,24 @@ private fun ChatBubble(
 
 @Composable
 private fun DeleteAttachmentButton(item: ChatAttachment, enabled: Boolean, delete: (ChatAttachment) -> Unit) {
-    TextButton(onClick = { delete(item) }, enabled = enabled,
-        modifier = Modifier.padding(horizontal = 5.dp).semantics { contentDescription = "删除 ${item.name()} 的原件" }) {
-        Text("删除原件")
+    var menuOpen by remember(item) { mutableStateOf(false) }
+    Box {
+        IconButton(
+            onClick = { menuOpen = true },
+            enabled = enabled,
+            modifier = Modifier.size(40.dp).semantics { contentDescription = "附件「${item.name()}」更多操作" },
+        ) {
+            CompanionIcon(CompanionSymbol.More, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(
+                text = { Text("删除原件", color = MaterialTheme.colorScheme.error) },
+                onClick = {
+                    menuOpen = false
+                    delete(item)
+                },
+            )
+        }
     }
 }
 

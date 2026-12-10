@@ -170,7 +170,9 @@ private fun BedtimeSettingsDialog(settings: BedtimeSettings, dismiss: () -> Unit
     var threshold by rememberSaveable { mutableStateOf(settings.minutes.toString()) }
     var choosing by rememberSaveable { mutableStateOf<String?>(null) }
     val minutes = threshold.toIntOrNull() ?: 0
+    val sameTime = start == end
     val valid = BedtimeWindow.validSettings(start, end, minutes)
+    val minutesError = !sameTime && !valid
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text("睡前检测设置") },
@@ -182,13 +184,19 @@ private fun BedtimeSettingsDialog(settings: BedtimeSettings, dismiss: () -> Unit
                         Text("结束 ${if (end < start) "次日 " else ""}${bedtimeTime(end)}")
                     }
                 }
+                if (sameTime) {
+                    Text(
+                        "开始和结束时间须不同。",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 OutlinedTextField(threshold, { threshold = it.filter(Char::isDigit).take(4) },
                     label = { Text("连续使用（分钟）") }, singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    isError = !valid, supportingText = {
+                    isError = minutesError, supportingText = {
                         Text(when {
-                            start == end -> "开始和结束时间须不同。"
-                            !valid -> "连续时长须至少 1 分钟，且短于监测时段。"
+                            minutesError -> "连续时长须至少 1 分钟，且短于监测时段。"
                             else -> "保存后立即生效，连续用时重新计算。"
                         })
                     })
