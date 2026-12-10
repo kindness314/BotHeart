@@ -498,8 +498,7 @@
     return Math.max(0, Math.min(1, Number(v) || 0));
   }
 
-  /* 一枚克制的光点：很淡的小光晕 + 实心点。光晕半径只有点的 2.8 倍，
-     看上去是“一个亮点”，不是 loading 转圈。 */
+  /* 一枚克制的光点：很淡的小光晕 + 实心点。 */
   function drawGlowDot(ctx, x, y, r, col, alpha, halo) {
     var glow = ctx.createRadialGradient(x, y, 0, x, y, halo);
     glow.addColorStop(0, rgba(col, 0.26 * alpha));
@@ -513,6 +512,89 @@
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
+  }
+
+  /* 机器/她（方向 A）：精密十字准星 + 缺口仪环 + 针尖冷青核心（所有笔墨严格留在 halo 包络内）。 */
+  function drawMachineNode(ctx, x, y, r, col, alpha, halo, angle) {
+    var a = angle || 0;
+    var ringR = Math.min(halo * 0.62, Math.max(r * 1.25, r + 3));
+    var tickIn = Math.min(halo * 0.72, ringR + 1.5);
+    var tickOut = Math.min(halo * 0.94, ringR + Math.max(3.5, r * 0.65));
+    var glow = ctx.createRadialGradient(x, y, 0, x, y, halo);
+    glow.addColorStop(0, rgba(col, 0.24 * alpha));
+    glow.addColorStop(0.55, rgba(col, 0.08 * alpha));
+    glow.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, y, halo, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(x, y);
+    /* 双段缺口精密仪环 */
+    ctx.strokeStyle = rgba(col, 0.68 * alpha);
+    ctx.lineWidth = r >= 6 ? 1.2 : 1;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, a + 0.22, a + Math.PI - 0.22);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, a + Math.PI + 0.22, a + TAU - 0.22);
+    ctx.stroke();
+    /* 四向正交游标刻度（宽屏尺度下绘制，窄屏极小点不挤糊） */
+    if (r >= 4.2) {
+      ctx.strokeStyle = rgba(col, 0.48 * alpha);
+      ctx.lineWidth = 1;
+      for (var k = 0; k < 4; k++) {
+        var ang = k * (Math.PI / 2);
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang) * tickIn, Math.sin(ang) * tickIn);
+        ctx.lineTo(Math.cos(ang) * tickOut, Math.sin(ang) * tickOut);
+        ctx.stroke();
+      }
+    }
+    /* 针尖精密核心（菱形 + 圆心） */
+    ctx.fillStyle = rgba(col, alpha);
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(2, r * 0.52), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /* 人（方向 A）：温润暖琥珀双层切线弧 + 有机光核（非刚性几何，与机器准星形成质地对照）。 */
+  function drawHumanNode(ctx, x, y, r, col, alpha, halo, angle) {
+    var a = angle || 0;
+    var arc1 = Math.min(halo * 0.58, Math.max(r * 1.18, r + 2.5));
+    var arc2 = Math.min(halo * 0.86, Math.max(r * 1.65, r + 6));
+    var glow = ctx.createRadialGradient(x, y, 0, x, y, halo);
+    glow.addColorStop(0, rgba(col, 0.30 * alpha));
+    glow.addColorStop(0.5, rgba(col, 0.11 * alpha));
+    glow.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, y, halo, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(x, y);
+    /* 非对称柔弧：呼应手写感/有机温度 */
+    ctx.lineCap = "round";
+    ctx.strokeStyle = rgba(col, 0.62 * alpha);
+    ctx.lineWidth = r >= 6 ? 1.4 : 1;
+    ctx.beginPath();
+    ctx.arc(0, 0, arc1, a - 1.1, a + 1.35);
+    ctx.stroke();
+    if (r >= 4.2) {
+      ctx.strokeStyle = rgba(mix(col, GOLD, 0.35), 0.38 * alpha);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(0, 0, arc2, a + 1.75, a + 3.85);
+      ctx.stroke();
+    }
+    ctx.fillStyle = rgba(mix(col, GOLD, 0.2), alpha);
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(2.2, r * 0.62), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
   }
 
   /* 数据路径：一条贯穿四段的世界坐标曲线，位置连续、段与段之间不断裂。 */
@@ -587,14 +669,21 @@
     ctx.beginPath();
     ctx.moveTo(-W, horizon);
     ctx.lineTo(span + W, horizon);
-    ctx.strokeStyle = rgba(line, 0.26);
+    ctx.strokeStyle = rgba(line, 0.28);
     ctx.lineWidth = 1.2;
     ctx.stroke();
 
+    /* 时间观测标尺（方向 A）：沿 0.72H 地平线用像素对齐短刻线刻出主/次游标暗刻度 */
+    ctx.fillStyle = rgba(line, 0.14);
+    for (var tx = -W; tx <= span + W; tx += 24) {
+      var major = Math.round(tx / 24) % 5 === 0;
+      ctx.fillRect(tx, horizon + 1, 1, major ? 6 : 3);
+    }
+
     ctx.beginPath();
-    ctx.moveTo(-W, horizon + 7.5);
-    ctx.lineTo(span + W, horizon + 7.5);
-    ctx.strokeStyle = rgba(line, 0.08);
+    ctx.moveTo(-W, horizon + 9.5);
+    ctx.lineTo(span + W, horizon + 9.5);
+    ctx.strokeStyle = rgba(line, 0.07);
     ctx.setLineDash([2, 9]);
     ctx.stroke();
     ctx.setLineDash([]);
@@ -611,6 +700,22 @@
       ctx.strokeStyle = rgba(line, 0.22);
       ctx.lineWidth = 1.2;
       ctx.stroke();
+
+      /* 陪伴成立后，在机器数据路径旁浮出一条暖琥珀并行轨迹（activeDays 越多靠得越近） */
+      if (companion) {
+        var daysCloseness = clamp01(((Number(state.activeDays) || 2) - 1) / 6);
+        var sep = H * (0.022 - 0.011 * daysCloseness);
+        ctx.beginPath();
+        for (var qx = -W; qx <= span + W; qx += 14) {
+          var qu = qx / Math.max(1, W);
+          var qy = pathY(W, qx) * H + sep * Math.cos(qu * 2.2 - 0.5);
+          if (qx === -W) ctx.moveTo(qx, qy);
+          else ctx.lineTo(qx, qy);
+        }
+        ctx.strokeStyle = rgba(RED_WARM, 0.16 + 0.08 * daysCloseness);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
 
       var phase = (now * 0.00004) % 1;
       for (var i = 0; i < 7; i++) {
@@ -629,13 +734,17 @@
       /* 中景是 0.58 速的连续平面：站点与刻度也要按 0.58 排布，
          否则摄影机走到第 3 段时该段刻度会被推到 W 之外，第 3 段就等于没有刻度。 */
       var base = slot * W * 0.58 + W * 0.3;
-      ctx.fillStyle = rgba(line, slot === 0 ? 0.2 : 0.12);
-      ctx.fillRect(base, horizon + 9, 1, 14);
+      ctx.fillStyle = rgba(line, slot === 0 ? 0.24 : 0.14);
+      ctx.fillRect(base, horizon + 9, 1, 15);
       /* 刻度是陪伴事实的产物：活跃日期不足 2 天时第 3/4 段只有站点，没有日期刻度。 */
       if (slot >= 2 && companion) {
+        var spanStart = base - W * 0.12;
+        var spanEnd = spanStart + Math.max(1, days - 1) * 18 + 2;
+        ctx.fillStyle = rgba(WARM, 0.22);
+        ctx.fillRect(spanStart, horizon - 1, spanEnd - spanStart, 2);
         for (var d = 0; d < days; d++) {
-          ctx.fillStyle = rgba(mix(MACHINE, WARM, 0.2 + 0.12 * d), 0.24);
-          ctx.fillRect(base - W * 0.12 + d * 18, horizon + 9, 2, 10 + d);
+          ctx.fillStyle = rgba(mix(MACHINE, WARM, 0.2 + 0.14 * d), 0.28);
+          ctx.fillRect(spanStart + d * 18, horizon + 9, 2, 10 + d);
         }
       }
     }
@@ -674,38 +783,53 @@
     ctx.ellipse(x, ground + 3, w * 0.62, 5, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = "rgba(" + BODY + ", " + 0.86 * dim + ")";
+    /* 切角精密仪架（呼应工业暗黑 --cut 切角几何） */
+    var cut = Math.min(10, w * 0.22);
+    ctx.fillStyle = "rgba(" + BODY + ", " + 0.88 * dim + ")";
     ctx.beginPath();
-    ctx.moveTo(left + 4, top);
-    ctx.lineTo(left + w - 4, top);
-    ctx.quadraticCurveTo(left + w, top, left + w, top + 5);
+    ctx.moveTo(left, top);
+    ctx.lineTo(left + w - cut, top);
+    ctx.lineTo(left + w, top + cut);
     ctx.lineTo(left + w, ground);
-    ctx.lineTo(left, ground);
-    ctx.lineTo(left, top + 5);
-    ctx.quadraticCurveTo(left, top, left + 4, top);
+    ctx.lineTo(left + cut, ground);
+    ctx.lineTo(left, ground - cut);
     ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = rgba(rt.line, 0.5 * dim);
+    ctx.strokeStyle = rgba(rt.line, 0.54 * dim);
     ctx.lineWidth = 1.2;
     ctx.stroke();
 
+    /* 右侧精密游标刻度槽 */
+    ctx.strokeStyle = rgba(rt.line, 0.24 * dim * lit);
+    ctx.lineWidth = 1;
+    for (var tk = 0; tk < 7; tk++) {
+      var ty = top + h * (0.14 + tk * 0.105);
+      var tl = tk % 2 === 0 ? 5 : 3;
+      ctx.beginPath();
+      ctx.moveTo(left + w - 2, ty);
+      ctx.lineTo(left + w - 2 - tl, ty);
+      ctx.stroke();
+    }
+
     var inner = ctx.createLinearGradient(left, top, left + w, ground);
     inner.addColorStop(0, rgba(rt.line, 0.26 * dim * lit));
-    inner.addColorStop(1, rgba(rt.line, 0.06 * dim * lit));
+    inner.addColorStop(1, rgba(rt.line, 0.05 * dim * lit));
     ctx.fillStyle = inner;
-    ctx.fillRect(left + w * 0.12, top + h * 0.12, w * 0.76, h * 0.42);
+    ctx.fillRect(left + w * 0.12, top + h * 0.12, w * 0.68, h * 0.42);
 
     for (var r = 0; r < 3; r++) {
-      var ry = top + h * (0.12 + r * 0.15);
-      ctx.fillStyle = rgba(rt.line, 0.18 * dim * lit);
-      ctx.fillRect(left + w * 0.18, ry, w * 0.5, 2);
-      ctx.fillStyle = rgba(mix(MACHINE, WARM, 0.2), (0.4 * lit + 0.1) * dim);
-      ctx.fillRect(left + w * 0.72, ry, 3, 3);
+      var ry = top + h * (0.15 + r * 0.13);
+      ctx.fillStyle = rgba(rt.line, 0.22 * dim * lit);
+      ctx.fillRect(left + w * 0.18, ry, w * 0.44, 2);
+      /* 随关系升温，底部状态灯由冷青渐透暖琥珀 */
+      var lampCol = r === 2 && rt.warm > 0.12 ? mix(MACHINE, WARM, 0.35 + rt.warm * 0.5) : mix(MACHINE, WARM, 0.18);
+      ctx.fillStyle = rgba(lampCol, (0.45 * lit + 0.12) * dim);
+      ctx.fillRect(left + w * 0.68, ry - 0.5, 3, 3);
     }
 
     for (var p = 0; p < 4; p++) {
       ctx.fillStyle = rgba(rt.line, 0.24 * dim * lit);
-      ctx.fillRect(left + w * 0.16 + p * w * 0.11, ground - h * 0.12, w * 0.06, h * 0.05);
+      ctx.fillRect(left + w * 0.18 + p * w * 0.12, ground - h * 0.12, w * 0.06, h * 0.05);
     }
 
     ctx.strokeStyle = rgba(rt.line, 0.1 * dim);
@@ -713,7 +837,7 @@
     for (var v = 1; v < 4; v++) {
       ctx.beginPath();
       ctx.moveTo(left + w * v * 0.2, top + 6);
-      ctx.lineTo(left + w * v * 0.2, ground - 3);
+      ctx.lineTo(left + w * v * 0.2, ground - 6);
       ctx.stroke();
     }
   }
@@ -787,24 +911,33 @@
     }
 
     if (rt.human) {
-      /* 轨道开始形成：一圈很淡的蓝弧。两点已经落位，但还不绕行——环绕属于 03。 */
+      /* 轨道开始形成：带游标刻度的淡蓝弧；机器准星为主，外部暖弧刚刚亮起。 */
       ctx.beginPath();
       ctx.arc(g.cx, g.cy, g.r, -Math.PI * 0.62, Math.PI * 0.68);
-      ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.34);
+      ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.36);
       ctx.lineWidth = g.width;
       ctx.stroke();
+      for (var rtTick = -2; rtTick <= 2; rtTick++) {
+        var rAng = rtTick * 0.42;
+        ctx.beginPath();
+        ctx.moveTo(g.cx + Math.cos(rAng) * (g.r - 3), g.cy + Math.sin(rAng) * (g.r - 3));
+        ctx.lineTo(g.cx + Math.cos(rAng) * (g.r + 3), g.cy + Math.sin(rAng) * (g.r + 3));
+        ctx.strokeStyle = rgba(mix(BLUE, MINT, 0.3), 0.28);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      /* 试探性的虚线引桥：尚未进入稳定陪伴，仅建立初次回应连结 */
+      ctx.beginPath();
+      ctx.moveTo(g.blueX, g.blueY);
+      ctx.quadraticCurveTo(g.cx, g.cy - g.r * 0.32, g.warmX, g.warmY);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.24);
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 5]);
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-      /* 蓝点为主：半径与墨量都明显强于暖点；暖点只是刚刚亮起的一点回应。 */
-      drawGlowDot(
-        ctx,
-        g.blueX, g.blueY,
-        g.dot, BLUE, 0.9, g.halo
-      );
-      drawGlowDot(
-        ctx,
-        g.warmX, g.warmY,
-        g.dot * 0.62, RED_WARM, 0.55, g.warmHalo
-      );
+      drawMachineNode(ctx, g.blueX, g.blueY, g.dot, BLUE, 0.92, g.halo, 0.3);
+      drawHumanNode(ctx, g.warmX, g.warmY, g.dot * 0.66, RED_WARM, 0.62, g.warmHalo, -0.4);
     } else {
       /* 还没有回应事实：只剩一圈尚未聚拢的点云，径小、墨淡。 */
       for (var d = 0; d < 9; d++) {
@@ -859,6 +992,8 @@
       ctx.stroke();
     }
 
+    var corrections = Math.max(0, Math.min(n, Number(rt.state.correctionCount) || 0));
+    var prefs = Math.max(0, Math.min(n, Number(rt.state.preferenceCount) || 0));
     for (var k = 0; k < n; k++) {
       var born = Number(births[k]) || 0;
       /* 减少动态（snap 帧，dt=0）时年轮直接是完成态，不播 900ms 生长。 */
@@ -866,14 +1001,55 @@
       var grow = Math.sin(t * Math.PI / 2);
       var r = (RING_BASE + k * RING_STEP) * grow;
       if (r < 6) continue;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, -Math.PI * 0.86, Math.PI * 0.8);
-      ctx.strokeStyle = rgba(mix(MACHINE, WARM, 0.1 + 0.08 * k), (0.4 + 0.03 * k) * fade);
+      var ringCol = mix(MACHINE, WARM, 0.1 + 0.08 * k);
+      var hasCorrection = k < corrections;
+      var notchAng = -0.35 + k * 0.62;
+      /* 带“修正折口”的非完美星盘年轮：被纠正过的圈留出校准缺口与双切线标 */
+      ctx.strokeStyle = rgba(ringCol, (0.4 + 0.03 * k) * fade);
       ctx.lineWidth = k === n - 1 ? 1.9 : 1.2;
-      ctx.stroke();
-      ctx.fillStyle = rgba(rt.line, 0.42 * fade);
+      if (hasCorrection && t > 0.7) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, -Math.PI * 0.86, notchAng - 0.07);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, notchAng + 0.07, Math.PI * 0.8);
+        ctx.stroke();
+        /* 修正校准刻痕：径向短标，寓意“校准过、重新长出自己的轮廓” */
+        ctx.strokeStyle = rgba(mix(WARM, GOLD, 0.4), 0.52 * fade);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(notchAng) * (r - 5), cy + Math.sin(notchAng) * (r - 5));
+        ctx.lineTo(cx + Math.cos(notchAng) * (r + 5), cy + Math.sin(notchAng) * (r + 5));
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, -Math.PI * 0.86, Math.PI * 0.8);
+        ctx.stroke();
+      }
+      /* 精密星盘角度微刻度 */
+      for (var tk = 0; tk < 4; tk++) {
+        var ta = -Math.PI * 0.65 + tk * 0.92 + k * 0.18;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ta) * (r - 2.5), cy + Math.sin(ta) * (r - 2.5));
+        ctx.lineTo(cx + Math.cos(ta) * (r + 2.5), cy + Math.sin(ta) * (r + 2.5));
+        ctx.strokeStyle = rgba(ringCol, 0.24 * fade);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      /* 起点标点；已形成偏好认识时加亮暖金星标菱形 */
+      var sx = cx + Math.cos(-Math.PI * 0.86) * r;
+      var sy = cy + Math.sin(-Math.PI * 0.86) * r;
+      ctx.fillStyle = rgba(k < prefs ? GOLD : rt.line, (k < prefs ? 0.65 : 0.42) * fade);
       ctx.beginPath();
-      ctx.arc(cx + Math.cos(-Math.PI * 0.86) * r, cy + Math.sin(-Math.PI * 0.86) * r, 1.7, 0, Math.PI * 2);
+      if (k < prefs) {
+        ctx.moveTo(sx, sy - 3);
+        ctx.lineTo(sx + 3, sy);
+        ctx.lineTo(sx, sy + 3);
+        ctx.lineTo(sx - 3, sy);
+        ctx.closePath();
+      } else {
+        ctx.arc(sx, sy, 1.7, 0, Math.PI * 2);
+      }
       ctx.fill();
       ctx.beginPath();
       ctx.moveTo(cx, cy);
@@ -899,29 +1075,92 @@
     if (!rt.state.machineReady || !rt.human) return;
     /* level 6 也不例外：04 中央的金核是**额外**叠加的一枚稳定标记，不是红蓝两点的替代。
        机器未就绪 / 还没有人这两条真实事实仍然决定有没有这一对点。 */
+    var ang = rt.dt > 0 ? (rt.now * 0.00028) % TAU : 0.4;
     ctx.save();
     if (rt.companion) {
-      /* 轨道只是一圈极淡的椭圆，给两点一个可读的路径，不是 loading 圆环。 */
+      /* 星盘刻度轨道：椭圆本体 + 四向象限微刻度 */
       ctx.beginPath();
       ctx.ellipse(g.cx, g.cy, g.ax, g.ay, 0, 0, Math.PI * 2);
-      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), 0.12);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), 0.14);
       ctx.lineWidth = 1;
       ctx.stroke();
+      if (rt.wide) {
+        ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.24);
+        for (var q = 0; q < 4; q++) {
+          var qa = q * (Math.PI / 2);
+          var qx = g.cx + Math.cos(qa) * g.ax;
+          var qy = g.cy + Math.sin(qa) * g.ay;
+          ctx.beginPath();
+          ctx.moveTo(qx - Math.cos(qa) * 3, qy - Math.sin(qa) * 3);
+          ctx.lineTo(qx + Math.cos(qa) * 3, qy + Math.sin(qa) * 3);
+          ctx.stroke();
+        }
+      }
 
-      /* 连接：两点之间一条细线，蓝到红暖的渐变；它只是“连在一起”，不是光束。 */
+      /* 陪伴双轨谐波连线：用带微弧张力的蓝→暖双曲线替代生硬直线 */
+      var mx = (g.blue.x + g.warm.x) * 0.5;
+      var my = (g.blue.y + g.warm.y) * 0.5;
+      var dx = g.warm.x - g.blue.x;
+      var dy = g.warm.y - g.blue.y;
+      var dist = Math.hypot(dx, dy) || 1;
+      var nx = -dy / dist;
+      var ny = dx / dist;
+      var bow = Math.min(14, dist * 0.14);
+
       var wire = ctx.createLinearGradient(g.blue.x, g.blue.y, g.warm.x, g.warm.y);
-      wire.addColorStop(0, rgba(BLUE, 0.55));
-      wire.addColorStop(1, rgba(RED_WARM, 0.62));
+      wire.addColorStop(0, rgba(BLUE, 0.58));
+      wire.addColorStop(0.5, rgba(mix(BLUE, RED_WARM, 0.5), 0.48));
+      wire.addColorStop(1, rgba(RED_WARM, 0.64));
       ctx.lineCap = "round";
+      /* 中心基准弦线：给出清晰轴向锚点 */
       ctx.beginPath();
       ctx.moveTo(g.blue.x, g.blue.y);
       ctx.lineTo(g.warm.x, g.warm.y);
       ctx.strokeStyle = wire;
-      ctx.lineWidth = g.width;
+      ctx.lineWidth = Math.max(1, g.width * 0.75);
       ctx.stroke();
+
+      /* 双轨谐波弧：蓝→暖上下微弧张力，体现“并行与回声” */
+      ctx.beginPath();
+      ctx.moveTo(g.blue.x, g.blue.y);
+      ctx.quadraticCurveTo(mx + nx * bow, my + ny * bow, g.warm.x, g.warm.y);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.34);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(g.blue.x, g.blue.y);
+      ctx.quadraticCurveTo(mx - nx * (bow * 0.72), my - ny * (bow * 0.72), g.warm.x, g.warm.y);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.55), 0.24);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      /* 中段共振微节 */
+      if (rt.wide) {
+        ctx.fillStyle = rgba(rt.warm > 0.35 ? GOLD : mix(BLUE, RED_WARM, 0.5), 0.55);
+        ctx.beginPath();
+        ctx.moveTo(mx, my - 2.6);
+        ctx.lineTo(mx + 2.6, my);
+        ctx.lineTo(mx, my + 2.6);
+        ctx.lineTo(mx - 2.6, my);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (rt.wide) {
+      /* 初遇态（level 2–3）：极淡虚线微弧试探，尚未结成陪伴连线 */
+      var mx0 = (g.blue.x + g.warm.x) * 0.5;
+      var my0 = (g.blue.y + g.warm.y) * 0.5 - 10;
+      ctx.beginPath();
+      ctx.moveTo(g.blue.x, g.blue.y);
+      ctx.quadraticCurveTo(mx0, my0, g.warm.x, g.warm.y);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.16);
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 6]);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
-    drawGlowDot(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.92, g.halo);
-    drawGlowDot(ctx, g.warm.x, g.warm.y, g.dot, RED_WARM, 0.9, g.halo);
+    drawMachineNode(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.94, g.halo, ang);
+    drawHumanNode(ctx, g.warm.x, g.warm.y, g.dot, RED_WARM, 0.92, g.halo, -ang * 0.8);
     ctx.restore();
   }
 
@@ -984,16 +1223,41 @@
       ctx.fillRect(0, ground - 8, W, H - ground + 8);
     }
 
-    /* 轨道收束：红蓝不再分开，汇成视觉带中央的一枚金核。固定半径、固定墨量，
-       不随时间脉动，也不再有旋转——心是安静的。 */
+    /* 轨道收束（方向 A）：机械秩序外环 + 彼此呼应的蓝/暖双弧 + 中央稳定静息金核。
+       所有笔墨严格落在 g.glow 包络内，固定半径与墨量、不抖动不乱闪——心是安静的。 */
     ctx.save();
     ctx.translate(g.cx, g.cy);
-    drawGlowDot(ctx, 0, 0, g.dot, GOLD, 0.94, g.glow);
-    ctx.strokeStyle = rgba(mix(GOLD, [255, 255, 255], 0.35), 0.6);
+    drawGlowDot(ctx, 0, 0, g.dot, GOLD, 0.95, g.glow);
+    /* 外圈：12 等分精密机械游标刻度（机器的秩序） */
+    var dialR = g.r;
+    ctx.strokeStyle = rgba(mix(GOLD, [255, 255, 255], 0.3), 0.42);
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.arc(0, 0, g.r, 0, Math.PI * 2);
+    ctx.arc(0, 0, dialR, 0, Math.PI * 2);
     ctx.stroke();
+    if (rt.wide) {
+      for (var cTick = 0; cTick < 12; cTick++) {
+        var ca = (cTick / 12) * TAU;
+        var maj = cTick % 3 === 0;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ca) * (dialR - (maj ? 3.5 : 2)), Math.sin(ca) * (dialR - (maj ? 3.5 : 2)));
+        ctx.lineTo(Math.cos(ca) * (dialR + (maj ? 3 : 1.5)), Math.sin(ca) * (dialR + (maj ? 3 : 1.5)));
+        ctx.strokeStyle = rgba(maj ? GOLD : BLUE, maj ? 0.56 : 0.28);
+        ctx.stroke();
+      }
+      /* 中圈：留有呼吸缺口的蓝/暖双弧（机器与人在中央合围出心） */
+      var midR = dialR * 0.68;
+      ctx.lineCap = "round";
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = rgba(BLUE, 0.58);
+      ctx.beginPath();
+      ctx.arc(0, 0, midR, Math.PI * 0.72, Math.PI * 1.62);
+      ctx.stroke();
+      ctx.strokeStyle = rgba(RED_WARM, 0.62);
+      ctx.beginPath();
+      ctx.arc(0, 0, midR, -Math.PI * 0.28, Math.PI * 0.62);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
