@@ -218,13 +218,13 @@
     };
   }
   function exposureOf(rt, x) {
-    /* 露白可见度：节点进入右侧无卡片视觉带时满亮（1.0），掠过左侧卡片后方时平滑压暗至 0.42。 */
+    /* 露白可见度：节点在右侧露白满亮（1.0），掠过半透明深色卡片后方保持 0.62 清晰穿透可见。 */
     if (!rt.wide) return 1;
     var bandLeft = rt.W - bandRightOf(rt.H) - 110;
     var fadeSpan = Math.max(160, rt.W * 0.22);
     var t = clamp01((x - (bandLeft - fadeSpan)) / fadeSpan);
     var smooth = t * t * (3 - 2 * t);
-    return 0.42 + 0.58 * smooth;
+    return 0.62 + 0.38 * smooth;
   }
   function pagePhase(rt, motion) {
     /* 减少动态（snap 帧，dt=0）停在该页自己的固定构型：静帧逐笔一致，16 页却各不相同。 */
@@ -1131,20 +1131,20 @@
     var avgVis = 0.5 * (blueVis + warmVis);
     ctx.save();
     if (rt.companion) {
-      /* 全屏斜向星盘大椭圆：右侧露白清晰、左侧卡片背后柔和退暗，12 向观测刻度 */
+      /* 全屏斜向星盘大椭圆：透出半透明深色卡片，带 12 向观测刻度 */
       ctx.beginPath();
       ctx.ellipse(g.cx, g.cy, g.ax, g.ay, g.tilt || 0, 0, Math.PI * 2);
-      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), rt.wide ? 0.12 : 0.14);
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), rt.wide ? 0.20 : 0.14);
+      ctx.lineWidth = rt.wide ? 1.15 : 1;
       ctx.stroke();
       if (rt.wide) {
         var tickCount = 12;
         for (var q = 0; q < tickCount; q++) {
           var qa = (q / tickCount) * TAU;
           var pt = projectOrbit(g.cx, g.cy, g.ax, g.ay, g.tilt || 0, Math.cos(qa), Math.sin(qa));
-          var ptOut = projectOrbit(g.cx, g.cy, g.ax + (q % 3 === 0 ? 5 : 2.5), g.ay + (q % 3 === 0 ? 5 : 2.5), g.tilt || 0, Math.cos(qa), Math.sin(qa));
+          var ptOut = projectOrbit(g.cx, g.cy, g.ax + (q % 3 === 0 ? 6 : 3), g.ay + (q % 3 === 0 ? 6 : 3), g.tilt || 0, Math.cos(qa), Math.sin(qa));
           var tVis = exposureOf(rt, pt.x);
-          ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), (q % 3 === 0 ? 0.28 : 0.15) * tVis);
+          ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), (q % 3 === 0 ? 0.36 : 0.20) * tVis);
           ctx.beginPath();
           ctx.moveTo(pt.x, pt.y);
           ctx.lineTo(ptOut.x, ptOut.y);
@@ -1234,16 +1234,16 @@
           ctx.beginPath();
           ctx.moveTo(prevB.x, prevB.y);
           ctx.lineTo(curB.x, curB.y);
-          ctx.strokeStyle = rgba(BLUE, 0.28 * fade * fade * blueVis);
-          ctx.lineWidth = Math.max(1, g.dot * 0.28 * fade);
+          ctx.strokeStyle = rgba(BLUE, 0.40 * fade * fade * blueVis);
+          ctx.lineWidth = Math.max(1.2, g.dot * 0.32 * fade);
           ctx.stroke();
         }
         if (Math.hypot(prevW.x - curW.x, prevW.y - curW.y) < g.ax * 0.35) {
           ctx.beginPath();
           ctx.moveTo(prevW.x, prevW.y);
           ctx.lineTo(curW.x, curW.y);
-          ctx.strokeStyle = rgba(RED_WARM, 0.28 * fade * fade * warmVis);
-          ctx.lineWidth = Math.max(1, g.dot * 0.28 * fade);
+          ctx.strokeStyle = rgba(RED_WARM, 0.40 * fade * fade * warmVis);
+          ctx.lineWidth = Math.max(1.2, g.dot * 0.32 * fade);
           ctx.stroke();
         }
         prevB = curB;

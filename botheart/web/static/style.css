@@ -28,15 +28,17 @@
   --bg-top: #0a0b0d;
   --bg-mid: #101216;
   --bg-bot: #0b0c0e;
-  --bg-card: #1d1f20;
-  --bg-input: #15171a;
-  --surface-head: #0f0f10;
-  --panel: #1d1f20;
+  --bg-card: rgba(18, 21, 25, .64);
+  --bg-card-solid: #181b1f;
+  --bg-input: rgba(12, 14, 18, .78);
+  --surface-head: rgba(12, 14, 18, .66);
+  --panel: rgba(18, 21, 25, .72);
   --panel-2: #272727;
   --border: #24272b;
   --line-deep: #24272b;
-  --fill-deep: #15171a;
+  --fill-deep: rgba(15, 17, 21, .76);
   --ink: #3b3b3b;
+  --card-edge: rgba(255, 255, 255, .16);
   --ink-0: #0a0b0c;
   /* 文字（带 0.006 冷色彩度，不用纯灰） */
   --text: #d7dade;
@@ -510,10 +512,10 @@ body.dragging-track ::selection { background: transparent; }
   display: flex;
   flex-direction: column;
   gap: 2px;
-  background: var(--ink);
-  border: 1px solid var(--w-30);
+  background: transparent;
+  border: 1px solid var(--w-22);
   clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
-  padding: 1px;
+  padding: 0;
   min-width: 152px;
   min-height: 0;
   overflow-y: auto;
@@ -523,9 +525,11 @@ body.dragging-track ::selection { background: transparent; }
   display: flex;
   flex-direction: column;
   gap: 1px;
-  background: var(--panel);
-  clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 0 100%);
-  padding: 3px 0 4px;
+  background:
+    linear-gradient(-135deg, var(--w-22) 0 7.8px, transparent 7.8px),
+    var(--panel);
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+  padding: 4px 0 5px;
 }
 .subbar .grp-label {
   font: 700 11px var(--mono);
@@ -628,16 +632,20 @@ h2 { font: 700 18px var(--serif-cn); letter-spacing: .08em; color: var(--fg-hi);
 
 .banner {
   position: relative;
-  background: var(--ink);
+  background: transparent;
   clip-path: var(--cut);
-  padding: 1px;
+  padding: 0;
   margin: var(--s6) 0 var(--s4);
 }
 
 .banner .plate {
   position: relative;
   overflow: hidden;
-  background: var(--surface-head);
+  background:
+    linear-gradient(-135deg, var(--card-edge) 0 10.6px, transparent 10.6px),
+    linear-gradient(45deg, var(--card-edge) 0 10.6px, transparent 10.6px),
+    var(--surface-head);
+  box-shadow: inset 0 0 0 1px var(--card-edge);
   color: var(--fg);
   clip-path: var(--cut);
   padding: var(--s7) var(--s7) var(--s6);
@@ -815,9 +823,13 @@ h3 {
   position: relative;
   padding: 1px;
   margin-bottom: var(--s4);
-  background: var(--ink);
+  background:
+    linear-gradient(-135deg, var(--card-edge) 0 10.6px, transparent 10.6px),
+    linear-gradient(45deg, var(--card-edge) 0 10.6px, transparent 10.6px),
+    var(--bg-card);
+  box-shadow: inset 0 0 0 1px var(--card-edge);
   clip-path: var(--cut);
-  transition: background var(--t-fast) var(--ease), transform 120ms linear;
+  transition: box-shadow var(--t-fast) var(--ease), background var(--t-fast) var(--ease), transform 120ms linear;
   will-change: transform;
 }
 
@@ -825,9 +837,7 @@ h3 {
   content: "";
   position: absolute;
   inset: 1px;
-  background:
-    radial-gradient(rgba(255, 255, 255, .05) 1px, transparent 1.3px) 0 0 / 5px 5px,
-    var(--bg-card);
+  background: radial-gradient(rgba(255, 255, 255, .04) 1px, transparent 1.3px) 0 0 / 5px 5px;
   clip-path: var(--cut);
   z-index: 0;
 }
@@ -837,7 +847,13 @@ h3 {
 
 .card > * { position: relative; z-index: 1; }
 
-.card:hover { background: var(--theme); }
+.card:hover {
+  box-shadow: inset 0 0 0 1px rgba(24, 209, 255, .55);
+  background:
+    linear-gradient(-135deg, rgba(24, 209, 255, .55) 0 10.6px, transparent 10.6px),
+    linear-gradient(45deg, rgba(24, 209, 255, .55) 0 10.6px, transparent 10.6px),
+    rgba(22, 26, 32, .72);
+}
 
 /* 卡片内边距：用内层撑开（.card 自身只做 1px 描边） */
 .card > :first-child { margin-top: var(--s4); }
@@ -906,8 +922,13 @@ h3 {
 
 /* ---------- 记忆卡 ---------- */
 
-.mem { position: relative; background: var(--ink); clip-path: var(--cut-sm); padding: 1px; margin-bottom: var(--s3); }
-.mem .mb { position: relative; background: var(--panel); clip-path: var(--cut-sm);
+.mem { position: relative; background: transparent; clip-path: var(--cut-sm); padding: 0; margin-bottom: var(--s3); }
+.mem .mb { position: relative; background:
+  linear-gradient(-135deg, var(--card-edge) 0 7.8px, transparent 7.8px),
+  linear-gradient(45deg, var(--card-edge) 0 7.8px, transparent 7.8px),
+  var(--panel);
+  box-shadow: inset 0 0 0 1px var(--card-edge);
+  clip-path: var(--cut-sm);
   padding: var(--s3) var(--s9) var(--s3) var(--s9); overflow: hidden; color: var(--fg); }
 .mem .mb::before { content: ""; position: absolute; inset: 0; background-image: var(--grain); background-size: 5px 5px; opacity: .4; }
 .mem .meta { position: relative; display: flex; flex-wrap: wrap; gap: var(--s4); font: 400 11.5px var(--sans); color: var(--fg-dim); }
@@ -1019,7 +1040,7 @@ textarea {
   width: 100%;
   margin-top: var(--s2);
   padding: var(--s2) var(--s3);
-  background: var(--bg);
+  background: var(--bg-input);
   border: 1px solid var(--ink);
   color: var(--fg-hi);
   font: 400 13.5px var(--mono);
@@ -1535,7 +1556,7 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 .log-card > .log-view { border: none; margin: 0; }
 
 .log-view {
-  background: var(--bg-deep);
+  background: rgba(6, 7, 10, .78);
   border: 1px solid var(--ink);
   padding: var(--s4);
   font: 400 12.5px/1.6 var(--mono);
@@ -1565,7 +1586,7 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
   width: 400px;
   max-width: 90vw;
   padding: var(--s6);
-  background: var(--bg-card);
+  background: var(--bg-card-solid);
   clip-path: var(--cut);
   outline: 1px solid var(--ink);
   box-shadow: 0 18px 48px rgba(0, 0, 0, .5);
@@ -1583,7 +1604,7 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
   bottom: var(--s7);
   transform: translateX(-50%);
   padding: var(--s3) var(--s5);
-  background: var(--bg-card);
+  background: var(--bg-card-solid);
   color: var(--fg-hi);
   font-size: 13px;
   clip-path: var(--cut-sm);
