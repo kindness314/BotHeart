@@ -1819,11 +1819,12 @@ async (payload) => {
   const x0 = Math.max(0, Math.round((cx - side) * dpr));
   const y0 = Math.max(0, Math.round((cy - side) * dpr));
   const w = Math.max(1, Math.min(cv.width - x0, Math.round(side * 2 * dpr)));
-  /* 页面光点层（0.60H）在 level 6 也照旧运动，它的光晕上沿会伸进核心框的下半部；
-     “核心稳定”只对核心自己取证，所以取样框到页面包络上沿为止，仍然完整含住金核本体与环的一半。 */
+  /* 全屏大椭圆轨道的包络顶会高于核心盒；仅当页面光点包络位于核心盒下半部以下时裁底，
+     否则直接采样核心本体区域。 */
   const pageTop = Number((m.page || {}).y0);
-  const bottomPx = Number.isFinite(pageTop)
-    ? Math.min(cv.height, Math.round((Math.min(cy + side, pageTop - 2)) * dpr))
+  const cropBottom = Number.isFinite(pageTop) && pageTop > cy - side + 12 && pageTop < cy + side;
+  const bottomPx = cropBottom
+    ? Math.min(cv.height, Math.round((pageTop - 2) * dpr))
     : Math.min(cv.height, Math.round((cy + side) * dpr));
   const h = Math.max(1, Math.min(cv.height - y0, bottomPx - y0));
   const grab = () => {

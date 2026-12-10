@@ -48,8 +48,12 @@
   var RESP_BLUE_Y = 0.004;
   var RESP_WARM_X = 0.052;
   var RESP_WARM_Y = 0.012;
-  /* 03 陪伴：红蓝两点以视觉带中心为共同圆心、在同一个椭圆上互绕。
-   * 15 秒一圈：方向看得清，又慢得不像加载动画；连线只是连接，不是光束。 */
+  /* 全屏开普勒大椭圆轨道（方案 2）：宽屏以整屏偏右为中心斜向展开，右侧露白慢行亮显，
+   * 卡片后方自然压暗留光尾；窄屏仍退回顶部右侧缩略轨道，正文零压缩。 */
+  var FULL_CX = 0.54;
+  var FULL_CY = 0.53;
+  var FULL_TILT = -0.12;
+  var KEPLER_ECC = 0.085;
   var LINK_Y = 0.60;
   var ORBIT_PERIOD = 15000;
   /* 轨道尺度同时看宽与高：只按高度，1800 宽的大画布会显得局促；只按宽度，
@@ -199,13 +203,37 @@
     var page = rt.state && rt.state.page;
     return PAGE_KEYS.indexOf(page) >= 0 ? page : null;
   }
+  function keplerPhase(u) {
+    /* 平滑单调的开普勒相位：cos(2πu)>0（右侧露白区）放慢停留，左侧卡片后方轻快掠过。 */
+    return fracOf(u - KEPLER_ECC * Math.sin(TAU * u));
+  }
+  function projectOrbit(cx, cy, ax, ay, tilt, nx, ny) {
+    var lx = nx * ax;
+    var ly = ny * ay;
+    var ct = Math.cos(tilt);
+    var st = Math.sin(tilt);
+    return {
+      x: cx + lx * ct - ly * st,
+      y: cy + lx * st + ly * ct,
+    };
+  }
+  function exposureOf(rt, x) {
+    /* 露白可见度：节点进入右侧无卡片视觉带时满亮（1.0），掠过左侧卡片后方时平滑压暗至 0.42。 */
+    if (!rt.wide) return 1;
+    var bandLeft = rt.W - bandRightOf(rt.H) - 110;
+    var fadeSpan = Math.max(160, rt.W * 0.22);
+    var t = clamp01((x - (bandLeft - fadeSpan)) / fadeSpan);
+    var smooth = t * t * (3 - 2 * t);
+    return 0.42 + 0.58 * smooth;
+  }
   function pagePhase(rt, motion) {
     /* 减少动态（snap 帧，dt=0）停在该页自己的固定构型：静帧逐笔一致，16 页却各不相同。 */
     if (!(rt.dt > 0)) return motion.still;
-    return fracOf((rt.now || 0) / motion.period);
+    var raw = fracOf((rt.now || 0) / motion.period);
+    return rt.wide ? keplerPhase(raw) : raw;
   }
-  /* 页面光点几何：宽屏落在视觉带 0.60H，窄屏落在顶部右侧缩略盒；
-     两点位置来自该页的运动函数，包络与旧轨道完全一致（探针与断点只读 METRICS）。 */
+  /* 页面光点几何：宽屏沿全屏斜向开普勒大椭圆展开，窄屏落在顶部右侧缩略盒；
+     两点位置来自该页的运动函数，包络由 METRICS 统一回写。 */
   function pageGeom(rt) {
     var page = pageKeyOf(rt);
     var motion = page ? PAGE_MOTION[page] : null;
@@ -228,8 +256,8 @@
     if (!rt.wide) {
       var mini = miniGeom(rt);
       return {
-        cx: mini.cx, cy: mini.cy, ax: mini.ax, ay: mini.ay, phase: u,
-        key: page, kind: kind,
+        cx: mini.cx, cy: mini.cy, ax: mini.ax, ay: mini.ay, tilt: 0, phase: u,
+        key: page, kind: kind, motion: motion,
         blue: { x: mini.cx + p.bx * mini.ax, y: mini.cy + p.by * mini.ay },
         warm: { x: mini.cx + p.wx * mini.ax, y: mini.cy + p.wy * mini.ay },
         dot: mini.dot,
@@ -239,22 +267,44 @@
       };
     }
     var s = viewScaleOf(rt);
-    var cx = bandCxOf(rt.W, rt.H);
-    var cy = rt.H * LINK_Y;
-    var ax = clamp(ORBIT_AX_REF * s, ORBIT_AX_MIN, ORBIT_AX_MAX);
-    var ay = ax * ORBIT_AY_RATIO;
     var dot = clamp(ORBIT_DOT_REF * s, ORBIT_DOT_MIN, ORBIT_DOT_MAX);
     var halo = dot * ORBIT_HALO_RATIO;
+    var cx = rt.W * FULL_CX;
+    var cy = rt.H * FULL_CY;
+    var tilt = FULL_TILT;
+    var maxAx = Math.max(160, Math.min(cx - halo - 18, rt.W - cx - halo - 18));
+    var maxAy = Math.max(110, Math.min(cy - halo - 126, rt.H - cy - halo - 74));
+    var ax = clamp(rt.W * 0.38, 220, Math.min(640, maxAx));
+    var ay = clamp(rt.H * 0.29, 120, Math.min(290, maxAy));
+    var ct = Math.cos(tilt);
+    var st = Math.sin(tilt);
+    var rx = Math.hypot(ax * ct, ay * st);
+    var ry = Math.hypot(ax * st, ay * ct);
+    /* 二次约束旋转后的包络严格落在画布安全区内 */
+    if (cx - rx - halo < 12 || cx + rx + halo > rt.W - 12) {
+      var shrinkX = (Math.min(cx - 12, rt.W - cx - 12) - halo) / Math.max(1, rx);
+      ax *= clamp(shrinkX, 0.5, 1);
+      rx = Math.hypot(ax * ct, ay * st);
+    }
+    if (cy - ry - halo < 118 || cy + ry + halo > rt.H - 68) {
+      var shrinkY = (Math.min(cy - 118, rt.H - cy - 68) - halo) / Math.max(1, ry);
+      ay *= clamp(shrinkY, 0.5, 1);
+      ry = Math.hypot(ax * st, ay * ct);
+    }
+    var blue = projectOrbit(cx, cy, ax, ay, tilt, p.bx, p.by);
+    var warm = projectOrbit(cx, cy, ax, ay, tilt, p.wx, p.wy);
     return {
-      cx: cx, cy: cy, ax: ax, ay: ay, phase: u,
-      key: page, kind: kind,
-      blue: { x: cx + p.bx * ax, y: cy + p.by * ay },
-      warm: { x: cx + p.wx * ax, y: cy + p.wy * ay },
+      cx: cx, cy: cy, ax: ax, ay: ay, tilt: tilt, phase: u,
+      key: page, kind: kind, motion: motion,
+      blue: blue,
+      warm: warm,
       dot: dot,
       halo: halo,
-      width: clamp(1.2 * s, 1.2, 2),
-      x0: cx - ax - halo, y1: cy + ay + halo,
-      y0: cy - ay - halo, x1: cx + ax + halo,
+      width: clamp(1.25 * s, 1.2, 2),
+      x0: Math.max(0, cx - rx - halo),
+      y0: Math.max(0, cy - ry - halo),
+      x1: Math.min(rt.W, cx + rx + halo),
+      y1: Math.min(rt.H, cy + ry + halo),
     };
   }
   function coreGeom(rt) {
@@ -1076,28 +1126,33 @@
     /* level 6 也不例外：04 中央的金核是**额外**叠加的一枚稳定标记，不是红蓝两点的替代。
        机器未就绪 / 还没有人这两条真实事实仍然决定有没有这一对点。 */
     var ang = rt.dt > 0 ? (rt.now * 0.00028) % TAU : 0.4;
+    var blueVis = exposureOf(rt, g.blue.x);
+    var warmVis = exposureOf(rt, g.warm.x);
+    var avgVis = 0.5 * (blueVis + warmVis);
     ctx.save();
     if (rt.companion) {
-      /* 星盘刻度轨道：椭圆本体 + 四向象限微刻度 */
+      /* 全屏斜向星盘大椭圆：右侧露白清晰、左侧卡片背后柔和退暗，12 向观测刻度 */
       ctx.beginPath();
-      ctx.ellipse(g.cx, g.cy, g.ax, g.ay, 0, 0, Math.PI * 2);
-      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), 0.14);
+      ctx.ellipse(g.cx, g.cy, g.ax, g.ay, g.tilt || 0, 0, Math.PI * 2);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.5), rt.wide ? 0.12 : 0.14);
       ctx.lineWidth = 1;
       ctx.stroke();
       if (rt.wide) {
-        ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.24);
-        for (var q = 0; q < 4; q++) {
-          var qa = q * (Math.PI / 2);
-          var qx = g.cx + Math.cos(qa) * g.ax;
-          var qy = g.cy + Math.sin(qa) * g.ay;
+        var tickCount = 12;
+        for (var q = 0; q < tickCount; q++) {
+          var qa = (q / tickCount) * TAU;
+          var pt = projectOrbit(g.cx, g.cy, g.ax, g.ay, g.tilt || 0, Math.cos(qa), Math.sin(qa));
+          var ptOut = projectOrbit(g.cx, g.cy, g.ax + (q % 3 === 0 ? 5 : 2.5), g.ay + (q % 3 === 0 ? 5 : 2.5), g.tilt || 0, Math.cos(qa), Math.sin(qa));
+          var tVis = exposureOf(rt, pt.x);
+          ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), (q % 3 === 0 ? 0.28 : 0.15) * tVis);
           ctx.beginPath();
-          ctx.moveTo(qx - Math.cos(qa) * 3, qy - Math.sin(qa) * 3);
-          ctx.lineTo(qx + Math.cos(qa) * 3, qy + Math.sin(qa) * 3);
+          ctx.moveTo(pt.x, pt.y);
+          ctx.lineTo(ptOut.x, ptOut.y);
           ctx.stroke();
         }
       }
 
-      /* 陪伴双轨谐波连线：用带微弧张力的蓝→暖双曲线替代生硬直线 */
+      /* 陪伴双轨谐波连线：横贯全屏的蓝→暖张力弧 + 中心弦线 + 中段共振菱形 */
       var mx = (g.blue.x + g.warm.x) * 0.5;
       var my = (g.blue.y + g.warm.y) * 0.5;
       var dx = g.warm.x - g.blue.x;
@@ -1105,62 +1160,99 @@
       var dist = Math.hypot(dx, dy) || 1;
       var nx = -dy / dist;
       var ny = dx / dist;
-      var bow = Math.min(14, dist * 0.14);
+      var bow = Math.min(rt.wide ? 38 : 14, dist * 0.11);
 
       var wire = ctx.createLinearGradient(g.blue.x, g.blue.y, g.warm.x, g.warm.y);
-      wire.addColorStop(0, rgba(BLUE, 0.58));
-      wire.addColorStop(0.5, rgba(mix(BLUE, RED_WARM, 0.5), 0.48));
-      wire.addColorStop(1, rgba(RED_WARM, 0.64));
+      wire.addColorStop(0, rgba(BLUE, 0.52 * blueVis));
+      wire.addColorStop(0.5, rgba(mix(BLUE, RED_WARM, 0.5), 0.36 * avgVis));
+      wire.addColorStop(1, rgba(RED_WARM, 0.58 * warmVis));
       ctx.lineCap = "round";
       /* 中心基准弦线：给出清晰轴向锚点 */
       ctx.beginPath();
       ctx.moveTo(g.blue.x, g.blue.y);
       ctx.lineTo(g.warm.x, g.warm.y);
       ctx.strokeStyle = wire;
-      ctx.lineWidth = Math.max(1, g.width * 0.75);
+      ctx.lineWidth = Math.max(1, g.width * 0.72);
       ctx.stroke();
 
       /* 双轨谐波弧：蓝→暖上下微弧张力，体现“并行与回声” */
       ctx.beginPath();
       ctx.moveTo(g.blue.x, g.blue.y);
       ctx.quadraticCurveTo(mx + nx * bow, my + ny * bow, g.warm.x, g.warm.y);
-      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.34);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.26 * avgVis);
       ctx.lineWidth = 1;
       ctx.stroke();
 
       ctx.beginPath();
       ctx.moveTo(g.blue.x, g.blue.y);
       ctx.quadraticCurveTo(mx - nx * (bow * 0.72), my - ny * (bow * 0.72), g.warm.x, g.warm.y);
-      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.55), 0.24);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.55), 0.19 * avgVis);
       ctx.lineWidth = 1;
       ctx.stroke();
 
       /* 中段共振微节 */
       if (rt.wide) {
-        ctx.fillStyle = rgba(rt.warm > 0.35 ? GOLD : mix(BLUE, RED_WARM, 0.5), 0.55);
+        var midVis = exposureOf(rt, mx);
+        ctx.fillStyle = rgba(rt.warm > 0.35 ? GOLD : mix(BLUE, RED_WARM, 0.5), 0.52 * midVis);
         ctx.beginPath();
-        ctx.moveTo(mx, my - 2.6);
-        ctx.lineTo(mx + 2.6, my);
-        ctx.lineTo(mx, my + 2.6);
-        ctx.lineTo(mx - 2.6, my);
+        ctx.moveTo(mx, my - 3);
+        ctx.lineTo(mx + 3, my);
+        ctx.lineTo(mx, my + 3);
+        ctx.lineTo(mx - 3, my);
         ctx.closePath();
         ctx.fill();
       }
     } else if (rt.wide) {
       /* 初遇态（level 2–3）：极淡虚线微弧试探，尚未结成陪伴连线 */
       var mx0 = (g.blue.x + g.warm.x) * 0.5;
-      var my0 = (g.blue.y + g.warm.y) * 0.5 - 10;
+      var my0 = (g.blue.y + g.warm.y) * 0.5 - 18;
       ctx.beginPath();
       ctx.moveTo(g.blue.x, g.blue.y);
       ctx.quadraticCurveTo(mx0, my0, g.warm.x, g.warm.y);
-      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.16);
+      ctx.strokeStyle = rgba(mix(BLUE, RED_WARM, 0.45), 0.16 * avgVis);
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 6]);
       ctx.stroke();
       ctx.setLineDash([]);
     }
-    drawMachineNode(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.94, g.halo, ang);
-    drawHumanNode(ctx, g.warm.x, g.warm.y, g.dot, RED_WARM, 0.92, g.halo, -ang * 0.8);
+
+    /* 宽屏动态光尾（方案 2）：掠过全屏时在两节点后方留下柔和渐消光轨 */
+    if (rt.wide && rt.dt > 0 && g.motion && !(rt.pageTransition && rt.pageTransition.active)) {
+      var rawU = fracOf((rt.now || 0) / g.motion.period);
+      var steps = 6;
+      var prevB = g.blue;
+      var prevW = g.warm;
+      ctx.lineCap = "round";
+      for (var stIdx = 1; stIdx <= steps; stIdx++) {
+        var pastU = keplerPhase(fracOf(rawU - stIdx * 0.008));
+        var pastP = g.motion.at(pastU);
+        var curB = projectOrbit(g.cx, g.cy, g.ax, g.ay, g.tilt || 0, pastP.bx, pastP.by);
+        var curW = projectOrbit(g.cx, g.cy, g.ax, g.ay, g.tilt || 0, pastP.wx, pastP.wy);
+        var fade = (1 - stIdx / (steps + 1));
+        /* 仅当相邻点距离合理（跳过离散跳点如 waypoints/detent）时画光尾 */
+        if (Math.hypot(prevB.x - curB.x, prevB.y - curB.y) < g.ax * 0.35) {
+          ctx.beginPath();
+          ctx.moveTo(prevB.x, prevB.y);
+          ctx.lineTo(curB.x, curB.y);
+          ctx.strokeStyle = rgba(BLUE, 0.28 * fade * fade * blueVis);
+          ctx.lineWidth = Math.max(1, g.dot * 0.28 * fade);
+          ctx.stroke();
+        }
+        if (Math.hypot(prevW.x - curW.x, prevW.y - curW.y) < g.ax * 0.35) {
+          ctx.beginPath();
+          ctx.moveTo(prevW.x, prevW.y);
+          ctx.lineTo(curW.x, curW.y);
+          ctx.strokeStyle = rgba(RED_WARM, 0.28 * fade * fade * warmVis);
+          ctx.lineWidth = Math.max(1, g.dot * 0.28 * fade);
+          ctx.stroke();
+        }
+        prevB = curB;
+        prevW = curW;
+      }
+    }
+
+    drawMachineNode(ctx, g.blue.x, g.blue.y, g.dot, BLUE, 0.94 * blueVis, g.halo, ang);
+    drawHumanNode(ctx, g.warm.x, g.warm.y, g.dot, RED_WARM, 0.92 * warmVis, g.halo, -ang * 0.8);
     ctx.restore();
   }
 
