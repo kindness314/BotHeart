@@ -96,14 +96,19 @@ class ComposeActivity : ComponentActivity() {
     private var recordingPanel by mutableStateOf(false)
     private var recording by mutableStateOf(false)
     private var recorder: MediaRecorder? = null
+    private var recordingScope: String? = null
     private var recordingFile: File? = null
     private val voice = ChatVoicePlayback()
-    private var pickedAttachment: Uri? = null
+    private var pickedAttachment: Pair<String, Uri>? = null
+    private var pickerScope: String? = null
+    private var microphoneScope: String? = null
     private var attachmentPreview by mutableStateOf<Pair<ChatAttachment, File>?>(null)
     private val attachmentPicker = registerForActivityResult(ActivityResultContracts.OpenDocument(), ::receiveAttachment)
     private val photoPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia(), ::receiveAttachment)
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (destination == Destination.Chat) {
+        val owner = microphoneScope
+        microphoneScope = null
+        if (destination == Destination.Chat && owner != null && owner == session.scope) {
             if (!granted) attachmentNotice("开启麦克风权限后即可录音。")
             else if (session.canStageAttachment()) recordingPanel = true
         }
@@ -119,7 +124,9 @@ class ComposeActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
         )
-        session = ChatSession.get(this, savedInstanceState?.getString("draft").orEmpty())
+        session = ChatSession.get(this)
+        pickerScope = savedInstanceState?.getString("chat_picker_scope")
+        microphoneScope = savedInstanceState?.getString("chat_microphone_scope")
         destination = Destination.entries.find { it.name == savedInstanceState?.getString("destination") } ?: Destination.Chat
         monitorParent = Destination.entries.find { it.inDrawer && it.name == savedInstanceState?.getString("monitor_parent") }
             ?: Destination.Chat
@@ -161,7 +168,8 @@ class ComposeActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString("draft", session.draft)
+        outState.putString("chat_picker_scope", pickerScope)
+        outState.putString("chat_microphone_scope", microphoneScope)
         outState.putString("destination", destination.name)
         outState.putString("monitor_parent", monitorParent.name)
     }
@@ -194,12 +202,23 @@ class ComposeActivity : ComponentActivity() {
     }
 
     private fun readSession() {
+        if (chat.connection != null && chat.scope != session.scope) {
+            attachmentPreview = null
+            dismissRecording()
+            voice.stop()
+        }
         chat = CompanionChatState(
             connection = session.connection,
+            scope = session.scope,
             rows = if (chat.rows == session.rows) chat.rows else session.rows.toList(),
             pending = session.pending,
             staged = session.staged,
             supportsAttachments = session.supportsAttachments,
+            supportsAttachmentStorage = session.supportsAttachmentStorage,
+            supportsVoiceTranscription = session.supportsVoiceTranscription,
+            maxTextChars = session.maxTextChars,
+            hasOlder = session.nextBefore != null,
+            storage = session.storage,
             checking = session.canCheckPending(),
             busy = session.busy,
             sending = session.sending,
@@ -215,20 +234,23 @@ class ComposeActivity : ComponentActivity() {
     }
 
     private fun receiveAttachment(uri: Uri?) {
-        if (uri == null) return
-        pickedAttachment = uri
+        val owner = pickerScope
+        pickerScope = null
+        if (uri == null || owner == null) return
+        pickedAttachment = owner to uri
         consumePickedAttachment()
     }
 
     private fun consumePickedAttachment() {
-        val uri = pickedAttachment ?: return
+        val (owner, uri) = pickedAttachment ?: return
         if (!::session.isInitialized || session.busy || session.restoring) return
         pickedAttachment = null
-        session.pickAttachment(uri)
+        session.pickAttachment(owner, uri)
     }
 
     private fun chooseAttachment(mime: String) {
         if (recording || !session.canStageAttachment()) return
+        pickerScope = session.scope
         try {
             if (mime == "image/*") {
                 photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -236,6 +258,7 @@ class ComposeActivity : ComponentActivity() {
                 attachmentPicker.launch(arrayOf(mime))
             }
         } catch (_: android.content.ActivityNotFoundException) {
+            pickerScope = null
             attachmentNotice("设备没有可用的文件选择器。")
         }
     }
@@ -244,13 +267,18 @@ class ComposeActivity : ComponentActivity() {
         if (recording || !session.canStageAttachment()) return
         voice.stop()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) recordingPanel = true
-        else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+        else {
+            microphoneScope = session.scope
+            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     private fun startRecording(): Boolean {
         if (!recordingPanel || recording || !session.canStageAttachment()) return false
         try {
-            val file = ChatAttachment.newDraftFile(this, "audio/mp4")
+            val owner = session.scope ?: return false
+            val file = ChatAttachment.newDraftFile(this, owner, "audio/mp4")
+            recordingScope = owner
             recordingFile = file
             val active = MediaRecorder(this)
             recorder = active
@@ -285,6 +313,8 @@ class ComposeActivity : ComponentActivity() {
     private fun finishRecording(keep: Boolean) {
         val active = recorder
         val file = recordingFile
+        val owner = recordingScope
+        recordingScope = null
         recorder = null
         recordingFile = null
         recordingPanel = false
@@ -298,8 +328,8 @@ class ComposeActivity : ComponentActivity() {
             active?.release()
         }
         if (file == null) return
-        if (completed && file.length() in 1L..ChatAttachment.MAX_BYTES.toLong()) {
-            session.stageAttachment(ChatAttachment("", "语音.m4a", "audio/mp4", file.name))
+        if (completed && owner != null && file.length() in 1L..ChatAttachment.MAX_BYTES.toLong()) {
+            session.stageAttachment(owner, ChatAttachment("", "语音.m4a", "audio/mp4", file.name))
         } else {
             file.delete()
             if (keep) attachmentNotice("录音太短或无法保存，请重试。")
@@ -379,6 +409,8 @@ class ComposeActivity : ComponentActivity() {
         val savedPages = rememberSaveableStateHolder()
         var more by rememberSaveable { mutableStateOf(false) }
         var confirmation by rememberSaveable { mutableStateOf<DestructiveAction?>(null) }
+        var storageOpen by rememberSaveable(chat.scope) { mutableStateOf(false) }
+        var clearStorage by rememberSaveable(chat.scope) { mutableStateOf(false) }
         val task = autoTask
         val onTaskConsumed: () -> Unit = {
             if (session.studyFromSend === task) session.studyFromSend = null
@@ -436,6 +468,10 @@ class ComposeActivity : ComponentActivity() {
                             refresh = session::refresh,
                             settings = openSettings,
                             endCheck = { confirmation = DestructiveAction.EndCheck },
+                            manageAttachments = {
+                                storageOpen = true
+                                session.loadStorage()
+                            },
                         )
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                             Box(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
@@ -445,8 +481,8 @@ class ComposeActivity : ComponentActivity() {
                                             state = chat,
                                             draft = draft,
                                             onDraftChange = {
-                                                draft = it
                                                 session.updateDraft(it)
+                                                draft = session.draft
                                             },
                                             send = {
                                                 voice.stop()
@@ -464,6 +500,10 @@ class ComposeActivity : ComponentActivity() {
                                                 if (voice.selected == attachment) voice.stop()
                                                 session.removeAttachment(attachment)
                                             },
+                                            deleteSentAttachment = { attachment ->
+                                                if (voice.selected == attachment) voice.stop()
+                                                session.deleteSentAttachment(attachment)
+                                            },
                                             pairCode = pairCode,
                                             onPairCodeChange = {
                                                 pairCode = it
@@ -475,6 +515,7 @@ class ComposeActivity : ComponentActivity() {
                                             },
                                             openSettings = openSettings,
                                             refresh = session::refresh,
+                                            loadOlder = session::loadOlder,
                                             retryCredential = session::retryCredential,
                                         )
                                         Destination.Study -> key(directOpen) {
@@ -522,6 +563,24 @@ class ComposeActivity : ComponentActivity() {
         attachmentPreview?.let { (attachment, file) ->
             ChatAttachmentPreview(attachment, file) { attachmentPreview = null }
         }
+        if (storageOpen && chat.scope != null && chat.supportsAttachmentStorage) {
+            ChatAttachmentStorageDialog(
+                usage = chat.storage,
+                busy = chat.busy,
+                status = chat.status,
+                confirming = clearStorage,
+                dismiss = { if (clearStorage) clearStorage = false else storageOpen = false },
+                refresh = session::loadStorage,
+                clear = {
+                    if (!clearStorage) clearStorage = true
+                    else {
+                        clearStorage = false
+                        voice.stop()
+                        session.clearSentAttachments()
+                    }
+                },
+            )
+        }
         confirmation?.let { action ->
             CompanionDestructiveDialog(
                 action = action,
@@ -565,6 +624,7 @@ private fun CompanionHeader(
     refresh: () -> Unit,
     settings: () -> Unit,
     endCheck: () -> Unit,
+    manageAttachments: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
@@ -601,6 +661,13 @@ private fun CompanionHeader(
                     }
                     DropdownMenu(expanded = more, onDismissRequest = { setMore(false) }) {
                         DropdownMenuItem(text = { Text("连接设置") }, onClick = { setMore(false); settings() })
+                        if (chat.supportsAttachmentStorage) {
+                            DropdownMenuItem(
+                                text = { Text("附件存储") },
+                                enabled = !chat.busy,
+                                onClick = { setMore(false); manageAttachments() },
+                            )
+                        }
                         if (chat.pending != null) {
                             DropdownMenuItem(
                                 text = { Text("结束核对") },

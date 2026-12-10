@@ -1,6 +1,6 @@
 # BotHeart Android 伴侣
 
-BotHeart 安卓客户端用同一服务端人物身份聊天，读取该身份有权使用的长期记忆。首版显示最近 50 条 App 私聊消息。QQ 原聊天列表仍在 QQ，聊天引用的记忆可来自两端。
+BotHeart 安卓客户端用同一服务端人物身份聊天，读取该身份有权使用的长期记忆。聊天先显示最近 50 条 App 私聊消息，可向前加载更早的记录。QQ 原聊天列表仍在 QQ，聊天引用的记忆可来自两端。
 
 ## 配对与聊天
 
@@ -61,6 +61,7 @@ BotHeart 安卓客户端用同一服务端人物身份聊天，读取该身份�
 ## 扩展边界
 
 - `ChatConnection` 只访问 `/companion/v1`，通过 HTTPS 交换设备凭据和聊天正文。凭据用 Android Keystore 加密保存，可独立撤销。新版服务按已认证的聊天通道和请求编号记录回执。请求编号随聊天正文提交，刷新时通过 `X-BotHeart-Request-Id` 请求回执。反向代理应保留这个请求头。
+- 使用路径白名单的反向代理时，历史翻页需保留 `GET /companion/v1/messages` 的 `before` 查询参数。附件空间管理需放行 `GET` 和 `DELETE /companion/v1/attachments/storage`，单个附件需放行 `GET` 和 `DELETE /companion/v1/attachments/{id}`（32 位小写十六进制 ID）。系统日历忙闲同步使用 `POST` 和 `DELETE /companion/v1/calendar-busy`。以上请求均使用现有设备凭据鉴权。
 - 只有与本次发送的请求编号匹配的回执才能核对这条消息。服务确认收到了正文时，可刷新查看后续回复。若服务在提交正文前中断，待确认状态会保留，服务不会重做这次聊天请求。
 - `FocusRule` 负责对统一的前台事件计时，可用同一规则处理手动输入和未来同步的考试窗口。
 - `AndroidUsage` 是 Android 使用数据的读取边界。`FocusStore` 负责本地配置和会话状态。`FocusService` 负责执行和本地通知。需要接 QQ 时可在触发处发送最小的事件摘要，原始活动记录留在本机。

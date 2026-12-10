@@ -85,15 +85,21 @@ def _timestamp(value: str) -> float:
     return date.timestamp()
 
 
+def _fixed_reminder_at(event: dict) -> float | None:
+    if event.get('minutes') is None or not event.get('starts_at'):
+        return None
+    if event.get('remind_at'):
+        return _timestamp(event['remind_at'])
+    return _timestamp(event['starts_at']) - event['minutes'] * 60
+
+
 async def _set_reminders(scheduler, channel: str, events: dict, now: float) -> None:
     reminders = {}
     for event in events.values():
         if event.get('cancelled') or event.get('completed_at') or not event.get('starts_at'):
             continue
         start = _timestamp(event['starts_at'])
-        legacy_at = None
-        if event['minutes'] is not None:
-            legacy_at = _timestamp(event['remind_at']) if event.get('remind_at') else start - event['minutes'] * 60
+        legacy_at = _fixed_reminder_at(event)
         for at, content in rule_occurrences(event, legacy_at).items():
             reminders[f"{event['id']}:rule:{at}"] = (at, content)
         if legacy_at is None:
@@ -180,24 +186,27 @@ async def read_personal_agenda(db, channel: str) -> dict:
     return json.loads(raw) if raw else {'events': {}, 'pending': {}}
 
 
-async def save_personal_agenda(db, scheduler, channel: str, state: dict, event: dict, now: float) -> None:
-    if not event.get('cancelled') and not event.get('completed_at') and event['minutes'] is not None:
-        at = (_timestamp(event['remind_at']) if event.get('remind_at')
-              else _timestamp(event['starts_at']) - event['minutes'] * 60)
-        if at <= now:
+async def save_personal_agenda(db, scheduler, channel: str, state: dict, event: dict, now: float,
+                               *, validate_reminder: bool = True) -> None:
+    if validate_reminder and not event.get('cancelled') and not event.get('completed_at'):
+        at = _fixed_reminder_at(event)
+        if at is not None and at <= now:
             raise ValueError('提醒时间已经过去，请换一个提前量。')
     await _set_reminders(scheduler, channel, state['events'], now)
     await db.kv_set(f'agenda:personal:{channel}', json.dumps(state, ensure_ascii=False))
 
 
 async def change_personal_agenda(db, scheduler, channel: str, action: str, event_id: str,
-                                 title: str, starts_at: str, minutes: int | None, ends_at: str | None = None,
-                                 *, preserve_end: bool = False, remind_at: str | None = None,
-                                 deadline: bool = False, metadata: dict | None = None) -> dict:
+                                 title: str | None, starts_at: str | None, minutes: int | None,
+                                 ends_at: str | None = None, *, preserve_end: bool = False,
+                                 preserve_minutes: bool = False, clear_reminders: bool = False,
+                                 remind_at: str | None = None, deadline: bool = False,
+                                 metadata: dict | None = None) -> dict:
     now = time.time()
     state = await read_personal_agenda(db, channel)
     events = state['events']
     previous = events.get(event_id)
+    validate_reminder = True
     if action in ('complete', 'snooze'):
         if previous is None or previous.get('cancelled'):
             raise ValueError('找不到个人日程。')
@@ -222,39 +231,56 @@ async def change_personal_agenda(db, scheduler, channel: str, action: str, event
             raise ValueError('找不到个人日程。')
         event = {**previous, 'cancelled': True}
     else:
-        title = title.strip()
-        is_deadline = deadline or (action == 'update' and previous and previous.get('deadline'))
-        flexible = is_deadline and not starts_at and minutes is None and ends_at is None
-        start = None if flexible else _timestamp(starts_at)
-        if not title or (start is not None and start <= now):
-            raise ValueError('请输入事项和未来时间。')
-        event = {'id': event_id, 'title': title,
-                 'starts_at': datetime.fromtimestamp(start, _TZ).isoformat() if start is not None else None,
-                 'minutes': minutes, 'source': 'personal'}
-        if metadata is not None:
-            event['metadata'] = metadata
-        elif action == 'update' and previous and 'metadata' in previous:
-            event['metadata'] = previous['metadata']
-        if action == 'update' and previous and 'reminder_rules' in previous:
-            event['reminder_rules'] = previous['reminder_rules']
-        if is_deadline:
-            event['deadline'] = True
-        if start is not None and action == 'update' and preserve_end and previous and previous.get('ends_at'):
-            duration = _timestamp(previous['ends_at']) - _timestamp(previous['starts_at'])
-            ends_at = datetime.fromtimestamp(start + duration, _TZ).isoformat()
-        if ends_at is not None:
-            end = _timestamp(ends_at)
-            if end <= start:
-                raise ValueError('结束时间须晚于开始时间。')
-            event['ends_at'] = datetime.fromtimestamp(end, _TZ).isoformat()
-        if action == 'add' and previous is not None:
-            if previous == event:
-                return previous
-            raise ValueError('该日程编号已存在。')
         if action == 'update' and (previous is None or previous.get('cancelled') or previous.get('completed_at')):
             raise ValueError('找不到可编辑的个人日程。')
+        prior = previous if action == 'update' else None
+        event = dict(prior or {})
+        old_start = event.get('starts_at')
+        old_minutes = event.get('minutes')
+        title = event.get('title', '') if title is None else title.strip()
+        starts_at = old_start if starts_at is None else starts_at
+        minutes = None if clear_reminders else old_minutes if preserve_minutes else minutes
+        start = _timestamp(starts_at) if starts_at else None
+        start_changed = start != (_timestamp(old_start) if old_start else None)
+        if not title or (start is not None and start <= now and (start_changed or prior is None)):
+            raise ValueError('请输入事项和未来时间。')
+
+        event.update(id=event_id, title=title, minutes=minutes, source='personal')
+        if start_changed or prior is None:
+            event['starts_at'] = datetime.fromtimestamp(start, _TZ).isoformat() if start is not None else None
+        if deadline:
+            event['deadline'] = True
+        if metadata is not None:
+            event['metadata'] = {**(event.get('metadata') or {}), **metadata}
+        if clear_reminders:
+            event['reminder_rules'] = []
+        validate_reminder = prior is None or start_changed or minutes != old_minutes
+        if validate_reminder or clear_reminders:
+            event.pop('remind_at', None)
+        if preserve_end and prior is not None:
+            if start_changed and start is not None and old_start and event.get('ends_at'):
+                duration = _timestamp(event['ends_at']) - _timestamp(old_start)
+                event['ends_at'] = datetime.fromtimestamp(start + duration, _TZ).isoformat()
+        elif ends_at is None:
+            event.pop('ends_at', None)
+        else:
+            end = _timestamp(ends_at)
+            if start is None or end <= start:
+                raise ValueError('结束时间须晚于开始时间。')
+            event['ends_at'] = datetime.fromtimestamp(end, _TZ).isoformat()
+
+        if start is None:
+            if not event.get('deadline') or minutes is not None or event.get('ends_at'):
+                raise ValueError('日期待定的待办不能设置结束时间或提醒。')
+            validate_rule_times(event)
+        elif start_changed:
+            validate_rule_times(event)
+        if previous == event:
+            return previous
+        if action == 'add' and previous is not None:
+            raise ValueError('该日程编号已存在。')
     events[event_id] = event
-    await save_personal_agenda(db, scheduler, channel, state, event, now)
+    await save_personal_agenda(db, scheduler, channel, state, event, now, validate_reminder=validate_reminder)
     return event
 
 
@@ -302,7 +328,7 @@ async def _apply_rules(ctx: PluginContext, channel: str, state: dict, proposal: 
         await ctx.db.kv_set(f'agenda:personal:{channel}', json.dumps(state, ensure_ascii=False))
     else:
         state['events'][event_id] = event
-        await save_personal_agenda(ctx.db, ctx.scheduler, channel, state, event, now)
+        await save_personal_agenda(ctx.db, ctx.scheduler, channel, state, event, now, validate_reminder=False)
     return {'event': event, 'changed': event != previous or bool(ids), 'migrated': len(ids)}
 
 

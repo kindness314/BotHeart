@@ -19,6 +19,7 @@ from datetime import datetime
 
 from openai import APIConnectionError
 
+from botheart.adapters.qqbot.adapter import QQBotAdapter
 from botheart.agent.prompts import COMPACTION_PROMPT, CONVERSATION_GUIDANCE, INITIATOR_PROMPT, TOOL_USE_GUIDANCE
 from botheart.agent.communication import communication_context
 from botheart.agent.dispatcher import ChannelDispatcher
@@ -44,6 +45,7 @@ from botheart.core.bus import (
     EVENT_AGENT_STARTED,
     EVENT_APPROVAL_DECIDED,
     EVENT_APPROVAL_REQUESTED,
+    EVENT_APPROVAL_RESULT,
     EVENT_MESSAGE_RECEIVED,
     EVENT_MESSAGE_RECALLED,
     EVENT_MESSAGE_SENT,
@@ -70,9 +72,19 @@ from botheart.schemas.message import (
     Segment,
     SegmentType,
     text_segment,
+    extract_text,
 )
 
+
 log = logging.getLogger(__name__)
+
+
+def _approval_receipt_text(response, channel: ChatChannel) -> str:
+    if (getattr(response, 'channel', None) != channel or getattr(response, 'delivery_uncertain', False)
+            or not (response.group_msg_id or channel.platform == Platform.CONSOLE)):
+        return ''
+    return extract_text(response.segments)
+
 
 _COMPACT_UPTO_PREFIX = "compacted:"
 _MODEL_RETRY_DELAY_S = 1.0
@@ -200,6 +212,7 @@ class AgentOrchestrator:
         self.bus.subscribe(EVENT_MESSAGE_RECEIVED, self._dispatcher.submit)
         self.bus.subscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
         self.bus.subscribe(EVENT_APPROVAL_REQUESTED, self._on_approval_requested)
+        self.bus.subscribe(EVENT_APPROVAL_RESULT, self._on_approval_result)
         self.bus.subscribe(EVENT_MESSAGE_RECALLED, self._on_message_recalled)
         self.bus.subscribe(EVENT_QQ_REQUEST, self._on_qq_request)
         self.bus.subscribe(EVENT_ADAPTER_CONNECTED, self._on_adapter_connected)
@@ -208,6 +221,9 @@ class AgentOrchestrator:
 
     async def stop(self) -> None:
         self.bus.unsubscribe(EVENT_MESSAGE_RECEIVED, self._dispatcher.submit)
+        self.bus.unsubscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
+        self.bus.unsubscribe(EVENT_APPROVAL_REQUESTED, self._on_approval_requested)
+        self.bus.unsubscribe(EVENT_APPROVAL_RESULT, self._on_approval_result)
         self.bus.unsubscribe(EVENT_ADAPTER_CONNECTED, self._on_adapter_connected)
         recoveries = tuple(self._recovery_tasks.values())
         for task in recoveries:
@@ -227,7 +243,12 @@ class AgentOrchestrator:
             return
         lock = self._channel_locks.setdefault(msg.channel.key(), asyncio.Lock())
         async with lock:
-            await self._handle_message_locked(msg)
+            adapter = self.adapters.get(msg.platform)
+            if isinstance(adapter, QQBotAdapter):
+                with adapter.replying_to(msg):
+                    await self._handle_message_locked(msg)
+            else:
+                await self._handle_message_locked(msg)
 
     @staticmethod
     def _inbound_digest(msg: ChatMessage) -> str:
@@ -366,7 +387,7 @@ class AgentOrchestrator:
 
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
-        attachments: list[Segment] | None = None,
+        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
     ) -> str:
         """Generate a mobile private reply using the device's server-bound identity."""
         lock = self._channel_locks.setdefault(channel.key(), asyncio.Lock())
@@ -378,10 +399,11 @@ class AgentOrchestrator:
             person = await self.identity.get_person(person_id)
             if person is None:
                 raise PermissionError("Companion identity no longer exists")
-            text = text[:settings.max_message_chars]
+            if len(text) > settings.max_message_chars:
+                raise ValueError('Companion message exceeds the configured text limit')
             msg = ChatMessage(platform=Platform.COMPANION, channel=channel, sender_id=channel.channel_id,
                               sender_name="我", raw_text=text, segments=[text_segment(text), *(attachments or [])],
-                              msg_id=receipt.request_id if receipt else '')
+                              msg_id=receipt.request_id if receipt else '', paired_qq=paired_qq)
             await self._record_channel(channel)
             if receipt is None:
                 await self._save_history(msg, "user")
@@ -389,10 +411,12 @@ class AgentOrchestrator:
                 async with self.db.transaction():
                     await self._save_history(msg, "user")
                     for attachment in attachments or ():
-                        await self.db.execute(
-                            'UPDATE companion_attachments SET message_id=? WHERE channel_key=? AND id=?',
-                            (msg.id, channel.key(), attachment.data['companion_attachment_id']),
+                        changed = await self.db.execute_mod(
+                            'UPDATE companion_attachments SET message_id=? WHERE channel_key=? AND id=? AND request_id=?',
+                            (msg.id, channel.key(), attachment.data['companion_attachment_id'], receipt.request_id),
                         )
+                        if not changed:
+                            raise CompanionBusy('Companion attachment expired before message save')
                     await receipt.record('accepted')
             await self.emotion.observe(text, is_user=True)
             result = await self._generate_reply(msg, person)
@@ -459,6 +483,7 @@ class AgentOrchestrator:
 
         sent_platform_ids: list[str] = []  # 实际发出的平台消息 id：撤回时据此让 self 经历失效
         sent_chunks: list[str] = []  # 实际发出的文本：生成但没发出去的不算“说过”
+        sent_reference_segments: list[Segment] = []
         send_failed = False
 
         async def flush_send() -> None:
@@ -515,6 +540,7 @@ class AgentOrchestrator:
                 )
                 platform_id = getattr(resp, "group_msg_id", "") if resp is not None else ""
                 if confirmed:
+                    sent_reference_segments.extend(s for s in resp.segments if s.data.get('qq_message_index'))
                     if platform_id:
                         sent_platform_ids.append(str(platform_id))
                     sent_chunks.append(confirmed)
@@ -562,7 +588,7 @@ class AgentOrchestrator:
                     is_self=True,
                     segments=[Segment(type=SegmentType.REPLY, data={
                         "id": msg.msg_id, "sender_id": msg.sender_id, "sender_name": msg.sender_name,
-                    })],
+                    }), *sent_reference_segments],
                     # 拆条回复的多个平台 id 逗号分隔：撤回任一条都能让该来源失效
                     msg_id=",".join(sent_platform_ids),
                 ),
@@ -1895,9 +1921,10 @@ class AgentOrchestrator:
         tool_name = payload.get("tool_name")
         channel_key = payload.get("channel_key")
         args = payload.get("args") or {}
-        if not channel_key or not tool_name:
+        if self.approval is None or not channel_key or not tool_name:
             return
-        action_key = f"approval:{payload.get('id')}"
+        approval_id = payload['id']
+        action_key = f'approval:{approval_id}'
         try:
             platform_s, ctype_s, cid = channel_key.split(":", 2)
             channel = ChatChannel(
@@ -1907,19 +1934,24 @@ class AgentOrchestrator:
             )
         except ValueError:
             return
-        adapter = self.adapters.get(channel.platform)
-        if channel.platform == Platform.COMPANION:
-            if not await CompanionDevices(self.db).has_authorized_channel(channel.channel_id):
-                return
-        elif adapter is None or (channel.platform != Platform.CONSOLE and await self.db.kv_get(channel_key) != '0'):
-            return
+
+        async def finish(text: str, *, blocked: bool = False) -> None:
+            await self.approval.complete_decision(approval_id, channel_key, redact_secrets(text), blocked=blocked)
+
         if status in ('rejected', 'timeout'):
             notice = '主人拒绝了这次操作，未执行。' if status == 'rejected' else '审批已超时，未执行。'
             await self._log_action(source_key=action_key, name=tool_name, outcome='denied',
                                    detail=notice, channel_key=channel_key)
-            await self._send_approval_result(adapter, channel, notice)
+            await finish(notice)
             return
         if status != 'approved':
+            return
+        if not await self._approval_source_allowed(channel):
+            reason = ('来源 App 配对已失效' if channel.platform == Platform.COMPANION else '来源会话已停用')
+            notice = f'主人批准了，但{reason}，未执行。'
+            await self._log_action(source_key=action_key, name=tool_name, outcome='denied',
+                                   detail=notice, channel_key=channel_key)
+            await finish(notice, blocked=True)
             return
         if tool_name in ("sandbox_exec", "sandbox_shell", "sandbox_download"):
             # 能力缺失时沙箱没有执行：结局是 denied，不能进入“执行成功/失败”判定
@@ -1932,7 +1964,7 @@ class AgentOrchestrator:
                     detail=capability_error,
                     channel_key=channel_key,
                 )
-                await self._send_approval_result(adapter, channel, f"主人批准了，但这个操作执行不了：{capability_error}")
+                await finish(f"主人批准了，但这个操作执行不了：{capability_error}")
                 return
         try:
             if tool_name in ("sandbox_exec", "sandbox_shell", "sandbox_download"):
@@ -1966,7 +1998,7 @@ class AgentOrchestrator:
                 detail=result,
                 channel_key=channel_key,
             )
-            text = f"主人批准了，我来帮你执行：\n{result}" if outcome == 'succeeded' else f"主人批准了，但执行未成功：\n{result}"
+            text = f"主人批准了，操作已执行：\n{result}" if outcome == 'succeeded' else f"主人批准了，但执行未成功：\n{result}"
         except GuardrailBlocked as exc:
             await self._log_action(
                 source_key=action_key,
@@ -1985,24 +2017,37 @@ class AgentOrchestrator:
                 channel_key=channel_key,
             )
             text = f"主人批准了，但我执行失败了：{exc}"
-        await self._send_approval_result(adapter, channel, text)
+        await finish(text)
 
-    async def _send_approval_result(self, adapter, channel: ChatChannel, text: str) -> None:
+    async def _approval_source_allowed(self, channel: ChatChannel) -> bool:
+        if channel.platform == Platform.COMPANION:
+            return await CompanionDevices(self.db).has_authorized_channel(channel.channel_id)
+        return channel.platform == Platform.CONSOLE or await self.db.kv_get(channel.key()) == '0'
+
+    async def _on_approval_result(self, payload: dict) -> None:
+        platform, kind, cid = payload['channel_key'].split(':', 2)
+        channel = ChatChannel(platform=Platform(platform), channel_type=ChannelType(kind), channel_id=cid)
+        payload['state'] = await self._send_approval_result(channel, payload['text'])
+
+    async def _send_approval_result(self, channel: ChatChannel, text: str) -> str:
         if channel.platform == Platform.COMPANION:
             async with self.db.transaction():
-                if await CompanionDevices(self.db).has_authorized_channel(channel.channel_id):
-                    await record_feature_message(self.db, channel, text, [text_segment(text)], '', origin='approval')
-            return
-        if channel.platform != Platform.CONSOLE and await self.db.kv_get(channel.key()) != '0':
-            return
+                if not await self._approval_source_allowed(channel):
+                    return 'queued'
+                await record_feature_message(self.db, channel, text, [text_segment(text)], '', origin='approval')
+            return 'sent'
+        adapter = self.adapters.get(channel.platform)
+        if adapter is None or not getattr(adapter, 'connected', True) or not await self._approval_source_allowed(channel):
+            return 'queued'
         response = await adapter.send(channel, [text_segment(text)])
-        receipt = response.group_msg_id
-        if response.channel.key() == channel.key() and not getattr(response, 'delivery_uncertain', False):
-            confirmed = ''.join(segment.data.get('text', '') for segment in response.segments
-                                if segment.type == SegmentType.TEXT)
-            if confirmed and (receipt or channel.platform == Platform.CONSOLE):
-                await record_feature_message(self.db, channel, confirmed, [text_segment(confirmed)],
-                                             receipt, origin='approval')
+        if getattr(response, 'delivery_offline', False):
+            return 'queued'
+        confirmed = _approval_receipt_text(response, channel)
+        if not confirmed:
+            return 'unknown'
+        await record_feature_message(self.db, channel, confirmed, response.segments,
+                                     response.group_msg_id, origin='approval')
+        return 'sent' if confirmed == text.strip() else 'unknown'
 
     async def _on_approval_requested(self, payload: dict) -> None:
         """私聊通知主人，参数完整显示时提供批准命令。
@@ -2037,7 +2082,9 @@ class AgentOrchestrator:
         )
         for adapter, channel in targets:
             try:
-                await adapter.send(channel, [text_segment(text)])
+                response = await adapter.send(channel, [text_segment(text)])
+                if _approval_receipt_text(response, channel) == text.strip():
+                    payload['notified'] = True
             except Exception:
                 log.warning("审批通知发送失败: %s -> %s", payload.get("id"), channel.key(), exc_info=True)
 

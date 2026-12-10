@@ -8,7 +8,7 @@ from botheart.core.clock import from_ts, to_ts
 from botheart.core.scheduler import reminder_source_label
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext
-from botheart.schemas.message import ChannelType
+from botheart.schemas.message import ChannelType, Platform
 
 log = get_logger(__name__)
 
@@ -26,6 +26,8 @@ _DAYS = {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 
 _UNTIL = {"type": "string", "description": "含当天的截止日 YYYY-MM-DD，空串表示无截止日"}
 _AT = {"type": "string", "description": "一次性提醒的当地日期时间 YYYY-MM-DD HH:MM"}
 _ID = {"type": "string", "description": "list_reminders 返回的提醒 ID"}
+_APP_DESTINATION = '配对的 QQ 私聊'
+_LEGACY_DESTINATION = '旧版 App 提醒无投递通道，请取消后重新登记。'
 
 
 def _format_time(timestamp: float) -> str:
@@ -48,7 +50,16 @@ def _require_ctx(ctx: PluginContext):
         return None, None, "提醒功能还没准备好"
     if ctx.msg is None:
         return None, None, "无法确定当前会话"
+    if ctx.msg.channel.platform == Platform.COMPANION:
+        paired = ctx.msg.paired_qq
+        if paired is None:
+            return None, None, '无法确定配对的 QQ 私聊，请在 App 中检查配对。'
+        return ctx.scheduler, paired.key(), None
     return ctx.scheduler, ctx.msg.channel.key(), None
+
+
+def _legacy_key(ctx: PluginContext) -> str:
+    return ctx.msg.channel.key() if ctx.msg.channel.platform == Platform.COMPANION else ''
 
 
 async def _actor(ctx: PluginContext) -> tuple[str, bool] | None:
@@ -59,7 +70,8 @@ async def _actor(ctx: PluginContext) -> tuple[str, bool] | None:
 
 @plugin.tool(
     "schedule_reminder",
-    description=f"新建 BotHeart 定时提醒，届时发到当前会话。明确的时间和内容可直接登记。{_TIME_DESC}",
+    description=("新建 BotHeart 定时提醒，届时发到当前会话。App 聊天登记时请说明提醒会发到配对的 QQ 私聊。"
+                 f"明确的时间和内容可直接登记。{_TIME_DESC}"),
     parameters={
         "type": "object",
         "properties": {
@@ -112,7 +124,8 @@ async def _schedule(
             active = await scheduler.list_active(channel_key)
             for row in active:
                 if not row['origin'] and row['content'].strip() == content:
-                    return f"已有相同提醒（id={row['id']}），如需改时间可原地修改"
+                    destination = f'，到时发到{_APP_DESTINATION}' if _legacy_key(ctx) else ''
+                    return f"已有相同提醒（id={row['id']}）{destination}，如需改时间可原地修改"
             if sum(not row['origin'] for row in active) >= 20:
                 return "本会话手动提醒太多了（上限 20 条），先清理一些再登记"
             if daily_time.strip():
@@ -124,15 +137,16 @@ async def _schedule(
                     and sum(not row['origin'] and row['created_by_id'] == creator_id for row in active) >= 5):
                 log.warning('reminder_policy would_deny action=create reason=member_quota')
             row = next(row for row in await scheduler.list_active(channel_key) if row['id'] == rid)
-            return f"已登记提醒（id={rid}）：{_format_rule(row)}，提醒「{content}」"
+            destination = f'，到时发到{_APP_DESTINATION}' if _legacy_key(ctx) else ''
+            return f"已登记提醒（id={rid}）：{_format_rule(row)}，提醒「{content}」{destination}"
     except ValueError as exc:
         return f"登记失败：{exc}"
 
 
 @plugin.tool(
     "list_reminders",
-    description=("列出当前会话的有效提醒、来源和下一次触发时间。仅手动提醒可在这里修改、跳过或取消。"
-                 "已触发或投递结果请用 reminder_history。"),
+    description=("列出当前会话（App 聊天使用配对的 QQ 私聊）的有效提醒、来源和下一次触发时间。"
+                 "仅手动提醒可在这里修改、跳过或取消。已触发或投递结果请用 reminder_history。"),
     parameters={"type": "object", "properties": {}},
 )
 async def _list(ctx: PluginContext) -> str:
@@ -145,11 +159,16 @@ async def _list(ctx: PluginContext) -> str:
         if await permission(channel_key):
             visible.add(origin)
     rows = [row for row in rows if row['origin'] in visible]
-    if not rows:
-        return "当前没有进行中的提醒"
-    return "进行中的提醒：\n" + "\n".join(
-        f"- {row['id']}｜{reminder_source_label(row['origin'])}｜{_format_rule(row)}｜{row['content']}" for row in rows
-    )
+    legacy_key = _legacy_key(ctx)
+    legacy_rows = [row for row in await scheduler.list_active(legacy_key) if not row['origin']] if legacy_key else []
+    heading = f'{_APP_DESTINATION}进行中的提醒' if legacy_key else '进行中的提醒'
+    lines = [f"- {row['id']}｜{reminder_source_label(row['origin'])}｜{_format_rule(row)}｜{row['content']}" for row in rows]
+    if legacy_rows:
+        lines.append(_LEGACY_DESTINATION)
+        lines.extend(f"- {row['id']}｜{_format_rule(row)}｜{row['content']}" for row in legacy_rows)
+    if lines:
+        return f"{heading}：\n" + "\n".join(lines)
+    return f'{_APP_DESTINATION}当前没有进行中的提醒' if legacy_key else '当前没有进行中的提醒'
 
 
 @plugin.tool(
@@ -171,7 +190,10 @@ async def _cancel(ctx: PluginContext, reminder_id: str = "") -> str:
     if not rid:
         return "缺少 reminder_id"
     try:
-        ok = await scheduler.cancel(rid, channel_key, actor=await _actor(ctx))
+        actor = await _actor(ctx)
+        ok = await scheduler.cancel(rid, channel_key, actor=actor)
+        if not ok and (legacy_key := _legacy_key(ctx)):
+            ok = await scheduler.cancel(rid, legacy_key, actor=actor)
     except ValueError as exc:
         return f"操作失败：{exc}"
     return f"已取消提醒 {rid}" if ok else f"未取消提醒 {rid}（可能正在发送、已结束或不属于本会话）"
@@ -216,6 +238,9 @@ async def _manage(ctx: PluginContext, reminder_id: str, action: str, content: st
             return "update 至少提供一项改动；skip_next 只提供提醒 ID"
     except ValueError as exc:
         return f"操作失败：{exc}"
+    if (legacy_key := _legacy_key(ctx)) and any(row['id'] == reminder_id and not row['origin']
+                                               for row in await scheduler.list_active(legacy_key)):
+        return _LEGACY_DESTINATION
     return "找不到当前会话的有效提醒"
 
 
@@ -235,13 +260,17 @@ async def _history(ctx: PluginContext, day: str) -> str:
         end = start + timedelta(days=1)
     except (ValueError, OverflowError):
         return "日期须为有效的 YYYY-MM-DD"
-    rows = await scheduler.delivery_history(channel_key, to_ts(datetime.combine(start, day_time.min)),
-                                           to_ts(datetime.combine(end, day_time.min)))
+    start_at, end_at = to_ts(datetime.combine(start, day_time.min)), to_ts(datetime.combine(end, day_time.min))
+    rows = await scheduler.delivery_history(channel_key, start_at, end_at)
+    legacy_key = _legacy_key(ctx)
+    if legacy_key:
+        rows.extend(await scheduler.delivery_history(legacy_key, start_at, end_at))
+        rows.sort(key=lambda row: (-row['scheduled_at'], row['reminder_id']))
     if not rows:
         return f"{day} 没有可核实的投递记录，无法据此判断以前是否发过。"
     states = {"sent": "适配器已确认完整发送", "unknown": "投递结果未知", "failed": "发送前失败",
               "blocked": "会话未允许发送", "skipped": "按请求跳过", "expired": "已过规则截止日，未补发",
-              "stale": "课表快照或课程提醒时段已过期，未发送旧安排"}
+              "stale": "已过有效投递时段，未发送"}
     lines = [f"- {row['reminder_id']}｜计划 {_format_time(row['scheduled_at'])}｜{states[row['state']]}｜{row['content']}"
              + (f"｜回执时间 {_format_time(row['recorded_at'])}，平台回执 {row['receipt']}" if row['receipt'] else "")
              for row in rows[:30]]
@@ -259,5 +288,6 @@ async def _resend_reminder(ctx: PluginContext, msg, args: str) -> str:
     if len(parts) != 2 or parts[1] != '确认':
         return '仅在确认原提醒未收到后补发。用法：/补发提醒 <提醒 ID> 确认'
     if await scheduler.reschedule_unknown_once(channel_key, parts[0], msg.sender_name):
-        return '已登记一次补发，留意当前会话。'
+        where = _APP_DESTINATION if _legacy_key(ctx) else '当前会话'
+        return f'已登记一次补发，留意{where}。'
     return '没有可补发的记录，或这次提醒已经登记补发。'

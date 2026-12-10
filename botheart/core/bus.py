@@ -24,6 +24,7 @@ EVENT_PLUGIN_UNLOADED = "plugin.unloaded"
 EVENT_INITIATOR_TRIGGER = "initiator.trigger"
 EVENT_APPROVAL_REQUESTED = "approval.requested"
 EVENT_APPROVAL_DECIDED = "approval.decided"
+EVENT_APPROVAL_RESULT = "approval.result"
 EVENT_ADAPTER_CONNECTED = "adapter.connected"  # payload: {"platform": "qq"}
 EVENT_ADAPTER_DISCONNECTED = "adapter.disconnected"  # payload: {"platform": "qq"}
 

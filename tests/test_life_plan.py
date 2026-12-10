@@ -35,6 +35,9 @@ async def test_calendar_busy_is_private_and_revocation_invalidates_it(tmp_path):
             assert (await read_busy(db, 'qqbot:private:owner', now))['intervals'] == [[start, end]]
             assert (await api.delete(path, headers=other)).status_code == 204
             assert await read_busy(db, 'qqbot:private:owner', now) is not None
+            cleared = await api.delete(path, headers=owner)
+            assert cleared.status_code == 204 and cleared.headers['Cache-Control'] == 'no-store'
+            assert await read_busy(db, 'qqbot:private:owner', now) is None
             assert (await api.post(path, headers=owner, json={'intervals': []})).json() == {'count': 0}
             assert (await read_busy(db, 'qqbot:private:owner', now))['intervals'] == []
             assert (await api.delete('/companion/v1/device', headers=owner)).status_code == 204

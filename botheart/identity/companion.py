@@ -142,6 +142,13 @@ class CompanionReceipt:
             'SELECT text_hash,status FROM companion_receipts WHERE channel_key=? AND request_id=?', self.key,
         )
 
+    async def was_saved(self) -> bool:
+        return bool(await self.db.query_one(
+            "SELECT 1 FROM messages WHERE channel_key=? AND platform_msg_id=? AND role='user' "
+            "UNION ALL SELECT 1 FROM message_trash WHERE channel_key=? AND platform_msg_id=? AND role='user' LIMIT 1",
+            (*self.key, *self.key),
+        ))
+
     async def record(self, status: str) -> None:
         await self.db.execute(
             'UPDATE companion_receipts SET status=? WHERE channel_key=? AND request_id=?', (status, *self.key),

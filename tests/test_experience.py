@@ -420,10 +420,13 @@ class _Plugins:
         self.sensitive = set(sensitive)
         self.calls: list[str] = []
 
-    def is_sensitive(self, name):
+    def requires_approval(self, name):
         return name in self.sensitive
 
-    async def invoke_tool(self, name, arguments_json, msg=None):
+    async def _is_owner(self, msg):
+        return False
+
+    async def invoke_tool(self, name, arguments_json, msg=None, *, channel_key=None):
         self.calls.append(name)
         return self.results.get(name, f"{name} 已执行")
 
@@ -433,7 +436,7 @@ class _Approval:
         self.reply = reply
         self.requests: list[str] = []
 
-    async def request(self, tool_name, args, channel, requester_id, requester_name):
+    async def request(self, tool_name, args, channel, requester_id, requester_name, *, reason='', requester_is_owner=False):
         self.requests.append(tool_name)
         return self.reply
 
@@ -661,22 +664,36 @@ async def test_pending_approval_and_denied_actions(db):
 async def test_approval_decision_records_real_outcome(db):
     """审批拒绝登记 denied；批准后执行成功/失败分别登记 succeeded/failed。"""
     await bind(db)
-    adapter = _IdAdapter(with_id=True)
-    plugins = _Plugins({"fail_tool": "工具执行出错：服务不可用", "good_tool": "已执行"})
-    orch = _action_orchestrator(db, adapter=adapter, plugins=plugins)
-    base = {"channel_key": PRIVATE, "args": {}}
-    await orch._on_approval_decided({"id": "ap-1", "status": "rejected", "tool_name": "danger", **base})
-    await orch._on_approval_decided({"id": "ap-2", "status": "approved", "tool_name": "fail_tool", **base})
-    await orch._on_approval_decided({"id": "ap-3", "status": "approved", "tool_name": "good_tool", **base})
+    await db.kv_set(PRIVATE, '0')
+    approval, orch = _decision_orchestrator(
+        db, plugins=_Plugins({'fail_tool': '工具执行出错：服务不可用', 'good_tool': '已执行'}),
+    )
+    channel = _private_msg().channel
+    expected = {}
+    for name, decision, outcome in [
+        ('danger', 'reject', 'denied'), ('fail_tool', 'approve', 'failed'), ('good_tool', 'approve', 'succeeded'),
+    ]:
+        await approval.request(name, {}, channel, 'u1', '小明')
+        item, = await approval.list('pending')
+        expected[f"approval:{item['id']}"] = outcome
+        assert await approval.decide(item['id'], decision, 'owner')
     rows = await db.query("SELECT source_key, outcome FROM experiences ORDER BY source_key")
-    assert [(r["source_key"], r["outcome"]) for r in rows] == [
-        ("approval:ap-1", "denied"),
-        ("approval:ap-2", "failed"),
-        ("approval:ap-3", "succeeded"),
-    ]
-    # 审批只执行一次：重复收到同一决定不产生第二份证据
-    await orch._on_approval_decided({"id": "ap-3", "status": "approved", "tool_name": "good_tool", **base})
+    assert {row['source_key']: row['outcome'] for row in rows} == expected
+    assert not await approval.decide(item['id'], 'approve', 'owner')
+    assert orch.plugins.calls == ['fail_tool', 'good_tool']
     assert await db.query_one("SELECT COUNT(*) AS c FROM experiences") == {"c": 3}
+
+
+def _decision_orchestrator(db, *, plugins, sandbox=None):
+    from botheart.core.approval import ApprovalService
+    from botheart.core.bus import EVENT_APPROVAL_DECIDED, EVENT_APPROVAL_RESULT
+
+    orch = _action_orchestrator(db, adapter=_IdAdapter(with_id=True), plugins=plugins, sandbox=sandbox)
+    approval = ApprovalService(db, orch.bus)
+    orch.approval = approval
+    orch.bus.subscribe(EVENT_APPROVAL_DECIDED, orch._on_approval_decided)
+    orch.bus.subscribe(EVENT_APPROVAL_RESULT, orch._on_approval_result)
+    return approval, orch
 
 
 class _ProactiveLLM:
@@ -753,20 +770,14 @@ async def test_record_action_rejects_unknown_outcome(db):
 async def test_approval_with_lost_capability_records_denied(db):
     """审批通过时沙箱能力已缺失：沙箱从未执行，结局必须是 denied 而不是成功。"""
     await bind(db)
-    adapter = _IdAdapter(with_id=True)
+    await db.kv_set(PRIVATE, '0')
     plugins = _Plugins()
     sandbox = SimpleNamespace(available=True, network_enabled=False)
-    orch = _action_orchestrator(db, adapter=adapter, plugins=plugins, sandbox=sandbox)
-    sandbox.available = False  # 审批单创建后环境变化
-    await orch._on_approval_decided(
-        {
-            "id": "ap-cap",
-            "status": "approved",
-            "tool_name": "sandbox_exec",
-            "channel_key": PRIVATE,
-            "args": {"code": "print(1)"},
-        }
-    )
+    approval, _ = _decision_orchestrator(db, plugins=plugins, sandbox=sandbox)
+    await approval.request('sandbox_exec', {'code': 'print(1)'}, _private_msg().channel, 'u1', '小明')
+    item, = await approval.list('pending')
+    sandbox.available = False
+    assert await approval.decide(item['id'], 'approve', 'owner')
     row = await db.query_one("SELECT outcome, content FROM experiences WHERE actor='tool'")
     assert row["outcome"] == "denied"
     assert "沙箱不可用" in row["content"]

@@ -664,6 +664,50 @@ class DB:
         end = _SCHEMA.index('CREATE TABLE IF NOT EXISTS study_tasks', start)
         await _execute_schema(conn, _SCHEMA[start:end])
 
+    async def _migrate_companion_attachment_cleanup(self, conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            'DELETE FROM companion_attachments WHERE message_id IS NOT NULL AND NOT EXISTS ('
+            'SELECT 1 FROM messages m WHERE m.id=companion_attachments.message_id '
+            'AND m.channel_key=companion_attachments.channel_key AND COALESCE(m.recalled_at,0)=0) '
+            'AND NOT EXISTS (SELECT 1 FROM message_trash t WHERE t.id=companion_attachments.message_id '
+            'AND t.channel_key=companion_attachments.channel_key AND t.snapshot IS NOT NULL AND t.recalled_at=0)'
+        )
+        await conn.execute('''
+            CREATE TRIGGER companion_attachments_message_deleted AFTER DELETE ON messages
+            WHEN NOT EXISTS (SELECT 1 FROM message_trash WHERE id=OLD.id AND channel_key=OLD.channel_key
+                             AND snapshot IS NOT NULL AND recalled_at=0)
+            BEGIN
+                DELETE FROM companion_attachments WHERE message_id=OLD.id;
+            END
+        ''')
+        await conn.execute('''
+            CREATE TRIGGER companion_attachments_message_recalled AFTER UPDATE OF recalled_at ON messages
+            WHEN COALESCE(OLD.recalled_at,0)=0 AND NEW.recalled_at>0
+            BEGIN
+                DELETE FROM companion_attachments WHERE message_id=NEW.id;
+            END
+        ''')
+        await conn.execute('''
+            CREATE TRIGGER companion_attachments_trash_withdrawn AFTER UPDATE OF snapshot,recalled_at ON message_trash
+            WHEN NEW.snapshot IS NULL OR NEW.recalled_at>0
+            BEGIN
+                DELETE FROM companion_attachments WHERE message_id=NEW.id;
+            END
+        ''')
+        await conn.execute('''
+            CREATE TRIGGER companion_attachments_trash_deleted AFTER DELETE ON message_trash
+            WHEN NOT EXISTS (SELECT 1 FROM messages WHERE id=OLD.id AND channel_key=OLD.channel_key
+                             AND COALESCE(recalled_at,0)=0)
+            BEGIN
+                DELETE FROM companion_attachments WHERE message_id=OLD.id;
+            END
+        ''')
+
+    async def _migrate_approval_results(self, conn: aiosqlite.Connection) -> None:
+        await conn.execute("ALTER TABLE approvals ADD COLUMN result_text TEXT NOT NULL DEFAULT ''")
+        await conn.execute('ALTER TABLE approvals ADD COLUMN result_state TEXT')
+        await conn.execute("CREATE INDEX idx_approval_results_queued ON approvals(id) WHERE result_state='queued'")
+
     async def _restore_legacy_importance(self, conn: aiosqlite.Connection) -> None:
         # These automatic producers kept the baseline in confidence or used a fixed score.
         await conn.execute(
@@ -873,6 +917,8 @@ _MIGRATIONS = (
     (2, 'message lookup indexes', DB._migrate_message_indexes),
     (3, 'restore legacy memory importance', DB._restore_legacy_importance),
     (4, 'companion attachments', DB._migrate_companion_attachments),
+    (5, 'companion attachment cleanup', DB._migrate_companion_attachment_cleanup),
+    (6, 'approval results', DB._migrate_approval_results),
 )
 
 

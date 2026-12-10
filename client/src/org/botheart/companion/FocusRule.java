@@ -58,6 +58,39 @@ record FocusRule(long start, long end, long threshold, Set<String> apps, Mode mo
 
     Meter meter(long priorUsage) { return new Meter(priorUsage); }
 
+    static final class Tracker {
+        final FocusRule rule;
+        final Meter meter;
+        long next;
+        long target;
+
+        Tracker(FocusRule rule) {
+            this(rule, 0, rule.threshold());
+        }
+
+        Tracker(FocusRule rule, long priorUsage, long target) {
+            this.rule = rule;
+            meter = rule.meter(priorUsage);
+            this.target = target;
+            // Earlier screen and activity transitions establish state at the boundary.
+            next = Math.max(0, rule.start() - 86_400_000L);
+        }
+
+        Tracker replay() { return new Tracker(rule, 0, target); }
+
+        boolean finalSample(long until) { return until >= rule.end(); }
+
+        boolean measure(List<Event> events, long until) {
+            until = Math.min(until, rule.end());
+            if (until <= rule.start() || until <= next) return false;
+            int first = 0;
+            while (first < events.size() && events.get(first).at() < next) first++;
+            meter.advance(events.subList(first, events.size()), until);
+            next = until;
+            return meter.usedMillis() >= target;
+        }
+    }
+
     final class Meter {
         private record Activity(String app, String name) {}
         private static final class ActivityState {

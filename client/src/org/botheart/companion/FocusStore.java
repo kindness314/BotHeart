@@ -47,6 +47,10 @@ final class FocusStore {
     String studyId() { return prefs.getString("study_id", null); }
     String studySubject() { return prefs.getString("study_subject", "复习"); }
     long studyEnd() { return prefs.getLong("study_end", 0); }
+    boolean studyAcknowledged() { return prefs.getBoolean("study_acknowledged", true); }
+    void confirmStudy(String id) {
+        if (id.equals(studyId())) prefs.edit().putBoolean("study_acknowledged", true).apply();
+    }
     int studyMinutes() { return prefs.getInt("study_threshold_minutes", FocusRule.DEFAULT_STUDY_MINUTES); }
     void studyMinutes(int minutes) { prefs.edit().putInt("study_threshold_minutes", minutes).apply(); }
     boolean studyAlerted() { return studyAlerts() > 0; }
@@ -88,6 +92,7 @@ final class FocusStore {
                 .putInt("study_session_threshold_minutes", studyMinutes()).putInt("study_interval_alerts", 0)
                 .remove("study_alerted").remove("study_alerts").remove("study_three_minute_alerts")
                 .putLong("study_used_ms", 0L)
+                .putBoolean("study_acknowledged", false)
                 .putString(STUDY_STATUS_KEY, PENDING).apply();
     }
 

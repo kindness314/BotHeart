@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable
 
 from botheart.config import settings
-from botheart.core.bus import EVENT_APPROVAL_DECIDED, EVENT_APPROVAL_REQUESTED, EventBus
+from botheart.core.bus import EVENT_APPROVAL_DECIDED, EVENT_APPROVAL_REQUESTED, EVENT_APPROVAL_RESULT, EventBus
 from botheart.core.db import DB
 from botheart.schemas.message import ChatChannel
 
@@ -131,20 +131,20 @@ class ApprovalService:
                     time.time(),
                 ),
             )
-        await self.bus.emit(
-            EVENT_APPROVAL_REQUESTED,
-            {
-                "id": aid,
-                "tool_name": tool_name,
-                "args": normalized_args,
-                "channel_key": channel.key(),
-                "requester_id": requester_id,
-                "requester_name": requester_name,
-                "reason": reason,
-            },
-        )
+        notice = {
+            "id": aid,
+            "tool_name": tool_name,
+            "args": normalized_args,
+            "channel_key": channel.key(),
+            "requester_id": requester_id,
+            "requester_name": requester_name,
+            "reason": reason,
+            "notified": False,
+        }
+        await self.bus.emit(EVENT_APPROVAL_REQUESTED, notice)
         log.info("审批请求 %s: %s %s", aid, tool_name, str(args)[:80])
-        return f"[审批中] 该操作需要主人批准（审批号 {aid}），已通知主人，请等待结果"
+        delivery = '已通知主人' if notice['notified'] else '主人可在管理面板或私聊 /审批 查看'
+        return f"[审批中] 该操作需要主人批准（审批号 {aid}），{delivery}，请等待结果"
 
     # ---------------------------------------------------------------- 决定
 
@@ -189,17 +189,19 @@ class ApprovalService:
         )
         if not changed:
             return
-        errors = await self._emit_decision(approval_id)
+        await self._emit_decision(approval_id)
+        # The executor saves any definitive outcome before attempting delivery.
+        # A missing handler or interrupted execution cannot safely be replayed.
         await self.db.execute(
-            "UPDATE approvals SET dispatch_state=? WHERE id=? AND dispatch_state='claimed'",
-            ('unknown' if errors else 'processed', approval_id),
+            "UPDATE approvals SET dispatch_state='unknown' WHERE id=? AND dispatch_state='claimed'",
+            (approval_id,),
         )
 
-    async def _emit_decision(self, approval_id: str) -> list[BaseException]:
+    async def _emit_decision(self, approval_id: str) -> None:
         row = await self.db.query_one('SELECT * FROM approvals WHERE id=?', (approval_id,))
         if row is None:
-            return []
-        return await self.bus.emit(
+            return
+        await self.bus.emit(
             EVENT_APPROVAL_DECIDED,
             {
                 "id": approval_id,
@@ -213,7 +215,31 @@ class ApprovalService:
             },
         )
 
+    async def complete_decision(self, approval_id: str, channel_key: str, text: str, *, blocked: bool = False) -> None:
+        changed = await self.db.execute_mod(
+            "UPDATE approvals SET dispatch_state=CASE WHEN status='approved' THEN ? ELSE dispatch_state END,"
+            " result_text=?,result_state='queued' WHERE id=? AND channel_key=? AND result_state IS NULL"
+            " AND (dispatch_state='claimed' OR status IN ('rejected','timeout'))",
+            ('blocked' if blocked else 'processed', text, approval_id, channel_key),
+        )
+        if changed:
+            await self._dispatch_result(approval_id, channel_key, text)
+
+    async def _dispatch_result(self, approval_id: str, channel_key: str, text: str) -> None:
+        claimed = await self.db.execute_mod(
+            "UPDATE approvals SET result_state='claimed' WHERE id=? AND result_state='queued'", (approval_id,),
+        )
+        if not claimed:
+            return
+        payload = {'channel_key': channel_key, 'text': text, 'state': 'queued'}
+        errors = await self.bus.emit(EVENT_APPROVAL_RESULT, payload)
+        await self.db.execute(
+            "UPDATE approvals SET result_state=? WHERE id=? AND result_state='claimed'",
+            ('unknown' if errors else payload['state'], approval_id),
+        )
+
     async def resume_queued(self, is_adapter_ready: Callable[[str], bool], *, wait: bool = True) -> None:
+        await self._resume_results(is_adapter_ready)
         rows = await self.db.query("SELECT id, platform FROM approvals WHERE status='approved' AND dispatch_state='queued'")
         while rows:
             pending = []
@@ -226,6 +252,14 @@ class ApprovalService:
                 return
             rows = pending
             await asyncio.sleep(0.25)
+
+    async def _resume_results(self, is_adapter_ready: Callable[[str], bool]) -> None:
+        rows = await self.db.query(
+            "SELECT id,platform,channel_key,result_text FROM approvals WHERE result_state='queued'",
+        )
+        for row in rows:
+            if is_adapter_ready(row['platform']):
+                await self._dispatch_result(row['id'], row['channel_key'], row['result_text'])
 
     async def run(self, is_adapter_ready: Callable[[str], bool]) -> None:
         while True:

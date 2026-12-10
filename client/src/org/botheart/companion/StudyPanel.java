@@ -37,11 +37,12 @@ final class StudyPanel {
     void observe(Runnable observer) { this.observer = observer; }
     StudyTask currentTask() { return task; }
     boolean isLoading() { return loading; }
-    boolean isReporting() { return reporting || preparing != null; }
+    boolean isReporting() { return reporting || preparing != null || requested != null; }
     boolean isUnavailable() { return unavailable; }
 
     void connect(ChatConnection next) {
         if (java.util.Objects.equals(next, connection)) return;
+        String abandoned = requested;
         connection = next;
         task = null;
         requested = null;
@@ -49,6 +50,7 @@ final class StudyPanel {
         loading = false;
         unavailable = false;
         reporting = false;
+        stopLocal(abandoned);
         if (next != null) refresh();
         else observer.run();
     }
@@ -72,6 +74,13 @@ final class StudyPanel {
 
     void startCurrent() {
         if (task != null) start(task);
+    }
+
+    void resumeLocal() {
+        String id = monitoring.studyId();
+        if (id != null && StudyLifecycle.canRestore(monitoring.studyStatus())) {
+            start(new StudyTask(id, monitoring.studySubject(), monitoring.studyEnd(), "started", ""));
+        }
     }
 
     void endRemote() {
@@ -115,7 +124,7 @@ final class StudyPanel {
             StudyTask found = null;
             boolean failed = false;
             try {
-                found = StudyTask.parse(current.call("GET", "study", null).optJSONObject("study"));
+                found = readCurrent(current);
             } catch (Exception unavailable) {
                 failed = true;
             }
@@ -125,39 +134,63 @@ final class StudyPanel {
                 if (activity.isDestroyed() || current != connection) return;
                 loading = false;
                 this.unavailable = unavailable;
-                if (!unavailable && version == taskVersion) task = result;
+                if (!unavailable && version == taskVersion) applyRemote(result);
                 sync();
             });
         });
     }
 
     private void start(StudyTask candidate) {
-        if (isReporting() || !candidate.startable() || candidate.id().equals(requested)
-                || candidate.id().equals(StudyMonitor.activeId(activity))) return;
+        var current = connection;
+        if (current == null || isReporting() || !candidate.startable() || candidate.id().equals(StudyMonitor.activeId(activity))) return;
         preparing = candidate;
         observer.run();
+        int version = taskVersion;
         worker.execute(() -> {
             Set<String> exemptions;
             try {
                 exemptions = monitoring.studyExemptions();
             } catch (RuntimeException unavailable) {
                 android.util.Log.w("StudyPanel", "Unable to read study exemptions");
-                activity.runOnUiThread(() -> prepared(candidate, null));
+                activity.runOnUiThread(() -> prepared(candidate, version, null, null, false));
                 return;
             }
-            activity.runOnUiThread(() -> prepared(candidate, exemptions));
+            try {
+                var latest = readCurrent(current);
+                activity.runOnUiThread(() -> prepared(candidate, version, exemptions, latest, false));
+            } catch (Exception failure) {
+                activity.runOnUiThread(() -> prepared(candidate, version, exemptions, null, true));
+            }
         });
     }
 
-    private void prepared(StudyTask candidate, Set<String> exemptions) {
+    private void prepared(StudyTask candidate, int version, Set<String> exemptions, StudyTask latest, boolean lookupFailed) {
         if (activity.isFinishing() || activity.isDestroyed() || preparing != candidate) return;
+        if (version != taskVersion && (task == null || !task.id().equals(candidate.id()))) {
+            preparing = null;
+            observer.run();
+            return;
+        }
+        if (lookupFailed) {
+            preparing = null;
+            unavailable = true;
+            toast("暂时无法核对复习任务，请重试。");
+            observer.run();
+            return;
+        }
+        if (exemptions != null) {
+            unavailable = false;
+            applyRemote(latest);
+        }
         preparing = null;
-        if (task == null || !candidate.id().equals(task.id()) || !task.startable()) {
+        if (exemptions != null && (latest == null || !StudyLifecycle.canConfirmStart(candidate.id(), latest.id(),
+                latest.status(), latest.endsAt(), System.currentTimeMillis()))) {
+            toast("复习任务已变更，请查看当前任务。");
             observer.run();
             return;
         }
         requested = candidate.id();
-        if (exemptions == null || !StudyMonitor.start(activity, candidate.id(), candidate.subject(), candidate.endsAt(), exemptions)) {
+        if (exemptions == null || !StudyMonitor.start(activity, latest.id(), latest.subject(), latest.endsAt(), exemptions)) {
             requested = null;
             new AlertDialog.Builder(activity).setTitle("检测还未开始")
                     .setMessage("请检查使用情况访问、通知权限和考试剩余时间，再开始检测。")
@@ -166,63 +199,126 @@ final class StudyPanel {
         } else sync();
     }
 
+    private void applyRemote(StudyTask latest) {
+        task = latest;
+        taskVersion++;
+        if (StudyLifecycle.shouldStopLocal(monitoring.studyStatus(), monitoring.studyId(), monitoring.studyEnd(),
+                System.currentTimeMillis(), latest == null ? null : latest.id(), latest == null ? null : latest.status())) {
+            StudyMonitor.stop(activity);
+        }
+    }
+
+    private void confirmRequested(String id) {
+        if (!id.equals(requested)) return;
+        requested = null;
+        if (id.equals(StudyMonitor.activeId(activity))) toast("复习检测已开始");
+    }
+
     private void sync() {
         observer.run();
         if (connection == null || activity.isDestroyed()) return;
         String localStatus = monitoring.studyStatus();
+        String localId = monitoring.studyId();
+        if (preparing != null && preparing.id().equals(localId) && FocusStore.STOPPED.equals(localStatus)) {
+            preparing = null;
+        }
         var active = StudyMonitor.activeId(activity);
-        if (requested != null && requested.equals(active)) {
-            options.edit().putString("locally_started", requested).apply();
-            requested = null;
-            toast("复习检测已开始");
-        } else if (requested != null && !FocusStore.PENDING.equals(localStatus)) {
+        if (requested != null && !requested.equals(active) && !FocusStore.PENDING.equals(localStatus)) {
             requested = null;
         }
         String id = options.getString("locally_started", "");
         if (task == null) return;
-        String localId = monitoring.studyId();
         if (task.status().equals("stopped")) {
             if (task.id().equals(id)) options.edit().remove("locally_started").apply();
             if (task.id().equals(localId) && StudyLifecycle.canRestore(localStatus)) StudyMonitor.stop(activity);
             return;
         }
-        if (reporting) return;
+        if (reporting || preparing != null || loading) return;
         if (task.id().equals(active) && !task.id().equals(id)) {
             options.edit().putString("locally_started", task.id()).apply();
             id = task.id();
         }
         if (!id.equals(task.id())) return;
         boolean stopped = StudyLifecycle.shouldReportStopped(localStatus, localId, id);
-        if (!stopped && (!id.equals(active) || task.status().equals("started"))) return;
+        if (stopped && task.status().equals("pending") && !monitoring.studyAcknowledged()) {
+            options.edit().remove("locally_started").apply();
+            return;
+        }
+        if (!stopped && (!id.equals(active) || task.status().equals("started") && !id.equals(requested))) return;
         var current = connection;
-        boolean pending = task.status().equals("pending");
+        String status = stopped ? "stopped" : "started";
         String taskId = id;
         reporting = true;
         observer.run();
         worker.execute(() -> {
             try {
-                StudyTask result = null;
-                if (pending) result = update(current, taskId, "started");
-                if (stopped) result = update(current, taskId, "stopped");
-                var saved = result;
+                var saved = status.equals("started") ? acknowledgeStart(current, taskId) : update(current, taskId, status);
                 activity.runOnUiThread(() -> {
+                    if (status.equals("started")) monitoring.confirmStudy(taskId);
                     if (activity.isDestroyed() || current != connection) return;
                     reporting = false;
                     if (task != null && saved.id().equals(task.id())) {
                         task = saved;
                         taskVersion++;
                     }
+                    unavailable = false;
+                    if (status.equals("started")) confirmRequested(taskId);
                     sync();
                 });
-            } catch (Exception unavailable) {
-                android.util.Log.d("StudyPanel", "Device study status will be checked again on refresh");
+            } catch (Exception failure) {
                 activity.runOnUiThread(() -> {
-                    if (activity.isDestroyed() || current != connection) return;
-                    reporting = false;
-                    observer.run();
+                    boolean starting = status.equals("started");
+                    boolean rejected = failure instanceof ChatConnection.Failure denied && StudyLifecycle.startRejected(denied.code);
+                    boolean attached = !activity.isDestroyed() && current == connection;
+                    if (attached) {
+                        reporting = false;
+                        unavailable = true;
+                        if (starting && task != null && taskId.equals(task.id())) {
+                            task = null;
+                            taskVersion++;
+                        }
+                        if (starting && taskId.equals(requested)) requested = null;
+                    }
+                    if (starting) {
+                        if (rejected && taskId.equals(options.getString("locally_started", ""))) {
+                            options.edit().remove("locally_started").apply();
+                        }
+                        stopLocal(taskId);
+                    }
+                    if (!attached) return;
+                    if (starting) {
+                        if (rejected) {
+                            toast("复习任务已变更，本机检测已停止。");
+                        } else {
+                            toast("无法确认复习任务，本机检测已停止，请重试。");
+                        }
+                        refresh();
+                    } else {
+                        observer.run();
+                    }
                 });
             }
         });
+    }
+
+    private void stopLocal(String taskId) {
+        if (taskId != null && taskId.equals(monitoring.studyId())) StudyMonitor.stop(activity);
+    }
+
+    private static StudyTask acknowledgeStart(ChatConnection current, String taskId) throws Exception {
+        try {
+            return update(current, taskId, "started");
+        } catch (Exception failure) {
+            if (failure instanceof ChatConnection.Failure denied && StudyLifecycle.startRejected(denied.code)) throw failure;
+            // A lost response may follow a successful commit. Keep monitoring if that commit is confirmed.
+            var latest = readCurrent(current);
+            if (latest != null && latest.status().equals("started") && taskId.equals(latest.id()) && latest.startable()) return latest;
+            throw failure;
+        }
+    }
+
+    private static StudyTask readCurrent(ChatConnection current) throws Exception {
+        return StudyTask.parse(current.call("GET", "study", null).optJSONObject("study"));
     }
 
     private static StudyTask update(ChatConnection current, String id, String status) throws Exception {
@@ -237,10 +333,12 @@ final class StudyPanel {
     private void toast(String text) { android.widget.Toast.makeText(activity, text, android.widget.Toast.LENGTH_SHORT).show(); }
 
     void close() {
+        String abandoned = reporting ? null : requested;
         connection = null;
         preparing = null;
         observer = () -> {};
         monitoring.prefs.unregisterOnSharedPreferenceChangeListener(changed);
-        worker.shutdownNow();
+        stopLocal(abandoned);
+        worker.shutdown();
     }
 }

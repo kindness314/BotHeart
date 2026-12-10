@@ -160,14 +160,16 @@ internal fun ChatVoiceControl(
     enabled: Boolean,
     toggle: (ChatAttachment) -> Unit,
     modifier: Modifier = Modifier,
+    scope: String? = null,
 ) {
     val context = LocalContext.current
-    val localName = attachment.localName()
-    val localDuration by produceState(0, localName) {
-        if (localName.isNotEmpty()) value = withContext(Dispatchers.IO) {
+    val localDuration by produceState(0, scope, attachment.localName()) {
+        value = 0
+        val file = scope?.let { attachment.localFile(context, it) } ?: return@produceState
+        value = withContext(Dispatchers.IO) {
             runCatching {
                 MediaMetadataRetriever().use { metadata ->
-                    metadata.setDataSource(attachment.localFile(context).absolutePath)
+                    metadata.setDataSource(file.absolutePath)
                     metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
                 }
             }.getOrDefault(0)

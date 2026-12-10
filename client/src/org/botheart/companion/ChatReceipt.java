@@ -2,7 +2,7 @@ package org.botheart.companion;
 
 /** Interprets acknowledgments without inferring delivery from chat history. */
 enum ChatReceipt {
-    UNCONFIRMED, ABSENT, ACCEPTED, COMPLETED, REJECTED;
+    UNCONFIRMED, UNKNOWN, ACCEPTED, COMPLETED, REJECTED;
 
     static ChatReceipt resolve(String requestId, String receiptId, String status, boolean legacyReply) {
         if (receiptId == null) return legacyReply ? COMPLETED : UNCONFIRMED;
@@ -11,14 +11,10 @@ enum ChatReceipt {
             case "accepted" -> ACCEPTED;
             case "completed" -> COMPLETED;
             case "rejected" -> REJECTED;
-            case "unknown" -> ABSENT;
+            // A missing receipt may have expired even though the message was delivered.
+            case "unknown" -> UNKNOWN;
             default -> UNCONFIRMED;
         };
-    }
-
-    static boolean absentIsFinal(long sentAt, long now) {
-        // Allow more time than the proxy's 190-second client timeout.
-        return now >= sentAt && now - sentAt >= 200_000;
     }
 
     static ChatReceipt fromHttpError(int code) {

@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import org.botheart.companion.FocusRule.Tracker;
 
 public final class FocusService extends Service {
     private static final String MONITOR = "focus_monitor", ALERT = "focus_alert", BEDTIME_ALERT = "bedtime_alert";
@@ -48,7 +49,7 @@ public final class FocusService extends Service {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) dismissPopup();
             if (Intent.ACTION_TIME_CHANGED.equals(intent.getAction())) {
-                if (manual != null) manual = new Tracker(manual.rule);
+                if (manual != null) manual = manual.replay();
                 long now = System.currentTimeMillis();
                 if (study != null && now < study.rule.end()) study = studyTracker(now);
                 bedtime = null;
@@ -177,6 +178,8 @@ public final class FocusService extends Service {
         if (!StudyLifecycle.canRestore(store.studyStatus()) || studyQueued || (live != null && live.study != null)) return;
         if (System.currentTimeMillis() >= store.studyEnd()) {
             store.finishStudy(FocusStore.ENDED);
+        } else if (!store.studyAcknowledged()) {
+            store.finishStudy(FocusStore.INTERRUPTED);
         } else if (!ready(context, false)) {
             store.finishStudy(FocusStore.PERMISSION);
         } else if (submit(context)) {
@@ -270,9 +273,9 @@ public final class FocusService extends Service {
         boolean bedtimeReady = usageReady && notifications && channelEnabled(manager, BEDTIME_ALERT);
 
         if (inProgress(store.status())) {
-            if (now >= store.exam()) finishManual(FocusStore.ENDED);
+            if ((manual == null || manualQueued) && now >= store.exam()) finishManual(FocusStore.ENDED);
             else if (!focusReady) finishManual(FocusStore.PERMISSION);
-            else if (manual == null && manualQueued) {
+            else if (manualQueued) {
                 try { manual = new Tracker(store.rule()); }
                 catch (IllegalArgumentException invalid) { finishManual(FocusStore.INTERRUPTED); }
             }
@@ -280,7 +283,8 @@ public final class FocusService extends Service {
             manual = null;
         }
         if (inProgress(store.studyStatus())) {
-            if (now >= store.studyEnd()) finishStudy(FocusStore.ENDED);
+            if ((study == null || studyQueued) && now >= store.studyEnd()) finishStudy(FocusStore.ENDED);
+            else if (study == null && !studyQueued && !store.studyAcknowledged()) finishStudy(FocusStore.INTERRUPTED);
             else if (!focusReady) finishStudy(FocusStore.PERMISSION);
             else if (studyQueued || study == null) {
                 study = studyTracker(now);
@@ -378,11 +382,11 @@ public final class FocusService extends Service {
         var samples = new ArrayList<Tracker>(3);
         if (manual != null) {
             if (now >= manual.rule.start()) samples.add(manual);
-            next = Math.min(next, now < manual.rule.start() ? manual.rule.start() : manual.rule.end());
+            next = Math.min(next, now < manual.rule.start() ? manual.rule.start() : manual.rule.end() + USAGE_EVENT_DELAY);
         }
         if (study != null) {
             samples.add(study);
-            next = Math.min(next, study.rule.end());
+            next = Math.min(next, study.rule.end() + USAGE_EVENT_DELAY);
         }
         BedtimeWindow previousWindow = bedtimeWindow;
         bedtimeWindow = hasMode(BEDTIME) ? store.bedtimeWindow(now) : null;
@@ -416,12 +420,14 @@ public final class FocusService extends Service {
         boolean denied = false;
         try {
             long from = until;
+            long through = Long.MIN_VALUE;
             boolean includeActivities = false;
             for (Tracker sample : samples) {
                 from = Math.min(from, sample.next);
+                through = Math.max(through, Math.min(until, sample.rule.end()));
                 includeActivities |= sample.rule.mode() != FocusRule.Mode.BEDTIME;
             }
-            var events = from < until ? usage.read(from, until, includeActivities) : null;
+            var events = from < through ? usage.read(from, through, includeActivities) : null;
             if (events != null) {
                 for (Tracker sample : samples) {
                     if (sample.measure(events, until)) reached.add(sample);
@@ -431,10 +437,10 @@ public final class FocusService extends Service {
             denied = true;
         }
         boolean permissionDenied = denied;
-        main.post(() -> checked(samples, reached, permissionDenied, delay));
+        main.post(() -> checked(samples, reached, permissionDenied, until, delay));
     }
 
-    private void checked(List<Tracker> samples, List<Tracker> reached, boolean permissionDenied, long delay) {
+    private void checked(List<Tracker> samples, List<Tracker> reached, boolean permissionDenied, long until, long delay) {
         measuring = false;
         if (destroyed || stopping) return;
         long now = System.currentTimeMillis();
@@ -458,7 +464,7 @@ public final class FocusService extends Service {
                         "所选应用已累计使用 " + crossed / 60_000L + " 分钟。", "manual")) {
                     sample.target = crossed + interval;
                 }
-            } else if (sample == study) {
+            } else if (sample == study && store.studyAcknowledged()) {
                 int count = store.studyAlerts() + 1;
                 long minutes = sample.rule.studyTarget(count - 1) / 60_000L;
                 if (postAlert(STUDY_ALERT_ID, ALERT, "回到复习", "未允许的应用累计使用已超过 " + minutes + " 分钟。", "study")) {
@@ -475,6 +481,9 @@ public final class FocusService extends Service {
                 }
             }
         }
+        // Keep the trackers alive until a result covers their deadline, including the event delivery delay.
+        if (manual != null && samples.contains(manual) && manual.finalSample(until)) finishManual(FocusStore.ENDED);
+        if (study != null && samples.contains(study) && study.finalSample(until)) finishStudy(FocusStore.ENDED);
         configure(now);
         if (!stopping) main.postDelayed(pollAgain, delay);
     }
@@ -566,34 +575,6 @@ public final class FocusService extends Service {
         foregroundModes = 0;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
-    }
-
-    private static final class Tracker {
-        final FocusRule rule;
-        final FocusRule.Meter meter;
-        long next;
-        long target;
-
-        Tracker(FocusRule rule) {
-            this(rule, 0, rule.threshold());
-        }
-
-        Tracker(FocusRule rule, long priorUsage, long target) {
-            this.rule = rule;
-            meter = rule.meter(priorUsage);
-            this.target = target;
-            // Earlier screen and activity transitions establish state at the boundary.
-            next = Math.max(0, rule.start() - 86_400_000L);
-        }
-
-        boolean measure(List<FocusRule.Event> events, long until) {
-            if (until <= rule.start() || until <= next) return false;
-            int first = 0;
-            while (first < events.size() && events.get(first).at() < next) first++;
-            meter.advance(events.subList(first, events.size()), until);
-            next = until;
-            return meter.usedMillis() >= target;
-        }
     }
 
     @Override public void onDestroy() {

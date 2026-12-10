@@ -252,10 +252,12 @@ internal fun CompanionStudyPage(
     val loadingTask = remember(ui, revision) { ui.panel.isLoading() }
     val reportingTask = remember(ui, revision) { ui.panel.isReporting() }
     val taskUnavailable = remember(ui, revision) { ui.panel.isUnavailable() }
-    val active = StudyMonitor.activeId(activity) != null
+    val studyAcknowledged = ui.store.studyAcknowledged()
+    val active = StudyMonitor.activeId(activity) != null && studyAcknowledged
     val localStatus = ui.store.studyStatus()
     val restorable = ui.store.studyEnd() > now && StudyLifecycle.canRestore(localStatus)
-    val starting = restorable && localStatus == FocusStore.PENDING
+    val starting = restorable && (localStatus == FocusStore.PENDING ||
+        localStatus == FocusStore.ACTIVE && !studyAcknowledged)
     val canActOnTask = !loadingTask && !reportingTask
     val pending = task != null && task.pending() && task.endsAt() > now
     val startedElsewhere = task?.status() == "started" && task.endsAt() > now
@@ -282,7 +284,7 @@ internal fun CompanionStudyPage(
                     val detail = if (localStatus == FocusStore.PERMISSION) "恢复检测前请授予使用情况访问和通知权限。" else "检测已暂停，可以在结束时间前恢复。"
                     MonitorRow(ui.store.studySubject(), detail) {
                         Column {
-                            TextButton(onClick = { FocusService.restoreStudy(activity, true) }) { Text("恢复检测") }
+                            TextButton(onClick = { ui.panel.resumeLocal() }, enabled = canActOnTask) { Text("恢复检测") }
                             TextButton(onClick = { StudyMonitor.stop(activity) }) { Text("停止") }
                         }
                     }
