@@ -1,0 +1,273 @@
+﻿# ============================================================
+# BotHeart 远程面板启动脚本（Windows PowerShell 5.1+）
+#
+# 作用：复用或建立 SSH 隧道 127.0.0.1:18080 -> botheart 上的 127.0.0.1:8080，
+#       设置 BOTHEART_API_URL 后启动 BotHeart.exe（本地面板 + 远程后端）。
+# 安全：设备绑定凭据使用当前Windows用户DPAPI加密；token仅注入子进程，不打印。
+#       不启动 Docker / 本地 BotHeart / NapCat，不修改生产。
+#
+# 用法：powershell -ExecutionPolicy Bypass -File desktop/start-remote.ps1
+#       可选参数：-LocalPort 18080 -SshHost botheart -ExePath .\desktop\dist\BotHeart.exe
+# ============================================================
+
+[CmdletBinding()]
+param(
+    [int]$LocalPort = 18080,
+    [string]$SshHost = "botheart",
+    [string]$ExePath = "",
+    [int]$ReadyTimeoutSec = 30,
+    [string]$SshConnectHost = "",
+    [string]$SshHostKeyAlias = ""
+)
+
+$ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'device-token.ps1')
+$deviceTokenPath = Join-Path $PSScriptRoot '..\data\desktop-device-token.dat'
+
+# 生产容器把 8080 映射在服务器 127.0.0.1，只经 SSH 隧道访问。
+$RemoteApiPort = 8080
+
+function Get-ApiStatusCode {
+    param([string]$Url, [int]$TimeoutMs = 3000)
+    $resp = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = "GET"
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "BotHeart-start-remote"
+        # 本地回环探测必须绕过 Windows 系统 HTTP 代理，否则坏代理会让有效隧道被误判为不可用
+        $req.Proxy = $null
+        $resp = $req.GetResponse()
+        return [int]([System.Net.HttpWebResponse]$resp).StatusCode
+    } catch [System.Net.WebException] {
+        # 401/403/500 等通过 Response 返回；连接失败 / 超时没有 Response -> 0
+        if ($null -ne $_.Exception.Response) {
+            return [int]([System.Net.HttpWebResponse]$_.Exception.Response).StatusCode
+        }
+        return 0
+    } catch {
+        return 0
+    } finally {
+        if ($null -ne $resp) { $resp.Close() }
+    }
+}
+
+function Test-PortOpen {
+    param([int]$Port, [int]$TimeoutMs = 1000)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect("127.0.0.1", $Port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return $false }
+        $client.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
+function Test-ApiReachable {
+    param([int]$Status)
+    # 200 = 无鉴权；401/403 = 需要 token。三者只证明“端口上有可达的 HTTP 服务”，
+    # 并不证明它就是 BotHeart；身份另由 Test-BotHeartIdentity 轻量确证。
+    return ($Status -eq 200 -or $Status -eq 401 -or $Status -eq 403)
+}
+
+function Test-BotHeartIdentity {
+    param([string]$BaseUrl, [int]$TimeoutMs = 3000)
+    # 轻量身份确证：面板首页含 BotHeart，或 /openapi.json 暴露 /api/status。
+    # 无法识别时拒绝复用，避免把生产 token 发送给其他本地服务。
+    $probes = @(
+        @{ Path = "/"; Marker = "BotHeart" },
+        @{ Path = "/openapi.json"; Marker = "/api/status" }
+    )
+    foreach ($probe in $probes) {
+        $resp = $null
+        $reader = $null
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($BaseUrl + $probe.Path)
+            $req.Method = "GET"
+            $req.Timeout = $TimeoutMs
+            $req.ReadWriteTimeout = $TimeoutMs
+            $req.AllowAutoRedirect = $true
+            $req.UserAgent = "BotHeart-start-remote"
+            $req.Proxy = $null
+            $resp = $req.GetResponse()
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $body = $reader.ReadToEnd()
+            if (-not [string]::IsNullOrEmpty($body) -and $body.Contains($probe.Marker)) {
+                return $true
+            }
+        } catch {
+            # 认证失败 / 404 / 连接异常都不足以确证身份，继续下一个探针
+        } finally {
+            if ($null -ne $reader) { $reader.Close() }
+            if ($null -ne $resp) { $resp.Close() }
+        }
+    }
+    return $false
+}
+
+# ---------- 0. 前置检查 ----------
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    $ExePath = Join-Path $PSScriptRoot "dist\BotHeart.exe"
+}
+if (-not (Test-Path $ExePath)) {
+    Write-Host "[错误] 未找到 BotHeart.exe：$ExePath" -ForegroundColor Red
+    Write-Host "        请先运行 desktop/build.ps1 打包；或用 -ExePath 指定 exe 位置。" -ForegroundColor Red
+    exit 1
+}
+$ExePath = (Resolve-Path $ExePath).Path
+
+$sshCommand = Get-Command ssh -ErrorAction SilentlyContinue
+if ($null -eq $sshCommand) {
+    Write-Host "[错误] 未找到 OpenSSH 客户端 ssh.exe（Windows 设置 → 应用 → 可选功能 → OpenSSH 客户端）。" -ForegroundColor Red
+    exit 1
+}
+$sshPath = $sshCommand.Source
+if ([string]::IsNullOrWhiteSpace($sshPath)) { $sshPath = $sshCommand.Path }
+if ([string]::IsNullOrWhiteSpace($sshPath)) {
+    Write-Host "[错误] 找到的 ssh 不是可执行文件（可能是别名或函数），请直接安装 OpenSSH 客户端。" -ForegroundColor Red
+    exit 1
+}
+
+$apiBase = "http://127.0.0.1:$LocalPort"
+$probeUrl = "$apiBase/api/status"
+$createdTunnel = $false
+$sshProcess = $null
+$sshLogDir = Join-Path $PSScriptRoot "..\.tmp\remote-panel"
+New-Item -ItemType Directory -Path $sshLogDir -Force | Out-Null
+$sshErrorLog = Join-Path $sshLogDir ("botheart-ssh-" + [guid]::NewGuid().ToString("N") + ".log")
+$exeExitCode = 0
+$sshArgs = @(
+    "-N", "-L", "127.0.0.1:${LocalPort}:127.0.0.1:${RemoteApiPort}",
+    "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"
+)
+if ($SshConnectHost) { $sshArgs += @("-o", "HostName=$SshConnectHost") }
+if ($SshHostKeyAlias) { $sshArgs += @("-o", "HostKeyAlias=$SshHostKeyAlias", "-o", "StrictHostKeyChecking=yes") }
+$sshArgs += $SshHost
+
+try {
+    # ---------- 1. 复用或建立隧道 ----------
+    $existingStatus = Get-ApiStatusCode -Url $probeUrl
+    if (Test-ApiReachable -Status $existingStatus) {
+        if (Test-BotHeartIdentity -BaseUrl $apiBase) {
+            Write-Host "[1/3] 复用已有隧道：$apiBase（已确证是 BotHeart 面板，/api/status 返回 $existingStatus）" -ForegroundColor Green
+        } else {
+            Write-Host "[错误] 端口 $LocalPort 可达，但未能识别为 BotHeart；请换端口重试（-LocalPort 18081）。" -ForegroundColor Red
+            exit 1
+        }
+    } elseif ($existingStatus -ne 0) {
+        Write-Host "[错误] 本地端口 $LocalPort 上已有 HTTP 服务，但 /api/status 返回 $existingStatus（BotHeart 通常 200 / 401 / 403）。" -ForegroundColor Red
+        Write-Host "        为避免盲目复用其他服务，脚本已中止。可用 -LocalPort 18081 换个端口重试。" -ForegroundColor Red
+        exit 1
+    } elseif (Test-PortOpen -Port $LocalPort) {
+        Write-Host "[错误] 本地端口 $LocalPort 已被其他程序占用，且 /api/status 无 HTTP 响应。" -ForegroundColor Red
+        Write-Host "        查看占用进程：netstat -ano | findstr :$LocalPort" -ForegroundColor Red
+        Write-Host "        若那是一根残留的旧隧道（ssh 进程），先结束它；否则可用 -LocalPort 18081 换端口重试。" -ForegroundColor Red
+        exit 1
+    } else {
+        $destination = if ($SshConnectHost) { $SshConnectHost } else { $SshHost }
+        Write-Host "[1/3] 建立 SSH 隧道：127.0.0.1:${LocalPort} -> ${destination} 的 127.0.0.1:${RemoteApiPort}"
+        $sshProcess = Start-Process -FilePath $sshPath -ArgumentList $sshArgs -PassThru `
+            -WindowStyle Hidden -RedirectStandardError $sshErrorLog
+        $createdTunnel = $true
+
+        $deadline = (Get-Date).AddSeconds($ReadyTimeoutSec)
+        $tunnelStatus = 0
+        while ((Get-Date) -lt $deadline) {
+            if ($sshProcess.HasExited) { break }
+            $tunnelStatus = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 2000
+            if (Test-ApiReachable -Status $tunnelStatus) { break }
+            Start-Sleep -Milliseconds 500
+        }
+
+        if (-not (Test-ApiReachable -Status $tunnelStatus)) {
+            $detail = ""
+            if (Test-Path $sshErrorLog) {
+                $detail = (Get-Content $sshErrorLog -Raw -ErrorAction SilentlyContinue)
+            }
+            if ($sshProcess.HasExited) {
+                Write-Host "[错误] SSH 隧道建立失败：ssh 已退出（退出码 $($sshProcess.ExitCode)）。" -ForegroundColor Red
+            } else {
+                Write-Host "[错误] SSH 隧道在 ${ReadyTimeoutSec} 秒内未就绪。" -ForegroundColor Red
+                Stop-Process -Id $sshProcess.Id -Force -ErrorAction SilentlyContinue
+            }
+            if (-not [string]::IsNullOrWhiteSpace($detail)) {
+                Write-Host "ssh 输出：" -ForegroundColor Red
+                Write-Host $detail.Trim() -ForegroundColor Red
+            }
+            Write-Host "        检查 SSH 到 $destination 的连接，并确认生产 127.0.0.1:${RemoteApiPort} 正在运行。" -ForegroundColor Red
+            exit 1
+        }
+        Write-Host "        隧道就绪（端口可达，/api/status 返回 $tunnelStatus）" -ForegroundColor Green
+    }
+
+    # ---------- 2. 本机绑定令牌与子进程环境 ----------
+    $env:BOTHEART_API_URL = $apiBase
+    $token = Get-BotHeartDeviceToken -Path $deviceTokenPath -SshHost $SshHost
+    if ([string]::IsNullOrWhiteSpace($token)) {
+        # 未绑定设备保持手动认证，不继承其他电脑的明文环境令牌。
+        Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
+        Write-Warning "当前电脑未绑定服务器令牌，面板需要手动认证。"
+    } else {
+        $env:BOTHEART_API_TOKEN = $token
+        Write-Host "        已识别本机，自动填充已加密保存的令牌。" -ForegroundColor Green
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:BOTHEART_PANEL_URL)) {
+        Write-Warning "检测到 BOTHEART_PANEL_URL，但 BOTHEART_API_URL 优先级更高，本次使用远程代理模式。"
+    }
+
+    # ---------- 3. 启动桌面应用 ----------
+    Write-Host "[2/3] 启动 BotHeart.exe（远程模式：不启动 Docker / 本地后端 / NapCat）"
+    $exeProcess = Start-Process -FilePath $ExePath -PassThru
+    # 只探测管理读取，不重放任何业务请求；断网后保持窗口，联网后重建隧道。
+    $nextTunnelCheck = Get-Date
+    $failedChecks = 0
+    $connectionLost = $false
+    while (-not $exeProcess.WaitForExit(1000)) {
+        if ((Get-Date) -lt $nextTunnelCheck) { continue }
+        $nextTunnelCheck = (Get-Date).AddSeconds(5)
+        $status = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 2000
+        if (Test-ApiReachable -Status $status) {
+            $failedChecks = 0
+            if ($connectionLost) {
+                Write-Host "远程连接已恢复，可在面板刷新读取最新状态。" -ForegroundColor Green
+                $connectionLost = $false
+            }
+            continue
+        }
+        $failedChecks++
+        if (-not $connectionLost) {
+            Write-Warning "远程连接中断，正在等待网络恢复；不会重放业务请求。"
+            $connectionLost = $true
+        }
+        # 只终止本启动器拥有且连续探测失败的隧道，绝不回收借用的进程。
+        if ($createdTunnel -and $null -ne $sshProcess -and -not $sshProcess.HasExited) {
+            if ($failedChecks -lt 2) { continue }
+            Stop-Process -Id $sshProcess.Id -Force -ErrorAction SilentlyContinue
+            $sshProcess.WaitForExit()
+        }
+        # 端口仍被外部进程占用时等待，不能盲目接管或杀掉其他应用。
+        if (Test-PortOpen -Port $LocalPort) { continue }
+        if ($null -ne $sshProcess) { $sshProcess.Dispose() }
+        $sshProcess = Start-Process -FilePath $sshPath -ArgumentList $sshArgs -PassThru `
+            -WindowStyle Hidden -RedirectStandardError $sshErrorLog
+        $createdTunnel = $true
+        $failedChecks = 0
+    }
+    $exeExitCode = $exeProcess.ExitCode
+} finally {
+    # ---------- 4. 只回收本次创建的隧道 ----------
+    if ($createdTunnel -and $null -ne $sshProcess -and -not $sshProcess.HasExited) {
+        Write-Host "[3/3] 关闭本次启动的 SSH 隧道（复用的隧道不受影响）"
+        Stop-Process -Id $sshProcess.Id -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item $sshErrorLog -Force -ErrorAction SilentlyContinue
+}
+
+exit $exeExitCode

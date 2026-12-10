@@ -44,3 +44,7 @@ docs/ui-mockup/_ref/
 
 # 本地候选目录、缓存与验证数据
 /.tmp/
+
+# 本机桌面启动器与快捷方式（可能含个人服务器域名/IP，不入库）
+desktop/*.bat
+desktop/*.lnk

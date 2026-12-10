@@ -1,9 +1,9 @@
 """BotHeart 桌面应用：内嵌管理面板，免登录直接使用。
 
 职责：
-1. 探测后端（http://127.0.0.1:8080）；未运行时自动通过 docker compose 一键拉起。
-2. 读取面板鉴权 token 注入页面，免去每次网页登录。
-3. 以原生窗口打开管理面板（Windows WebView2）。
+1. 远程代理模式在本地提供静态面板，并转发远程 API；直接 URL 模式打开指定面板。
+2. 默认本地模式探测后端，未运行时通过 docker compose 拉起。
+3. 读取鉴权 token，以原生窗口打开面板（Windows WebView2）。
 
 开发运行：  .venv\\Scripts\\python.exe desktop\\desktop_app.py
 打包：      powershell -File desktop\\build.ps1（产物 desktop\\dist\\BotHeart.exe）
@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -26,6 +27,48 @@ def app_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def static_resource_dir() -> Path:
+    """冻结资源来自 PyInstaller 解包目录，不依赖 exe 邻近仓库。"""
+    root = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else app_root()
+    return root / "botheart" / "web" / "static"
+
+
+def make_panel_proxy(**kwargs):
+    if __package__:
+        from desktop.panel_proxy import PanelProxy
+    else:
+        from panel_proxy import PanelProxy
+    return PanelProxy(**kwargs)
+
+
+def remote_ready(api_url: str) -> bool:
+    import urllib.error
+
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(api_url.rstrip("/") + "/api/status", timeout=10) as response:
+            return response.status < 500
+    except urllib.error.HTTPError as exc:
+        return 400 <= exc.code < 500
+    except (OSError, ValueError):
+        return False
+
+
+def show_startup_error(hint: str) -> None:
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            messagebox.showerror("BotHeart 启动失败", hint)
+        finally:
+            root.destroy()
+    except Exception:
+        print(hint)
 
 
 def read_token() -> str:
@@ -206,35 +249,47 @@ def inject_token(window, token: str) -> None:
 
 
 def main() -> int:
-    import webview  # 延迟导入：未安装 pywebview 时给出明确提示
+    import webview
 
-    print(f"BotHeart 桌面应用 · 面板地址 {PANEL_URL}")
-    ok, hint = ensure_backend()
-    if not ok:
-        try:
-            import tkinter as tk
-            from tkinter import messagebox
+    api_url = os.environ.get("BOTHEART_API_URL", "").strip()
+    direct_url = os.environ.get("BOTHEART_PANEL_URL", "").strip().rstrip("/")
+    proxy = None
+    try:
+        if api_url:
+            try:
+                proxy = make_panel_proxy(
+                    static_dir=static_resource_dir(), api_url=api_url,
+                    port=int(os.environ.get("BOTHEART_PANEL_PORT", "8765")),
+                )
+                proxy.start()
+            except Exception:
+                show_startup_error("本地面板代理启动失败，请检查远程地址、静态资源与本地端口配置。")
+                return 1
+            if not remote_ready(api_url):
+                show_startup_error("远程服务不可用，请检查 SSH 隧道和服务器状态。")
+                return 1
+            panel_url = proxy.url
+            token = os.environ.get("BOTHEART_API_TOKEN", "").strip() or read_token()
+        elif direct_url:
+            panel_url = direct_url
+            token = read_token()
+        else:
+            ok, hint = ensure_backend()
+            if not ok:
+                show_startup_error(hint)
+                return 1
+            panel_url = PANEL_URL
+            token = read_token()
 
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showerror("BotHeart 启动失败", hint)
-            root.destroy()
-        except Exception:
-            print(hint)
-        return 1
-
-    token = read_token()
-    window = webview.create_window(
-        "BotHeart — 有心的 AI 家人",
-        PANEL_URL,
-        width=1280,
-        height=840,
-        min_size=(960, 640),
-    )
-    # 闭包传参：pywebview 的 start(func, args) 只支持一个位置参数，
-    # 直接把 (window, token) 传入会被解析为 (func, args, localization)，token 会丢失
-    webview.start(lambda: inject_token(window, token))
-    return 0
+        window = webview.create_window(
+            "BotHeart — 有心的 AI 家人", panel_url,
+            width=1280, height=840, min_size=(960, 640),
+        )
+        webview.start(lambda: inject_token(window, token))
+        return 0
+    finally:
+        if proxy is not None:
+            proxy.stop()
 
 
 if __name__ == "__main__":
