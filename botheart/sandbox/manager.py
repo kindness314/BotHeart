@@ -68,6 +68,7 @@ class SandboxManager(DockerBackend):
             raise
 
     async def _check_health(self) -> None:
+        rev = getattr(self, "_readiness_revision", 0)
         try:
             if self._session is None or self._session.closed:
                 token = await asyncio.to_thread(self._read_token)
@@ -85,10 +86,13 @@ class SandboxManager(DockerBackend):
                 self._ready = False
                 self.unavailable_reason = '执行服务协议版本过旧，请重建 sandbox-executor 镜像'
                 return
+            if getattr(self, "_readiness_revision", 0) != rev:
+                return
             self._ready = data["available"]
             self.unavailable_reason = "" if self._ready else "gVisor 执行服务未就绪"
         except (OSError, ValueError, RecursionError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
             self._ready = False
+            self._readiness_revision = getattr(self, "_readiness_revision", 0) + 1
             self.unavailable_reason = f"gVisor 执行服务健康检查失败（{type(exc).__name__}）"
             log.warning("%s", self.unavailable_reason)
 
@@ -105,6 +109,7 @@ class SandboxManager(DockerBackend):
             await super().stop()
             return
         self._ready = False
+        self._readiness_revision = getattr(self, "_readiness_revision", 0) + 1
         health_task, self._health_task = self._health_task, None
         if health_task is not None and health_task is not asyncio.current_task():
             health_task.cancel()

@@ -4,7 +4,6 @@ import json
 _AUTO = {
     "calc": frozenset({"calculate"}),
     "github_read": frozenset({"github_repository", "github_latest_release", "github_recent_releases"}),
-    "github_invite": frozenset({"github_join_team"}),
     "github_watch": frozenset({"github_monitor_status"}),
     "public_reader": frozenset({"public_fetch"}),
     "web_search": frozenset({"web_search"}),

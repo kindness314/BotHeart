@@ -593,10 +593,14 @@ def create_app(service: Executor | None = None) -> FastAPI:
             raise HTTPException(429, "Executor is busy")
         async with admission:
             body = bytearray()
-            async for chunk in request.stream():
-                if len(body) + len(chunk) > REQUEST_BODY_LIMIT:
-                    raise HTTPException(413, "Request body is too large")
-                body.extend(chunk)
+            try:
+                async with asyncio.timeout(5.0):
+                    async for chunk in request.stream():
+                        if len(body) + len(chunk) > REQUEST_BODY_LIMIT:
+                            raise HTTPException(413, "Request body is too large")
+                        body.extend(chunk)
+            except TimeoutError as exc:
+                raise HTTPException(408, "Request upload timed out") from exc
             try:
                 payload = ExecuteRequest.model_validate_json(body)
             except ValidationError as exc:

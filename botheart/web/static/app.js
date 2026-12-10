@@ -910,12 +910,17 @@ $("#btnRefreshStatus").addEventListener("click", () => {
   loadStatus();
 });
 
-/* 导出数据备份：带鉴权下载 JSON */
+/* 导出数据备份：带鉴权下载 JSON 并校验完整标记 */
 $("#btnExport").addEventListener("click", async () => {
   try {
     const r = await fetch("/api/export", { headers: token ? { Authorization: "Bearer " + token } : {} });
+    if (r.status === 401) { showLogin(); throw new Error("请先登录管理面板"); }
     if (!r.ok) throw new Error("导出失败（HTTP " + r.status + "）");
-    const blob = await r.blob();
+    const text = await r.text();
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { throw new Error("导出流不完整或 JSON 已截断"); }
+    if (!parsed || parsed.complete !== true) throw new Error("导出数据未包含完整结束标记");
+    const blob = new Blob([text], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "botheart-backup-" + new Date().toISOString().slice(0, 10) + ".json";

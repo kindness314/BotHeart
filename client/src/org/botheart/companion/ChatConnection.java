@@ -187,5 +187,11 @@ record ChatConnection(String origin, String token, String identity) {
     static void clear(Context context) {
         MailAlertJob.disable(context);
         context.getSharedPreferences("chat_device", Context.MODE_PRIVATE).edit().clear().apply();
+        try {
+            var store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (store.containsAlias(KEY)) store.deleteEntry(KEY);
+        } catch (Exception ignored) {
+        }
     }
 }

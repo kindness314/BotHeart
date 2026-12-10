@@ -7,7 +7,7 @@ import time
 from botheart import config
 from botheart.agent.reading.archive_sources import archive_work_ids
 from botheart.core.json_reply import parse_json_object
-from botheart.plugins.builtin.autonomous_reading import _autonomous_reading
+from botheart.plugins.builtin.autonomous_reading import _run_reading_action
 
 _LAST_RUN_KEY = "reading:autonomous:last_attempt"
 _DAY_SECONDS = 24 * 60 * 60
@@ -30,7 +30,6 @@ async def run_autonomous_reading(ctx) -> None:
              if (work.id in available or work.id in viewpoints) and positions.get(work.id) != "done"]
     if not works:
         return
-    await ctx.db.kv_set(_LAST_RUN_KEY, str(now))
     listing = "\n".join(f"{w.id}: {w.title}／{w.author}（{'文本归档' if w.id in available else '抽取观点'}）" for w in works)
     prompt = (
         "你可以选择现在是否查看一部作品的已有材料，也可以选择暂不阅读。"
@@ -43,6 +42,7 @@ async def run_autonomous_reading(ctx) -> None:
         session_id="reading:autonomous:choose",
         thinking_disabled=True,
     )
+    await ctx.db.kv_set(_LAST_RUN_KEY, str(now))
     try:
         choice = parse_json_object(raw)
     except (TypeError, ValueError) as exc:
@@ -62,8 +62,9 @@ async def run_autonomous_reading(ctx) -> None:
         return
     position = int(positions.get(work_id, "0"))
     source = "archive" if work_id in available else "viewpoints"
-    result = json.loads(await _autonomous_reading(ctx, action="reflect", work_id=work_id,
-                                                  source=source, offset=position, question=question))
+    result = json.loads(await _run_reading_action(ctx, action="reflect", work_id=work_id,
+                                                  source=source, offset=position, question=question,
+                                                  trusted_internal=True))
     if "error" in result:
         await service.store.add_event(kind="autonomous_failed", work_id=work_id, detail=result["error"][:200])
     else:

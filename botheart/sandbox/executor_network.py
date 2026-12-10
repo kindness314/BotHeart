@@ -138,7 +138,7 @@ class TaskNetwork:
   iifname "{self.host}" ct state invalid drop
   iifname "{self.host}" ct state new,established,related accept
   iifname "{self.host}" drop
-  oifname "{self.host}" iifname "{external}" ct state established,related accept
+  oifname "{self.host}" iifname "{external}" ip daddr {self.peer_ip} ct state established,related accept
   oifname "{self.host}" drop
  }}
 }}
@@ -169,16 +169,30 @@ table ip {self.table} {{
 
     async def destroy(self):
         errors = []
-        # Remove connectivity first; independently attempt every deletion.
-        for args in (("ip", "link", "delete", self.host),
-                     ("ip", "netns", "delete", self.name),
-                     ("nft", "delete", "table", "inet", self.table),
-                     ("nft", "delete", "table", "ip", self.table)):
+        veth_removed = True
+        # Remove connectivity first; only remove nftables after veth is confirmed gone (never fail-open).
+        for idx, args in enumerate((("ip", "link", "delete", self.host),
+                                    ("ip", "netns", "delete", self.name))):
             try:
                 await command(*args)
             except Exception as exc:
                 message = str(exc)
                 if not any(text in message for text in ("No such", "Cannot find", "does not exist")):
                     errors.append(message)
+                    if idx == 0:
+                        veth_removed = False
+                        try:
+                            await command("ip", "link", "set", self.host, "down")
+                        except Exception:
+                            pass
+        if veth_removed:
+            for args in (("nft", "delete", "table", "inet", self.table),
+                         ("nft", "delete", "table", "ip", self.table)):
+                try:
+                    await command(*args)
+                except Exception as exc:
+                    message = str(exc)
+                    if not any(text in message for text in ("No such", "Cannot find", "does not exist")):
+                        errors.append(message)
         if errors:
             raise RuntimeError("; ".join(errors))

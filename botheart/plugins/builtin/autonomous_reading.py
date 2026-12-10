@@ -52,27 +52,15 @@ async def _material(service, work, source: str, offset: int) -> dict:
     raise ValueError("source 必须是 local、archive 或 viewpoints")
 
 
-@plugin.tool(
-    "autonomous_reading",
-    description=("浏览书目，阅读用户自备材料、既有文本归档或数据库观点，并保存自己的回应。"
-                 "归档来源需核验；数据库观点不是原文。不会修改人格或批准总结。"),
-    parameters={
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["catalog", "read", "reflect"],
-                       "description": "catalog 浏览书目；read 读取材料；reflect 读取材料并保存回应"},
-            "work_id": {"type": "string", "description": "书目中的作品 ID"},
-            "source": {"type": "string", "enum": ["local", "archive", "viewpoints"],
-                       "description": "local 用户材料；archive 既有文本归档；viewpoints 数据库抽取观点"},
-            "offset": {"type": "integer", "minimum": 0, "description": "材料序号，从 0 开始"},
-            "question": {"type": "string", "description": "reflect 时可选的问题"},
-        },
-        "required": ["action"],
-    },
-)
-async def _autonomous_reading(
-    ctx: PluginContext, action: str = "", work_id: str = "", source: str = "",
-    offset: int = 0, question: str = "",
+async def _run_reading_action(
+    ctx: PluginContext,
+    *,
+    action: str = "",
+    work_id: str = "",
+    source: str = "",
+    offset: int = 0,
+    question: str = "",
+    trusted_internal: bool = False,
 ) -> str:
     if not config.settings.reading_enabled:
         return _json(error="阅读功能已关闭")
@@ -86,8 +74,9 @@ async def _autonomous_reading(
                             for w in works])
     if action not in {"read", "reflect"}:
         return _json(error="action 必须是 catalog、read 或 reflect")
-    if action == "reflect" and (ctx.msg is None or not await ctx.is_owner(ctx.msg)):
-        return _json(error="仅拥有者可发起阅读反思")
+    needs_owner = action == "reflect" or source in {"local", "archive"}
+    if needs_owner and not trusted_internal and (ctx.msg is None or not await ctx.is_owner(ctx.msg)):
+        return _json(error="仅拥有者可发起阅读反思或读取本地/归档原文")
     if not isinstance(work_id, str) or work_id not in service.catalog:
         return _json(error="书目中没有此作品")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
@@ -120,3 +109,31 @@ async def _autonomous_reading(
         return _json(error=str(exc))
     except Exception as exc:
         return _json(error=f"阅读或保存回应失败：{type(exc).__name__}")
+
+
+@plugin.tool(
+    "autonomous_reading",
+    description=("浏览书目，阅读用户自备材料、既有文本归档或数据库观点，并保存自己的回应。"
+                 "归档来源需核验；数据库观点不是原文。不会修改人格或批准总结。"),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["catalog", "read", "reflect"],
+                       "description": "catalog 浏览书目；read 读取材料；reflect 读取材料并保存回应"},
+            "work_id": {"type": "string", "description": "书目中的作品 ID"},
+            "source": {"type": "string", "enum": ["local", "archive", "viewpoints"],
+                       "description": "local 用户材料；archive 既有文本归档；viewpoints 数据库抽取观点"},
+            "offset": {"type": "integer", "minimum": 0, "description": "材料序号，从 0 开始"},
+            "question": {"type": "string", "description": "reflect 时可选的问题"},
+        },
+        "required": ["action"],
+    },
+)
+async def _autonomous_reading(
+    ctx: PluginContext, action: str = "", work_id: str = "", source: str = "",
+    offset: int = 0, question: str = "",
+) -> str:
+    return await _run_reading_action(
+        ctx, action=action, work_id=work_id, source=source,
+        offset=offset, question=question, trusted_internal=False,
+    )

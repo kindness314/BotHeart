@@ -463,6 +463,7 @@ class DockerBackend:
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges"],
                 read_only=True,
+                **(dict(cgroupns="private") if enforce_limits else {}),
                 tmpfs={"/tmp": "rw,nosuid,nodev,mode=1777,size=256m"},
                 environment={"HOME": "/tmp", "OPENBLAS_NUM_THREADS": "4", "OMP_NUM_THREADS": "4"},
                 ulimits=[

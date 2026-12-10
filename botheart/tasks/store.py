@@ -161,6 +161,7 @@ class TaskStore:
         assignee_person_id: str | None = None,
         query_text: str = "",
         include_cancelled: bool = True,
+        visible_for: tuple[str, str] | None = None,
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -181,6 +182,17 @@ class TaskStore:
         if not include_cancelled:
             clauses.append("status != ?")
             params.append(STATUS_CANCELLED)
+        if visible_for is not None:
+            channel_key, person_id = visible_for
+            sub = ["COALESCE(source_channel,'') NOT LIKE '%:private:%'"]
+            if channel_key:
+                sub.append("source_channel=?")
+                params.append(channel_key)
+            if person_id:
+                sub.append("(COALESCE(assignee_person_id,'')<>'' AND assignee_person_id=?)")
+                sub.append("(COALESCE(created_by,'')<>'' AND created_by=?)")
+                params.extend([person_id, person_id])
+            clauses.append("(" + " OR ".join(sub) + ")")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 
@@ -190,8 +202,9 @@ class TaskStore:
         assignee_person_id: str | None = None,
         query_text: str = "",
         include_cancelled: bool = True,
+        visible_for: tuple[str, str] | None = None,
     ) -> int:
-        where, params = self._task_filter(status, assignee_person_id, query_text, include_cancelled)
+        where, params = self._task_filter(status, assignee_person_id, query_text, include_cancelled, visible_for)
         row = await self.db.query_one("SELECT COUNT(*) AS c FROM tasks" + where, tuple(params))
         return int(row["c"]) if row else 0
 
@@ -228,10 +241,11 @@ class TaskStore:
         assignee_person_id: str | None = None,
         query_text: str = "",
         include_cancelled: bool = True,
+        visible_for: tuple[str, str] | None = None,
         limit: int = 200,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        where, params = self._task_filter(status, assignee_person_id, query_text, include_cancelled)
+        where, params = self._task_filter(status, assignee_person_id, query_text, include_cancelled, visible_for)
         sql = "SELECT * FROM tasks" + where + _TASK_ORDER + " LIMIT ? OFFSET ?"
         params.extend((max(1, min(int(limit), 100000)), max(0, int(offset))))
         rows = await self.db.query(sql, tuple(params))

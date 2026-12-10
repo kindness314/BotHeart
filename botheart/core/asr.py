@@ -6,8 +6,10 @@
 """
 from __future__ import annotations
 
-from pathlib import Path
 import asyncio
+import ipaddress
+import socket
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -19,6 +21,48 @@ from botheart.guardrails import GuardrailBlocked, get_guardrails
 log = get_logger(__name__)
 
 _MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 与 whisper 类接口的常见上限对齐
+
+
+def _is_public_http_url(raw_url: str) -> bool:
+    """仅允许指向公网 IP 的 http/https URL，阻断内网/回环/元数据 SSRF。"""
+    parsed = urlsplit(raw_url.strip())
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            if not ipaddress.ip_address(addr).is_global:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _is_allowed_local_audio(raw_path: str) -> Path | None:
+    """本地音频路径必须位于 data_dir 内，防任意文件读取。"""
+    cleaned = raw_path.strip()
+    if cleaned.lower().startswith("file://"):
+        cleaned = cleaned[7:]
+    if not cleaned:
+        return None
+    try:
+        resolved = Path(cleaned).resolve()
+        allowed_root = Path(settings.data_dir).resolve()
+        if not resolved.is_relative_to(allowed_root):
+            log.warning("拒绝读取 data_dir 之外的本地音频路径: %s", resolved)
+            return None
+        return resolved
+    except OSError:
+        return None
 
 
 async def transcribe_voice(client, file_id: str) -> str | None:
@@ -57,19 +101,28 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
     url = data.get("url") or ""
     try:
         if path and not path.startswith("http"):
-            p = Path(path.replace("file://", ""))
-            # 同步 stat/read 最大 25MB：放线程池，避免阻塞事件循环
+            # 同步 resolve/stat/read 最大 25MB：放线程池并限定 data_dir 边界
             def _read_local() -> bytes | None:
-                if p.exists() and p.stat().st_size <= _MAX_AUDIO_BYTES:
+                p = _is_allowed_local_audio(path)
+                if p is not None and p.is_file() and p.stat().st_size <= _MAX_AUDIO_BYTES:
                     return p.read_bytes()
                 return None
             return await asyncio.to_thread(_read_local)
-        if url or path.startswith("http"):
-            source = urlsplit(url or path)
+        remote_url = url or (path if path.startswith("http") else "")
+        if remote_url:
+            if not await asyncio.to_thread(_is_public_http_url, remote_url):
+                log.warning("拒绝下载非公网音频 URL: %s", file_id)
+                return None
+            source = urlsplit(remote_url)
             provider = f"{source.scheme}://{source.netloc}"
             async with get_guardrails().request(provider, operation="audio_download", billable=False):
                 async with aiohttp.ClientSession() as s:
-                    async with s.get(url or path, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    async with s.get(
+                        remote_url,
+                        allow_redirects=False,
+                        headers={"Accept-Encoding": "identity"},
+                        timeout=aiohttp.ClientTimeout(total=15),
+                    ) as r:
                         if r.status == 200:
                             # 流式读取并硬性截断，避免全量读入超大文件。
                             buf = bytearray()

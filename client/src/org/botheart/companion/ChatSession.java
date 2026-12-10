@@ -589,7 +589,24 @@ final class ChatSession {
         status = "设备授权已失效，请重新配对。";
     }
 
+    private static void deleteTree(java.io.File target) {
+        if (target == null || !target.exists()) return;
+        java.io.File[] children = target.listFiles();
+        if (children != null) {
+            for (java.io.File child : children) deleteTree(child);
+        }
+        target.delete();
+    }
+
     private void unpair() {
+        String previousScope = scope;
+        if (conversation != null) {
+            conversation.edit().clear().apply();
+        } else if (previousScope != null && !previousScope.isEmpty()) {
+            context.getSharedPreferences("chat_conversation_" + previousScope, Context.MODE_PRIVATE).edit().clear().apply();
+        }
+        deleteTree(new java.io.File(context.getCacheDir(), "chat-viewers"));
+        deleteTree(new java.io.File(context.getFilesDir(), "chat-drafts"));
         ChatConnection.clear(context);
         connection = null;
         conversation = null;

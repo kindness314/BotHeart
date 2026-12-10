@@ -223,11 +223,19 @@ async def test_semantic_approval_keeps_identity_and_decision_checks(approval, ow
     await approval.request('tool', {'private': 'fixture-only secret'}, group('one'), 'member', '成员')
     item, = await approval.list(status='pending')
     channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
-    text = '这项我看过了，按这个执行吧。'
+    # 不带审批号的自由文本不得调用语义分类或自动放行，防止普通私聊误批群内他人高危请求
+    unaddressed = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人',
+                              raw_text='这项我看过了，按这个执行吧。')
+    noop_classify = AsyncMock(return_value='APPROVE')
+    rule, = plugin.rules
+    await rule.fn(SimpleNamespace(approval=approval, is_owner=AsyncMock(return_value=True), llm=SimpleNamespace(chat=noop_classify)), unaddressed)
+    noop_classify.assert_not_awaited()
+    assert (await approval.get(item['id']))['status'] == 'pending'
+
+    text = f"这项 {item['id']} 我看过了，按这个执行吧。"
     msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人', raw_text=text)
     classify = AsyncMock(side_effect=result if isinstance(result, Exception) else None, return_value=result)
     ctx = SimpleNamespace(approval=approval, is_owner=AsyncMock(side_effect=owner_checks), llm=SimpleNamespace(chat=classify))
-    rule, = plugin.rules
     await rule.fn(ctx, msg)
     assert (await approval.get(item['id']))['status'] == expected
     if owner_checks[0]:
@@ -244,7 +252,7 @@ async def test_semantic_consent_never_switches_to_new_pending_item(approval):
     await approval.request('first', {}, group('one'), 'member', '成员')
     first, = await approval.list(status='pending')
     msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人',
-                      raw_text='这个我看过了，可以按原样执行。')
+                      raw_text=f"这个 {first['id']} 我看过了，可以按原样执行。")
 
     async def classify(*args, **kwargs):
         assert await approval.decide(first['id'], 'reject', 'owner')

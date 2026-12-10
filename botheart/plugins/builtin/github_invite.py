@@ -120,8 +120,10 @@ async def _invite(ctx: PluginContext, username: str, msg=None) -> dict:
         return _result("request_error", "GitHub 查询未完成，本次没有发送邀请，请稍后再试。")
 
 
-@plugin.command("加入开发部", aliases=("加入github",), description=f"申请加入 {_ORG}/{_TEAM}：/加入开发部 GitHub用户名")
+@plugin.command("加入开发部", aliases=("加入github",), description=f"申请加入 {_ORG}/{_TEAM}：/加入开发部 GitHub用户名", permission="owner")
 async def _join_command(ctx: PluginContext, msg, args: str) -> str:
+    if not await ctx.is_owner(msg):
+        return "仅拥有者可通过命令直接发出开发部团队邀请。"
     if not args.strip():
         return "用法：/加入开发部 你的GitHub用户名（例如 /加入开发部 octocat）"
     return (await _invite(ctx, args, msg))["message"]

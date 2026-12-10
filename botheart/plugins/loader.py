@@ -39,6 +39,8 @@ class PluginLoader:
         self._plugins: dict[str, BotPlugin] = {}  # 插件名 -> 实例
         self._modules: dict[str, ModuleType] = {}  # 插件名 -> 模块
         self._paths: dict[str, tuple[str, Path]] = {}  # 插件名 -> (导入名, 文件路径)
+        self._builtin_names: set[str] = set()  # 内置插件名（禁止用户插件同名劫持）
+        self._reload_lock = asyncio.Lock()
         self._enabled: dict[str, bool] = {}  # 插件名 -> 是否启用（内存缓存）
         self._setup_errors: dict[str, str] = {}
         self.session_policy = PluginSessionPolicy(db)
@@ -108,6 +110,20 @@ class PluginLoader:
             raise
         return module
 
+    def _conflicting_tool_name(self, plugin: BotPlugin, *, ignore_plugin: str = "") -> str | None:
+        existing: set[str] = set()
+        for pname, other in self._plugins.items():
+            if pname == ignore_plugin:
+                continue
+            for t in other.tools:
+                existing.add(t.name)
+        seen_in_self: set[str] = set()
+        for t in plugin.tools:
+            if t.name in existing or t.name in seen_in_self:
+                return t.name
+            seen_in_self.add(t.name)
+        return None
+
     async def _load_one(self, import_name: str, path: Path) -> None:
         """导入单个模块并注册其中的 plugin 实例。"""
         try:
@@ -121,12 +137,23 @@ class PluginLoader:
         if not isinstance(plugin, BotPlugin):
             log.warning("跳过 %s：未找到 plugin 全局变量", path)
             return
+        is_builtin = import_name.startswith("botheart.plugins.builtin.")
+        if not is_builtin and plugin.name in self._builtin_names:
+            log.error("拒绝加载用户插件 %s：不允许覆盖内置插件名 '%s'", path, plugin.name)
+            sys.modules.pop(import_name, None)
+            return
+        if dup := self._conflicting_tool_name(plugin, ignore_plugin=plugin.name):
+            log.error("拒绝加载插件 %s（%s）：工具名 '%s' 与已加载插件冲突", plugin.name, path, dup)
+            sys.modules.pop(import_name, None)
+            return
         # 首次登记 plugin_state（默认启用）
         await self.db.execute(
             "INSERT OR IGNORE INTO plugin_state(plugin, enabled) VALUES(?, 1)",
             (plugin.name,),
         )
         enabled = await self._is_enabled(plugin.name)
+        if is_builtin:
+            self._builtin_names.add(plugin.name)
         self._plugins[plugin.name] = plugin
         self._modules[plugin.name] = module
         self._paths[plugin.name] = (import_name, path)
@@ -203,25 +230,37 @@ class PluginLoader:
             log.info("插件已禁用: %s", name)
 
     async def reload(self, name: str) -> None:
-        """重新加载插件（源码热更新后调用）。"""
-        if name not in self._plugins:
-            raise KeyError(f"未知插件: {name}")
-        plugin = self._plugins[name]
-        import_name, path = self._paths[name]
-        enabled = self._enabled.get(name, True)
-        module = self._import_module(import_name, path)
-        new_plugin = getattr(module, "plugin", None)
-        if not isinstance(new_plugin, BotPlugin) or new_plugin.name != name:
-            sys.modules[import_name] = self._modules[name]
-            raise ValueError(f"插件 {name} 重载后缺少同名 plugin 实例")
-        if enabled and name not in self._setup_errors:
-            await self._teardown_plugin(plugin)
-        self._plugins[name] = new_plugin
-        self._modules[name] = module
-        if enabled and not await self._setup_plugin(new_plugin):
-            return
-        await self._emit(EVENT_PLUGIN_LOADED, name)
-        log.info("插件已重载: %s", name)
+        """重新加载插件（源码热更新后调用，串行加锁且 setup 失败自动回滚）。"""
+        async with self._reload_lock:
+            if name not in self._plugins:
+                raise KeyError(f"未知插件: {name}")
+            old_plugin = self._plugins[name]
+            old_module = self._modules[name]
+            import_name, path = self._paths[name]
+            enabled = self._enabled.get(name, True)
+            module = self._import_module(import_name, path)
+            new_plugin = getattr(module, "plugin", None)
+            if not isinstance(new_plugin, BotPlugin) or new_plugin.name != name:
+                sys.modules[import_name] = old_module
+                raise ValueError(f"插件 {name} 重载后缺少同名 plugin 实例")
+            if dup := self._conflicting_tool_name(new_plugin, ignore_plugin=name):
+                sys.modules[import_name] = old_module
+                raise ValueError(f"插件 {name} 重载失败：工具名 '{dup}' 冲突")
+            had_setup_error = name in self._setup_errors
+            if enabled and not had_setup_error:
+                await self._teardown_plugin(old_plugin)
+            self._plugins[name] = new_plugin
+            self._modules[name] = module
+            if enabled and not await self._setup_plugin(new_plugin):
+                # 回滚旧插件实例，避免热重载失败让原插件永久失联
+                self._plugins[name] = old_plugin
+                self._modules[name] = old_module
+                sys.modules[import_name] = old_module
+                if not had_setup_error:
+                    await self._setup_plugin(old_plugin)
+                return
+            await self._emit(EVENT_PLUGIN_LOADED, name)
+            log.info("插件已重载: %s", name)
 
     async def watch(self) -> None:
         """监听用户插件目录，文件变更自动重载对应插件（watchfiles，可选）。"""

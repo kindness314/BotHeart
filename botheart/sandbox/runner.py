@@ -15,12 +15,15 @@
 """
 
 import base64
+import itertools
 import json
 import mimetypes
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 
 # 各输出流截断上限（字节）
 MAX_OUTPUT = 64 * 1024
@@ -50,27 +53,91 @@ def truncate(text: str) -> str:
     return data[:MAX_OUTPUT].decode("utf-8", errors="ignore")
 
 
+MAX_SCAN_ENTRIES = 1024
+
+
+def _read_bounded_stream(stream, buf: bytearray, limit: int) -> None:
+    """增量排空子进程管道，超出上限后继续丢弃避免子进程阻塞且防止 OOM。"""
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            remaining = limit - len(buf)
+            if remaining > 0:
+                buf.extend(chunk[:remaining])
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 def collect_files(out_dir: str) -> list[dict]:
-    """收集任务产出文件为 base64 列表；超限文件跳过。"""
+    """收集任务产出文件为 base64 列表；使用 dir_fd + O_NOFOLLOW + fstat 防符号链接 TOCTOU。"""
     files: list[dict] = []
     total = 0
     if not os.path.isdir(out_dir):
         return files
-    for name in sorted(os.listdir(out_dir)):
-        if len(files) >= MAX_FILES or total >= MAX_TOTAL_BYTES:
-            break
-        path = os.path.join(out_dir, name)
-        if os.path.islink(path) or not os.path.isfile(path):
-            # islink 先拦:符号链接可把容器内任意文件(/proc、/etc)打包外带
-            continue
-        size = os.path.getsize(path)
-        if size == 0 or size > MAX_FILE_BYTES or total + size > MAX_TOTAL_BYTES:
-            continue
-        with open(path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode("ascii")
-        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        files.append({"name": name, "b64": b64, "mime": mime})
-        total += size
+    use_dir_fd = hasattr(os, "O_DIRECTORY") and os.name == "posix"
+    dir_fd = None
+    try:
+        if use_dir_fd:
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+            dir_fd = os.open(out_dir, dir_flags)
+            with os.scandir(dir_fd) as it:
+                names = sorted(entry.name for entry in itertools.islice(it, MAX_SCAN_ENTRIES))
+        else:
+            with os.scandir(out_dir) as it:
+                names = sorted(entry.name for entry in itertools.islice(it, MAX_SCAN_ENTRIES))
+    except OSError:
+        if dir_fd is not None:
+            os.close(dir_fd)
+        return files
+
+    try:
+        for name in names:
+            if len(files) >= MAX_FILES or total >= MAX_TOTAL_BYTES:
+                break
+            if "/" in name or "\\" in name or name in (".", ".."):
+                continue
+            try:
+                if use_dir_fd and dir_fd is not None:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    fd = os.open(name, flags, dir_fd=dir_fd)
+                else:
+                    path = os.path.join(out_dir, name)
+                    if os.path.islink(path):
+                        continue
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                size = st.st_size
+                if size == 0 or size > MAX_FILE_BYTES or total + size > MAX_TOTAL_BYTES:
+                    continue
+                with os.fdopen(fd, "rb", closefd=True) as f:
+                    fd = -1
+                    raw = f.read(MAX_FILE_BYTES + 1)
+                if not raw or len(raw) > MAX_FILE_BYTES or total + len(raw) > MAX_TOTAL_BYTES:
+                    continue
+                b64 = base64.b64encode(raw).decode("ascii")
+                mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                files.append({"name": name, "b64": b64, "mime": mime})
+                total += len(raw)
+            except OSError:
+                continue
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
     return files
 
 
@@ -87,21 +154,27 @@ def run_task(task: dict) -> dict:
     try:
         proc = subprocess.Popen(
             [sys.executable, '-I', '-c', _PREAMBLE + code],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=env,
             start_new_session=True,  # 独立进程组：结束时整组清理，孙进程不残留
         )
+        out_buf = bytearray()
+        err_buf = bytearray()
+        t_out = threading.Thread(target=_read_bounded_stream, args=(proc.stdout, out_buf, MAX_OUTPUT), daemon=True)
+        t_err = threading.Thread(target=_read_bounded_stream, args=(proc.stderr, err_buf, MAX_OUTPUT), daemon=True)
+        t_out.start()
+        t_err.start()
         try:
-            out, err = proc.communicate(timeout=timeout)
+            proc.wait(timeout=timeout)
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
             result = {
                 "id": task_id,
                 "ok": proc.returncode == 0,
-                "stdout": truncate(out),
-                "stderr": truncate(err),
+                "stdout": out_buf.decode("utf-8", errors="replace"),
+                "stderr": err_buf.decode("utf-8", errors="replace"),
                 "error": None,
             }
         except subprocess.TimeoutExpired:

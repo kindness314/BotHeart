@@ -365,6 +365,8 @@ async def _task_page(ctx: PluginContext, status: str = "", page: int = 1,
         limit = 15
     source_channel_key = msg.channel.key() if image_delivery else None
     reader = await _member_read(ctx, msg)
+    if reader is not None:
+        filters["visible_for"] = (reader.channel_key, reader.person_id)
     if image_delivery:
         if ctx.msg is not msg or msg.channel.key() != source_channel_key:
             return _read_error(mode, "任务板图片未发送：触发会话已发生变化。", retry=False)
@@ -587,6 +589,10 @@ async def _detail(ctx: PluginContext, task_id: str, mode: str = "command") -> st
     events = await store.events(task["id"], limit=5)
     reader = await _member_read(ctx, getattr(ctx, 'msg', None))
     if reader is not None:
+        src = task.get("source_channel") or ""
+        is_own = bool(reader.person_id) and reader.person_id in (task.get("assignee_person_id"), task.get("created_by"))
+        if ":private:" in src and src != reader.channel_key and not is_own:
+            return _read_error(mode, f"找不到任务 {task_id}")
         task = reader.task(task, keep_own_id=mode == "data")
         events = [reader.event(event) for event in events]
     if mode == "data":

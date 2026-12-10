@@ -192,7 +192,7 @@ async def test_schedule_and_update_parse_wall_time_in_configured_timezone(schedu
     assert row['run_at'] == datetime(2099, 11, 30, 1, 0, tzinfo=timezone.utc).timestamp()
 
 
-async def test_group_reminder_policy_observes_without_blocking(scheduler, caplog):
+async def test_group_reminder_policy_enforces_quota_and_ownership(scheduler):
     from botheart.plugins.base import PluginContext
     from botheart.schemas.message import ChatMessage
 
@@ -212,22 +212,20 @@ async def test_group_reminder_policy_observes_without_blocking(scheduler, caplog
     ctx.person_id_of = resolve
     ctx.is_owner_fn = is_owner
     use_member('member-a')
-    for index in range(6):
+    for index in range(5):
         assert '已登记' in await reminder._schedule(ctx, content=f'提醒 {index}', delay_minutes=10)
-    assert caplog.text.count('would_deny action=create reason=member_quota') == 1
+    sixth = await reminder._schedule(ctx, content='提醒 5', delay_minutes=10)
+    assert '上限' in sixth
     rows = await service.list_active(KEY)
+    assert len(rows) == 5
     assert {row['created_by_id'] for row in rows} == {'member-a'}
 
     use_member('member-b')
-    assert '已修改' in await reminder._manage(ctx, rows[0]['id'], 'update', content='新内容')
-    assert '已取消' in await reminder._cancel(ctx, rows[1]['id'])
-    assert 'would_deny action=update reason=not_creator' in caplog.text
-    assert 'would_deny action=cancel reason=not_creator' in caplog.text
+    assert '只能修改或取消自己创建的提醒' in await reminder._manage(ctx, rows[0]['id'], 'update', content='新内容')
+    assert '只能修改或取消自己创建的提醒' in await reminder._cancel(ctx, rows[1]['id'])
 
-    caplog.clear()
     use_member('owner')
     assert '已取消' in await reminder._cancel(ctx, rows[2]['id'])
-    assert 'would_deny' not in caplog.text
 
 
 async def test_companion_reminders_manage_the_calling_devices_paired_qq_channel(scheduler):

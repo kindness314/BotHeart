@@ -79,7 +79,9 @@ async def approve_by_message(ctx, msg) -> str | None:
     else:
         items = await ctx.approval.list(status='pending', limit=2)
     if not exact_consent:
-        if not items or not await _explicit_consent(ctx, text) or not await ctx.is_owner(msg):
+        # 语义同意仅允许在消息中明确指明审批号 ap_xxxxxxxxxx 时触发，
+        # 避免主人普通私聊被误判为批准群内他人发起的待审高危操作。
+        if not aid or not items or not await _explicit_consent(ctx, text) or not await ctx.is_owner(msg):
             return None
     if not items:
         return f'审批单 {aid} 不存在或已处理' if aid else '目前没有待审批的操作。'

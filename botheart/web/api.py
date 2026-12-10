@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -308,10 +309,18 @@ def _env_write(path: Path, env: dict[str, str]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
     try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    try:
         tmp.replace(path)
     except OSError:
         # Docker 挂载（如 bind mount）不支持原子替换（Device busy）→ 直接覆盖写
         path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -396,6 +405,56 @@ def _read_log_tail(path: Path, lines: int) -> str:
 _HTTP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"重定向已被拒绝（HTTP {code}）", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _validate_probe_url(
+    raw_url: str,
+    *,
+    allowed_schemes: set[str],
+    allow_loopback: bool = True,
+    allowed_internal_hosts: set[str] | None = None,
+) -> tuple[bool, str]:
+    """校验探测目标 URL：严格协议白名单并阻断内网/元数据 SSRF。"""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(raw_url.strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes:
+        return False, f"不支持的协议：{scheme or '空'}（仅允许 {'/'.join(sorted(allowed_schemes))}）"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "接口地址缺少有效主机名"
+    if allowed_internal_hosts and host in allowed_internal_hosts:
+        return True, ""
+    if allow_loopback and host in {"localhost", "127.0.0.1", "::1"}:
+        return True, ""
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if scheme in {"https", "wss"} else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        return False, "无法解析目标主机地址"
+    if not infos:
+        return False, "无法解析目标主机地址"
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False, "目标地址格式无效"
+        if ip.is_loopback and allow_loopback:
+            continue
+        if not ip.is_global:
+            return False, "出于安全限制，禁止探测私有内网或云元数据地址"
+    return True, ""
+
+
 async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str]:
     """探测 LLM 连通性：GET {base_url}/models（OpenAI 兼容标准端点）。
 
@@ -408,10 +467,13 @@ async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str
     url = base_url.rstrip("/") + "/models"
 
     def _sync_probe() -> tuple[bool, str]:
+        ok_url, err_msg = _validate_probe_url(url, allowed_schemes={"http", "https"}, allow_loopback=True)
+        if not ok_url:
+            return False, err_msg
         get_guardrails().check_open()
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA})
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
@@ -420,7 +482,8 @@ async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str
                 return False, "该接口不支持 /models 查询（HTTP 404），可用「测试对话」页直接验证"
             return False, f"接口返回错误（HTTP {exc.code}）"
         except Exception as exc:
-            return False, f"连接失败：{exc}"
+            log.warning("探测 LLM 失败: %s", type(exc).__name__)
+            return False, f"连接失败（{type(exc).__name__}）"
         models = data.get("data") or []
         names = [str(m.get("id")) for m in models if isinstance(m, dict) and m.get("id")][:5]
         detail = f"：{', '.join(names)}" + ("…" if len(models) > 5 else "") if names else ""
@@ -437,10 +500,13 @@ async def _fetch_llm_models(base_url: str, api_key: str) -> tuple[bool, list[str
     url = base_url.rstrip("/") + "/models"
 
     def _sync_fetch() -> tuple[bool, list[str], str]:
+        ok_url, err_msg = _validate_probe_url(url, allowed_schemes={"http", "https"}, allow_loopback=True)
+        if not ok_url:
+            return False, [], err_msg
         get_guardrails().check_open()
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA})
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
@@ -449,7 +515,8 @@ async def _fetch_llm_models(base_url: str, api_key: str) -> tuple[bool, list[str
                 return False, [], "该接口不支持 /models 查询"
             return False, [], f"接口返回错误（HTTP {exc.code}）"
         except Exception as exc:
-            return False, [], f"连接失败：{exc}"
+            log.warning("拉取 LLM 模型列表失败: %s", type(exc).__name__)
+            return False, [], f"连接失败（{type(exc).__name__}）"
         models = data.get("data") or []
         ids = [str(m.get("id")) for m in models if isinstance(m, dict) and m.get("id")]
         return True, ids, ""
@@ -461,6 +528,16 @@ async def _fetch_llm_models(base_url: str, api_key: str) -> tuple[bool, list[str
 async def _probe_napcat(ws_url: str, token: str) -> tuple[bool, str]:
     """探测 NapCat：连 WebSocket 并调用 get_login_info（验证连通 + token + 登录态）。"""
     import websockets
+
+    ok_url, err_msg = await asyncio.to_thread(
+        _validate_probe_url,
+        ws_url,
+        allowed_schemes={"ws", "wss"},
+        allow_loopback=True,
+        allowed_internal_hosts={"napcat"},
+    )
+    if not ok_url:
+        return False, err_msg
 
     try:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -479,7 +556,8 @@ async def _probe_napcat(ws_url: str, token: str) -> tuple[bool, str]:
                     if data.get("echo") == "probe":
                         break
     except Exception as exc:
-        return False, f"连接失败：{exc}"
+        log.warning("探测 NapCat 失败: %s", type(exc).__name__)
+        return False, f"连接失败（{type(exc).__name__}）"
     if data and data.get("status") == "ok" and data.get("data"):
         info = data["data"]
         return True, f"已连接并登录：{info.get('nickname')}（{info.get('user_id')}）"
@@ -539,9 +617,17 @@ def _profiles_write(deps: WebDeps, profiles: list[dict]) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(text, encoding="utf-8")
     try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    try:
         tmp.replace(path)
     except OSError:
         path.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _profile_masked(profile: dict) -> dict:
@@ -2062,17 +2148,16 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     @api.get("/settings/llm_models")
     async def list_llm_models(
         base_url: str = "",
-        api_key: str = "",
         x_api_key: str = Header(default="", alias="X-Api-Key"),
     ) -> dict:
         """代理拉取供应商模型列表（GET {base_url}/models）。
 
         参数缺省时回退到当前已保存的 base_url / api_key。
-        api_key 优先取 X-Api-Key 头（明文 key 进 URL 会落访问日志/代理缓存）。
+        api_key 仅接受 X-Api-Key 请求头（禁止进 URL Query，避免落访问日志/代理缓存）。
         返回 {ok, models, message}，供设置页自动更新模型候选。
         """
         url = (base_url or deps.settings.llm_base_url or "").strip()
-        key = (x_api_key or api_key or deps.settings.llm_api_key or "").strip()
+        key = (x_api_key or deps.settings.llm_api_key or "").strip()
         if not url:
             return {"ok": False, "models": [], "message": "未填写接口地址"}
         ok, models, message = await _fetch_llm_models(url, key)
@@ -2490,7 +2575,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             'reading_reviews': 'created_at,id', 'reading_ingest_segments': 'work_id,segment_id',
             'reading_ingested_chunks': 'work_id,text_hash', 'kv': '',
         }
-        excluded = {'companion_pairings', 'companion_devices', 'identity_link_requests'}
+        excluded = {'companion_pairings', 'companion_devices', 'companion_attachments', 'identity_link_requests'}
 
         async def chunks():
             async with deps.db.snapshot() as reader:
@@ -2517,14 +2602,30 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             'Content-Disposition': 'attachment; filename="botheart-backup.json"', 'Cache-Control': 'no-store',
         })
 
-    @api.get('/export/sqlite')
+    @api.get('/export/sqlite', dependencies=[Depends(_make_require_auth(deps, require_owner=True))])
     async def export_database() -> Response:
-        """导出含完整本地业务数据的 SQLite 快照。"""
+        """导出含业务数据的 SQLite 快照（剔除伴侣凭据、配对码与身份关联请求表）。"""
+        import aiosqlite
+
         directory = Path(deps.settings.data_dir)
         with NamedTemporaryFile(dir=directory, prefix='export-', suffix='.sqlite3', delete=False) as staged:
             target = Path(staged.name)
         try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        try:
             await deps.db.copy_snapshot(target)
+            sensitive_tables = ('companion_pairings', 'companion_devices', 'identity_link_requests')
+            async with aiosqlite.connect(target, isolation_level=None) as conn:
+                async with conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
+                    existing = {row[0] async for row in cur}
+                await conn.execute('BEGIN')
+                for tbl in sensitive_tables:
+                    if tbl in existing:
+                        await conn.execute(f'DELETE FROM "{tbl}"')
+                await conn.execute('COMMIT')
+                await conn.execute('VACUUM')
         except BaseException:
             target.unlink(missing_ok=True)
             raise

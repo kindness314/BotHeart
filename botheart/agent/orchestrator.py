@@ -2297,7 +2297,7 @@ class AgentOrchestrator:
             args = (platform_id, scope) if scope else (platform_id,)
             async with self.db.transaction():
                 rows = await self.db.query(
-                    f'SELECT DISTINCT channel_key FROM messages WHERE {condition}', args,
+                    f'SELECT id, channel_key FROM messages WHERE {condition}', args,
                 )
                 recalled_at = time.time()
                 await self.db.execute(
@@ -2308,16 +2308,65 @@ class AgentOrchestrator:
                     f'UPDATE message_trash SET recalled_at=? WHERE {condition} AND recalled_at=0 AND snapshot IS NOT NULL',
                     (recalled_at, *args),
                 )
-            for row in rows:
-                await self.experience.recall_messages(row["channel_key"], platform_id)
+                recalled_ids = [str(r["id"]) for r in rows if r.get("id")]
+                recalled_channels = list(dict.fromkeys(r["channel_key"] for r in rows if r.get("channel_key")))
+                mem_ids: list[str] = []
+                if recalled_ids:
+                    placeholders = ",".join("?" for _ in recalled_ids)
+                    mrows = await self.db.query(
+                        "WITH RECURSIVE split(id, tok, rest) AS ("
+                        "  SELECT id, '', source_message_id || ',' FROM memories"
+                        "   WHERE COALESCE(source_message_id, '') <> ''"
+                        "  UNION ALL"
+                        "  SELECT id, SUBSTR(rest, 1, INSTR(rest, ',') - 1), SUBSTR(rest, INSTR(rest, ',') + 1)"
+                        "   FROM split WHERE rest <> ''"
+                        ")"
+                        f" SELECT DISTINCT id FROM split WHERE TRIM(tok) IN ({placeholders})",
+                        tuple(recalled_ids),
+                    )
+                    mem_ids.extend(str(r["id"]) for r in mrows if r.get("id"))
+                if recalled_channels:
+                    c_ph = ",".join("?" for _ in recalled_channels)
+                    # 同时失效关联通道的 compaction 记忆与压缩尝试记录，防止 kv['compacted:*'] 被清后压缩记忆复活注入 prompt
+                    crows = await self.db.query(
+                        f"SELECT id FROM memories WHERE source_type='compaction' AND source_channel IN ({c_ph})",
+                        tuple(recalled_channels),
+                    )
+                    mem_ids.extend(str(r["id"]) for r in crows if r.get("id"))
+                    await self.db.execute(
+                        f"DELETE FROM compaction_attempt_sources WHERE channel_key IN ({c_ph})",
+                        tuple(recalled_channels),
+                    )
+                mem_ids = list(dict.fromkeys(mem_ids))
+                if mem_ids:
+                    m_ph = ",".join("?" for _ in mem_ids)
+                    prows = await self.db.query(
+                        f"SELECT DISTINCT person_id FROM memories WHERE id IN ({m_ph}) AND COALESCE(person_id,'')<>''",
+                        tuple(mem_ids),
+                    )
+                    await self.db.execute(f"DELETE FROM memories WHERE id IN ({m_ph})", tuple(mem_ids))
+                    pids = [str(r["person_id"]) for r in prows if r.get("person_id")]
+                    if pids:
+                        p_ph = ",".join("?" for _ in pids)
+                        await self.db.execute(
+                            f"DELETE FROM profile_generation_cache WHERE person_id IN ({p_ph})",
+                            tuple(pids),
+                        )
+            if mem_ids and self.memory is not None:
+                try:
+                    await self.memory.drain_vector_deletions(ids=mem_ids)
+                except Exception:
+                    log.warning("撤回消息清理向量失败: %s", platform_id, exc_info=True)
+            for channel_key in recalled_channels:
+                await self.experience.recall_messages(channel_key, platform_id)
                 if self.growth is not None:
                     try:
                         # 支持证据被撤回后：立即退役失去全部支持的条目（理由标为撤回），
                         # select 本身也已即时排除，不必等下一轮固化
-                        await self.growth.retire_withdrawn(row["channel_key"])
+                        await self.growth.retire_withdrawn(channel_key)
                     except Exception:
                         log.warning("成长证据失效联动失败: %s", platform_id, exc_info=True)
-            log.info("消息已撤回并作废其经历来源: %s", platform_id)
+            log.info("消息已撤回并作废其记忆与经历来源: %s (memories=%d)", platform_id, len(mem_ids))
         except Exception:
             log.warning("撤回处理失败: %s", msg_id, exc_info=True)
 

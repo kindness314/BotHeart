@@ -128,14 +128,14 @@ async def _schedule(
                     return f"已有相同提醒（id={row['id']}）{destination}，如需改时间可原地修改"
             if sum(not row['origin'] for row in active) >= 20:
                 return "本会话手动提醒太多了（上限 20 条），先清理一些再登记"
+            if (creator_id and not is_owner and ctx.msg.channel.channel_type == ChannelType.GROUP
+                    and sum(not row['origin'] and row['created_by_id'] == creator_id for row in active) >= 5):
+                return "你在本群的手动提醒已达上限（5 条），请先清理再登记"
             if daily_time.strip():
                 rid = await scheduler.add_recurring(channel_key, daily_time.strip(), weekdays if weekdays is not None else list(range(1, 8)),
                                                     until_date, content, created_by, created_by_id=creator_id)
             else:
                 rid = await scheduler.add_once(channel_key, timestamp, content, created_by, created_by_id=creator_id)
-            if (creator_id and not is_owner and ctx.msg.channel.channel_type == ChannelType.GROUP
-                    and sum(not row['origin'] and row['created_by_id'] == creator_id for row in active) >= 5):
-                log.warning('reminder_policy would_deny action=create reason=member_quota')
             row = next(row for row in await scheduler.list_active(channel_key) if row['id'] == rid)
             destination = f'，到时发到{_APP_DESTINATION}' if _legacy_key(ctx) else ''
             return f"已登记提醒（id={rid}）：{_format_rule(row)}，提醒「{content}」{destination}"

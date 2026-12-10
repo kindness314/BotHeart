@@ -57,7 +57,7 @@ def _observe_creator(row: dict, action: str, actor: tuple[str, bool] | None) -> 
     creator_id = row['created_by_id']
     legacy_private = not creator_id and row['channel_key'].partition(':')[2].startswith('private:')
     if not is_owner and not legacy_private and (not creator_id or creator_id != actor_id):
-        log.warning('reminder_policy would_deny action=%s reason=not_creator', action)
+        raise ValueError('只能修改或取消自己创建的提醒')
 
 
 def _clock(value: str) -> str:

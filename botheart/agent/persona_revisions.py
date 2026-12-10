@@ -64,11 +64,17 @@ class PersonaRevisionService:
         self.db = db
         self.manager = manager
 
+    def _assert_principles_unchanged(self, card: PersonaCard) -> None:
+        current = self.manager.get()
+        if list(card.principles) != list(current.principles):
+            raise ValueError("人格根基（principles）为不可变层，不能通过修订流程修改")
+
     async def propose(self, *, content: str, author: str, note: str = "") -> dict:
         """登记一份待批准的人设；不碰人设文件。"""
         if author not in AUTHORS - {"import"}:
             raise ValueError(f"未知作者：{author}")
         card = parse_card(content)
+        self._assert_principles_unchanged(card)
         normalized = card_yaml(card)
         return await self._insert(
             content=normalized,
@@ -120,6 +126,7 @@ class PersonaRevisionService:
             if row["base_sha"] and current != row["base_sha"]:
                 raise PersonaRevisionConflict("人设文件在提议之后被改过，需要基于当前版本重新提议")
             card = parse_card(row["content"])
+            self._assert_principles_unchanged(card)
             await self.manager.save(card)
         now = time.time()
         changed = await self.db.execute_mod(

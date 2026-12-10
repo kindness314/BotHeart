@@ -120,7 +120,10 @@ class ExperienceStore:
             "SELECT m.id, m.channel_key, m.role, m.content, m.ts, m.recalled_at"
             " FROM messages m"
             " WHERE m.ts IS NOT NULL AND COALESCE(m.experience_skip, 0) = 0"
-            " AND NOT EXISTS (SELECT 1 FROM experience_sources s WHERE s.message_id = m.id)"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM experiences e JOIN experience_sources s ON s.experience_id = e.id"
+            "   WHERE s.message_id = m.id AND e.source_key = 'msg:' || m.id"
+            " )"
             " ORDER BY m.ts ASC, m.id ASC LIMIT ?",
             (limit,),
         )
@@ -157,7 +160,7 @@ class ExperienceStore:
                 _ACTOR_BY_ROLE.get(str(row["role"]), ExperienceActor.USER).value,
                 await self._person_for(channel_key),
                 channel_key,
-                row.get("content") or "",
+                "" if recalled_at > 0 else (row.get("content") or ""),
                 "",
                 occurred_at,
                 recalled_at,  # 撤回先于摄取：直接记为已失效，不成为有效证据
