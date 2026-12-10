@@ -15,7 +15,8 @@ BotHeart 是一个可自托管的 AI 家人机器人：它不只回消息，还�
 - **大上下文**：长会话自动压缩为「摘要 + 关键原话」，多级压缩让历史容量远超单次模型窗口，久聊不"失忆"。
 - **敏感操作审批**。通过 Web 面板审批，或在已绑定为 BotHeart 管理员的 QQ 私聊明确同意。多张待审单时用审批号指定要批准的一项。
 - **Web 管理面板**：零构建、离线可用的中文面板，提供状态（一键数据导出）/ 设置 / 人设 / 记忆 / 人物（画像卡）/ 插件 / 审批 / QQ 接入 / 测试对话（可测插件命令）/ 日志十个页面
-- **Android 伴侣**。支持配对聊天、图片、语音、文件、日历和用机提醒。睡前及手动考前提醒可以重复触发，授权后可在其他应用上方弹窗。[Android 伴侣构建与使用](client/README.md)
+- **Android 伴侣**。支持配对聊天、图片、语音、文件、日历、用机提醒，以及面向指定拥有者的抖音扫码登录恢复与 AnyRouter 远程重登/手动签到。睡前及手动考前提醒可以重复触发，授权后可在其他应用上方弹窗。[Android 伴侣构建与使用](client/README.md)
+- **私有中继自动化**：支持在个人 Linux 主机隐藏虚拟桌面（`Xvnc :99`，零 TCP 端口）运行持久化浏览器，通过 `0600` Unix socket 与私有 SSH 隧道提供**抖音登录态巡检/扫码恢复/白名单受控续火花**以及 **AnyRouter 每日自动签到/远程重登**；状态与异常经 QQ 私聊推送，遇到人机/WAF 验证一律显式上报人工处理，绝不绕过验证。[Fedora 私有中继部署说明](deploy/fedora/README.md)
 
 记忆召回口径：只返回 `active` 状态、且属于当前人物或 `global` 的记忆；向量命中与 SQLite 候选使用同一过滤规则（人物归属 / 类型 / 最小重要性），跨人物、已删除、已取代（superseded）或已归档（archived）的记忆不会经向量返回；被过滤的条目不计访问次数。
 
@@ -158,6 +159,17 @@ python -m botheart.main            # 监听 .env 中 BOTHEART_WEB_HOST / BOTHEAR
 | `BOTHEART_MEMORY_RECALL_K` | `6` | 记忆召回条数 |
 | `BOTHEART_MEMORY_CONSOLIDATE_INTERVAL_MIN` | `10` | 记忆固化间隔（分钟） |
 | `BOTHEART_PERSONA_FILE` | `persona.yaml` | 人设文件路径（相对 `data_dir`） |
+| `BOTHEART_DOUYIN_RECOVERY_OWNER_CHANNEL` | 空 | 抖音恢复/续火花拥有者私聊通道（如 `qqbot:private:<id>`） |
+| `BOTHEART_DOUYIN_RECOVERY_SOCKET` | 空 | 抖音私有中继 Unix socket 或 `127.0.0.1` 转发地址 |
+| `BOTHEART_DOUYIN_RECOVERY_TOKEN` | 空 | 抖音私有中继 Bearer Token |
+| `BOTHEART_DOUYIN_RECOVERY_POLL_MIN` | `10` | 抖音状态巡检间隔（分钟） |
+| `BOTHEART_DOUYIN_STREAK_ENABLED` | `false` | 是否开启定时受控续火花 |
+| `BOTHEART_DOUYIN_STREAK_TIME` | `09:00` | 每日受控续火花触发时间（上海时区 `HH:MM`） |
+| `BOTHEART_ANYROUTER_OWNER_CHANNEL` | 空 | AnyRouter 签到与远程重登拥有者私聊通道 |
+| `BOTHEART_ANYROUTER_RELAY_SOCKET` | 空 | AnyRouter 私有中继 Unix socket 或 `127.0.0.1` 转发地址 |
+| `BOTHEART_ANYROUTER_RELAY_TOKEN` | 空 | AnyRouter 私有中继 Bearer Token |
+| `BOTHEART_ANYROUTER_CHECKIN_TIME` | `08:30` | 每日自动签到检查时间（上海时区 `HH:MM`） |
+| `BOTHEART_ANYROUTER_POLL_MIN` | `15` | AnyRouter 状态巡检间隔（分钟） |
 
 ## 插件开发指南
 
@@ -193,7 +205,7 @@ async def goodnight(ctx, msg):
 - **权限**：`permission="owner"` 的命令只对拥有者开放（`BOTHEART_OWNER_BINDING` 指定的人）。
 - **工具**：`@plugin.tool("name", description=..., parameters={...})` 可把函数暴露为 LLM 工具，让 AI 在对话中调用。
 - **规则优先级**：`@plugin.on_message(pattern=..., priority=n)`，数字越大越先执行。
-- 内置插件列表：`/roll`（骰子）、`/time`、`/note`（便签）、`/notes`、`/记住`、`/忘了`、`/calc`（安全计算）、`/help`、`/whoami`（查看身份）、`/梦境`（主人手动触发记忆整理）
+- 内置插件列表：`/roll`（骰子）、`/time`、`/note`（便签）、`/notes`、`/记住`、`/忘了`、`/calc`（安全计算）、`/help`、`/whoami`（查看身份）、`/梦境`（主人手动触发记忆整理）、`/douyin`（`/抖音`，主人私聊查询抖音状态或 `/douyin renew` 受控续火花）、`/anyrouter`（`/签到`，主人私聊查看或立即触发 AnyRouter 当日签到）
 
 ## 常见问题（FAQ）
 
@@ -249,23 +261,26 @@ docker pull docker.m.daocloud.io/mlikiowa/napcat-docker:latest && docker tag doc
 2. 或给 Docker 配置 registry-mirror（在 Docker Desktop 设置 → Docker Engine 里加 `"registry-mirrors": ["https://docker.m.daocloud.io"]`），之后 `docker compose up -d` 即可。
 
 **Q：NapCat 每次重启都要重新扫码登录？**
-扫码登录成功一次后，在 `docker/.env` 写入 `NAPCAT_QQ=<你的QQ号>`（如 `NAPCAT_QQ=520060114`），再 `docker compose up -d` 重建 napcat，NapCat 会用本地登录态自动快速登录，此后重启 / 重建容器都免扫码。想恢复手动扫码就删掉这一行。
+扫码登录成功一次后，在 `docker/.env` 写入 `NAPCAT_QQ=<你的QQ号>`（如 `NAPCAT_QQ=123456789`），再 `docker compose up -d` 重建 napcat，NapCat 会用本地登录态自动快速登录，此后重启 / 重建容器都免扫码。想恢复手动扫码就删掉这一行。
 
 ## 项目结构
 
 ```
 BotHeart/
 ├── botheart/            # 主代码
-│   ├── adapters/        #   平台适配器（OneBot v11 / QQ）
-│   ├── agent/           #   人设 / 情感 / 主动对话
+│   ├── adapters/        #   平台适配器（OneBot v11 / QQ / QQBot / 微信）
+│   ├── agent/           #   人设 / 情感 / 主动对话 / 成长
 │   ├── memory/          #   记忆系统（SQLite + Qdrant）
-│   ├── plugins/         #   插件系统 + 内置插件
-│   ├── sandbox/         #   Docker 代码沙箱
-│   ├── web/             #   Web 管理面板
+│   ├── plugins/         #   插件系统 + 内置插件（含抖音巡检 / AnyRouter 签到）
+│   ├── sandbox/         #   Docker / gVisor 代码沙箱
+│   ├── web/             #   Web 管理面板 + Companion API
 │   └── core/            #   事件总线 / 数据库 / LLM 客户端
+├── client/              # Android Companion 客户端（Kotlin / Compose）
+├── deploy/fedora/       # Fedora 隐藏虚拟桌面与私有中继 systemd 模板
 ├── docker/              # 部署文件（Dockerfile / compose）
+├── scripts/             # 辅助脚本与前端校验测试
 ├── data/                # 运行时数据（自动生成，已 gitignore）
-├── docs/                # 开发契约文档
+├── docs/                # 开发契约与进度文档
 ├── .env.example         # 配置示例
 └── pyproject.toml
 ```

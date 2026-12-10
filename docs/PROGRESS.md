@@ -1,6 +1,6 @@
 # BotHeart 项目进度与归档
 
-最后更新：2026-10-25
+最后更新：2026-12-10
 
 ## 当前状态
 
@@ -102,7 +102,7 @@
 
 56. ~~Docker 端口全映射 0.0.0.0，局域网直连~~（已修复：`docker-compose.yml` 把 **Web 面板 8080** 与 **napcat 3001/6099** 全部改为 `127.0.0.1:` 回环绑定；容器间仍走内部 bridge 网络（`napcat:3001`）互通，不依赖宿主映射，杜绝 LAN/公网直连。napcat **3000（HTTP API 调试口）不映射宿主**——本机 vercel dev 进程占用 127.0.0.1:3000，且 botheart 走 3001 WS 足够；如需 HTTP 调试可自行映射其它宿主端口）
 57. ~~admin_token 为空时不鉴权~~（已修复：`web/api.py` `_make_require_auth` 未配置 admin_token 时**仅放行回环客户端**（127.0.0.1/::1/localhost），非回环一律 401——即使 bind 0.0.0.0 也会拒局域网/公网请求，不再无鉴权暴露；补 2 个 auth 契约测试 `test_auth_no_token_loopback_allowed_nonloopback_denied` / `test_auth_with_token_validates_bearer`）
-58. ~~NapCat WS/WebUI 弱/空 token~~（已加固：运行时 `onebot11_520060114.json`/`onebot11_521060114.json` 的 WS token 对齐 `BOTHEART_NAPCAT_TOKEN` 保持兼容，`webui.json` token 换 24 位随机；**模板 `onebot11.json`（被 git 追踪）还原为空 token**，避免把真实 token 打进 git；仅改 gitignored 运行时文件）
+58. ~~NapCat WS/WebUI 弱/空 token~~（已加固：运行时 `onebot11_<QQ号>.json` 的 WS token 对齐 `BOTHEART_NAPCAT_TOKEN` 保持兼容，`webui.json` token 换 24 位随机；**模板 `onebot11.json`（被 git 追踪）还原为空 token**，避免把真实 token 打进 git；仅改 gitignored 运行时文件）
 59. **安全扫描结论（无高严重硬编码）**：源码零硬编码密钥（`grep sk-/ghp_/AKIA/password=` 无命中）；`.env`/`docker/.env`/`data/`（含 admin_token.txt/botheart.db）全 gitignore 且 git 历史无 sk- 泄漏；SQL 全参数化；`/calc` 用 AST 白名单非 eval；yaml 全 safe_load；sandbox `--network none` 隔离
 60. **重建部署验证（2026-08-19）**：`docker compose up -d --build` 三服务启动；botheart 成功连上 NapCat `ws://napcat:3001`（证明新旧 token 对齐、WS 鉴权生效）；`netstat` 确认 8080/3001/6099 全部仅回环绑定，无 `0.0.0.0`/`[::]` 局域网暴露
 
@@ -447,3 +447,10 @@
 - 人设页新增“成长记录”卡片：根基（只读）/初始气质/经历形成的认识三层；条目标注候选/生效/已退役，显示来源时间、适用范围、条件、退役理由、revision、支持与反例条数；展开证据与变更事件；非退役条目可填理由纠正（409/404 自动刷新并提示）。历史群级条目（person_id 空）标“历史群级 · 不生效”，不显示纠正按钮；页面无任何改根基入口。
 - 新增 tests/test_growth_api.py 8 项（未认证读写 401 且不泄露证据、游标分页无遗漏重复、过滤/上限/非法参数、列表不含证据原文、详情含证据与事件、纠正后立即不再注入、旧 revision 409 不覆盖、失效证据保留审计），pytest 8 passed in 1.94s 正常退出；回归 test_growth/test_experience/test_persona/test_pipeline 133 passed in 29.56s。
 - node --check app.js 通过；panel_ui_check `--suite all --viewport 1266x803 --fresh-data` 211 PASS / 0 FAIL / 1 SKIP（该 skip 非本任务新增）。真实临时数据服务实机验证：候选/生效/退役与历史群级标注、展开证据、填写理由纠正生效条目（revision 4→5、出现“用户纠正：”与替代候选）、刷新后状态保持、纠正后 `select_context` 返回空串；420×860 减少动态窄屏无横向溢出。截图存 `.tmp/growth-ui/`。
+
+## 2026-12-10 抖音续火花恢复、AnyRouter 自动签到与隐私安全加固
+- **抖音登录恢复与多目标受控续火花**：新增 `douyin_recovery*`、`douyin_streak.py` 与内置插件 `douyin_watch.py`。支持回环 CDP 直连及 `omp-browser-relay` 目标附加，严格校验本人身份（`owner_sec_uid` / `c2c_meta.userId` / 多会话 UID 交集），以服务端 `a:consecutive_chat_data` 区间作为唯一续火花真相源（`state=1` 已续、`state=2` 待续、`state=3` 已断不跨日补发）；支持白名单多目标、最早生效日期门禁（`not_before_date`）、`elementFromPoint` 遮挡检测、空草稿校验及发送前跨进程 `fcntl.flock` + 原子写盘（`mkstemp` + `fsync` + `os.replace`）防重。
+- **AnyRouter 自动签到与远程重登**：新增 `anyrouter_checkin.py`、`anyrouter_relay.py` 与内置插件 `anyrouter_checkin.py`。支持持久化 Chrome CDP / Firefox BiDi / HTTP Cookie 续期三种模式，通过 `/api/user/auth/refresh`、`/api/user/self` 与 `/api/user/checkin` 完成当日签到，状态持久化单调防覆盖（同日失败/异常不覆盖已签到状态）；登录失效时支持通过手机 Companion 直传账号密码远程重登，内置防爆破冷却（连续 3 次失败冷却 60 秒）与已登录防覆盖；遇人机/WAF 校验一律显式返回 `challenge_required` 并通过 QQ 私聊提醒人工处理，绝不绕过。
+- **隐私隐藏桌面与最小权限模板**：新增 `deploy/fedora/` 整套 systemd 模板，包含零 TCP 端口的隐藏虚拟桌面（`Xvnc :99 -nolisten tcp -rfbport -1`，`0600` Unix socket）、双独立持久化 Chrome Profile 与 `ProtectSystem=strict` / `ProtectHome=tmpfs` / `PrivateTmp=yes` / `NoNewPrivileges=yes` / `UMask=0077` 沙箱加固。
+- **Android Companion 接入**：新增 `CompanionDouyinRecovery.kt`、`CompanionAnyRouterRecovery.kt` 及 `/companion/v1/douyin/recovery*`、`/companion/v1/anyrouter/recovery*` 接口（强制拥有者设备鉴权、响应 `no-store`、防截屏 `SecureOn` 弹窗）。
+- **验证与脱敏**：`pytest` 相关 94 项全部通过，`node --test` 9 项通过，Android 客户端 `compileDebugKotlin` + `compileDebugJavaWithJavac` 编译通过；全仓敏感信息复核通过，清理历史 mockup 与文档中残留的真实内网 IP 与 QQ 示例号。
