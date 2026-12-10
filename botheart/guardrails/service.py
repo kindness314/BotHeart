@@ -497,6 +497,11 @@ class GuardrailService:
             except (sqlite3.Error, OSError) as exc:
                 raise self._storage_error(exc) from exc
 
+    def is_paused(self) -> bool:
+        """O(1) 内存态暂停检查：不查 SQLite、不做 deepcopy，供每轮热路径使用。"""
+        with self._mutex:
+            return self._storage_failed or (self._cost_enabled and self._incident is not None)
+
     def active_incident(self) -> dict | None:
         with self._mutex:
             if self._storage_failed or self._cost_enabled:

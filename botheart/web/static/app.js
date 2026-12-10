@@ -729,25 +729,13 @@ const bhNav = window.BHNav.create({
   },
 });
 
-/* 首屏叙事事实：状态屏已由首次 onActivate 加载；这里补齐真实会话数与人物数。
-   两个请求各自失败各自收敛（会话读失败已在屏内交代），绝不把未知当成 0 以外的猜测。 */
+/* 首屏叙事事实：直接读取六层聚合 /api/story（历史与人物页按需在切换时加载，避免首屏重复请求）。 */
 async function primeStoryFacts() {
-  /* 两个事实各自收敛：会话列表读/渲染失败不得让人物事实与 syncStory 一起丢 */
-  try {
-    await loadHistory();
-  } catch (e) {
-    console.warn("[BHStory] 首屏会话事实加载失败", e);
-  }
-  try {
-    await loadPersons();
-  } catch (e) {
-    console.warn("[BHStory] 首屏人物事实加载失败", e);
-  }
-  syncStory();
   try {
     await loadStoryFacts();
   } catch (e) {
     console.warn("[BHStory] 六层聚合事实加载失败", e);
+    syncStory();
   }
 }
 primeStoryFacts();

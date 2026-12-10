@@ -147,6 +147,22 @@ class MemoryStore:
         row = await self.db.query_one("SELECT * FROM memories WHERE id=?", (id,))
         return entry_from_row(row) if row else None
 
+    async def get_many(self, ids: Sequence[str]) -> dict[str, MemoryEntry]:
+        """批量按 ID 读取记忆，消除召回时的 N+1 查询。"""
+        unique_ids = tuple(dict.fromkeys(i for i in ids if i))
+        if not unique_ids:
+            return {}
+        out: dict[str, MemoryEntry] = {}
+        for batch in _id_batches(unique_ids):
+            placeholders = ",".join("?" * len(batch))
+            rows = await self.db.query(
+                f"SELECT * FROM memories WHERE id IN ({placeholders})", batch,
+            )
+            for row in rows:
+                entry = entry_from_row(row)
+                out[entry.id] = entry
+        return out
+
     async def update(self, entry: MemoryEntry) -> None:
         await self.db.execute(
             "UPDATE memories SET person_id=?, kind=?, content=?, importance=?,"
@@ -249,10 +265,20 @@ class MemoryStore:
 
     async def touch(self, id: str) -> None:
         """召回命中时更新最近访问时间与访问次数。"""
-        await self.db.execute(
-            "UPDATE memories SET last_access_at=?, access_count=access_count+1 WHERE id=?",
-            (time.time(), id),
-        )
+        await self.touch_many([id])
+
+    async def touch_many(self, ids: Sequence[str]) -> None:
+        """批量更新召回命中的最近访问时间与访问次数，减少 SQLite 写锁争用。"""
+        unique_ids = tuple(dict.fromkeys(i for i in ids if i))
+        if not unique_ids:
+            return
+        now = time.time()
+        for batch in _id_batches(unique_ids):
+            placeholders = ",".join("?" * len(batch))
+            await self.db.execute(
+                f"UPDATE memories SET last_access_at=?, access_count=access_count+1 WHERE id IN ({placeholders})",
+                (now, *batch),
+            )
 
     # ---- 查询 ----
     async def query(

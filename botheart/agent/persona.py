@@ -248,7 +248,7 @@ def format_reading_section(reading_context: str) -> str:
 
 def build_system_prompt(
     card: PersonaCard,
-    emotion: EmotionState,
+    emotion: EmotionState | None,
     now_str: str,
     memory_context: str = "",
     *,
@@ -256,16 +256,20 @@ def build_system_prompt(
     reading_context: str = "",
     reading_notes: str = "",
 ) -> str:
-    """组合四层人格、情感、时间与记忆，输出完整 system prompt 文本。
+    """组合四层人格、静态规则与可选动态段，输出完整 system prompt 文本。
 
-    顺序：人格根基（不变层）→ 共同事实与隐私边界（恒定规则，任何卡都生效）
-    → 初始气质（身份 + 初始描述）→ 阅读倾向段
-    （人工采纳的读书所得，来自 `ReadingService.select_context`）→ 成长倾向段
-    （本上下文的 active trait，来自 `GrowthService.select_context`）。custom
-    constitution 原文保留在初始气质段内，标为初始描述。
-    memory_context 非空时按 `——相关记忆——\n{memory_context}\n——` 注入，为空则整段省略。
-    growth_context / reading_context 为空时省略对应段：旧调用方不受影响。
+    为了最大化 LLM KV Prefix Cache 命中率：
+    - 所有静态规则一律位于前缀靠前位置；
+    - 易变字段（emotion / now_str / memory_context）位于最后，且传入 None/空串时省略
+      （编排器可将每轮易变上下文后置至当前用户消息前，从而使 system + 多轮历史保持字节级稳定）。
     """
+    dynamic_parts: list[str] = []
+    if emotion is not None:
+        dynamic_parts.append(f"\n\n# 当前状态\n{emotion.describe()}")
+    if now_str and now_str.strip():
+        dynamic_parts.append(f"\n\n# 当前时间\n{now_str}")
+    if memory_context and memory_context.strip():
+        dynamic_parts.append(f"\n\n# 相关记忆\n——相关记忆——\n{memory_context}\n——")
     prompt = SYSTEM_PROMPT_TEMPLATE.format(
         foundation=_foundation_section(card),
         common_rules=COMMON_BOUNDARY_RULES,
@@ -274,12 +278,8 @@ def build_system_prompt(
         reading_notes=format_reading_notes_section(reading_notes),
         growth=format_growth_section(growth_context),
         dialogue_examples=_fmt_dialogue(card.dialogue_examples),
-        emotion=emotion.describe(),
-        now_str=now_str,
-        memory_context=memory_context,
+        dynamic_sections="".join(dynamic_parts),
     )
-    if not memory_context or not memory_context.strip():
-        prompt = prompt.replace(_EMPTY_MEMORY_SECTION, "")
     return prompt.rstrip() + "\n"
 
 
@@ -293,6 +293,8 @@ class PersonaManager:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self._cache_key: tuple[int, int] | None = None
+        self._cache_card: PersonaCard | None = None
         if not self.path.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._write(default_persona())
@@ -307,21 +309,35 @@ class PersonaManager:
         with open(tmp, "w", encoding="utf-8") as f:
             yaml.safe_dump(card.model_dump(), f, allow_unicode=True, sort_keys=False)
         tmp.replace(self.path)
+        self._cache_key = None
+        self._cache_card = None
 
     def get(self) -> PersonaCard:
-        """从文件读取当前人设卡（每次读，支持热编辑）。
+        """从文件读取当前人设卡（带 mtime_ns/size 缓存，仍支持外部热编辑）。
 
         文件损坏（YAML 语法错 / 字段类型错）时回退默认人设并告警，
         避免 bot 因手误写坏人设而全线静默。
         """
-        if not self.path.exists():
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            self._cache_key = None
+            self._cache_card = None
             log.warning("人设文件不存在，使用默认人设: %s", self.path)
             return default_persona()
+        key = (st.st_mtime_ns, st.st_size)
+        if self._cache_key == key and self._cache_card is not None:
+            return self._cache_card
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
-            return PersonaCard.model_validate(data)
+            card = PersonaCard.model_validate(data)
+            self._cache_key = key
+            self._cache_card = card
+            return card
         except Exception:
+            self._cache_key = None
+            self._cache_card = None
             log.warning("人设文件损坏（%s），回退默认人设", self.path, exc_info=True)
             return default_persona()
 

@@ -80,6 +80,7 @@ async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT) -> str:
         url = await asyncio.to_thread(_local_image_data_url, url)
         if not url:
             return ""
+    client: AsyncOpenAI | None = None
     try:
         client = AsyncOpenAI(
             base_url=settings.vision_base_url or settings.llm_base_url,
@@ -89,7 +90,7 @@ async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT) -> str:
         kwargs: dict = {}
         # deepseek-flash 是推理模型：不关 thinking 时推理会烧光 max_tokens 导致输出为空
         # （实测 800 token 全被 reasoning 吃掉，finish_reason=length）。描述任务不需要深思
-        if "deepseek" in settings.vision_model:
+        if "deepseek" in settings.vision_model.lower():
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         async with get_guardrails().request(
             settings.vision_base_url or settings.llm_base_url, settings.vision_model, "vision"
@@ -116,3 +117,9 @@ async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT) -> str:
     except Exception:
         log.warning("视觉模型描述图片失败", exc_info=True)
         return ""
+    finally:
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:
+                pass

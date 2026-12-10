@@ -708,6 +708,44 @@ class DB:
         await conn.execute('ALTER TABLE approvals ADD COLUMN result_state TEXT')
         await conn.execute("CREATE INDEX idx_approval_results_queued ON approvals(id) WHERE result_state='queued'")
 
+    async def _migrate_hot_path_indexes(self, conn: aiosqlite.Connection) -> None:
+        async def _cols(table: str) -> set[str]:
+            async with conn.execute(f'PRAGMA table_info({table})') as cursor:
+                return {column['name'] for column in await cursor.fetchall()}
+
+        index_specs = (
+            ('memories', {'source_channel', 'source_message_id', 'person_id'},
+             'CREATE INDEX IF NOT EXISTS idx_memories_source_lookup '
+             'ON memories(source_channel, source_message_id, person_id)'),
+            ('memories', {'person_id', 'status', 'importance', 'created_at'},
+             'CREATE INDEX IF NOT EXISTS idx_memories_person_status_imp '
+             'ON memories(person_id, status, importance DESC, created_at DESC)'),
+            ('memories', {'person_id', 'kind', 'subject', 'status'},
+             'CREATE INDEX IF NOT EXISTS idx_memories_person_kind_subj '
+             'ON memories(person_id, kind, subject, status)'),
+            ('memories', {'source_type', 'source_channel', 'status'},
+             'CREATE INDEX IF NOT EXISTS idx_memories_source_type_chan '
+             'ON memories(source_type, source_channel, status)'),
+            ('messages', {'sender_id', 'channel_key'},
+             'CREATE INDEX IF NOT EXISTS idx_messages_sender_chan '
+             'ON messages(sender_id, channel_key)'),
+            ('messages', {'archived', 'role', 'ts'},
+             'CREATE INDEX IF NOT EXISTS idx_messages_archived_role_ts '
+             'ON messages(archived, role, ts)'),
+            ('scheduled_tasks', {'status', 'run_at'},
+             'CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due '
+             'ON scheduled_tasks(status, run_at)'),
+            ('experiences', {'channel_key', 'episode_id', 'occurred_at'},
+             'CREATE INDEX IF NOT EXISTS idx_experiences_chan_ep_ts '
+             'ON experiences(channel_key, episode_id, occurred_at)'),
+        )
+        col_cache: dict[str, set[str]] = {}
+        for table, required, ddl in index_specs:
+            if table not in col_cache:
+                col_cache[table] = await _cols(table)
+            if required <= col_cache[table]:
+                await conn.execute(ddl)
+
     async def _restore_legacy_importance(self, conn: aiosqlite.Connection) -> None:
         # These automatic producers kept the baseline in confidence or used a fixed score.
         await conn.execute(
@@ -919,6 +957,7 @@ _MIGRATIONS = (
     (4, 'companion attachments', DB._migrate_companion_attachments),
     (5, 'companion attachment cleanup', DB._migrate_companion_attachment_cleanup),
     (6, 'approval results', DB._migrate_approval_results),
+    (7, 'hot path query indexes', DB._migrate_hot_path_indexes),
 )
 
 

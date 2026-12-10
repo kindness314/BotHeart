@@ -252,10 +252,10 @@ class CommunicationFeedback:
                 return ""
             if not latest or not latest["active"]:
                 return ""
+            # keep 仅更新 last_seen_at，不无意义递增 revision（避免破坏跨轮前缀缓存）
             await self.db.execute(
-                "UPDATE communication_feedback SET revision=revision+1,last_seen_at=?,updated_at=? "
+                "UPDATE communication_feedback SET last_seen_at=? "
                 "WHERE person_id=? AND channel_key=?",
-                (now, now, person_id, channel_key),
+                (now, person_id, channel_key),
             )
-            latest["revision"] += 1
             return self._context(latest)

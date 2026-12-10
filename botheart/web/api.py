@@ -387,14 +387,28 @@ async def _memory_ids_by_source_messages(db: Any, message_ids: list[str]) -> lis
 
 
 def _read_log_tail(path: Path, lines: int) -> str:
-    """读取日志文件尾部若干行（文件不存在或读取失败返回空串）。"""
-    if not path.exists():
+    """逆向分块读取日志文件尾部若干行（文件不存在或读取失败返回空串，避免全量读入大文件）。"""
+    if lines <= 0 or not path.exists():
         return ""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            if pos == 0:
+                return ""
+            chunk_size = 8192
+            buf = b""
+            newline_count = 0
+            while pos > 0 and newline_count <= lines:
+                step = min(chunk_size, pos)
+                pos -= step
+                f.seek(pos)
+                chunk = f.read(step)
+                buf = chunk + buf
+                newline_count = buf.count(b"\n")
     except OSError:
         return ""
-    parts = text.splitlines()
+    parts = buf.decode("utf-8", errors="replace").splitlines()
     return "\n".join(parts[-lines:])
 
 
@@ -2301,11 +2315,21 @@ def create_api_router(deps: WebDeps) -> APIRouter:
 
     async def _qq_chat_denied_map(chats: list[dict]) -> dict[str, bool]:
         """批量读会话权限：key=qq:{type}:{id}，存 "0" 才是允许，无记录/其他值都视为禁用。"""
-        out: dict[str, bool] = {}
-        for c in chats:
-            key = f"qq:{c['type']}:{c['id']}"
-            out[key] = (await deps.db.kv_get(key)) != "0"
-        return out
+        keys = list(dict.fromkeys(f"qq:{c['type']}:{c['id']}" for c in chats))
+        if not keys:
+            return {}
+        allowed: set[str] = set()
+        for start in range(0, len(keys), 500):
+            batch = keys[start : start + 500]
+            placeholders = ",".join("?" * len(batch))
+            rows = await deps.db.query(
+                f"SELECT key, value FROM kv WHERE key IN ({placeholders})",
+                tuple(batch),
+            )
+            for row in rows:
+                if row["value"] == "0":
+                    allowed.add(row["key"])
+        return {k: k not in allowed for k in keys}
 
     @api.get("/qq/chats")
     async def list_qq_chats() -> dict:

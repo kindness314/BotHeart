@@ -92,15 +92,27 @@ class LLMClient:
 
 
     def _usage_bucket(self, model: str) -> dict[str, int]:
-        return self.usage.setdefault(model, {"prompt": 0, "completion": 0, "calls": 0, "errors": 0})
+        return self.usage.setdefault(
+            model, {"prompt": 0, "completion": 0, "cached_prompt": 0, "calls": 0, "errors": 0}
+        )
 
     def _record_usage(self, model: str, usage: Any) -> None:
-        """累加一次调用的 token 用量（usage 为 SDK 的 CompletionUsage，可空）。"""
+        """累加一次调用的 token 用量与前缀缓存命中 token（兼容 OpenAI/DeepSeek/Anthropic 字段）。"""
         if usage is None:
             return
         bucket = self._usage_bucket(model)
         bucket["prompt"] += int(getattr(usage, "prompt_tokens", 0) or 0)
         bucket["completion"] += int(getattr(usage, "completion_tokens", 0) or 0)
+        cached = int(getattr(usage, "prompt_cache_hit_tokens", 0) or 0)
+        if not cached:
+            details = getattr(usage, "prompt_tokens_details", None)
+            if isinstance(details, dict):
+                cached = int(details.get("cached_tokens", 0) or 0)
+            elif details is not None:
+                cached = int(getattr(details, "cached_tokens", 0) or 0)
+        if not cached:
+            cached = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
+        bucket["cached_prompt"] = bucket.get("cached_prompt", 0) + cached
 
     def _record_success(self, model: str) -> None:
         self._usage_bucket(model)["calls"] += 1
@@ -120,6 +132,7 @@ class LLMClient:
             self.usage[model] = {
                 "prompt": int(bucket.get("prompt", 0) or 0),
                 "completion": int(bucket.get("completion", 0) or 0),
+                "cached_prompt": int(bucket.get("cached_prompt", 0) or 0),
                 "calls": int(bucket.get("calls", 0) or 0),
                 "errors": int(bucket.get("errors", 0) or 0),
             }

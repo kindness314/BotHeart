@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from typing import Any
 
 from botheart.config import settings
@@ -18,6 +19,9 @@ log = get_logger(__name__)
 # recency 半衰期：由 settings.memory_recency_halflife_days 决定
 
 
+_EMBED_CACHE_MAX = 512
+
+
 class MemoryRecallService:
     """综合检索。
 
@@ -32,6 +36,7 @@ class MemoryRecallService:
         self.db = db
         self.store = store
         self.vector = vector
+        self._embed_cache: OrderedDict[str, list[float]] = OrderedDict()
 
     @staticmethod
     def _is_group_channel(channel_key: str) -> bool:
@@ -144,13 +149,22 @@ class MemoryRecallService:
         return 2 ** (-max(0.0, now - last_used_at) / half_life)
 
     async def embed_query(self, query: str) -> list[float]:
-        """为同一轮的不同召回范围生成一次向量；空输入/离线不请求。"""
+        """为同一轮的不同召回范围生成一次向量；空输入/过短文本/离线不请求，命中 LRU 缓存直接复用。"""
         text = (query or "").strip()
-        if not text or not self.vector.available:
+        if len(text) < 2 or not self.vector.available:
             return []
+        cached = self._embed_cache.get(text)
+        if cached is not None:
+            self._embed_cache.move_to_end(text)
+            return cached
         try:
             vectors = await self.vector.embed_fn([text])
-            return vectors[0] if vectors else []
+            vec = vectors[0] if vectors else []
+            if vec:
+                self._embed_cache[text] = vec
+                if len(self._embed_cache) > _EMBED_CACHE_MAX:
+                    self._embed_cache.popitem(last=False)
+            return vec
         except GuardrailBlocked:
             raise
         except Exception:
@@ -175,8 +189,9 @@ class MemoryRecallService:
                 if vector:
                     person_ids = ["global"] if r.person_id == "global" else [r.person_id, "global"]
                     hits = await self.vector.search(vector, k, person_ids=person_ids)
+                    entries = await self.store.get_many([hit["id"] for hit in hits if hit.get("id")])
                     for hit in hits:
-                        entry = await self.store.get(hit["id"])
+                        entry = entries.get(hit.get("id", ""))
                         if entry is None:
                             continue  # 向量里有但 SQLite 已删，跳过
                         sim = max(0.0, min(1.0, float(hit.get("score", 0.0))))
@@ -204,11 +219,14 @@ class MemoryRecallService:
 
         ranked = sorted(pool.values(), key=rank, reverse=True)[:limit]
         results: list[MemoryEntry] = []
+        to_touch: list[str] = []
         for entry, _sim in ranked:
             if touched_ids is None or entry.id not in touched_ids:
-                await self.store.touch(entry.id)
+                to_touch.append(entry.id)
                 if touched_ids is not None:
                     touched_ids.add(entry.id)
             entry.embedding = None  # 返回结果不含向量，省内存
             results.append(entry)
+        if to_touch:
+            await self.store.touch_many(to_touch)
         return results

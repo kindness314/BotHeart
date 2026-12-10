@@ -342,22 +342,31 @@ class WorkBench:
                 result.append(await self._skill_view(row, person_id, channel_key))
         return result
 
+    async def turn_snapshot(self, person_id: str, channel_key: str) -> dict:
+        """一次查询同时返回本轮工作上下文与 self_state 所需视图，避免每轮重复扫描 threads/skills。"""
+        threads = [
+            row for row in await self.list_threads(person_id, channel_key)
+            if row["status"] in {"open", "blocked"}
+        ]
+        skills = await self.list_skills(person_id, channel_key)
+        ctx_threads = threads[:5]
+        ctx_skills = skills[:8]
+        if not ctx_threads and not ctx_skills:
+            context = ""
+        else:
+            lines = ["工作续接与方法索引（记录不是人格；候选方法尚未通过独立验证）："]
+            for row in ctx_threads:
+                lines.append(f"- 待续 {row['id']} r{row['revision']} [{row['status']}] "
+                             f"{row['title'][:100]}；进度：{row['progress'][:120]}；理由：{row['reason'][:80]}")
+            for row in ctx_skills:
+                state = "已验证" if row["status"] == "verified" else "候选"
+                lines.append(f"- 方法 {row['id']} r{row['revision']} [{state}] {row['name']}：{row['description']}")
+            context = "\n".join(lines)
+        return {
+            "context": context,
+            "pending_work": [{k: row[k] for k in ("id", "title", "status", "revision", "due_at")} for row in threads],
+            "skills": skills,
+        }
+
     async def context(self, person_id: str, channel_key: str) -> str:
-        threads = []
-        for row in await self._rows("thread", person_id, channel_key):
-            if (not row["deleted"] and row["status"] in {"open", "blocked"}
-                    and await self._visible(row, person_id, channel_key)):
-                threads.append(row)
-                if len(threads) == 5:
-                    break
-        skills = await self.list_skills(person_id, channel_key, limit=8)
-        if not threads and not skills:
-            return ""
-        lines = ["工作续接与方法索引（记录不是人格；候选方法尚未通过独立验证）："]
-        for row in threads:
-            lines.append(f"- 待续 {row['id']} r{row['revision']} [{row['status']}] "
-                         f"{row['title'][:100]}；进度：{row['progress'][:120]}；理由：{row['reason'][:80]}")
-        for row in skills:
-            state = "已验证" if row["status"] == "verified" else "候选"
-            lines.append(f"- 方法 {row['id']} r{row['revision']} [{state}] {row['name']}：{row['description']}")
-        return "\n".join(lines)
+        return (await self.turn_snapshot(person_id, channel_key))["context"]
