@@ -541,6 +541,8 @@ final class ChatSession {
                 if (response.opt("reply") instanceof String reply && !reply.isBlank()) {
                     rows.add(new Line("reply-" + sent.id(), false, reply, List.of(), false));
                 }
+                var stickers = ChatAttachment.read(response.optJSONArray("reply_attachments"), false);
+                if (!stickers.isEmpty()) rows.add(new Line("stickers-" + sent.id(), false, "", stickers, false));
                 saveCachedHistory();
             }
         }, error -> {

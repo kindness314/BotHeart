@@ -30,8 +30,8 @@ android {
         applicationId 'org.botheart.companion'
         minSdk 34
         targetSdk 35
-        versionCode 41
-        versionName '0.4.33'
+        versionCode 52
+        versionName '0.4.44'
     }
 
     signingConfigs {
@@ -87,4 +87,5 @@ dependencies {
     implementation 'androidx.compose.material3:material3'
     implementation 'androidx.compose.material:material-icons-core'
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }

@@ -26,6 +26,18 @@ public final class MailAlertStateTest {
         assertEquals(List.of(true, false, true), states);
     }
 
+    @Test public void failedNotificationPreservesPositionForRetry() {
+        var positions = new ArrayList<String>();
+        org.junit.Assert.assertThrows(SecurityException.class, () ->
+                MailAlertJob.deliver("old", "new", true, () -> { throw new SecurityException(); }, positions::add));
+        assertEquals(List.of(), positions);
+        var events = new ArrayList<String>();
+        MailAlertJob.deliver("old", "new", true, () -> events.add("notice"), events::add);
+        MailAlertJob.deliver("new", "new", false, () -> events.add("duplicate"), events::add);
+        MailAlertJob.deliver(null, "initial", false, () -> events.add("backlog"), events::add);
+        assertEquals(List.of("notice", "new", "new", "initial"), events);
+    }
+
     private static final class Preferences {
         boolean enabled = true;
         final List<SharedPreferences.OnSharedPreferenceChangeListener> listeners = new ArrayList<>();

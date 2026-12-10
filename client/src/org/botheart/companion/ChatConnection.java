@@ -14,6 +14,7 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -71,7 +72,17 @@ record ChatConnection(String origin, String token, String identity) {
         return call("GET", "mail-alerts", null, null, cursor);
     }
 
+    JSONObject callWhileAuthorized(String route, JSONObject body, BooleanSupplier authorized) throws Exception {
+        return call("POST", route, body, null, null, authorized);
+    }
+
     private JSONObject call(String method, String route, JSONObject body, String requestId, String mailCursor) throws Exception {
+        return call(method, route, body, requestId, mailCursor, () -> true);
+    }
+
+    private JSONObject call(String method, String route, JSONObject body, String requestId, String mailCursor,
+            BooleanSupplier authorized) throws Exception {
+        if (!authorized.getAsBoolean()) throw new IOException("Request authorization changed");
         HttpsURLConnection connection;
         try { connection = (HttpsURLConnection) URI.create(origin + "/companion/v1/" + route).toURL().openConnection(); }
         catch (IOException failure) { throw new NotSent(failure); }
@@ -84,6 +95,7 @@ record ChatConnection(String origin, String token, String identity) {
             case "study" -> 10_000;
             case "attachments/storage" -> 10_000;
             case "mail-alerts" -> 30_000;
+            case "usage-report-requests" -> 10_000;
             default -> 180_000;
         });
         connection.setRequestMethod(method);
@@ -100,7 +112,10 @@ record ChatConnection(String origin, String token, String identity) {
                 try { stream = connection.getOutputStream(); }
                 catch (IOException failure) { throw new NotSent(failure); }
                 // A failure from write, close, or the response can leave delivery uncertain.
-                try (var out = stream) { out.write(data); }
+                try (var out = stream) {
+                    if (!authorized.getAsBoolean()) throw new IOException("Request authorization changed");
+                    out.write(data);
+                }
             }
             int code = connection.getResponseCode();
             if (code == 204) return new JSONObject();
@@ -149,6 +164,7 @@ record ChatConnection(String origin, String token, String identity) {
                 .putString("token", Base64.encodeToString(cipher.doFinal(credential), Base64.NO_WRAP)).commit()) {
             throw new IOException("Unable to save device credential");
         }
+        UsageReportRequests.pairingSaved(context, this);
     }
 
     static ChatConnection load(Context context) throws Exception {
@@ -186,6 +202,7 @@ record ChatConnection(String origin, String token, String identity) {
 
     static void clear(Context context) {
         MailAlertJob.disable(context);
+        UsageReportRequests.clear(context);
         context.getSharedPreferences("chat_device", Context.MODE_PRIVATE).edit().clear().apply();
         try {
             var store = KeyStore.getInstance("AndroidKeyStore");

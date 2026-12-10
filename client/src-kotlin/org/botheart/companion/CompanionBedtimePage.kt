@@ -1,6 +1,7 @@
 package org.botheart.companion
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.content.SharedPreferences
@@ -8,6 +9,7 @@ import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -40,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
@@ -68,7 +71,6 @@ internal fun CompanionBedtimePage(
     activity: ComponentActivity,
     permissions: CompanionPermissions,
     openUsage: () -> Unit,
-    openNotifications: () -> Unit,
 ) {
     val store = remember(activity) { FocusStore(activity) }
     var state by remember(store) { mutableStateOf(bedtimeState(store)) }
@@ -87,7 +89,7 @@ internal fun CompanionBedtimePage(
 
     MonitorPage {
         MonitorSection("睡前提醒") {
-            MonitorRow(settings.label(), "每连续使用手机 ${settings.minutes} 分钟提醒一次。锁屏后重新累计。") {
+            MonitorRow(settings.label(), "连续使用 ${settings.minutes} 分钟后提醒，未处理时每分钟再提醒。锁屏后重新累计。") {
                 Switch(checked = state.enabled, onCheckedChange = { enabled ->
                     message = when {
                         !enabled -> {
@@ -126,19 +128,7 @@ internal fun CompanionBedtimePage(
                 TextButton(onClick = { editing = true }) { Text("修改") }
             }
         }
-        MonitorSection("权限") {
-            MonitorRow("使用情况访问", if (permissions.usage) "已授权" else "用于判断连续使用时间") {
-                TextButton(onClick = openUsage) {
-                    Text(if (permissions.usage) "管理" else "授权")
-                }
-            }
-            MonitorDivider()
-            MonitorRow("睡前提醒通知", if (permissions.bedtimeNotifications) "已开启" else "允许 BotHeart 发送休息提醒") {
-                TextButton(onClick = openNotifications) { Text(if (permissions.bedtimeNotifications) "管理" else "开启") }
-            }
-            MonitorDivider()
-            MonitorOverlayPermission(activity)
-        }
+        ReminderPermissionsSection(activity, permissions, openUsage)
     }
     if (editing) {
         BedtimeSettingsDialog(settings, dismiss = { editing = false }) { start, end, minutes ->
@@ -231,15 +221,53 @@ internal fun openNotificationSettings(activity: ComponentActivity) {
         .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName))
 }
 
+internal fun openPermissionSettings(activity: ComponentActivity, vararg routes: Intent) {
+    for (route in routes) {
+        try {
+            activity.startActivity(route)
+            return
+        } catch (_: ActivityNotFoundException) {
+        } catch (_: SecurityException) {
+        }
+    }
+    activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", activity.packageName, null)))
+}
+
+@Composable
+internal fun ReminderPermissionsSection(activity: ComponentActivity, permissions: CompanionPermissions, openUsage: () -> Unit) {
+    MonitorSection("权限解锁") {
+        ReminderPermissionRow("使用情况访问", "用于判断连续使用时间", permissions.usage, openUsage)
+        MonitorDivider()
+        ReminderPermissionRow("提醒通知", "用于发送睡前提醒", permissions.bedtimeNotifications) {
+            openNotificationSettings(activity)
+        }
+        MonitorDivider()
+        MonitorOverlayPermission(activity)
+    }
+}
+
+@Composable
+private fun ReminderPermissionRow(title: String, detail: String, allowed: Boolean, open: () -> Unit) {
+    MonitorRow(title, detail, Modifier.clickable(role = Role.Button, onClick = open)) {
+        Text(
+            if (allowed) "已授权 · 管理" else "去授权",
+            color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.labelLarge,
+        )
+    }
+}
+
 @Composable
 internal fun MonitorOverlayPermission(activity: ComponentActivity) {
     var allowed by remember(activity) { mutableStateOf(Settings.canDrawOverlays(activity)) }
     MonitorOnResume(activity) { allowed = Settings.canDrawOverlays(activity) }
-    MonitorRow("跨应用弹窗", if (allowed) "已授权" else "授权后，正在使用其他应用时也会弹窗提醒。") {
-        TextButton(onClick = {
-            activity.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.fromParts("package", activity.packageName, null)))
-        }) { Text(if (allowed) "管理" else "授权") }
+    ReminderPermissionRow("跨应用弹窗", "在其他应用上方显示提醒", allowed) {
+        openPermissionSettings(
+            activity,
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.fromParts("package", activity.packageName, null)),
+            Intent("miui.intent.action.APP_PERM_EDITOR").setPackage("com.miui.securitycenter")
+                .putExtra("extra_pkgname", activity.packageName),
+        )
     }
 }
 

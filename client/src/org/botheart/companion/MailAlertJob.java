@@ -41,26 +41,55 @@ public final class MailAlertJob extends JobService {
         return () -> settings.unregisterOnSharedPreferenceChangeListener(listener);
     }
 
+    static void createChannel(NotificationManager manager) {
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "新邮件提醒", NotificationManager.IMPORTANCE_HIGH));
+    }
+
     static boolean notificationsAllowed(Context context) {
         var manager = context.getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "163 新邮件提醒", NotificationManager.IMPORTANCE_DEFAULT));
+        createChannel(manager);
         return manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
     static boolean enable(Context context) {
-        if (enabled(context)) return true;
-        var scheduler = context.getSystemService(JobScheduler.class);
-        var component = new ComponentName(context, MailAlertJob.class);
-        var periodic = new JobInfo.Builder(PERIODIC, component).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(15 * 60_000L).setPersisted(true).build();
-        if (scheduler.schedule(periodic) != JobScheduler.RESULT_SUCCESS) return false;
-        var initial = new JobInfo.Builder(INITIAL, component).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build();
-        if (scheduler.schedule(initial) != JobScheduler.RESULT_SUCCESS || !prefs(context).edit().clear()
-                .putBoolean(ENABLED, true).putString("generation", UUID.randomUUID().toString()).commit()) {
+        if (enabled(context)) return ensurePeriodic(context);
+        if (!ensurePeriodic(context)) return false;
+        if (!prefs(context).edit().clear().putBoolean(ENABLED, true)
+                .putString("generation", UUID.randomUUID().toString()).commit() || !checkNow(context)) {
             disable(context);
             return false;
         }
         return true;
+    }
+
+    static void restore(Context context) {
+        if (enabled(context)) ensurePeriodic(context);
+    }
+
+    private static boolean ensurePeriodic(Context context) {
+        var scheduler = context.getSystemService(JobScheduler.class);
+        if (scheduler.getPendingJob(PERIODIC) != null) return true;
+        var component = new ComponentName(context, MailAlertJob.class);
+        var periodic = new JobInfo.Builder(PERIODIC, component).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPeriodic(15 * 60_000L).setPersisted(true).build();
+        return scheduler.schedule(periodic) == JobScheduler.RESULT_SUCCESS;
+    }
+
+    static boolean checkNow(Context context) {
+        if (!enabled(context)) return false;
+        var scheduler = context.getSystemService(JobScheduler.class);
+        var initial = new JobInfo.Builder(INITIAL, new ComponentName(context, MailAlertJob.class))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build();
+        return scheduler.getPendingJob(INITIAL) != null || scheduler.schedule(initial) == JobScheduler.RESULT_SUCCESS;
+    }
+
+    static void deliver(String cursor, String next, boolean newMail, Runnable notify, Consumer<String> save) {
+        if (cursor != null && newMail && !next.equals(cursor)) notify.run();
+        save.accept(next);
+    }
+
+    private void report(String message) {
+        prefs(this).edit().putString("result", message).putLong("checked", System.currentTimeMillis()).apply();
     }
 
     static void disable(Context context) {
@@ -92,8 +121,15 @@ public final class MailAlertJob extends JobService {
                 if (next.isEmpty() || next.length() > 128) throw new IllegalArgumentException("Invalid mail cursor");
                 getMainExecutor().execute(() -> {
                     if (!finish(caller, params, generation) || !notificationsAllowed(this)) return;
-                    if (!prefs(this).edit().putString("cursor", next).commit()) return;
-                    if (cursor != null && newMail && !next.equals(cursor)) announce();
+                    try {
+                        deliver(cursor, next, newMail, this::announce, position -> {
+                            String result = cursor == null ? "已开始监测新邮件" : newMail ? "已提交通知" : "没有新的未读邮件";
+                            prefs(this).edit().putString("cursor", position).putString("result", result)
+                                    .putLong("checked", System.currentTimeMillis()).apply();
+                        });
+                    } catch (SecurityException unavailable) {
+                        report("系统未允许提交通知");
+                    }
                 });
             } catch (ChatConnection.Corrupt denied) {
                 getMainExecutor().execute(() -> {
@@ -101,10 +137,14 @@ public final class MailAlertJob extends JobService {
                 });
             } catch (ChatConnection.Failure denied) {
                 getMainExecutor().execute(() -> {
-                    if (finish(caller, params, generation) && (denied.code == 401 || denied.code == 403)) disable(this);
+                    if (!finish(caller, params, generation)) return;
+                    if (denied.code == 401 || denied.code == 403) disable(this);
+                    else report("检查失败，服务返回 HTTP " + denied.code);
                 });
             } catch (Exception unavailable) {
-                getMainExecutor().execute(() -> finish(caller, params, generation));
+                getMainExecutor().execute(() -> {
+                    if (finish(caller, params, generation)) report("检查失败，未取得有效的服务响应");
+                });
             }
         }, "mail-alerts");
         worker.start();

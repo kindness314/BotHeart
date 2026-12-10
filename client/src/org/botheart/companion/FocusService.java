@@ -32,9 +32,13 @@ import java.util.concurrent.Executors;
 import org.botheart.companion.FocusRule.Tracker;
 
 public final class FocusService extends Service {
-    private static final String MONITOR = "focus_monitor", ALERT = "focus_alert", BEDTIME_ALERT = "bedtime_alert";
+    private static final String MONITOR = "focus_monitor";
+    static final String ALERT = "focus_alert";
     private static final String START = "start_focus";
     private static final String STOP_MANUAL = "stop_focus", STOP_STUDY = "stop_study", STOP_BEDTIME = "stop_bedtime";
+    private static final String ACK_BEDTIME = "ack_bedtime";
+    private static final String BEDTIME_TITLE = "该休息了";
+    private static final long BEDTIME_REPEAT_MILLIS = 60_000L;
     private static final int RUNNING_ID = 1, ALERT_ID = 2, STUDY_ALERT_ID = 3, BEDTIME_ALERT_ID = 4;
     private static final int MANUAL = 1, STUDY = 2, BEDTIME = 4;
     private static final long POLL_MILLIS = 10_000, USAGE_EVENT_DELAY = 2_000;
@@ -45,13 +49,21 @@ public final class FocusService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable pollAgain = this::poll;
+    private final Runnable repeatBedtime = this::repeatBedtimeAlert;
     private final BroadcastReceiver clockChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) dismissPopup();
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                clearBedtimeAlert();
+                bedtimeResetAt = System.currentTimeMillis();
+                bedtime = null;
+                dismissPopup();
+            }
             if (Intent.ACTION_TIME_CHANGED.equals(intent.getAction())) {
                 if (manual != null) manual = manual.replay();
                 long now = System.currentTimeMillis();
                 if (study != null && now < study.rule.end()) study = studyTracker(now);
+                clearBedtimeAlert();
+                bedtimeResetAt = now;
                 bedtime = null;
             }
             poll();
@@ -61,6 +73,9 @@ public final class FocusService extends Service {
     private AndroidUsage usage;
     private Tracker manual, study, bedtime;
     private BedtimeWindow bedtimeWindow;
+    private String pendingBedtimeText;
+    private String pendingBedtimeId;
+    private long bedtimeResetAt;
     private AlertDialog popup;
     private final List<String> popupMessages = new ArrayList<>(3);
     private int foregroundModes;
@@ -70,9 +85,12 @@ public final class FocusService extends Service {
 
     static void channels(Context context) {
         var manager = context.getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(MONITOR, "学习与睡前监测状态", NotificationManager.IMPORTANCE_LOW));
-        manager.createNotificationChannel(new NotificationChannel(ALERT, "学习与考前提醒", NotificationManager.IMPORTANCE_HIGH));
-        manager.createNotificationChannel(new NotificationChannel(BEDTIME_ALERT, "睡前提醒", NotificationManager.IMPORTANCE_HIGH));
+        manager.createNotificationChannel(new NotificationChannel(MONITOR, "后台运行状态", NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel(ALERT, "学习与作息提醒", NotificationManager.IMPORTANCE_HIGH));
+        MailAlertJob.createChannel(manager);
+        for (String retired : new String[]{"bedtime_alert", "study_inbox"}) {
+            if (manager.getNotificationChannel(retired) != null) manager.deleteNotificationChannel(retired);
+        }
     }
 
     static boolean notificationsAllowed(Context context) { return notificationsAllowed(context, false); }
@@ -80,7 +98,7 @@ public final class FocusService extends Service {
     static boolean notificationsAllowed(Context context, boolean bedtime) {
         var manager = context.getSystemService(NotificationManager.class);
         return manager.areNotificationsEnabled() && channelEnabled(manager, MONITOR)
-                && channelEnabled(manager, bedtime ? BEDTIME_ALERT : ALERT);
+                && channelEnabled(manager, ALERT);
     }
 
     private static boolean channelEnabled(NotificationManager manager, String id) {
@@ -154,6 +172,7 @@ public final class FocusService extends Service {
 
     static void bedtimeSettingsChanged() {
         if (live == null) return;
+        live.clearBedtimeAlert();
         live.bedtime = null;
         live.poll();
     }
@@ -256,6 +275,9 @@ public final class FocusService extends Service {
                 bedtimeQueued = false;
                 store.disableBedtime();
                 MonitorWatchdogJob.update(this);
+            } else if (ACK_BEDTIME.equals(action) && pendingBedtimeId != null
+                    && pendingBedtimeId.equals(intent.getIdentifier())) {
+                acknowledgeBedtimeAlert();
             }
         }
         poll();
@@ -270,7 +292,7 @@ public final class FocusService extends Service {
         var manager = getSystemService(NotificationManager.class);
         boolean notifications = manager.areNotificationsEnabled() && channelEnabled(manager, MONITOR);
         boolean focusReady = usageReady && notifications && channelEnabled(manager, ALERT);
-        boolean bedtimeReady = usageReady && notifications && channelEnabled(manager, BEDTIME_ALERT);
+        boolean bedtimeReady = focusReady;
 
         if (inProgress(store.status())) {
             if ((manual == null || manualQueued) && now >= store.exam()) finishManual(FocusStore.ENDED);
@@ -376,6 +398,7 @@ public final class FocusService extends Service {
         main.removeCallbacks(pollAgain);
         long now = System.currentTimeMillis();
         configure(now);
+        if (pendingBedtimeId != null && !canRepeatBedtime(now)) clearBedtimeAlert();
         if (stopping || measuring) return;
 
         long next = now + 60_000;
@@ -392,6 +415,7 @@ public final class FocusService extends Service {
         bedtimeWindow = hasMode(BEDTIME) ? store.bedtimeWindow(now) : null;
         if (bedtimeWindow != null && now >= bedtimeWindow.start()) {
             long start = Math.max(bedtimeWindow.start(), store.bedtimeSince());
+            start = Math.max(start, bedtimeResetAt);
             long lastAlert = store.bedtimeAlertAt();
             if (lastAlert <= now) start = Math.max(start, lastAlert);
             if (start < bedtimeWindow.end()) {
@@ -474,10 +498,17 @@ public final class FocusService extends Service {
             } else if (sample == bedtime && hasMode(BEDTIME) && bedtimeWindow != null
                     && now >= bedtimeWindow.start() && now < bedtimeWindow.end()
                     && bedtimeWindow.equals(store.bedtimeWindow(now))) {
-                long minutes = sample.rule.threshold() / 60_000L;
-                if (postAlert(BEDTIME_ALERT_ID, BEDTIME_ALERT, "该休息了", "睡前已连续使用手机 " + minutes + " 分钟。", "bedtime")) {
-                    store.bedtimeAlert(sample.next);
-                    sample.meter.bedtimeAlertDelivered();
+                if (pendingBedtimeId == null && canRepeatBedtime(now)) {
+                    long minutes = sample.rule.threshold() / 60_000L;
+                    pendingBedtimeText = "睡前已连续使用手机 " + minutes + " 分钟。";
+                    pendingBedtimeId = java.util.UUID.randomUUID().toString();
+                    if (showBedtimeAlert()) {
+                        store.bedtimeAlert(sample.next);
+                        sample.meter.bedtimeAlertDelivered();
+                        main.postDelayed(repeatBedtime, BEDTIME_REPEAT_MILLIS);
+                    } else {
+                        clearBedtimeAlert();
+                    }
                 }
             }
         }
@@ -486,6 +517,50 @@ public final class FocusService extends Service {
         if (study != null && samples.contains(study) && study.finalSample(until)) finishStudy(FocusStore.ENDED);
         configure(now);
         if (!stopping) main.postDelayed(pollAgain, delay);
+    }
+
+    private boolean canRepeatBedtime(long now) {
+        return hasMode(BEDTIME) && store.bedtimeEnabled() && bedtimeWindow != null
+                && now >= bedtimeWindow.start() && now < bedtimeWindow.end()
+                && getSystemService(PowerManager.class).isInteractive()
+                && !getSystemService(KeyguardManager.class).isKeyguardLocked();
+    }
+
+    private void repeatBedtimeAlert() {
+        if (pendingBedtimeId == null) return;
+        if (!canRepeatBedtime(System.currentTimeMillis())) {
+            clearBedtimeAlert();
+            return;
+        }
+        showBedtimeAlert();
+        main.postDelayed(repeatBedtime, BEDTIME_REPEAT_MILLIS);
+    }
+
+    private boolean showBedtimeAlert() {
+        boolean shown = showPopup(BEDTIME_TITLE, pendingBedtimeText);
+        var command = new Intent(this, FocusService.class).setAction(ACK_BEDTIME).setIdentifier(pendingBedtimeId);
+        var acknowledge = PendingIntent.getService(this, 0, command, PendingIntent.FLAG_IMMUTABLE);
+        var notice = notification(ALERT, BEDTIME_TITLE, pendingBedtimeText, "bedtime")
+                .setDeleteIntent(acknowledge).addAction(new Notification.Action.Builder(null, "知道了", acknowledge).build());
+        return postAlert(this, BEDTIME_ALERT_ID, ALERT, notice) || shown;
+    }
+
+    private void acknowledgeBedtimeAlert() {
+        clearBedtimeAlert();
+        store.bedtimeAlert(System.currentTimeMillis());
+        bedtime = null;
+    }
+
+    private void clearBedtimeAlert() {
+        if (pendingBedtimeId == null) return;
+        main.removeCallbacks(repeatBedtime);
+        popupMessages.remove(BEDTIME_TITLE + "\n" + pendingBedtimeText);
+        pendingBedtimeText = pendingBedtimeId = null;
+        getSystemService(NotificationManager.class).cancel(BEDTIME_ALERT_ID);
+        if (popup != null) {
+            if (popupMessages.isEmpty()) dismissPopup();
+            else popup.setMessage(String.join("\n\n", popupMessages));
+        }
     }
 
     private boolean postAlert(int id, String channel, String title, String text, String section) {
@@ -511,6 +586,7 @@ public final class FocusService extends Service {
             if (popup == dialog) {
                 popup = null;
                 popupMessages.clear();
+                if (pendingBedtimeId != null) acknowledgeBedtimeAlert();
             }
         });
         try {
@@ -531,16 +607,19 @@ public final class FocusService extends Service {
     }
 
     static boolean postRecoveryNotice(Context context, int id, String section) {
-        String channel = "bedtime".equals(section) ? BEDTIME_ALERT : ALERT;
-        return postAlert(context, id, channel, "监测已中断，点此恢复", "打开 BotHeart 以恢复本机监测。", section);
+        return postAlert(context, id, ALERT, "监测已中断，点此恢复", "打开 BotHeart 以恢复本机监测。", section);
     }
 
     private static boolean postAlert(Context context, int id, String channel, String title, String text, String section) {
+        return postAlert(context, id, channel, notification(context, channel, title, text, section).setAutoCancel(true));
+    }
+
+    private static boolean postAlert(Context context, int id, String channel, Notification.Builder notice) {
         if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false;
         var manager = context.getSystemService(NotificationManager.class);
         if (!channelEnabled(manager, channel)) return false;
         try {
-            manager.notify(id, notification(context, channel, title, text, section).setAutoCancel(true).build());
+            manager.notify(id, notice.build());
             return true;
         } catch (SecurityException revoked) {
             return false;
@@ -579,6 +658,7 @@ public final class FocusService extends Service {
 
     @Override public void onDestroy() {
         destroyed = true;
+        clearBedtimeAlert();
         dismissPopup();
         if (live == this) {
             live = null;

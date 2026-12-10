@@ -179,7 +179,7 @@ internal const val CHAT_ASSISTANT_NAME = "心"
 @Composable
 internal fun ChatAvatar(modifier: Modifier = Modifier) {
     Image(
-        painter = painterResource(R.drawable.ic_launcher),
+        painter = painterResource(R.drawable.chat_avatar),
         contentDescription = null,
         modifier = modifier.size(33.dp).clip(CircleShape)
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),

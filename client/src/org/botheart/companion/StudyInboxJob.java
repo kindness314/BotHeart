@@ -1,7 +1,6 @@
 package org.botheart.companion;
 
 import android.app.Notification;
-import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.job.JobInfo;
@@ -13,7 +12,6 @@ import android.content.Context;
 import android.content.Intent;
 public final class StudyInboxJob extends JobService {
     static final String OPEN_STUDY = "org.botheart.companion.OPEN_STUDY";
-    private static final String CHANNEL = "study_inbox";
     private static final int JOB = 721, NOTICE = 722;
     // Job callbacks and the settings switch run on the main thread.
     private static long generation;
@@ -105,11 +103,11 @@ public final class StudyInboxJob extends JobService {
             manager.cancel(NOTICE);
             return;
         }
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "QQ 复习任务", NotificationManager.IMPORTANCE_DEFAULT));
-        if (!manager.areNotificationsEnabled() || manager.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE) return;
+        FocusService.channels(this);
+        if (!manager.areNotificationsEnabled() || manager.getNotificationChannel(FocusService.ALERT).getImportance() == NotificationManager.IMPORTANCE_NONE) return;
         var open = new Intent(this, ComposeActivity.class).setAction(OPEN_STUDY).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
         var target = PendingIntent.getActivity(this, NOTICE, open, PendingIntent.FLAG_IMMUTABLE);
-        var notification = new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.heartbeat)
+        var notification = new Notification.Builder(this, FocusService.ALERT).setSmallIcon(R.drawable.heartbeat)
                 .setContentTitle("有一项复习任务待开启").setContentText("点此确认并开始检测")
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(target)
                 .setTimeoutAfter(task.endsAt() - now).setAutoCancel(true).build();

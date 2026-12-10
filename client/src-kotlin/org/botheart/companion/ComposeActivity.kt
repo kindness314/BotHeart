@@ -74,6 +74,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -85,12 +90,15 @@ class ComposeActivity : ComponentActivity() {
     private lateinit var session: ChatSession
     private var chat by mutableStateOf(CompanionChatState())
     private var draft by mutableStateOf("")
+    private var usageRequestPoll: Job? = null
     private var pairCode by mutableStateOf("")
     private var origin by mutableStateOf("")
     private var autoTask by mutableStateOf<StudyTask?>(null)
     private var destination by mutableStateOf(Destination.Chat)
     private var monitorParent = Destination.Chat
     private var directOpen by mutableIntStateOf(0)
+    private var usageWeekly by mutableStateOf(false)
+    private var usageDate by mutableStateOf<String?>(null)
     private var permissions by mutableStateOf(CompanionPermissions())
     private val chatChanged = Runnable { readSession() }
     private var recordingPanel by mutableStateOf(false)
@@ -128,6 +136,8 @@ class ComposeActivity : ComponentActivity() {
         pickerScope = savedInstanceState?.getString("chat_picker_scope")
         microphoneScope = savedInstanceState?.getString("chat_microphone_scope")
         destination = Destination.entries.find { it.name == savedInstanceState?.getString("destination") } ?: Destination.Chat
+        usageWeekly = savedInstanceState?.getBoolean("usage_weekly") ?: false
+        usageDate = savedInstanceState?.getString("usage_date")
         monitorParent = Destination.entries.find { it.inDrawer && it.name == savedInstanceState?.getString("monitor_parent") }
             ?: Destination.Chat
         readSession()
@@ -144,8 +154,23 @@ class ComposeActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        MailAlertJob.restore(this)
+        UsageReportJob.restore(this)
+        UsageReportRequests.restore(this)
+        usageRequestPoll = lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                UsageReportRequests.poll(applicationContext)
+                delay(5_000)
+            }
+        }
         FocusService.reconcile(this)
         readPermissions()
+    }
+
+    override fun onPause() {
+        usageRequestPoll?.cancel()
+        usageRequestPoll = null
+        super.onPause()
     }
 
     override fun onStop() {
@@ -171,6 +196,8 @@ class ComposeActivity : ComponentActivity() {
         outState.putString("chat_picker_scope", pickerScope)
         outState.putString("chat_microphone_scope", microphoneScope)
         outState.putString("destination", destination.name)
+        outState.putBoolean("usage_weekly", usageWeekly)
+        outState.putString("usage_date", usageDate)
         outState.putString("monitor_parent", monitorParent.name)
     }
 
@@ -187,6 +214,13 @@ class ComposeActivity : ComponentActivity() {
             section == "bedtime" -> {
                 monitorParent = Destination.Reminders
                 destination = Destination.Bedtime
+                directOpen++
+            }
+            section == "usage-daily" || section == "usage-weekly" -> {
+                destination = Destination.UsageReports
+                usageWeekly = section == "usage-weekly"
+                usageDate = intent.getStringExtra("usage_report_date")
+                intent.removeExtra("usage_report_date")
                 directOpen++
             }
             section == "manual" -> {
@@ -387,7 +421,11 @@ class ComposeActivity : ComponentActivity() {
     }
 
     private fun openUsage() {
-        startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        openPermissionSettings(
+            this,
+            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, android.net.Uri.fromParts("package", packageName, null)),
+            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
+        )
     }
 
     private fun openNotifications() {
@@ -526,16 +564,22 @@ class ComposeActivity : ComponentActivity() {
                                         }
                                         Destination.Calendar -> CompanionCalendarPage(chat.connection)
                                         Destination.Reminders -> CompanionRemindersPage(
-                                            this@ComposeActivity, permissions.bedtimeNotifications,
+                                            this@ComposeActivity, permissions, ::openUsage,
                                             openBedtime = { openMonitorPage(Destination.Bedtime) },
                                             openMail = { openMonitorPage(Destination.MailAlerts) },
                                         )
                                         Destination.Bedtime -> CompanionBedtimePage(
-                                            this@ComposeActivity, permissions, ::openUsage, ::openNotifications,
+                                            this@ComposeActivity, permissions, ::openUsage,
                                         )
                                         Destination.MailAlerts -> CompanionMailAlertsPage(
                                             this@ComposeActivity, chat.connection != null, ::openNotifications,
                                         )
+                                        Destination.UsageReports -> key(directOpen) {
+                                            CompanionUsageReportsPage(
+                                                this@ComposeActivity, chat.connection, permissions, usageWeekly, usageDate,
+                                                ::openUsage, ::openNotifications,
+                                            )
+                                        }
                                         Destination.Settings -> CompanionSettingsPage(
                                             state = chat,
                                             origin = origin,
@@ -609,6 +653,7 @@ private enum class Destination(val label: String, val symbol: CompanionSymbol, v
     Calendar("日历", CompanionSymbol.Calendar),
     Study("专注", CompanionSymbol.Study),
     Reminders("提醒", CompanionSymbol.Bell),
+    UsageReports("用机报告", CompanionSymbol.Study),
     Settings("连接设置", CompanionSymbol.Settings),
     Bedtime("睡觉提醒", CompanionSymbol.Bedtime, inDrawer = false),
     MailAlerts("163 新邮件", CompanionSymbol.Bell, inDrawer = false),
