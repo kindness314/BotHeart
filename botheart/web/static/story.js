@@ -16,8 +16,8 @@
 
   var SCENES = ["status", "session", "memory", "config"];
   var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
-  /* 16 屏页键：只用于世界构图，不新增路由；未知页键保持上一个已知页面。 */
-  var PAGES = ["status", "sandbox", "chat", "history", "tasks", "logs", "memories", "persons", "reading", "persona", "settings", "qq", "qqadmin", "plugins", "guardrails", "approvals"];
+  /* 16 屏页键：与 app.js TAB_ORDER 顺序完全对齐，只用于世界构图。 */
+  var PAGES = ["status", "sandbox", "logs", "chat", "history", "tasks", "memories", "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"];
   /* 跨组镜头与 navigation.js 的 DURATION_CROSS_GROUP 同步：1200ms 走完四段长卷的换组位移。 */
   var WORLD_MOVE_MS = 1200;
   /* 边缘短动作 800ms 一次：只由页键变化触发，不参与世界轴与时间层。 */
@@ -346,7 +346,7 @@
   });
 
   function start() {
-    if (running || reduced()) return;
+    if (running || reduced() || document.hidden) return;
     last = performance.now();
     running = true;
     raf = requestAnimationFrame(tick);
@@ -359,6 +359,14 @@
       raf = 0;
     }
   }
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      stop();
+    } else if (!reduced()) {
+      start();
+    }
+  });
 
   function onMotionChange() {
     if (reduced()) {

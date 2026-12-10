@@ -93,7 +93,7 @@ SITE_ANCHORS: dict[str, tuple[str, ...]] = {
     "tasks": ("#taskStats", "#taskRows", "#taskEmpty"),
     "logs": ("#logContent",),
     "memories": ("#memRows", "#memEmpty"),
-    "persons": ("#personList",),
+    "persons": ("#personList", "#personListState"),
     "reading": ("#readingServiceState", "#readingServiceHint", "#readingCatalogState"),
     "persona": ("#pName", "#pConstitution"),
     "settings": ("#settingsStatus", "#setLlmBaseUrl"),

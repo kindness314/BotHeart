@@ -545,25 +545,14 @@
     }
     function onWheel(event) {
       if (options.isBlocked && options.isBlocked()) return;
-      var panel = pages[index] && pages[index].element;
-      if (Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.2) {
+      /* 仅保留显式横向触控板轻扫切页；彻底取消纵向滚轮到顶/到底自动跳页，避免误触丢阅读上下文 */
+      if (Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.5 && Math.abs(event.deltaX) >= 12) {
         event.preventDefault();
         if (Date.now() < wheelLockUntil) return;
         wheelLockUntil = Date.now() + WHEEL_LOCK_HORIZONTAL;
         var horizontal = intentIndex();
         if (event.deltaX > 0) goTo(horizontal + 1, "wheel");
         else goTo(horizontal - 1, "wheel");
-        return;
-      }
-      if (!panel) return;
-      if (nestedScrollCanConsume(event.target, panel, event.deltaY)) return;
-      var atTop = panel.scrollTop <= 0;
-      var atBottom = panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 2;
-      if ((event.deltaY > 0 && atBottom) || (event.deltaY < 0 && atTop)) {
-        event.preventDefault();
-        if (Date.now() < wheelLockUntil) return;
-        wheelLockUntil = Date.now() + WHEEL_LOCK_VERTICAL;
-        if (event.deltaY > 0) next("wheel"); else prev("wheel");
       }
     }
 
@@ -580,7 +569,8 @@
       if (!node || !node.closest) return false;
       return Boolean(
         node.closest(
-          "button, a, input, textarea, select, label, [contenteditable], [role='button'], #subbar"
+          "button, a, input, textarea, select, label, [contenteditable], [role='button'], #subbar, " +
+          "pre, code, table, td, th, .log-view, .chat-messages, .bubble, .growth-layer-body, .reading-value, .card p, .card li, dl"
         )
       );
     }
@@ -635,7 +625,11 @@
     function onPointerDown(event) {
       if (anim || drag || event.button !== 0 || event.isPrimary === false) return;
       if (!viewport || !viewport.contains(event.target)) return;
+      /* 仅对触控手势启用横向拖拽翻页，桌面鼠标拖选文本不再被翻页劫持 */
+      if (event.pointerType === "mouse") return;
       if (interactiveTarget(event.target)) return;
+      var sel = window.getSelection && window.getSelection();
+      if (sel && sel.toString().length > 0) return;
       drag = {
         id: event.pointerId,
         x0: event.clientX,

@@ -11,7 +11,7 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 const modalLayers = [];
-const modalBackground = () => $$("header.topbar, .news, #viewport, .pager");
+const modalBackground = () => $$("header.topbar, .news, #guardrailBanner, #viewport, .pager");
 
 function openModalLayer(modal, focus) {
   if (!modal.classList.contains("hidden")) return;
@@ -28,6 +28,71 @@ function closeModalLayer(modal) {
   modal.classList.add("hidden");
   for (const el of background) el.inert = false;
   if (previous?.isConnected) previous.focus({ preventScroll: true });
+}
+
+/* 统一无障碍确认 / 输入弹窗（替代原生 window.confirm / window.prompt） */
+let dialogResolver = null;
+
+function openDialog({ title = "请确认", message = "", okText = "确认", cancelText = "取消", promptMode = false, defaultValue = "", placeholder = "" } = {}) {
+  const modal = $("#dialogModal");
+  if (!modal) {
+    return Promise.resolve(promptMode ? null : false);
+  }
+  if (dialogResolver) {
+    const prev = dialogResolver;
+    dialogResolver = null;
+    prev(promptMode ? null : false);
+  }
+  $("#dialogHeading").textContent = title;
+  $("#dialogMessage").textContent = message;
+  const input = $("#dialogInput");
+  const okBtn = $("#btnDialogOk");
+  const cancelBtn = $("#btnDialogCancel");
+  okBtn.textContent = okText;
+  cancelBtn.textContent = cancelText;
+  input.classList.toggle("hidden", !promptMode);
+  input.value = defaultValue || "";
+  input.placeholder = placeholder || "";
+  return new Promise((resolve) => {
+    const finish = (value) => {
+      if (!dialogResolver) return;
+      dialogResolver = null;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      modal.onclick = null;
+      input.onkeydown = null;
+      modal.onkeydown = null;
+      closeModalLayer(modal);
+      resolve(value);
+    };
+    dialogResolver = finish;
+    okBtn.onclick = () => finish(promptMode ? input.value : true);
+    cancelBtn.onclick = () => finish(promptMode ? null : false);
+    modal.onclick = (e) => {
+      if (e.target === modal) finish(promptMode ? null : false);
+    };
+    modal.onkeydown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finish(promptMode ? null : false);
+      }
+    };
+    input.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        finish(input.value);
+      }
+    };
+    openModalLayer(modal, promptMode ? input : okBtn);
+  });
+}
+
+function uiConfirm(message, opts = {}) {
+  return openDialog(Object.assign({ title: "请确认", message, promptMode: false }, opts));
+}
+
+function uiPrompt(message, opts = {}) {
+  return openDialog(Object.assign({ title: "请输入", message, promptMode: true }, opts));
 }
 
 /* ---------------- 通用工具 ---------------- */
@@ -170,7 +235,11 @@ function setVal(id, v) {
   const el = $("#" + id);
   if (!el) return;
   if (el.type === "checkbox") el.checked = Boolean(v);
-  else el.value = v == null ? "" : String(v);
+  else if ("value" in el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+    el.value = v == null ? "" : String(v);
+  } else {
+    el.textContent = v == null || v === "" ? "—" : String(v);
+  }
 }
 
 function splitList(s) {
@@ -187,26 +256,10 @@ function reduceMotion() {
   return Boolean(motionPreference?.matches);
 }
 
-/* 开场计数（demo：800ms 计数 + 完成后 countUp + reveal） */
+/* 首屏直达（已退役 960ms 假进度启动遮罩） */
 (function boot() {
-  const bar = $("#bootbar"), num = $("#bootnum"), boot = $("#boot");
-  if (!boot) return;
-  if (REDUCE) {
-    bar.style.width = "100%";
-    num.textContent = "建立连接 100";
-    boot.classList.add("gone");
-    countUp();
-    revealSeen($("#page-status"));
-    return;
-  }
-  const t0 = performance.now(), DUR = 800;
-  (function tick(t) {
-    const p = Math.min(1, (t - t0) / DUR), v = Math.floor(p * 100);
-    num.textContent = "建立连接 " + (v < 10 ? "00" : v < 100 ? "0" : "") + v;
-    bar.style.width = v + "%";
-    if (p < 1) requestAnimationFrame(tick);
-    else setTimeout(() => { boot.classList.add("gone"); countUp(); revealSeen($("#page-status")); }, 160);
-  })(performance.now());
+  countUp();
+  revealSeen($("#page-status"));
 })();
 
 /* 光环刻度 + orb（#haloRing 内注入） */
@@ -333,13 +386,20 @@ async function loadRuntimeAuxMetrics(epoch) {
   }
 }
 
-/* 时钟（rAF：跳秒 tick + 进度条 + 日期） */
+/* 时钟（rAF：跳秒 tick + 进度条 + 日期；切后台立即挂起避免空转） */
 (function clock() {
   const h = $("#c-h"), m = $("#c-m"), s = $("#c-s"), bar = $("#cbar"), date = $("#cdate"), tEl = $("#clock");
   if (!h || !m || !s || !bar || !date) return;
   let lastSecond = -1;
+  let rafId = 0;
+  let timerId = 0;
   const z = (n) => (n < 10 ? "0" : "") + n;
-  (function tick() {
+  function stopClock() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (timerId) { clearTimeout(timerId); timerId = 0; }
+  }
+  function tick() {
+    if (document.hidden) { stopClock(); return; }
     const d = new Date();
     const reduced = reduceMotion();
     const second = Math.floor(d.getTime() / 1000);
@@ -354,12 +414,22 @@ async function loadRuntimeAuxMetrics(epoch) {
         setTimeout(() => tEl.classList.remove("tick"), 90);
       }
     }
-    if (reduced) setTimeout(tick, 1000 - d.getMilliseconds());
-    else {
+    if (reduced) {
+      timerId = setTimeout(tick, 1000 - d.getMilliseconds());
+    } else {
       bar.style.width = ((d.getSeconds() + d.getMilliseconds() / 1000) / 60) * 100 + "%";
-      requestAnimationFrame(tick);
+      rafId = requestAnimationFrame(tick);
     }
-  })();
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopClock();
+    else tick();
+  });
+  motionPreference?.addEventListener?.("change", () => {
+    stopClock();
+    if (!document.hidden) tick();
+  });
+  if (!document.hidden) tick();
 })();
 
 /* 背景叙事画布见 story.js：只由 /api/status 与真实会话/记忆事实驱动 */
@@ -1442,7 +1512,8 @@ async function loadLlmProfiles() {
 
 $("#btnProfileSave").addEventListener("click", async () => {
   if (!settingsReady) return;
-  const name = (prompt("档案名称（同名覆盖；Key 显示为 sk-*** 时保留该档案原 Key）：") || "").trim();
+  const rawName = await uiPrompt("档案名称（同名覆盖；Key 显示为 sk-*** 时保留该档案原 Key）：", { title: "保存配置档案", placeholder: "如：DeepSeek 主力" });
+  const name = (rawName || "").trim();
   if (!name) return;
   const body = {
     name,
@@ -1469,7 +1540,7 @@ $("#btnProfileApply").addEventListener("click", async () => {
     toast("先在下拉框选择一个档案", true);
     return;
   }
-  if (dirtyPages.has("settings") && !confirm("切换档案会放弃未保存的设置，是否继续？")) return;
+  if (dirtyPages.has("settings") && !await uiConfirm("切换档案会放弃未保存的设置，是否继续？", { title: "切换配置档案" })) return;
   setDraftSaving("settings", true);
   setSettingsReady(false);
   try {
@@ -1492,7 +1563,7 @@ $("#btnProfileDelete").addEventListener("click", async () => {
     toast("先在下拉框选择一个档案", true);
     return;
   }
-  if (!confirm("删除档案「" + name + "」？（不影响当前生效的配置）")) return;
+  if (!await uiConfirm("删除档案「" + name + "」？（不影响当前生效的配置）", { title: "删除配置档案", okText: "删除" })) return;
   try {
     await api("/api/llm_profiles/" + encodeURIComponent(name), { method: "DELETE" });
     toast("档案已删除");
@@ -1672,6 +1743,9 @@ $("#btnSettingsSave").addEventListener("click", async () => {
 });
 setSettingsReady(false);
 watchDraft("settings", "#page-settings", settingsFields, loadSettings);
+$("#btnSettingsRefresh")?.addEventListener("click", () => {
+  loadSettings().catch((e) => toast("读取设置失败：" + reasonOf(e), true));
+});
 
 /* ---------------- QQ 接入页（自研 UI，不嵌 NapCat WebUI） ---------------- */
 
@@ -1686,19 +1760,24 @@ const NAPCAT_PHASE_MAP = {
   error: ["错误", "badge-err"],
 };
 
+let napcatStatusSeq = 0;
+
 async function loadNapcatStatus(background) {
+  const seq = ++napcatStatusSeq;
   try {
     const st = await api("/api/napcat/status", {}, { background });
+    if (seq !== napcatStatusSeq) return;
     renderNapcatState(st);
   } catch (e) {
+    if (seq !== napcatStatusSeq) return;
     setBadge("qqBadge", "读取失败", "err");
     $("#qqHint").textContent = readFailed(reasonOf(e));
-    $("#qqConnState").value = "未知";
-    $("#napcatProcessStatus").value = "未知";
-    $("#napcatProcessPid").value = "-";
+    setVal("qqConnState", "未知");
+    setVal("napcatProcessStatus", "未知");
+    setVal("napcatProcessPid", "-");
     $("#napcatProcessError").textContent = "";
-    setVal("qqBotId", "");
-    setVal("qqBotName", "");
+    setVal("qqBotId", "未登录");
+    setVal("qqBotName", "未登录");
   }
 }
 
@@ -1723,14 +1802,14 @@ function renderNapcatState(st) {
   badge.className = "badge " + cls;
   $("#qqHint").textContent = st.status_text || "";
 
-  // 状态卡（进程 + 登录信息合一）
-  setVal("qqBotId", botId);
-  setVal("qqBotName", botName);
-  $("#qqConnState").value = st.connected ? "已连接" : "未连接";
+  // 状态卡（进程 + 登录信息合一，语义键值列表）
+  setVal("qqBotId", botId || "未登录");
+  setVal("qqBotName", botName || "未登录");
+  setVal("qqConnState", st.connected ? "已连接" : "未连接");
   const modeLabel = { native: "Native（BotHeart 托管）", container: "内置（all-in-one 容器）", docker: "Docker（独立容器托管）" };
-  $("#napcatProcessMode").value = modeLabel[st.mode] || st.mode;
-  $("#napcatProcessStatus").value = st.status_text || "未知";
-  $("#napcatProcessPid").value = st.pid || "-";
+  setVal("napcatProcessMode", modeLabel[st.mode] || st.mode || "未知");
+  setVal("napcatProcessStatus", st.status_text || "未知");
+  setVal("napcatProcessPid", st.pid || "-");
   $("#napcatProcessError").textContent = st.error ? "错误：" + st.error : "";
   // docker 独立容器模式：进程不由本进程托管，隐藏控制按钮
   $("#napcatProcessControls").style.display = st.mode === "docker" ? "none" : "";
@@ -2133,8 +2212,8 @@ async function loadPersona(p) {
 }
 
 async function loadPersonaPage() {
-  loadGrowth({ reset: true });
   if (personaLoading || dirtyPages.has("persona") || savingPages.has("persona")) return;
+  loadGrowth({ reset: true });
   personaLoading = true;
   const status = $("#personaLoadStatus");
   personaLoaded = false;
@@ -2591,7 +2670,7 @@ async function loadMemories() {
     }
     const deleteButton = card.querySelector(".del");
     deleteButton.addEventListener("click", async () => {
-      if (deleteButton.disabled || !window.confirm("删除这条记忆？删除后无法恢复。")) return;
+      if (deleteButton.disabled || !await uiConfirm("删除这条记忆？删除后无法恢复。", { title: "删除记忆", okText: "删除" })) return;
       deleteButton.disabled = true;
       try {
         await api("/api/memories/" + encodeURIComponent(m.id), { method: "DELETE" });
@@ -2643,11 +2722,13 @@ async function runForget(channelKey, messageIds) {
     return null;
   }
   const logNotice = "聊天日志可能仍留有正文，按日志保留期清理（默认 14 天）。";
-  if (!window.confirm(
+  if (!await uiConfirm(
     "将物理删除 " + ids.length + " 条原文，以及由它整理出的经历与记忆，" +
-    "并让只靠这些原文支撑的成长认识退役。\n" + logNotice + "\n确定继续？"))
+    "并让只靠这些原文支撑的成长认识退役。\n" + logNotice + "\n确定继续？",
+    { title: "物理删除原文（第 1/2 步）", okText: "继续" }))
     return null;
-  if (!window.confirm("再次确认：删除后无法恢复（压缩摘要与人物画像需之后重新生成）。"))
+  if (!await uiConfirm("再次确认：删除后无法恢复（压缩摘要与人物画像需之后重新生成）。",
+    { title: "物理删除原文（第 2/2 步）", okText: "确认永久删除" }))
     return null;
   const result = await api("/api/forget", {
     method: "POST",
@@ -3954,7 +4035,31 @@ async function decideReadingSummary(btn) {
   }
 }
 
+let readingLoadSeq = 0;
+
+function setReadingSubtab(tab) {
+  const buttons = $$("#readingSubtabs .subtab");
+  const panes = $$("#page-reading [data-reading-pane]");
+  if (!buttons.length || !panes.length) return;
+  buttons.forEach((btn) => {
+    const on = btn.dataset.readingTab === tab;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  panes.forEach((pane) => {
+    pane.classList.toggle("hidden", pane.dataset.readingPane !== tab);
+  });
+}
+
+$("#readingSubtabs")?.addEventListener("click", (e) => {
+  const btn = e.target.closest(".subtab[data-reading-tab]");
+  if (!btn) return;
+  setReadingSubtab(btn.dataset.readingTab);
+});
+setReadingSubtab("catalog");
+
 async function loadReading() {
+  const seq = ++readingLoadSeq;
   setReadingServiceState("probing");
   $("#readingCatalogState").textContent = "正在读取书目…";
   $("#readingCatalog").innerHTML = "";
@@ -3967,15 +4072,18 @@ async function loadReading() {
   try {
     await loadReadingCatalog();
   } catch (e) {
-    readingUnavailable(e);
+    if (seq === readingLoadSeq) readingUnavailable(e);
     return;
   }
+  if (seq !== readingLoadSeq) return;
   setReadingServiceState("ready");
-  await loadReadingCandidates({ reset: true });
-  await loadReadingReviews({ reset: true });
-  await loadReadingReflections({ reset: true });
-  await loadReadingSummaries();
-  await loadReadingEvents();
+  await Promise.allSettled([
+    loadReadingCandidates({ reset: true }),
+    loadReadingReviews({ reset: true }),
+    loadReadingReflections({ reset: true }),
+    loadReadingSummaries(),
+    loadReadingEvents(),
+  ]);
 }
 
 $("#btnReadingRefresh").addEventListener("click", () => {
@@ -4557,7 +4665,7 @@ function addHistoryActions(bubble, channel, id, trash) {
 async function writeHistoryTrash(channel, id, action, actions) {
   const key = JSON.stringify([channel, id]);
   if (channel !== historyChannel || !historyCanManage || historyWrites.has(key)) return;
-  if (action === "trash" && !confirm("将这条消息移入回收站？由它整理出的经历和记忆会被清理。恢复原文后仅供查看。")) return;
+  if (action === "trash" && !await uiConfirm("将这条消息移入回收站？由它整理出的经历和记忆会被清理。恢复原文后仅供查看。", { title: "移入回收站", okText: "移入回收站" })) return;
   const pending = new Set(actions.querySelectorAll("button"));
   historyWrites.set(key, pending);
   for (const button of pending) button.disabled = true;
@@ -4695,7 +4803,7 @@ $("#btnCompactionRecovery").addEventListener("click", async () => {
       toast("当前会话无需恢复上下文压缩。");
       return;
     }
-    if (!confirm(`当前会话有 ${plan.blocked} 条消息曾尝试压缩。使用当前模型重试一次？原始消息会保留。`)) return;
+    if (!await uiConfirm(`当前会话有 ${plan.blocked} 条消息曾尝试压缩。使用当前模型重试一次？原始消息会保留。`, { title: "恢复上下文压缩", okText: "重试压缩" })) return;
     const result = await api(path, { method: "POST", body: { channel_key: channelKey, preview_token: plan.preview_token } });
     if (channelKey === historyChannel) toast(`已压缩 ${result.archived} 条历史，原始消息已保留。`);
   } catch (e) {
@@ -4816,7 +4924,8 @@ function closeTaskEdit() {
 }
 
 async function saveTaskEdit() {
-  if (!editingTask) return;
+  const btn = $("#btnTaskEditSave");
+  if (!editingTask || btn?.disabled) return;
   const taskId = editingTask.id;
   const title = $("#taskEditTitle").value.trim();
   if (!title) { toast("标题不能为空", true); return; }
@@ -4832,10 +4941,15 @@ async function saveTaskEdit() {
   };
   // 认领人未改动时不回传，避免把 person_id 重新按姓名解析。
   if (assignee !== (editingTask.assignee_name || "")) body.assignee = assignee;
-  await api("/api/tasks/" + encodeURIComponent(taskId), { method: "PATCH", body });
-  toast("已保存 " + taskId);
-  closeTaskEdit();
-  await loadTasks();
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/tasks/" + encodeURIComponent(taskId), { method: "PATCH", body });
+    toast("已保存 " + taskId);
+    closeTaskEdit();
+    await loadTasks();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function loadTasks() {
@@ -4890,29 +5004,40 @@ async function updateTaskStatus(taskId, status) {
 }
 
 async function deleteTask(taskId) {
-  if (!confirm("确定删除任务 " + taskId + "？")) return;
+  if (!await uiConfirm("确定删除任务 " + taskId + "？", { title: "删除任务", okText: "删除" })) return;
   await api("/api/tasks/" + encodeURIComponent(taskId), { method: "DELETE" });
   toast("已删除 " + taskId);
   await loadTasks();
 }
 
+let taskCreating = false;
+
 async function createTask() {
+  const btn = $("#btnTaskCreate");
+  if (taskCreating || btn?.disabled) return;
   const title = $("#taskNewTitle").value.trim();
   if (!title) { toast("请填写任务标题", true); return; }
-  await api("/api/tasks", {
-    method: "POST",
-    body: {
-      title,
-      priority: $("#taskNewPriority").value,
-      due: $("#taskNewDue").value,
-      assignee: $("#taskNewAssignee").value.trim(),
-    },
-  });
-  $("#taskNewTitle").value = "";
-  $("#taskNewDue").value = "";
-  $("#taskNewAssignee").value = "";
-  toast("任务已创建");
-  await loadTasks();
+  taskCreating = true;
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/tasks", {
+      method: "POST",
+      body: {
+        title,
+        priority: $("#taskNewPriority").value,
+        due: $("#taskNewDue").value,
+        assignee: $("#taskNewAssignee").value.trim(),
+      },
+    });
+    $("#taskNewTitle").value = "";
+    $("#taskNewDue").value = "";
+    $("#taskNewAssignee").value = "";
+    toast("任务已创建");
+    await loadTasks();
+  } finally {
+    taskCreating = false;
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function importTaskFile(file) {
@@ -5278,12 +5403,12 @@ async function handleQqRequest(req, approve, buttons) {
   let remark = "";
   let reason = "";
   if (approve && req.kind === "friend") {
-    const value = prompt("备注（可留空）：");
+    const value = await uiPrompt("备注（可留空）：", { title: "同意好友申请", placeholder: "可选备注" });
     if (value === null) return;
     remark = value.trim();
   }
   if (!approve && req.kind === "group") {
-    const value = prompt("拒绝理由（可留空）：");
+    const value = await uiPrompt("拒绝理由（可留空）：", { title: "拒绝入群/邀请", placeholder: "可选拒绝理由" });
     if (value === null) return;
     reason = value.trim();
   }
@@ -5383,7 +5508,14 @@ function renderQqChatList() {
 $("#qqChatFilter").addEventListener("input", renderQqChatList);
 
 async function selectQqChat(chat) {
+  const switching = !qqCurrent || qqCurrent.type !== chat.type || qqCurrent.id !== chat.id;
   qqCurrent = chat;
+  if (switching) {
+    /* 切换会话立即清空待发图片与表情，防止误串发到另一个好友/群 */
+    qqPendingImages.length = 0;
+    qqPendingFaces.length = 0;
+    updateQqPendingHint();
+  }
   $("#qqChatTitle").textContent = (chat.type === "group" ? "群聊：" : "私聊：") + chat.name;
   renderQqChatList();
   await loadQqHistory(false);

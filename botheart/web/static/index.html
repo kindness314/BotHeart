@@ -23,12 +23,6 @@
     <div class="vig"></div>
   </div>
 
-  <div id="boot">
-    <div class="mask"><div class="logo">BOTHEART</div></div>
-    <div class="bar"><i id="bootbar"></i></div>
-    <div class="num" id="bootnum">建立连接 000</div>
-  </div>
-
   <header class="topbar">
     <div class="brand"><b>BOTHEART</b></div>
     <nav id="tabbar">
@@ -133,7 +127,10 @@
     <!-- 设置 -->
     <section class="panel" id="page-settings"><div class="panel-in">
       <div class="page-head sec-head rv"><span class="no" aria-hidden="true">10</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>设置</h2>
-        <button id="btnSettingsSave" class="btn btn-primary" type="button" disabled>保存设置</button>
+        <div class="row">
+          <button id="btnSettingsRefresh" class="btn" type="button">刷新</button>
+          <button id="btnSettingsSave" class="btn btn-primary" type="button" disabled>保存设置</button>
+        </div>
       </div>
       <div id="settingsDirtyHint" class="row hidden">
         <span class="hint" role="status">有未保存的修改，未重新读取</span>
@@ -517,7 +514,7 @@
           <button id="btnPersonCreate" class="btn btn-primary" type="button">创建</button>
         </div>
       </div>
-      <p id="personListState" class="empty-state hidden" role="status">还没有人物，先在下方新建一个吧。</p>
+      <p id="personListState" class="empty-state hidden" role="status">还没有人物，先在上方新建一个吧。</p>
       <div id="personList" class="card-grid"></div>
     </div></section>
 
@@ -531,7 +528,14 @@
       </div>
       <p class="hint" id="readingServiceHint">阅读模块未启用时，这一页只说明不可用；不会显示空书目、空候选或任何“已采纳”。开关在「设置 → 阅读塑造」：启动时未装配，重新开启需重启服务，只刷新不会装配。</p>
 
-      <div class="card">
+      <div class="subtabs" id="readingSubtabs" role="tablist" aria-label="阅读分区">
+        <button class="subtab active" type="button" role="tab" aria-selected="true" data-reading-tab="catalog">书目与抽取</button>
+        <button class="subtab" type="button" role="tab" aria-selected="false" data-reading-tab="candidates">候选审阅</button>
+        <button class="subtab" type="button" role="tab" aria-selected="false" data-reading-tab="reflections">回应与总结</button>
+        <button class="subtab" type="button" role="tab" aria-selected="false" data-reading-tab="events">事件与评审</button>
+      </div>
+
+      <div class="card" data-reading-pane="catalog">
         <h3>书目</h3>
         <p class="hint">按类别、标签、风险筛选只读书目；「用作抽取」把作品 id 带入下一张卡片。</p>
         <div class="filters">
@@ -561,7 +565,7 @@
         <ul id="readingCatalog" class="reading-works"></ul>
       </div>
 
-      <div class="card">
+      <div class="card" data-reading-pane="catalog">
         <h3>选书计划</h3>
         <p class="hint">按缺口让模型从目录里挑 1–3 部（至少跨两类）。违反选书规则或给出目录外 id 时会显示后端的真实错误。</p>
         <div class="grid-2">
@@ -573,7 +577,7 @@
         <div id="readingPlanResult" class="reading-result"><p class="hint">尚未生成计划。</p></div>
       </div>
 
-      <div class="card">
+      <div class="card" data-reading-pane="catalog">
         <h3>段落抽取</h3>
         <p class="hint">粘贴原文段落（空行分段，逐段抽取）。只抽取原文真实出现的内容；超限整段作废并记事件，不做截断入库。</p>
         <div class="grid-2">
@@ -593,7 +597,7 @@
         <div id="readingIngestResult" class="reading-result"></div>
       </div>
 
-      <div class="card">
+      <div class="card" data-reading-pane="candidates">
         <h3>生成候选</h3>
         <p class="hint">用库里已有的观点提候选（进入待审阅，不自动采纳）。门禁拒绝与提案失败只记事件，原因见下方事件列表。</p>
         <div class="grid-2">
@@ -608,7 +612,7 @@
         <div id="readingProposeResult" class="reading-result"></div>
       </div>
 
-      <div class="card reading-review">
+      <div class="card reading-review" data-reading-pane="candidates">
         <h3>候选审阅</h3>
         <p class="hint">候选卡片并列两条独立状态：模型评审（语义通过 / 待人工复核 / 语义拒绝 / 历史未记录）与人工生命周期。模型 allow 只表示语义通过，<b>不等于已采纳</b>；review 仍由你决定采纳或拒绝；模型 reject 不建立候选，也不显示采纳动作。只有这里的人工操作会改变人工状态：待审阅可采纳/拒绝，已采纳可撤回。每次提交都带界面读到的 revision 与理由；revision 过期会提示“版本已变化”并重读详情，不自动重试写入。</p>
         <div class="filters">
@@ -632,7 +636,7 @@
         </div>
       </div>
 
-      <div class="card reading-review-records">
+      <div class="card reading-review-records" data-reading-pane="events">
         <h3>模型评审记录（只读）</h3>
         <p class="hint">这是模型按人格根基给出的意见，与人工生命周期分开记录：allow = 语义通过（<b>仍需人工采纳</b>）；review = 待人工复核（仍可由你决定采纳或拒绝）；reject = 语义拒绝，不建立候选。failure_kind 非空表示执行失败，不是模型的真实结论；历史候选没有记录时显示“历史未记录”，不能当作通过。本卡片只读，采纳/拒绝/撤回请到上方「候选审阅」，这里不提供任何人工动作。</p>
         <div class="filters">
@@ -655,7 +659,7 @@
         </div>
       </div>
 
-      <div class="card reading-reflections">
+      <div class="card reading-reflections" data-reading-pane="reflections">
         <h3>心的阅读回应</h3>
         <p class="hint">每一条都是心对一组材料或一本书的原话。这里只做人工复核：采纳只写决定，不进入人格提示词。</p>
         <div class="filters">
@@ -678,7 +682,7 @@
         </div>
       </div>
 
-      <div class="card reading-summaries">
+      <div class="card reading-summaries" data-reading-pane="reflections">
         <h3>自我总结</h3>
         <p class="hint">由心按她自己全部回应写出来，不是从候选或聚类标签拼的。确认后也不会自动进提示词。</p>
         <div class="filters">
@@ -689,7 +693,7 @@
         <div id="readingSummaryList" class="reading-summaries-list"></div>
       </div>
 
-      <div class="card">
+      <div class="card" data-reading-pane="events">
         <h3>阅读事件</h3>
         <p class="hint">门禁拒绝、提案/选书失败、抽取失败与状态迁移都记在这里；不填过滤条件时看全局最近事件。</p>
         <div class="filters">
@@ -805,36 +809,24 @@
         </div>
       </div>
 
-      <!-- NapCat 状态（进程 + 登录信息合一） -->
+      <!-- NapCat 状态（进程 + 登录信息合一，语义只读键值列表） -->
       <div class="card" id="napcatProcessCard">
         <h3>NapCat 状态</h3>
-        <div class="grid-3">
-          <label>状态
-            <input type="text" id="napcatProcessStatus" readonly disabled value="检测中…">
-          </label>
-          <label>模式
-            <input type="text" id="napcatProcessMode" readonly disabled value="检测中…">
-          </label>
-          <label>PID
-            <input type="text" id="napcatProcessPid" readonly disabled placeholder="-">
-          </label>
-          <label>QQ 号
-            <input type="text" id="qqBotId" readonly disabled placeholder="未登录">
-          </label>
-          <label>昵称
-            <input type="text" id="qqBotName" readonly disabled placeholder="未登录">
-          </label>
-          <label>连接
-            <input type="text" id="qqConnState" readonly disabled value="检测中…">
-          </label>
-        </div>
+        <dl class="kv-grid">
+          <div class="kv-item"><dt>状态</dt><dd id="napcatProcessStatus">检测中…</dd></div>
+          <div class="kv-item"><dt>模式</dt><dd id="napcatProcessMode">检测中…</dd></div>
+          <div class="kv-item"><dt>PID</dt><dd id="napcatProcessPid">-</dd></div>
+          <div class="kv-item"><dt>QQ 号</dt><dd id="qqBotId">未登录</dd></div>
+          <div class="kv-item"><dt>昵称</dt><dd id="qqBotName">未登录</dd></div>
+          <div class="kv-item"><dt>连接</dt><dd id="qqConnState">检测中…</dd></div>
+        </dl>
         <div class="row" id="napcatProcessControls">
           <button class="btn" id="btnNapcatStart" type="button">启动 NapCat</button>
           <button class="btn" id="btnNapcatStop" type="button">停止</button>
           <button class="btn" id="btnNapcatRestart" type="button">重启</button>
           <button class="btn" id="btnNapcatRefresh" type="button">刷新状态</button>
         </div>
-        <p class="hint" id="napcatProcessError" style="color: var(--err, #e74c3c);"></p>
+        <p class="hint error-state" id="napcatProcessError"></p>
       </div>
 
       <!-- QQ 官方 bot（开放平台 WebSocket 接入，与 NapCat 并存） -->
@@ -844,10 +836,10 @@
           <span class="badge badge-unknown" id="qqbotBadge">检测中…</span>
         </div>
         <p class="hint">QQ 开放平台机器人（独立 bot 账号，与 NapCat 并存）：AppID / AppSecret 在开放平台「开发设置」获取，「事件订阅」选 WebSocket；新会话默认不回复，需在「会话」页放行。</p>
-        <div class="grid-3">
-          <label>状态
-            <input type="text" id="qqbotState" readonly disabled value="检测中…">
-          </label>
+        <dl class="kv-grid">
+          <div class="kv-item"><dt>连接状态</dt><dd id="qqbotState">检测中…</dd></div>
+        </dl>
+        <div class="grid-2">
           <label>AppID
             <input type="text" id="qqbotAppId" placeholder="开放平台 AppID" autocomplete="off">
           </label>
@@ -866,7 +858,7 @@
         </div>
         <div id="qqbotLoadStatus" role="status"></div>
         <p class="hint">AppSecret 已保存时显示 ***（不回显真实值），保持 *** 或留空即不修改；连接异常或被平台停用时，原因显示在下方。</p>
-        <p class="hint" id="qqbotError" style="color: var(--err, #e74c3c);"></p>
+        <p class="hint error-state" id="qqbotError"></p>
       </div>
 
       <!-- 扫码登录 -->
@@ -1177,12 +1169,24 @@
     </div>
   </div>
 
+  <!-- 通用无障碍确认 / 输入弹窗（替代原生 window.confirm / window.prompt） -->
+  <div class="modal-backdrop hidden" id="dialogModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dialogHeading" aria-describedby="dialogMessage">
+      <h3 id="dialogHeading">请确认</h3>
+      <p id="dialogMessage" class="hint" style="white-space:pre-line;color:var(--fg-dim);"></p>
+      <input type="text" id="dialogInput" class="hidden" autocomplete="off">
+      <div class="modal-actions">
+        <button id="btnDialogCancel" class="btn" type="button">取消</button>
+        <button id="btnDialogOk" class="btn btn-primary" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" aria-hidden="true"></div>
   <div id="toastStatus" class="toast-announcement" role="status" aria-atomic="true"></div>
   <div id="toastAlert" class="toast-announcement" role="alert" aria-atomic="true"></div>
 
   <noscript><style>
-    #boot { display: none; }
     .rv { opacity: 1; transform: none; }
   .panel { height: auto; }
   main.viewport { height: auto; overflow: visible; }

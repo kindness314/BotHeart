@@ -144,15 +144,7 @@ body {
 .bg-layers .ghost { position: absolute; right: 2%; bottom: -6%; font: 900 22vw/1 var(--serif-cn); color: transparent; -webkit-text-stroke: 1px var(--w-05); user-select: none; }
 .bg-layers .vig { position: absolute; inset: 0; background: radial-gradient(ellipse at 50% 42%, transparent 46%, var(--w-30) 100%); }
 
-/* ---------- 开机层 ---------- */
-#boot { position: fixed; inset: 0; z-index: 300; background: var(--bg-deep); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--s4); transition: opacity var(--t-fast) var(--ease); }
-#boot.gone { opacity: 0; pointer-events: none; }
-#boot .mask { overflow: hidden; }
-#boot .logo { font: 700 32px/1.2 var(--serif-la); letter-spacing: .28em; color: var(--fg-hi); transform: translateY(120%); animation: bootUp var(--t-slow) var(--ease) forwards; }
-#boot .bar { width: 260px; height: 2px; background: var(--w-12); position: relative; }
-#boot .bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--theme); }
-#boot .num { font: 400 13px var(--sans); color: var(--muted); }
-@keyframes bootUp { to { transform: none; } }
+/* ---------- 静态底图就绪（已退役 960ms 假进度启动遮罩） ---------- */
 
 
 ::selection { background: var(--theme); color: var(--ink-0); }
@@ -687,15 +679,12 @@ h2 { font: 700 18px var(--serif-cn); letter-spacing: .08em; color: var(--fg-hi);
   position: absolute;
   left: 0; top: 0;
   width: 110px; height: 36px;
-  opacity: .16;
+  opacity: .12;
   background: repeating-conic-gradient(var(--ink) 0 25%, var(--line-deep) 0 50%) 0 0/8px 8px;
-  animation: glitch 1.4s steps(3) infinite;
   mix-blend-mode: screen;
   -webkit-mask-image: linear-gradient(135deg, var(--ink-0), transparent 80%);
   mask-image: linear-gradient(135deg, var(--ink-0), transparent 80%);
 }
-
-@keyframes glitch { 0%, 100% { transform: none; } 50% { transform: translate(3px, -2px); } }
 
 .bn-title { animation: titleUp 520ms var(--ease) both; }
 .bn-title .L { display: inline-block; animation: letterIn 520ms var(--ease) both; }
@@ -1008,6 +997,9 @@ label.inline {
 input[type="text"],
 input[type="password"],
 input[type="number"],
+input[type="search"],
+input[type="date"],
+input[type="url"],
 select,
 textarea {
   display: block;
@@ -1019,20 +1011,36 @@ textarea {
   color: var(--fg-hi);
   font: 400 13.5px var(--mono);
   outline: none;
+  color-scheme: dark;
   transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
 
 input[type="text"]:focus,
 input[type="password"]:focus,
 input[type="number"]:focus,
+input[type="search"]:focus,
+input[type="date"]:focus,
+input[type="url"]:focus,
 select:focus,
 textarea:focus {
   border-color: var(--theme);
   box-shadow: 0 0 0 1px var(--theme);
 }
 
+input[type="text"]:focus-visible,
+input[type="password"]:focus-visible,
+input[type="number"]:focus-visible,
+input[type="search"]:focus-visible,
+input[type="date"]:focus-visible,
+input[type="url"]:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--theme);
+  outline-offset: 2px;
+}
+
 select { font-family: var(--sans); }
-input[type="text"], input[type="password"], input[type="number"], select {
+input[type="text"], input[type="password"], input[type="number"], input[type="search"], input[type="date"], input[type="url"], select {
   min-height: 36px;
   line-height: 20px;
   box-sizing: border-box;
@@ -1638,10 +1646,16 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 #page-status .panel-in > * { flex-shrink: 0; }
 #page-status .page-head { order: -1; }
 #page-status .banner { margin-top: 0; }
-/* 日志：外层面板不再产生空白滚动；长日志只在内部阅读区滚动。 */
+/* 1100–1360px 宽屏因右侧预留 240px 叙事视觉带，按实际内容宽折叠 4 列服务卡与双列设置卡 */
+@media (min-width: 1100px) and (max-width: 1360px) {
+  .services { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-grid { grid-template-columns: 1fr; }
+}
+
+/* 日志：外层面板不再产生空白滚动；长日志只在内部阅读区滚动，状态条纵向居上不挤压日志区。 */
 #page-logs .panel-in { height: 100%; display: flex; flex-direction: column; }
 #page-logs .page-head { flex: none; }
-#page-logs .log-card { flex: 1; min-height: 0; height: auto; margin-bottom: 0; display: flex; }
+#page-logs .log-card { flex: 1; min-height: 0; height: auto; margin-bottom: 0; display: flex; flex-direction: column; gap: var(--s2); }
 #page-logs .log-view { flex: 1; min-height: 0; max-height: none; }
 /* 宽屏为世界长卷统一预留右侧视觉带：14 屏同一宽度，窄屏完全省略、不压缩正文。 */
 @media (min-width: 1100px) {
@@ -1667,7 +1681,10 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 #page-status .sh-state .dot { animation: none; }
 #page-status .spark { animation: none; opacity: .3; }
 
-/* 屏内失败：文字先说明发生了什么，红色只是副证 */
+/* 屏内失败：独立 .error-state 原语（兼容 .hint.error-state 与 .empty-state.error-state） */
+.error-state {
+  color: var(--danger);
+}
 .empty-state.error-state {
   border-color: rgba(255, 91, 91, .35);
   background: rgba(255, 91, 91, .05);
@@ -1675,6 +1692,66 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 }
 .empty-state.error-state::before { content: "!"; color: var(--danger); }
 #statusGrid .empty-state { grid-column: 1 / -1; margin: 0; }
+
+/* 页内子标签（阅读页 4 组收纳）与只读语义键值列表（替代 disabled input） */
+.subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin: 0 0 var(--s4);
+  padding-bottom: var(--s2);
+  border-bottom: 1px solid var(--w-09);
+}
+.subtabs .subtab {
+  min-height: 36px;
+  padding: 0 var(--s3);
+  border: 1px solid var(--w-12);
+  background: transparent;
+  color: var(--fg-dim);
+  font: 400 13px var(--sans);
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+.subtabs .subtab:hover { color: var(--fg-hi); border-color: var(--w-24); }
+.subtabs .subtab.active {
+  color: var(--ink-0);
+  background: var(--theme);
+  border-color: var(--theme);
+  font-weight: 600;
+}
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s3);
+  margin: var(--s3) 0;
+}
+.kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s2) var(--s3);
+  background: var(--bg);
+  border: 1px solid var(--w-09);
+  min-width: 0;
+}
+.kv-item dt {
+  font: 400 11.5px var(--sans);
+  color: var(--muted);
+}
+.kv-item dd {
+  margin: 0;
+  font: 500 13.5px var(--mono);
+  color: var(--fg-hi);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 720px) {
+  .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chrono { display: none; }
+  .pager .dots { display: none; }
+  .chat-input { flex-wrap: wrap; }
+  .chat-input input, .chat-input textarea { flex: 1 1 100%; min-height: 44px; }
+  .chat-input .btn { min-height: 44px; }
+}
 
 /* 对话失败：气泡正文已写明原因与下一步，边框只做提示 */
 #chatMessages .bubble.bot.fail { box-shadow: inset 0 0 0 1px rgba(255, 91, 91, .38); }
