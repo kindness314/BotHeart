@@ -1,0 +1,14 @@
+[Unit]
+Description=BotHeart Hidden Virtual X Display (:99, Unix socket only, zero TCP)
+
+[Service]
+Type=simple
+RuntimeDirectory=botheart-display
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/Xvnc :99 -geometry 1440x900 -depth 24 -nolisten tcp -rfbport -1 -rfbunixpath %t/botheart-display/vnc.sock -rfbunixmode 0600 -SecurityTypes None
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -19,6 +19,8 @@ from PIL import Image, ImageOps
 
 from botheart import mail_alerts
 from botheart.config import settings
+from botheart.anyrouter_relay import request_anyrouter_recovery
+from botheart.douyin_recovery import request_recovery
 from botheart.identity.companion import CompanionBusy, CompanionDevices, CompanionReceipt, prune_companion_receipts
 from botheart.life import busy_key, store_busy
 from botheart.mail163 import MailError
@@ -276,6 +278,100 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         if await require_exam_owner(person_id) != owner_channel:
             raise HTTPException(403, '燕大查询拥有者授权已变更。')
         response.headers['Cache-Control'] = 'no-store'
+        return result
+
+    async def douyin_recovery_view(response: Response, auth, action: str):
+        token, device = auth
+        owner = f"{device['platform']}:private:{device['account']}"
+        no_store = {'Cache-Control': 'no-store'}
+        if not settings.douyin_recovery_owner_channel:
+            raise HTTPException(404, '抖音恢复未配置。', headers=no_store)
+        if owner != settings.douyin_recovery_owner_channel:
+            raise HTTPException(403, '只有指定拥有者的配对设备可以恢复抖音登录。', headers=no_store)
+        result = await request_recovery(settings.douyin_recovery_socket, settings.douyin_recovery_token,
+                                        action, hashlib.sha256(token.encode()).hexdigest())
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        if owner != settings.douyin_recovery_owner_channel:
+            raise HTTPException(403, '抖音恢复授权已变更。', headers=no_store)
+        response.headers.update(no_store)
+        return result
+
+    @router.get('/douyin/recovery')
+    async def douyin_recovery_status(response: Response, auth=Depends(current_device)):
+        return await douyin_recovery_view(response, auth, 'status')
+
+    @router.post('/douyin/recovery/{action}')
+    async def douyin_recovery_action(action: Literal['start', 'poll', 'cancel'], response: Response,
+                                     auth=Depends(current_device)):
+        return await douyin_recovery_view(response, auth, action)
+
+    async def require_anyrouter_owner(device) -> None:
+        no_store = {'Cache-Control': 'no-store'}
+        owner = f"{device['platform']}:private:{device['account']}"
+        if not settings.anyrouter_owner_channel:
+            raise HTTPException(404, 'AnyRouter 恢复未配置。', headers=no_store)
+        if owner != settings.anyrouter_owner_channel:
+            raise HTTPException(403, '只有指定拥有者的配对设备可以管理 AnyRouter 登录。', headers=no_store)
+
+    @router.get('/anyrouter/recovery')
+    async def anyrouter_recovery_status(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_anyrouter_owner(device)
+        result = await request_anyrouter_recovery(
+            settings.anyrouter_relay_socket, settings.anyrouter_relay_token, {'op': 'status'},
+        )
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        await require_anyrouter_owner(device)
+        response.headers.update(no_store)
+        return result
+
+    @router.post('/anyrouter/recovery/checkin')
+    async def anyrouter_recovery_checkin(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_anyrouter_owner(device)
+        result = await request_anyrouter_recovery(
+            settings.anyrouter_relay_socket, settings.anyrouter_relay_token, {'op': 'checkin'},
+        )
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        await require_anyrouter_owner(device)
+        response.headers.update(no_store)
+        return result
+
+    @router.post('/anyrouter/recovery/login')
+    async def anyrouter_recovery_login(request: Request, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_anyrouter_owner(device)
+        if request.headers.get('content-encoding', 'identity') != 'identity':
+            raise HTTPException(400, '登录请求格式无效。', headers=no_store)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 1024:
+                raise HTTPException(413, '登录请求过大。', headers=no_store)
+            body.extend(chunk)
+        try:
+            data = json.loads(body)
+            username = data.get('username') if isinstance(data, dict) else None
+            password = data.get('password') if isinstance(data, dict) else None
+            if (not isinstance(username, str) or not isinstance(password, str)
+                    or not username.strip() or len(username) > 128 or not password or len(password) > 256):
+                raise ValueError()
+        except (ValueError, UnicodeError):
+            raise HTTPException(400, '请输入有效的账号和密码。', headers=no_store) from None
+        result = await request_anyrouter_recovery(
+            settings.anyrouter_relay_socket,
+            settings.anyrouter_relay_token,
+            {'op': 'login', 'username': username.strip(), 'password': password},
+        )
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        await require_anyrouter_owner(device)
+        response.headers.update(no_store)
         return result
 
 

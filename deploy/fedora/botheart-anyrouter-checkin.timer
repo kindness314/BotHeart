@@ -1,0 +1,10 @@
+[Unit]
+Description=Run BotHeart AnyRouter Daily Check-in at 08:25
+
+[Timer]
+OnCalendar=*-*-* 08:25:00
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target

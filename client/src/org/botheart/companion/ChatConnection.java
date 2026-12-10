@@ -50,7 +50,9 @@ record ChatConnection(String origin, String token) {
         catch (IOException failure) { throw new NotSent(failure); }
         connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(10_000);
-        connection.setReadTimeout(switch (route) {
+        boolean douyinRecovery = route.equals("douyin/recovery") || route.startsWith("douyin/recovery/");
+        boolean anyrouterRecovery = route.equals("anyrouter/recovery") || route.startsWith("anyrouter/recovery/");
+        connection.setReadTimeout(douyinRecovery ? 15_000 : anyrouterRecovery ? 30_000 : switch (route) {
             case "study" -> 10_000;
             case "mail-alerts" -> 30_000;
             default -> 180_000;
@@ -75,7 +77,8 @@ record ChatConnection(String origin, String token) {
             if (code == 204) return new JSONObject();
             if (code != 200 && !(code == 201 && route.equals("attachments"))) throw new Failure(code);
             try (var in = connection.getInputStream()) {
-                int limit = route.startsWith("attachments/") ? 17_000_000 : route.equals("mail-alerts") ? 512 : 4_000_000;
+                int limit = (douyinRecovery || anyrouterRecovery) ? 128 * 1024 : route.startsWith("attachments/") ? 17_000_000
+                        : route.equals("mail-alerts") ? 512 : 4_000_000;
                 byte[] bytes = in.readNBytes(limit + 1);
                 if (bytes.length > limit) throw new IOException("Response too large");
                 return new JSONObject(new String(bytes, StandardCharsets.UTF_8));

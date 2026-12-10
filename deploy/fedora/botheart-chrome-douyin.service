@@ -1,0 +1,16 @@
+[Unit]
+Description=BotHeart Douyin Dedicated Chrome on Hidden Display (:99)
+After=botheart-hidden-display.service network-online.target
+Requires=botheart-hidden-display.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+ExecStart=/usr/bin/google-chrome --user-data-dir=%h/.local/share/botheart-douyin/chrome-profile --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --no-first-run --no-default-browser-check --window-size=1360,860 https://www.douyin.com/
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

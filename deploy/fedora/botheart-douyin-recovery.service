@@ -1,0 +1,21 @@
+[Unit]
+Description=BotHeart Douyin Login Recovery & Streak Private Relay (Unix Socket)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/botheart
+EnvironmentFile=%h/.config/botheart-douyin/recovery.env
+ExecStart=%h/botheart/.venv/bin/python -m botheart.douyin_recovery_relay
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/botheart %h/.config/botheart-douyin
+BindPaths=%h/.local/state/botheart-douyin %t/botheart-douyin
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -97,6 +97,8 @@ internal fun CompanionSettingsPage(
                 ) {
                     Text("解除本机配对", color = if (state.busy) colors.onSurfaceVariant else colors.error)
                 }
+                CompanionDouyinRecovery(connection)
+                CompanionAnyRouterRecovery(connection)
             }
             if (state.pending != null) {
                 HorizontalDivider(color = colors.outlineVariant)

@@ -105,6 +105,17 @@ class Settings(BaseSettings):
     ysu_credential_file: str = ""
     ysu_meter_account: str = ""
     ysu_allow_legacy_http: bool = False
+    douyin_recovery_owner_channel: str = ""
+    douyin_recovery_socket: str = ""
+    douyin_recovery_token: str = ""
+    douyin_recovery_poll_min: int = Field(10, ge=1, le=1440)
+    douyin_streak_enabled: bool = False
+    douyin_streak_time: str = "09:00"
+    anyrouter_owner_channel: str = ""
+    anyrouter_relay_socket: str = ""
+    anyrouter_relay_token: str = ""
+    anyrouter_checkin_time: str = "08:30"
+    anyrouter_poll_min: int = Field(15, ge=1, le=1440)
 
     # ---- 微信 ClawBot ----
     weixin_enabled: bool = False

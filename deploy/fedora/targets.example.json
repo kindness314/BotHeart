@@ -1,0 +1,15 @@
+{
+  "not_before_date": "2026-12-11",
+  "targets": [
+    {
+      "peer_uid": "20000001",
+      "peer_label": "示例好友A",
+      "text": "续火花"
+    },
+    {
+      "peer_uid": "20000002",
+      "peer_label": "示例好友B",
+      "text": "续火花"
+    }
+  ]
+}

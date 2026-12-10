@@ -1,0 +1,21 @@
+[Unit]
+Description=BotHeart AnyRouter Check-in & Recovery Private Relay (Unix Socket)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/botheart
+EnvironmentFile=%h/.config/botheart-anyrouter/checkin.env
+ExecStart=%h/botheart/.venv/bin/python -m botheart.anyrouter_relay
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/botheart %h/.config/botheart-anyrouter
+BindPaths=%h/.local/state/botheart-anyrouter %t/botheart-anyrouter
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=BotHeart AnyRouter Dedicated Chrome on Hidden Display (:99)
+After=botheart-hidden-display.service network-online.target
+Requires=botheart-hidden-display.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+ExecStart=/usr/bin/google-chrome --user-data-dir=%h/.local/share/botheart-anyrouter/chrome-profile --remote-debugging-address=127.0.0.1 --remote-debugging-port=9225 --no-first-run --no-default-browser-check --window-size=1280,820 https://anyrouter.top/console
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

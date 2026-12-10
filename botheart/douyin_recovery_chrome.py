@@ -1,0 +1,575 @@
+"""Loopback-only Chrome DevTools Protocol adapter for Douyin login recovery.
+
+Supports both direct Chrome CDP (per-target webSocketDebuggerUrl) and
+omp-browser-relay (browser-level /json/version WebSocket + Target.attachToTarget).
+
+This adapter is strictly limited to recovery operations:
+- inspect(): read-only state probe on https://www.douyin.com/chat
+- open_qr(): capture the official login QR code when sign-out is confirmed
+- close_qr(): dismiss or close the active QR challenge
+
+It never reads private message bodies, cookies, tokens, or SMS codes, and
+never signs out an existing authenticated session.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import ipaddress
+import json
+from dataclasses import dataclass
+from io import BytesIO
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+import aiohttp
+from PIL import Image
+
+_DOUYIN_CHAT_URL = 'https://www.douyin.com/chat'
+_MAX_QR_B64_LEN = 96 * 1024
+_MAX_QR_DIM = 1024
+
+_INSPECT_SCRIPT = r"""
+(() => {
+  const visible = el => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const show = selector => Array.from(document.querySelectorAll(selector)).filter(visible);
+  if (location.origin !== 'https://www.douyin.com' || location.pathname !== '/chat') {
+    return { status: 'unavailable', accounts: [] };
+  }
+  const loginFields = show('input').map(el => String(el.placeholder || ''));
+  const hasLoginForm = loginFields.some(label => /手机号|phone number/i.test(label))
+    && loginFields.some(label => /验证码|verification code/i.test(label));
+  const labels = new Set(
+    show('h1,h2,h3,[role="heading"],div,span,p')
+      .filter(el => el.childElementCount === 0
+        && !el.closest('[data-e2e="msg-item-content"], [data-e2e="conversation-item"]'))
+      .map(el => String(el.textContent || '').trim().toLowerCase())
+  );
+  const hasQrLogin = (labels.has('log in to douyin') && labels.has('scan to log in'))
+    || (labels.has('登录抖音') && labels.has('扫码登录'));
+  const hasLoginPrompt = hasLoginForm || hasQrLogin;
+
+  const headers = show('.RightPanelHeadertitle');
+  const conversations = show('[data-e2e="conversation-item"]');
+  const hasChatShell = headers.length > 0 || conversations.length > 0;
+
+  if (hasLoginPrompt && hasChatShell) {
+    return { status: 'unavailable', accounts: [] };
+  }
+  if (hasLoginPrompt) {
+    return { status: 'login_required', accounts: [] };
+  }
+  if (!hasChatShell) {
+    return { status: 'unavailable', accounts: [] };
+  }
+
+  const accounts = new Set();
+  const add = value => {
+    if (typeof value === 'string' || typeof value === 'number') {
+      const cleaned = String(value).trim();
+      if (cleaned && cleaned.length <= 128) accounts.add(cleaned);
+    }
+  };
+  for (const link of show('header a[href*="/user/"], nav a[href*="/user/"], [data-e2e="user-info"] a[href*="/user/"]')) {
+    const href = String(link.getAttribute('href') || '');
+    const match = href.match(/\/user\/([A-Za-z0-9._-]{4,128})/);
+    if (match && match[1] !== 'self') add(match[1]);
+  }
+  for (const attr of ['data-sec-uid', 'data-uid', 'data-unique-id']) {
+    for (const node of document.querySelectorAll(`[${attr}]`)) {
+      if (!node.closest('[data-e2e="msg-item-content"], [data-e2e="conversation-item"]')) {
+        add(node.getAttribute(attr));
+      }
+    }
+  }
+  const avatar = document.querySelector('[data-e2e="user-info"] img[alt], header [data-e2e*="avatar"] img[alt]');
+  if (avatar && visible(avatar)) add(avatar.getAttribute('alt'));
+
+  // Non-message React fiber account metadata on Douyin web chat shell.
+  // Security: NEVER treat both endpoints of a single 1:1 conv.id as the logged-in
+  // user (otherwise signing into a peer's account could pass as the owner).
+  // Only accept unambiguous self-identity fields (owner_sec_uid, c2c_meta.userId)
+  // or the strict intersection of UIDs across >= 2 distinct 1:1 conversations.
+  const convPairs = new Map();
+  const inspectConvSelf = conv => {
+    if (!conv || typeof conv !== 'object') return;
+    if (typeof conv.id === 'string' && conv.id.startsWith('0:1:')) {
+      const parts = conv.id.split(':');
+      if (parts.length >= 4 && parts[2] && parts[3] && parts[2] !== parts[3]) {
+        convPairs.set(conv.id, [parts[2], parts[3]]);
+      }
+    }
+    const ext = conv.ext || (conv.coreInfo && conv.coreInfo.innerExt);
+    if (ext && typeof ext['a:freq_scene'] === 'string') {
+      try {
+        const fs = JSON.parse(ext['a:freq_scene']);
+        if (fs && fs.c2c_meta && fs.c2c_meta.userId != null) add(String(fs.c2c_meta.userId));
+      } catch (_) {}
+    }
+  };
+  const probeNodes = [
+    document.querySelector('.RightPanelHeadertitleContainer .commonStreakstreakContainer'),
+    document.querySelector('.RightPanelHeadertitle'),
+    ...Array.from(document.querySelectorAll('[data-e2e="conversation-item"]')).slice(0, 6),
+  ].filter(Boolean);
+  for (const node of probeNodes) {
+    const fk = Object.keys(node).find(k => k.startsWith('__reactFiber$'));
+    let cur = fk ? node[fk] : null;
+    for (let d = 0; d < 14 && cur; d++) {
+      const p = cur.memoizedProps;
+      if (p && typeof p === 'object') {
+        inspectConvSelf(p.conversation);
+        inspectConvSelf(p.curConversation);
+        if (p.opponentUserProfile && p.opponentUserProfile.owner_sec_uid) {
+          add(p.opponentUserProfile.owner_sec_uid);
+        }
+      }
+      cur = cur.return;
+    }
+  }
+  if (convPairs.size >= 2) {
+    const pairList = Array.from(convPairs.values());
+    for (const uid of pairList[0]) {
+      if (pairList.every(pair => pair.includes(uid))) add(uid);
+    }
+  }
+
+  return { status: 'authenticated', accounts: Array.from(accounts) };
+})()
+"""
+
+_PREPARE_QR_SCRIPT = r"""
+(() => {
+  const visible = el => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const insideChat = el => Boolean(el.closest('[data-e2e="msg-item-content"], [data-e2e="conversation-item"]'));
+  const findQrRect = () => {
+    const candidates = Array.from(document.querySelectorAll('img, canvas'))
+      .filter(el => visible(el) && !insideChat(el))
+      .map(el => {
+        const rect = el.getBoundingClientRect();
+        const ratio = rect.width / rect.height;
+        const alt = String(el.getAttribute('alt') || '').toLowerCase();
+        const cls = String(el.className || '').toLowerCase();
+        const aria = String(el.getAttribute('aria-label') || '').toLowerCase();
+        const hint = /qr|qrcode|扫码|二维码|login/.test(`${alt} ${cls} ${aria}`);
+        return { rect, ratio, hint, area: rect.width * rect.height };
+      })
+      .filter(item => item.rect.width >= 96 && item.rect.width <= 520
+        && item.rect.height >= 96 && item.rect.height <= 520
+        && item.ratio >= 0.85 && item.ratio <= 1.15);
+    candidates.sort((a, b) => Number(b.hint) - Number(a.hint) || a.area - b.area);
+    const chosen = candidates.find(item => item.hint) || (candidates.length === 1 ? candidates[0] : null);
+    if (!chosen) return null;
+    const pad = 8;
+    return {
+      x: Math.max(0, Math.floor(chosen.rect.x - pad)),
+      y: Math.max(0, Math.floor(chosen.rect.y - pad)),
+      width: Math.ceil(chosen.rect.width + pad * 2),
+      height: Math.ceil(chosen.rect.height + pad * 2),
+      scale: 1,
+    };
+  };
+  let rect = findQrRect();
+  if (rect) return { found: true, clicked: false, clip: rect };
+  const switchers = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], div, span'))
+    .filter(el => visible(el) && !insideChat(el) && el.childElementCount === 0)
+    .filter(el => /^(扫码登录|scan to log in)$/i.test(String(el.textContent || '').trim()));
+  if (switchers.length === 1 && typeof switchers[0].click === 'function') {
+    switchers[0].click();
+    return { found: false, clicked: true, clip: null };
+  }
+  return { found: false, clicked: false, clip: null };
+})()
+"""
+
+_FIND_QR_SCRIPT = r"""
+(() => {
+  const visible = el => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const insideChat = el => Boolean(el.closest('[data-e2e="msg-item-content"], [data-e2e="conversation-item"]'));
+  const candidates = Array.from(document.querySelectorAll('img, canvas'))
+    .filter(el => visible(el) && !insideChat(el))
+    .map(el => {
+      const rect = el.getBoundingClientRect();
+      const ratio = rect.width / rect.height;
+      const alt = String(el.getAttribute('alt') || '').toLowerCase();
+      const cls = String(el.className || '').toLowerCase();
+      const aria = String(el.getAttribute('aria-label') || '').toLowerCase();
+      const hint = /qr|qrcode|扫码|二维码|login/.test(`${alt} ${cls} ${aria}`);
+      return { rect, ratio, hint, area: rect.width * rect.height };
+    })
+    .filter(item => item.rect.width >= 96 && item.rect.width <= 520
+      && item.rect.height >= 96 && item.rect.height <= 520
+      && item.ratio >= 0.85 && item.ratio <= 1.15);
+  candidates.sort((a, b) => Number(b.hint) - Number(a.hint) || a.area - b.area);
+  const chosen = candidates.find(item => item.hint) || (candidates.length === 1 ? candidates[0] : null);
+  if (!chosen) return null;
+  const pad = 8;
+  return {
+    x: Math.max(0, Math.floor(chosen.rect.x - pad)),
+    y: Math.max(0, Math.floor(chosen.rect.y - pad)),
+    width: Math.ceil(chosen.rect.width + pad * 2),
+    height: Math.ceil(chosen.rect.height + pad * 2),
+    scale: 1,
+  };
+})()
+"""
+
+_DISMISS_QR_SCRIPT = r"""
+(() => {
+  const visible = el => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const insideChat = el => Boolean(el.closest('[data-e2e="msg-item-content"], [data-e2e="conversation-item"]'));
+  const smsSwitch = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], div, span'))
+    .filter(el => visible(el) && !insideChat(el) && el.childElementCount === 0)
+    .filter(el => /^(验证码登录|手机号登录|phone|sms)$/i.test(String(el.textContent || '').trim()));
+  if (smsSwitch.length === 1 && typeof smsSwitch[0].click === 'function') {
+    smsSwitch[0].click();
+    return 'switched';
+  }
+  return 'none';
+})()
+"""
+
+
+def validate_loopback_cdp_url(cdp_url: str) -> str:
+    """Ensure the CDP base URL points only to http://127.0.0.1 or http://localhost."""
+    parsed = urlsplit(cdp_url.strip())
+    if parsed.scheme != 'http' or not parsed.hostname or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+        raise ValueError('CDP URL must be a plain loopback http://host:port origin')
+    host = parsed.hostname.lower()
+    if host != 'localhost':
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError('CDP URL must use localhost or a loopback IP') from exc
+        if not addr.is_loopback:
+            raise ValueError('CDP URL must use a loopback address')
+    port = parsed.port
+    if port is None or not (1 <= port <= 65535):
+        raise ValueError('CDP URL must specify an explicit loopback port')
+    return f'http://{parsed.hostname}:{port}'
+
+
+def _is_douyin_chat_url(url: str) -> bool:
+    parsed = urlsplit(url or '')
+    return parsed.scheme == 'https' and parsed.hostname == 'www.douyin.com' and parsed.path == '/chat'
+
+
+def _normalize_qr_png(raw_b64: str) -> str:
+    """Validate and compact a captured QR screenshot into a bounded single-frame PNG."""
+    raw = base64.b64decode(raw_b64, validate=True)
+    with Image.open(BytesIO(raw), formats=['PNG']) as img:
+        if img.n_frames != 1 or img.width < 1 or img.height < 1:
+            raise ValueError('Invalid QR screenshot')
+        gray = img.convert('L')
+    if gray.width > _MAX_QR_DIM or gray.height > _MAX_QR_DIM:
+        gray.thumbnail((_MAX_QR_DIM, _MAX_QR_DIM), Image.Resampling.NEAREST)
+    for size in (None, 360, 280):
+        candidate = gray if size is None else gray.resize((min(gray.width, size), min(gray.height, size)),
+                                                          Image.Resampling.NEAREST)
+        out = BytesIO()
+        candidate.save(out, format='PNG', optimize=True)
+        encoded = base64.b64encode(out.getvalue()).decode('ascii')
+        if len(encoded) <= _MAX_QR_B64_LEN:
+            return encoded
+    raise ValueError('QR PNG exceeds allowed size limit')
+
+
+@dataclass(frozen=True)
+class CDPTargetRef:
+    """Identifies either a direct target WebSocket URL or an attached browser-level target."""
+    ws_url: str
+    target_id: str = ''
+
+
+class CDPClient(Protocol):
+    async def list_targets(self) -> list[dict[str, Any]]: ...
+    async def evaluate(self, target: str | CDPTargetRef, expression: str) -> Any: ...
+    async def capture_screenshot(self, target: str | CDPTargetRef, clip: dict[str, Any]) -> str: ...
+    async def reload(self, target: str | CDPTargetRef) -> None: ...
+
+
+class AiohttpCDPClient:
+    """Minimal loopback-only Chrome DevTools Protocol client over aiohttp."""
+
+    def __init__(self, cdp_url: str, *, timeout: float = 10.0) -> None:
+        self._base_url = validate_loopback_cdp_url(cdp_url)
+        self._timeout = aiohttp.ClientTimeout(total=timeout)
+
+    def _validate_ws_url(self, ws_url: str) -> str:
+        parsed = urlsplit(ws_url)
+        base = urlsplit(self._base_url)
+        if parsed.scheme != 'ws' or parsed.hostname != base.hostname or parsed.port != base.port:
+            raise ValueError('Refusing non-loopback CDP WebSocket target')
+        return ws_url
+
+    async def _browser_ws_url(self, session: aiohttp.ClientSession) -> str:
+        async with session.get(f'{self._base_url}/json/version', allow_redirects=False) as resp:
+            if resp.status != 200:
+                raise OSError(f'CDP /json/version returned HTTP {resp.status}')
+            data = await resp.json()
+            ws_url = data.get('webSocketDebuggerUrl') if isinstance(data, dict) else None
+            if not isinstance(ws_url, str) or not ws_url:
+                raise OSError('CDP /json/version missing webSocketDebuggerUrl')
+            return self._validate_ws_url(ws_url)
+
+    async def list_targets(self) -> list[dict[str, Any]]:
+        async with aiohttp.ClientSession(timeout=self._timeout, trust_env=False,
+                                         cookie_jar=aiohttp.DummyCookieJar()) as session:
+            async with session.get(f'{self._base_url}/json/list', allow_redirects=False) as resp:
+                if resp.status != 200:
+                    raise OSError(f'CDP /json/list returned HTTP {resp.status}')
+                data = await resp.json()
+                if not isinstance(data, list):
+                    return []
+                # For relays like omp-browser-relay that omit per-target ws URLs,
+                # enrich page targets with browser-level ws URL + target id.
+                needs_browser_ws = any(
+                    isinstance(t, dict) and t.get('type') == 'page'
+                    and not t.get('webSocketDebuggerUrl') and t.get('id')
+                    for t in data
+                )
+                browser_ws = await self._browser_ws_url(session) if needs_browser_ws else ''
+                enriched = []
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    copy = dict(item)
+                    if not copy.get('webSocketDebuggerUrl') and browser_ws and copy.get('id'):
+                        copy['_browserWsUrl'] = browser_ws
+                    enriched.append(copy)
+                return enriched
+
+    async def _send_cdp_commands(
+        self,
+        target: str | CDPTargetRef,
+        commands: list[tuple[str, dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        ref = CDPTargetRef(ws_url=target) if isinstance(target, str) else target
+        target_ws = self._validate_ws_url(ref.ws_url)
+        results: list[dict[str, Any]] = []
+        async with aiohttp.ClientSession(timeout=self._timeout, trust_env=False,
+                                         cookie_jar=aiohttp.DummyCookieJar()) as session:
+            async with session.ws_connect(target_ws, max_msg_size=4 * 1024 * 1024) as ws:
+                next_id = 1
+                session_id = ''
+                if ref.target_id:
+                    await ws.send_json({
+                        'id': next_id,
+                        'method': 'Target.attachToTarget',
+                        'params': {'targetId': ref.target_id, 'flatten': True},
+                    })
+                    attach_id = next_id
+                    next_id += 1
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            payload = json.loads(msg.data)
+                            if payload.get('id') == attach_id:
+                                if 'error' in payload:
+                                    raise RuntimeError('CDP Target.attachToTarget failed')
+                                session_id = str((payload.get('result') or {}).get('sessionId') or '')
+                                break
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            raise OSError('CDP closed during attach')
+                    if not session_id:
+                        raise RuntimeError('CDP attach did not return sessionId')
+
+                for method, params in commands:
+                    cmd_id = next_id
+                    next_id += 1
+                    req: dict[str, Any] = {'id': cmd_id, 'method': method, 'params': params}
+                    if session_id:
+                        req['sessionId'] = session_id
+                    await ws.send_json(req)
+                    got = False
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            payload = json.loads(msg.data)
+                            if payload.get('id') == cmd_id:
+                                if 'error' in payload:
+                                    raise RuntimeError(f'CDP {method} failed')
+                                res = payload.get('result')
+                                results.append(res if isinstance(res, dict) else {})
+                                got = True
+                                break
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                    if not got:
+                        raise OSError(f'CDP {method} closed before response')
+        return results
+
+    async def _send_cdp(self, target: str | CDPTargetRef, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        return (await self._send_cdp_commands(target, [(method, params or {})]))[0]
+
+    async def evaluate(self, target: str | CDPTargetRef, expression: str, *, await_promise: bool = False) -> Any:
+        result = await self._send_cdp(target, 'Runtime.evaluate', {
+            'expression': expression,
+            'returnByValue': True,
+            'awaitPromise': await_promise,
+        })
+        if 'exceptionDetails' in result:
+            raise RuntimeError('CDP evaluation raised exception')
+        remote = result.get('result')
+        return remote.get('value') if isinstance(remote, dict) else None
+
+    async def capture_screenshot(self, target: str | CDPTargetRef, clip: dict[str, Any]) -> str:
+        result = await self._send_cdp(target, 'Page.captureScreenshot', {
+            'format': 'png',
+            'clip': clip,
+            'fromSurface': True,
+        })
+        data = result.get('data')
+        if not isinstance(data, str) or not data:
+            raise RuntimeError('CDP screenshot returned empty payload')
+        return data
+
+    async def reload(self, target: str | CDPTargetRef) -> None:
+        await self._send_cdp(target, 'Page.reload', {'ignoreCache': False})
+
+    async def click_and_send_text(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
+        """Click an input box at viewport CSS coordinates, insert fixed text, and press Enter."""
+        commands: list[tuple[str, dict[str, Any]]] = [
+            ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y}),
+            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
+            ('Input.insertText', {'text': text}),
+            ('Input.dispatchKeyEvent', {
+                'type': 'keyDown', 'key': 'Enter', 'code': 'Enter',
+                'windowsVirtualKeyCode': 13, 'nativeVirtualKeyCode': 13, 'text': '\r',
+            }),
+            ('Input.dispatchKeyEvent', {
+                'type': 'keyUp', 'key': 'Enter', 'code': 'Enter',
+                'windowsVirtualKeyCode': 13, 'nativeVirtualKeyCode': 13,
+            }),
+        ]
+        await self._send_cdp_commands(target, commands)
+
+    async def click_point(self, target: str | CDPTargetRef, x: float, y: float) -> None:
+        commands: list[tuple[str, dict[str, Any]]] = [
+            ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y}),
+            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
+        ]
+        await self._send_cdp_commands(target, commands)
+
+
+def resolve_douyin_chat_target(targets: list[dict[str, Any]]) -> str | CDPTargetRef | None:
+    """Return the unique Douyin /chat target, failing closed on zero or multiple matches."""
+    matches: list[str | CDPTargetRef] = []
+    for target in targets:
+        if not isinstance(target, dict) or target.get('type') != 'page':
+            continue
+        if not _is_douyin_chat_url(str(target.get('url') or '')):
+            continue
+        direct_ws = target.get('webSocketDebuggerUrl')
+        if isinstance(direct_ws, str) and direct_ws:
+            matches.append(direct_ws)
+            continue
+        browser_ws = target.get('_browserWsUrl')
+        target_id = target.get('id')
+        if isinstance(browser_ws, str) and browser_ws and isinstance(target_id, str) and target_id:
+            matches.append(CDPTargetRef(ws_url=browser_ws, target_id=target_id))
+    return matches[0] if len(matches) == 1 else None
+
+
+class ChromeDouyinBrowser:
+    """Douyin recovery browser adapter backed by an existing dedicated Chrome CDP."""
+
+    def __init__(self, cdp: CDPClient, *, expected_account: str, qr_wait_seconds: float = 0.8) -> None:
+        cleaned = expected_account.strip()
+        if not cleaned or len(cleaned) > 128:
+            raise ValueError('Configure a non-empty expected Douyin account identifier')
+        self._cdp = cdp
+        self._expected_account = cleaned
+        self._qr_wait_seconds = max(0.0, min(qr_wait_seconds, 5.0))
+        self._active_target: str | CDPTargetRef | None = None
+
+    async def _find_chat_target(self) -> str | CDPTargetRef | None:
+        return resolve_douyin_chat_target(await self._cdp.list_targets())
+
+    async def inspect(self) -> str:
+        try:
+            target = await self._find_chat_target()
+            if not target:
+                return 'unavailable'
+            probe = await self._cdp.evaluate(target, _INSPECT_SCRIPT)
+        except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+            return 'unavailable'
+
+        if not isinstance(probe, dict):
+            return 'unavailable'
+        status = probe.get('status')
+        if status == 'login_required':
+            return 'login_required'
+        if status != 'authenticated':
+            return 'unavailable'
+        accounts = probe.get('accounts')
+        if not isinstance(accounts, list):
+            return 'unavailable'
+        normalized = [item.strip() for item in accounts if isinstance(item, str) and item.strip()]
+        if not normalized:
+            return 'unavailable'
+        if self._expected_account in normalized:
+            return 'ready'
+        return 'account_mismatch'
+
+    async def open_qr(self) -> str:
+        target = await self._find_chat_target()
+        if not target:
+            raise RuntimeError('Douyin chat target unavailable')
+        probe = await self._cdp.evaluate(target, _INSPECT_SCRIPT)
+        if not isinstance(probe, dict) or probe.get('status') != 'login_required':
+            raise RuntimeError('Refusing to capture QR outside confirmed login_required state')
+
+        prepared = await self._cdp.evaluate(target, _PREPARE_QR_SCRIPT)
+        clip = prepared.get('clip') if isinstance(prepared, dict) else None
+        if not clip and isinstance(prepared, dict) and prepared.get('clicked'):
+            if self._qr_wait_seconds > 0:
+                await asyncio.sleep(self._qr_wait_seconds)
+            clip = await self._cdp.evaluate(target, _FIND_QR_SCRIPT)
+        if not isinstance(clip, dict):
+            raise RuntimeError('Official login QR element not found')
+        if not all(isinstance(clip.get(k), (int, float)) for k in ('x', 'y', 'width', 'height')):
+            raise RuntimeError('Invalid QR bounding box')
+        if clip['width'] <= 0 or clip['height'] <= 0 or clip['width'] > 600 or clip['height'] > 600:
+            raise RuntimeError('QR bounding box out of bounds')
+
+        raw_png = await self._cdp.capture_screenshot(target, {
+            'x': float(clip['x']),
+            'y': float(clip['y']),
+            'width': float(clip['width']),
+            'height': float(clip['height']),
+            'scale': 1.0,
+        })
+        encoded = _normalize_qr_png(raw_png)
+        self._active_target = target
+        return encoded
+
+    async def close_qr(self) -> None:
+        target, self._active_target = self._active_target, None
+        if not target:
+            return
+        try:
+            probe = await self._cdp.evaluate(target, _INSPECT_SCRIPT)
+            # Only dismiss/reload if still on the unauthenticated login prompt.
+            if isinstance(probe, dict) and probe.get('status') == 'login_required':
+                dismissed = await self._cdp.evaluate(target, _DISMISS_QR_SCRIPT)
+                if dismissed != 'switched':
+                    await self._cdp.reload(target)
+        except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+            pass
