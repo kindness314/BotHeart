@@ -623,21 +623,25 @@ class _OrchestratorRef:
     def __init__(self, ctx: "AppContext") -> None:
         self._ctx = ctx
 
-    async def handle_text(self, text: str) -> str:
+    async def handle_text(self, text: str, *, on_chunk=None) -> str:
         orch = self._ctx.orchestrator
         if orch is None:
             return "(未就绪)"
+        if on_chunk is not None:
+            return await orch.handle_text(text, on_chunk=on_chunk)
         return await orch.handle_text(text)
 
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
-        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
+        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None, on_chunk=None,
     ) -> str:
         orch = self._ctx.orchestrator
         if orch is None:
             raise CompanionBusy('编排器尚未就绪')
-        return await orch.handle_companion(channel, person_id, text, receipt=receipt, attachments=attachments,
-                                           paired_qq=paired_qq)
+        kwargs = dict(receipt=receipt, attachments=attachments, paired_qq=paired_qq)
+        if on_chunk is not None:
+            kwargs['on_chunk'] = on_chunk
+        return await orch.handle_companion(channel, person_id, text, **kwargs)
 
     async def compaction_recovery(self, channel_key: str, *, preview_token: str | None = None) -> dict:
         orch = self._ctx.orchestrator

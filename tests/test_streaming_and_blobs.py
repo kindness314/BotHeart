@@ -158,8 +158,11 @@ async def test_web_chat_stream_emits_ndjson_deltas_and_handles_guardrail(monkeyp
                 await on_chunk("delta", "世界！")
             return "你好，世界！"
 
+    from botheart.main import _OrchestratorRef
+
     app = FastAPI()
-    app.include_router(create_api_router(WebDeps(db=None, llm=None, orchestrator=_FakeOrchestrator())))
+    ref = _OrchestratorRef(SimpleNamespace(orchestrator=_FakeOrchestrator()))
+    app.include_router(create_api_router(WebDeps(db=None, llm=None, orchestrator=ref)))
     headers = {"Authorization": "Bearer test-admin-tok"}
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

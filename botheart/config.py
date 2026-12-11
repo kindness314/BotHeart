@@ -175,6 +175,8 @@ class Settings(BaseSettings):
     max_message_chars: int = Field(3000, ge=100)
     agent_max_concurrent_turns: int = Field(4, ge=1, le=16)
     agent_channel_queue_max: int = Field(200, ge=1)
+    # 私聊连续纯文本消息聚合窗口（秒）：同一人 1 秒内连发两三句短消息时合并为一轮理解；0=关闭
+    inbound_coalesce_s: float = Field(1.0, ge=0.0, le=10.0)
     # 同通道连续回复最小间隔（秒）：间隔内新消息静默忽略（防刷额度）
     rate_cool_down_s: float = Field(3.0, ge=0.0)
     # 同通道每分钟 LLM 回复上限（0=不限制）
