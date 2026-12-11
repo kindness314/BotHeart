@@ -894,6 +894,13 @@ class ChatTestBody(BaseModel):
     text: str
 
 
+class EvolutionMilestoneBody(BaseModel):
+    """人话版自我演变/升级里程碑。"""
+
+    summary: str = Field(min_length=1, max_length=240)
+    category: str = "upgrade"
+
+
 class ReadingPlanBody(BaseModel):
     """读书计划请求：本轮想补的缺口与选书数量上限（None = 用服务默认）。"""
 
@@ -2653,6 +2660,34 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @api.get("/evolution")
+    async def get_evolution() -> dict:
+        """查看心的自我演变状态与近期人话里程碑。"""
+        from botheart.agent.evolution import SelfEvolution
+        if deps.db is None:
+            return {"fluency": {}, "growth": {}, "recent_milestones": [], "felt": ""}
+        evo = SelfEvolution(deps.db)
+        summary = await evo.status_summary()
+        summary["felt"] = await evo.felt_context()
+        return summary
+
+    @api.post("/evolution/milestones")
+    async def add_evolution_milestone(body: EvolutionMilestoneBody) -> dict:
+        """记录一条人话版自我升级/成长里程碑，供心在聊天中自然感知自己的变化。"""
+        from botheart.agent.evolution import SelfEvolution
+        if deps.db is None:
+            raise HTTPException(503, "数据库未就绪")
+        evo = SelfEvolution(deps.db)
+        try:
+            item = await evo.add_milestone(body.summary, category=body.category, source="owner")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        orch = getattr(deps.orchestrator, "_ctx", None)
+        real_orch = getattr(orch, "orchestrator", None) if orch is not None else deps.orchestrator
+        if getattr(real_orch, "evolution", None) is not None:
+            real_orch.evolution.invalidate_cache()
+        return item
 
     @api.get("/memories")
     async def list_memories(

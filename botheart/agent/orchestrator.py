@@ -31,6 +31,7 @@ from botheart.agent.communication import communication_context
 from botheart.agent.dispatcher import ChannelDispatcher
 from botheart.agent.communication_feedback import CommunicationFeedback, CommunicationFeedbackError
 from botheart.agent.types import AgentResult, AgentTurn
+from botheart.agent.evolution import SelfEvolution
 from botheart.agent.self_state import CURRENT_TURN, snapshot as self_snapshot
 from botheart.agent.self_review import SelfReview, parse_review_json
 from botheart.agent.workbench import WorkBench
@@ -206,6 +207,7 @@ class AgentOrchestrator:
         if self.consolidator is not None:
             self.consolidator.profile_context_builder = self._profile_generation_context
         self.workbench = WorkBench(db)
+        self.evolution = SelfEvolution(db)
         self.self_review = SelfReview(db, llm)
         self.communication_feedback = CommunicationFeedback(db, llm)
         self.identity_links = IdentityLinkService(db)
@@ -237,6 +239,15 @@ class AgentOrchestrator:
         await self.communication_feedback.initialize()
         await self.identity_links.initialize()
         await initialize_contacts(self.db)
+        try:
+            await self.evolution.record_snapshot({
+                "growth": settings.growth_enabled,
+                "reading": settings.reading_enabled,
+                "autonomous_reading": settings.reading_autonomous_enabled,
+                "sandbox": bool(getattr(self.sandbox, "available", False)),
+            })
+        except Exception:
+            log.debug("记录启动自我演变快照失败", exc_info=True)
         self._started = True
         self.bus.subscribe(EVENT_MESSAGE_RECEIVED, self._dispatcher.submit)
         self.bus.subscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
@@ -1064,6 +1075,17 @@ class AgentOrchestrator:
             )
         if feedback_context:
             turn_blocks.append(feedback_context)
+        if msg.channel.channel_type != ChannelType.GROUP and getattr(self, "evolution", None) is not None:
+            try:
+                felt = await self.evolution.felt_context()
+            except Exception:
+                log.debug("读取自我演变体感失败", exc_info=True)
+                felt = ""
+            if felt:
+                turn_blocks.append(
+                    "# 最近的自己（基于你近期真实运行与成长变化的体感；聊到状态或变化时可自然提起，不用生硬复述）\n"
+                    + felt
+                )
         if _wants_runtime_state(msg.raw_text or "") or failures:
             turn_blocks.append(
                 "# 本轮运行状态（客观状态参考，回复时用自然人话表达，不要直接照念内部字段名）\n"

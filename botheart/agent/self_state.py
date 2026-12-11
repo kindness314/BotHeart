@@ -1,4 +1,4 @@
-"""供心查询的实际运行状态；不推断主观感受或未执行的动作。"""
+"""供心查询的实际运行状态与近期演变轨迹。"""
 from __future__ import annotations
 
 from contextvars import ContextVar
@@ -27,11 +27,10 @@ async def snapshot(orch, person_id: str, channel_key: str, *, workbench_snapshot
     turn = CURRENT_TURN.get()
     state = {
         "observed_at": datetime.now().astimezone().isoformat(timespec="minutes"),
-        "interpretation": "这是本次采样的状态。消息计数只包含已落库的原文，一次完整对话通常新增两条消息和一条自己的输出；本轮可能尚未全部落库。跨时刻计数或开关不同，不证明过去读错或记错，也可能是新增记录或管理员更新了配置。",
         "storage": {"raw_messages": messages["total"], "own_sent_messages": messages["self_messages"] or 0,
                     "scope": "当前群聊" if ":group:" in channel_key else "当前身份及已验证关联的私聊",
                     "verified_identity_count": len(await related_person_ids(orch.db, person_id))},
-        "current_turn": dict(turn) if turn else {"status": "没有本轮载入清单，不能推断已召回内容"},
+        "current_turn": dict(turn) if turn else {},
         "available_plugins": orch.plugins.available_plugin_names(channel_key),
         "capabilities": {
             "autobiography": getattr(orch, "autobiography", None) is not None,
@@ -43,13 +42,17 @@ async def snapshot(orch, person_id: str, channel_key: str, *, workbench_snapshot
             "sandbox": bool(getattr(orch.sandbox, "available", False)),
         },
         "recent_tool_failures": failures,
-        "limits": "只显示可见记录；工具失败不等于人格缺陷；未载入不等于未保存。",
     }
     emotion = orch.emotion.get_state(channel_key)
     state["emotional_model"] = {
-        "source": "持久化情绪模型，关键词驱动并随时间衰减，不证明主观感受",
         "description": emotion.describe() if emotion is not None else "unavailable",
     }
+    evo = getattr(orch, "evolution", None)
+    if evo is not None:
+        try:
+            state["evolution"] = await evo.status_summary()
+        except Exception:
+            pass
     bench = getattr(orch, "workbench", None)
     if bench is not None:
         if workbench_snapshot is not None:

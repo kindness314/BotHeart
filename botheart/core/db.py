@@ -518,6 +518,7 @@ class DB:
                 await self._run_migrations(conn, current)
                 async with _immediate_transaction(conn):
                     await self._ensure_usage_report_requests(conn)
+                    await self._ensure_self_evolution(conn)
                 await self._attach_reading_corpus(conn)
             except BaseException:
                 await conn.close()
@@ -580,6 +581,33 @@ class DB:
                     );
                 END
             ''')
+
+    async def _ensure_self_evolution(self, conn: aiosqlite.Connection) -> None:
+        await _execute_schema(conn, '''
+            CREATE TABLE IF NOT EXISTS self_evolution_snapshots (
+                id TEXT PRIMARY KEY,
+                created_at REAL NOT NULL,
+                tool_ok_24h INTEGER NOT NULL DEFAULT 0,
+                tool_fail_24h INTEGER NOT NULL DEFAULT 0,
+                adopted_reflections INTEGER NOT NULL DEFAULT 0,
+                autonomous_reads INTEGER NOT NULL DEFAULT 0,
+                active_growth INTEGER NOT NULL DEFAULT 0,
+                active_memories INTEGER NOT NULL DEFAULT 0,
+                db_size_kb INTEGER NOT NULL DEFAULT 0,
+                capabilities_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_self_evolution_snapshots_created
+                ON self_evolution_snapshots(created_at DESC);
+            CREATE TABLE IF NOT EXISTS self_evolution_milestones (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL DEFAULT 'upgrade',
+                summary TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'owner',
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_self_evolution_milestones_created
+                ON self_evolution_milestones(created_at DESC);
+        ''')
 
     async def _run_migrations(self, conn: aiosqlite.Connection, current: int) -> None:
         snapshot_checked = False
