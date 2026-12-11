@@ -170,8 +170,9 @@ _STREAK_PROBE_SCRIPT = r"""
 """
 
 _LIST_STREAKS_SCRIPT = r"""
-(() => {
+(async () => {
   // Read-only scan of left conversation list streak metadata ONLY (never message text).
+  const wait = ms => new Promise(r => setTimeout(r, ms));
   const visible = el => {
     if (!el || typeof el.getBoundingClientRect !== 'function') return false;
     const rect = el.getBoundingClientRect();
@@ -214,24 +215,56 @@ _LIST_STREAKS_SCRIPT = r"""
     };
   };
 
-  const nodes = Array.from(document.querySelectorAll('[data-e2e="conversation-item"], [class*="conversationItem"], [class*="ConversationItem"], .commonStreakstreakContainer'));
-  for (const el of nodes) {
-    const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
-    let cur = fk ? el[fk] : null;
-    for (let d = 0; d < 16 && cur; d++) {
-      const p = cur.memoizedProps;
-      if (p && typeof p === 'object') {
-        if (p.conversation) addConv(p.conversation);
-        if (p.curConversation) addConv(p.curConversation);
-        for (const listKey of ['conversationList', 'conversations', 'list', 'dataSource', 'items']) {
-          const arr = p[listKey];
-          if (Array.isArray(arr) && arr.length > 0 && arr.length < 500) {
-            for (const entry of arr) addConv(entry && (entry.conversation || entry));
+  const grabVisible = () => {
+    const nodes = Array.from(document.querySelectorAll('[data-e2e="conversation-item"], [class*="conversationItem"], [class*="ConversationItem"], .commonStreakstreakContainer'));
+    for (const el of nodes) {
+      const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+      let cur = fk ? el[fk] : null;
+      for (let d = 0; d < 16 && cur; d++) {
+        const p = cur.memoizedProps;
+        if (p && typeof p === 'object') {
+          if (p.conversation) addConv(p.conversation);
+          if (p.curConversation) addConv(p.curConversation);
+          for (const listKey of ['conversationList', 'conversations', 'list', 'dataSource', 'items']) {
+            const arr = p[listKey];
+            if (Array.isArray(arr) && arr.length > 0 && arr.length < 500) {
+              for (const entry of arr) addConv(entry && (entry.conversation || entry));
+            }
           }
         }
+        cur = cur.return;
       }
-      cur = cur.return;
     }
+  };
+
+  grabVisible();
+  const scroller = document.querySelector('.conversationConversationListwrapper');
+  if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {
+    const origTop = scroller.scrollTop;
+    const step = Math.max(200, Math.floor(scroller.clientHeight * 0.65));
+    let y = 0;
+    let lazyLoads = 0;
+    for (let guard = 0; guard < 24; guard++) {
+      scroller.scrollTop = y;
+      await wait(80);
+      grabVisible();
+      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+      if (atBottom) {
+        if (lazyLoads < 2) {
+          const prevH = scroller.scrollHeight;
+          await wait(240);
+          grabVisible();
+          if (scroller.scrollHeight > prevH + 10) {
+            lazyLoads += 1;
+            y += step;
+            continue;
+          }
+        }
+        break;
+      }
+      y += step;
+    }
+    scroller.scrollTop = origTop;
   }
   return { pageState: 'authenticated', items };
 })()
@@ -241,30 +274,70 @@ _LIST_STREAKS_SCRIPT = r"""
 def _build_find_conv_item_script(expected_conv_id: str) -> str:
     target_json = json.dumps(expected_conv_id)
     return f"""
-(() => {{
+(async () => {{
   const expectedId = {target_json};
+  const wait = ms => new Promise(r => setTimeout(r, ms));
   const visible = el => {{
     if (!el || typeof el.getBoundingClientRect !== 'function') return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
   }};
-  const items = Array.from(document.querySelectorAll('[data-e2e="conversation-item"], [class*="conversationItem"], [class*="ConversationItem"]')).filter(visible);
-  for (const item of items) {{
-    const fk = Object.keys(item).find(k => k.startsWith('__reactFiber$'));
-    let cur = fk ? item[fk] : null;
-    for (let d = 0; d < 10 && cur; d++) {{
-      const p = cur.memoizedProps;
-      const conv = p && (p.conversation || p.item || p.data);
-      if (conv && String(conv.id || '') === expectedId) {{
-        item.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'nearest' }});
-        const r = item.getBoundingClientRect();
-        if (r.height <= 0 || r.y < 0 || r.bottom > window.innerHeight) return {{ found: false }};
-        return {{ found: true, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }};
+  const findRendered = () => {{
+    const items = Array.from(document.querySelectorAll('.conversationConversationItemwrapper, [data-e2e="conversation-item"], [class*="conversationItem"], [class*="ConversationItem"]')).filter(visible);
+    for (const item of items) {{
+      const fk = Object.keys(item).find(k => k.startsWith('__reactFiber$'));
+      let cur = fk ? item[fk] : null;
+      for (let d = 0; d < 12 && cur; d++) {{
+        const p = cur.memoizedProps;
+        const conv = p && (p.conversation || p.item || p.data);
+        if (conv && String(conv.id || '') === expectedId) {{
+          return item.closest('.conversationConversationItemwrapper') || item;
+        }}
+        cur = cur.return;
       }}
-      cur = cur.return;
+    }}
+    return null;
+  }};
+
+  let matched = findRendered();
+  if (!matched) {{
+    const scroller = document.querySelector('.conversationConversationListwrapper');
+    if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {{
+      const step = Math.max(200, Math.floor(scroller.clientHeight * 0.65));
+      let y = 0;
+      let lazyLoads = 0;
+      for (let guard = 0; guard < 24; guard++) {{
+        scroller.scrollTop = y;
+        await wait(80);
+        matched = findRendered();
+        if (matched) break;
+        const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+        if (atBottom) {{
+          if (lazyLoads < 3) {{
+            const prevH = scroller.scrollHeight;
+            await wait(260);
+            matched = findRendered();
+            if (matched) break;
+            if (scroller.scrollHeight > prevH + 10) {{
+              lazyLoads += 1;
+              y += step;
+              continue;
+            }}
+          }}
+          break;
+        }}
+        y += step;
+      }}
     }}
   }}
-  return {{ found: false }};
+  if (!matched) return {{ found: false }};
+  matched.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'nearest' }});
+  await wait(80);
+  const r = matched.getBoundingClientRect();
+  if (r.height <= 0 || r.y < 0 || r.bottom > window.innerHeight) return {{ found: false }};
+  // Douyin's left list binds React onMouseDown (not onClick), which works reliably even in hidden Xvfb windows.
+  matched.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true, button: 0, buttons: 1, view: window }}));
+  return {{ found: true, selectedByDom: true, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }};
 }})()
 """
 
@@ -483,9 +556,22 @@ class DouyinStreakService:
             return probe
         located = await self._cdp.evaluate(target, _build_find_conv_item_script(self._cfg.conv_id))
         if isinstance(located, dict) and located.get('found') and isinstance(located.get('x'), (int, float)):
-            await self._cdp.click_point(target, float(located['x']), float(located['y']))
-            await asyncio.sleep(0.9)
-            return await self._probe_selected(target)
+            if not located.get('selectedByDom'):
+                await self._cdp.click_point(target, float(located['x']), float(located['y']))
+            probed: dict[str, Any] = {'pageState': 'unavailable'}
+            for delay in (0.6, 0.5, 0.5):
+                await asyncio.sleep(delay)
+                probed = await self._probe_selected(target)
+                if (probed.get('convId') == self._cfg.conv_id
+                        and probed.get('headerCount') == 1
+                        and (not self._cfg.owner_sec_uid or probed.get('ownerSecUid'))
+                        and isinstance(probed.get('editor'), dict)):
+                    return probed
+            if located.get('selectedByDom') and probed.get('convId') != self._cfg.conv_id:
+                await self._cdp.click_point(target, float(located['x']), float(located['y']))
+                await asyncio.sleep(0.9)
+                return await self._probe_selected(target)
+            return probed
         return probe
 
     def _check_identity(self, probe: dict[str, Any], now: float) -> dict[str, Any] | None:

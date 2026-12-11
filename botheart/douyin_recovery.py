@@ -105,8 +105,9 @@ async def request_streak(socket_path: str, token: str, op: str = 'status') -> di
     if not socket_path or not Path(socket_path).is_absolute() or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', token):
         return {'status': 'unconfigured', 'message': '抖音火花服务未配置'}
     try:
+        req_timeout = 180 if op in ('renew', 'manual_renew') else 30
         async with aiohttp.ClientSession(
-            connector=aiohttp.UnixConnector(path=socket_path), timeout=aiohttp.ClientTimeout(total=30),
+            connector=aiohttp.UnixConnector(path=socket_path), timeout=aiohttp.ClientTimeout(total=req_timeout),
             trust_env=False, auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
             async with session.post(

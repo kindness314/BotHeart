@@ -320,7 +320,7 @@ class AsyncCDPClient(Protocol):
 class LoopbackAnyRouterCDP:
     """Loopback-only CDP client supporting direct Chrome CDP and omp-browser-relay."""
 
-    def __init__(self, cdp_url: str, *, timeout: float = 20.0) -> None:
+    def __init__(self, cdp_url: str, *, timeout: float = 30.0) -> None:
         self._client = AiohttpCDPClient(cdp_url, timeout=timeout)
 
     async def list_targets(self) -> list[dict[str, Any]]:

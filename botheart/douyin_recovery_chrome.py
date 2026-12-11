@@ -416,7 +416,7 @@ class AiohttpCDPClient:
     async def _send_cdp(self, target: str | CDPTargetRef, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return (await self._send_cdp_commands(target, [(method, params or {})]))[0]
 
-    async def evaluate(self, target: str | CDPTargetRef, expression: str, *, await_promise: bool = False) -> Any:
+    async def evaluate(self, target: str | CDPTargetRef, expression: str, *, await_promise: bool = True) -> Any:
         result = await self._send_cdp(target, 'Runtime.evaluate', {
             'expression': expression,
             'returnByValue': True,
@@ -442,28 +442,57 @@ class AiohttpCDPClient:
         await self._send_cdp(target, 'Page.reload', {'ignoreCache': False})
 
     async def click_and_send_text(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
-        """Click an input box at viewport CSS coordinates, insert fixed text, and press Enter."""
-        commands: list[tuple[str, dict[str, Any]]] = [
+        """Focus the input box, insert fixed text, and trigger Douyin's publish button (or Enter fallback)."""
+        focus_js = (
+            "(() => {"
+            " const ed = document.querySelector('.messageEditorinputArea');"
+            " if (ed) { ed.focus(); ed.click(); return true; }"
+            " return false;"
+            "})()"
+        )
+        await self._send_cdp_commands(target, [
+            ('Runtime.evaluate', {'expression': focus_js, 'returnByValue': True}),
             ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y}),
-            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
-            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'buttons': 1, 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'buttons': 0, 'clickCount': 1}),
             ('Input.insertText', {'text': text}),
+        ])
+        expected_json = json.dumps(text)
+        publish_js = (
+            f"(() => {{"
+            f" const ed = document.querySelector('.messageEditorinputArea');"
+            f" const raw = String((ed && ed.textContent) || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
+            f" if (raw !== {expected_json}) return 'text_mismatch';"
+            f" const area = document.querySelector('.componentsRightPanelinputArea') || document;"
+            f" const btn = area.querySelector('[class*=\"messageMsgInputpublishBtn\"]');"
+            f" if (btn) {{"
+            f"   btn.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));"
+            f"   return 'clicked_btn';"
+            f" }}"
+            f" return 'no_btn';"
+            f"}})()"
+        )
+        res = await self.evaluate(target, publish_js)
+        if res == 'clicked_btn':
+            return
+        if res == 'text_mismatch':
+            raise RuntimeError('Editor did not receive expected text before send')
+        await self._send_cdp_commands(target, [
             ('Input.dispatchKeyEvent', {
-                'type': 'keyDown', 'key': 'Enter', 'code': 'Enter',
+                'type': 'rawKeyDown', 'key': 'Enter', 'code': 'Enter',
                 'windowsVirtualKeyCode': 13, 'nativeVirtualKeyCode': 13, 'text': '\r',
             }),
             ('Input.dispatchKeyEvent', {
                 'type': 'keyUp', 'key': 'Enter', 'code': 'Enter',
                 'windowsVirtualKeyCode': 13, 'nativeVirtualKeyCode': 13,
             }),
-        ]
-        await self._send_cdp_commands(target, commands)
+        ])
 
     async def click_point(self, target: str | CDPTargetRef, x: float, y: float) -> None:
         commands: list[tuple[str, dict[str, Any]]] = [
             ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y}),
-            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
-            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'buttons': 1, 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'buttons': 0, 'clickCount': 1}),
         ]
         await self._send_cdp_commands(target, commands)
 
