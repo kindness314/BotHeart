@@ -329,6 +329,281 @@ class LoopbackAnyRouterCDP:
     async def evaluate_async(self, target: str | CDPTargetRef, expression: str) -> Any:
         return await self._client.evaluate(target, expression, await_promise=True)
 
+    async def create_target(self, url: str) -> CDPTargetRef:
+        return await self._client.create_target(url)
+
+    async def navigate(self, target: str | CDPTargetRef, url: str) -> None:
+        await self._client.navigate(target, url)
+
+    async def click_point(self, target: str | CDPTargetRef, x: float, y: float) -> None:
+        await self._client.click_point(target, x, y)
+
+    async def clear_and_type(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
+        await self._client.clear_and_type(target, x, y, text)
+
+
+def _build_observe_ui_script(expected_origin: str) -> str:
+    origin_json = json.dumps(expected_origin)
+    return f"""
+(() => {{
+  const expectedOrigin = {origin_json};
+  const visible = el => {{
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  }};
+  const centerOf = el => {{
+    const r = el.getBoundingClientRect();
+    return {{ x: Math.round((r.left + r.width / 2) * 10) / 10, y: Math.round((r.top + r.height / 2) * 10) / 10 }};
+  }};
+  const isDisabled = el => Boolean(
+    el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'
+  );
+  const norm = s => String(s || '').replace(/\\s+/g, ' ').trim();
+
+  if (location.origin !== expectedOrigin) {{
+    return JSON.stringify({{ wrongOrigin: true, pathname: String(location.pathname || '') }});
+  }}
+
+  const bodyText = String((document.body && document.body.innerText) || '');
+  const lowBody = bodyText.slice(0, 4000).toLowerCase();
+  const hasChallengeIframe = Array.from(document.querySelectorAll('iframe')).some(f => {{
+    if (!visible(f)) return false;
+    const src = String(f.getAttribute('src') || '').toLowerCase();
+    const title = String(f.getAttribute('title') || '').toLowerCase();
+    return /turnstile|recaptcha|hcaptcha|captcha|challenge|cloudflare/.test(src + ' ' + title);
+  }});
+  const hasChallenge = hasChallengeIframe
+    || /verify you are human|cloudflare|turnstile|captcha|acw_sc__v2|人机验证|安全验证/.test(lowBody);
+
+  const pathname = String(location.pathname || '');
+  const userInput = Array.from(document.querySelectorAll('input[name="username"], input[name="email"], input[type="email"], input[type="text"]'))
+    .find(el => visible(el) && (/username|email|账号|用户名|邮箱/i.test((el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.id || ''))));
+  const passInput = Array.from(document.querySelectorAll('input[name="password"], input[type="password"]')).find(visible);
+  const submitBtn = Array.from(document.querySelectorAll('button[type="submit"], button'))
+    .find(el => visible(el) && (el.getAttribute('type') === 'submit' || /^(登录|sign in|log in)$/i.test(norm(el.innerText || el.textContent))));
+  const isLoginPage = pathname.includes('/sign-in') || pathname.includes('/login') || Boolean(userInput && passInput);
+
+  let loginForm = null;
+  if (isLoginPage && userInput && passInput && submitBtn) {{
+    const errNode = Array.from(document.querySelectorAll('[role="alert"], [data-sonner-toast]'))
+      .find(el => visible(el) && norm(el.innerText || el.textContent).length > 0);
+    loginForm = {{
+      userPoint: centerOf(userInput),
+      passPoint: centerOf(passInput),
+      submitPoint: centerOf(submitBtn),
+      errorText: errNode ? norm(errNode.innerText || errNode.textContent).slice(0, 120) : '',
+    }};
+  }}
+
+  let profileNav = null;
+  if (!isLoginPage) {{
+    const navCandidates = Array.from(document.querySelectorAll('a, button, [role="menuitem"], [role="link"], [role="tab"], nav li, aside li, aside div, aside span'))
+      .filter(visible)
+      .filter(el => {{
+        const t = norm(el.innerText || el.textContent);
+        const href = String(el.getAttribute('href') || '').toLowerCase();
+        if (t.length > 24) return false;
+        return /^(个人资料|资料|profile|personal)$/i.test(t)
+          || (/profile|personal/.test(href) && (t === '' || /个人资料|profile|personal/i.test(t)));
+      }});
+    navCandidates.sort((a, b) => (a.childElementCount - b.childElementCount) || (norm(a.innerText).length - norm(b.innerText).length));
+    if (navCandidates.length > 0) {{
+      const chosen = navCandidates[0];
+      profileNav = {{
+        ...centerOf(chosen),
+        href: String(chosen.getAttribute('href') || ''),
+        text: norm(chosen.innerText || chosen.textContent).slice(0, 32),
+      }};
+    }}
+  }}
+
+  let checkinBtn = null;
+  let alreadyCheckedIn = false;
+  if (!isLoginPage) {{
+    const btnCandidates = Array.from(document.querySelectorAll('button, [role="button"], a'))
+      .filter(visible)
+      .filter(el => {{
+        const t = norm(el.innerText || el.textContent);
+        if (!t || t.length > 32) return false;
+        if (/签到记录|签到历史|规则|说明/.test(t)) return false;
+        return /^(立即签到|每日签到|点击签到|今日签到|签到|去签到|check\\s*in|daily\\s*check\\s*in)$/i.test(t);
+      }});
+    btnCandidates.sort((a, b) => (a.childElementCount - b.childElementCount) || (norm(a.innerText).length - norm(b.innerText).length));
+    if (btnCandidates.length > 0) {{
+      const chosen = btnCandidates[0];
+      const r0 = chosen.getBoundingClientRect();
+      if (r0.top < 0 || r0.bottom > window.innerHeight) {{
+        chosen.scrollIntoView({{ block: 'center', inline: 'center' }});
+      }}
+      checkinBtn = {{
+        ...centerOf(chosen),
+        text: norm(chosen.innerText || chosen.textContent).slice(0, 32),
+        disabled: isDisabled(chosen),
+      }};
+    }}
+
+    const doneBtn = Array.from(document.querySelectorAll('button, [role="button"], span, div, p, [role="status"], [role="alert"], [data-sonner-toast]'))
+      .filter(visible)
+      .find(el => {{
+        if (el.childElementCount > 2) return false;
+        const t = norm(el.innerText || el.textContent);
+        if (!t || t.length > 40) return false;
+        if (/请勿重复签到|每天仅一次|每日仅可签到一次/.test(t)) return false;
+        return /^(今日已签到|今天已签到|已签到|already checked in|checked in today)$/i.test(t);
+      }});
+    if (doneBtn && (!checkinBtn || checkinBtn.disabled)) {{
+      alreadyCheckedIn = true;
+    }}
+  }}
+
+  const toastNode = Array.from(document.querySelectorAll('[data-sonner-toast], [role="alert"], [role="status"], [class*="toast"], .semi-toast, .ant-message'))
+    .filter(visible)
+    .map(el => norm(el.innerText || el.textContent))
+    .find(t => t.length > 0 && t.length <= 160 && !/请勿重复签到|每天仅一次/.test(t));
+
+  let quota = null;
+  try {{
+    const rawUser = localStorage.getItem('user');
+    if (rawUser) {{
+      const parsed = JSON.parse(rawUser);
+      if (parsed && typeof parsed.quota === 'number') quota = parsed.quota;
+    }}
+  }} catch (_) {{}}
+
+  let quotaDisplay = '';
+  const dollarMatch = bodyText.match(/(?:当前余额|剩余额度|可用余额|余额|Quota|Balance)[^\\n$¥]{{0,20}}(?:\\n[^\\n$¥]{{0,16}})?(\\$\\s*[\\d,]+(?:\\.\\d{{1,4}})?)/i);
+  if (dollarMatch && dollarMatch[1]) {{
+    quotaDisplay = '当前余额约 ' + dollarMatch[1].replace(/\\s+/g, '');
+  }}
+
+  return JSON.stringify({{
+    wrongOrigin: false,
+    pathname,
+    readyState: String(document.readyState || ''),
+    bodyLen: bodyText.trim().length,
+    hasChallenge,
+    isLoginPage,
+    loginForm,
+    profileNav,
+    checkinBtn,
+    alreadyCheckedIn,
+    toastText: toastNode ? toastNode.slice(0, 120) : '',
+    quota,
+    quotaDisplay,
+  }});
+}})()
+"""
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+async def _observe_ui(cdp: Any, target: str | CDPTargetRef, origin: str) -> dict[str, Any] | None:
+    raw = await cdp.evaluate_async(target, _build_observe_ui_script(origin))
+    return _parse_json_dict(raw)
+
+
+async def _wait_for_ui(
+    cdp: Any,
+    target: str | CDPTargetRef,
+    origin: str,
+    predicate,
+    *,
+    max_polls: int = 24,
+    poll_interval: float = 0.5,
+) -> dict[str, Any] | None:
+    last: dict[str, Any] | None = None
+    for idx in range(max(1, max_polls)):
+        last = await _observe_ui(cdp, target, origin)
+        if last is not None and predicate(last):
+            return last
+        if idx + 1 < max_polls and poll_interval > 0:
+            await asyncio.sleep(poll_interval)
+    return last
+
+
+def _extract_quota_text(obs: dict[str, Any] | None) -> str:
+    if not isinstance(obs, dict):
+        return ''
+    if obs.get('quotaDisplay'):
+        return str(obs['quotaDisplay'])[:120]
+    quota = obs.get('quota')
+    if isinstance(quota, (int, float)) and not isinstance(quota, bool) and quota >= 0:
+        return _format_quota({'quota': quota})
+    return ''
+
+
+async def _perform_ui_login(
+    cdp: Any,
+    target: str | CDPTargetRef,
+    origin: str,
+    username: str,
+    password: str,
+    *,
+    poll_interval: float = 0.5,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Perform a single real-UI form login when on /sign-in, never bypassing challenges."""
+    obs = await _wait_for_ui(
+        cdp, target, origin,
+        lambda d: bool(d.get('hasChallenge') or not d.get('isLoginPage') or d.get('loginForm')),
+        max_polls=20, poll_interval=poll_interval,
+    )
+    if not obs:
+        return 'unavailable', '无法读取 AnyRouter 登录页面状态', None
+    if obs.get('hasChallenge'):
+        return 'challenge_required', '登录页触发人机/安全验证，需人工在 Fedora 浏览器处理', obs
+    if not obs.get('isLoginPage'):
+        return 'ready', 'AnyRouter 已处于登录状态', obs
+    form = obs.get('loginForm')
+    if not isinstance(form, dict):
+        return 'login_required', '未识别到 AnyRouter 用户名/密码登录表单，请人工登录', obs
+
+    up = form.get('userPoint') or {}
+    pp = form.get('passPoint') or {}
+    sp = form.get('submitPoint') or {}
+    if not all(isinstance(pt.get('x'), (int, float)) and isinstance(pt.get('y'), (int, float)) for pt in (up, pp, sp)):
+        return 'login_required', '登录表单控件坐标异常，请人工登录', obs
+
+    await cdp.clear_and_type(target, float(up['x']), float(up['y']), username)
+    await cdp.clear_and_type(target, float(pp['x']), float(pp['y']), password)
+    await cdp.click_point(target, float(sp['x']), float(sp['y']))
+
+    after = await _wait_for_ui(
+        cdp, target, origin,
+        lambda d: bool(
+            d.get('hasChallenge')
+            or (not d.get('isLoginPage') and int(d.get('bodyLen') or 0) > 10)
+            or (isinstance(d.get('loginForm'), dict) and bool(d['loginForm'].get('errorText')))
+            or bool(d.get('toastText'))
+        ),
+        max_polls=24, poll_interval=poll_interval,
+    )
+    if not after:
+        return 'unavailable', '提交登录后未能读取页面状态', None
+    if after.get('hasChallenge'):
+        return 'challenge_required', '登录后触发人机/安全验证，需人工在 Fedora 浏览器处理', after
+    if not after.get('isLoginPage'):
+        return 'ready', 'AnyRouter 自动重登成功', after
+
+    err = ''
+    if isinstance(after.get('loginForm'), dict) and after['loginForm'].get('errorText'):
+        err = str(after['loginForm']['errorText'])
+    elif after.get('toastText'):
+        err = str(after['toastText'])
+    if err and any(k in err.lower() for k in ('captcha', 'turnstile', '验证', 'challenge', '2fa', 'totp')):
+        return 'challenge_required', f'登录需要额外验证：{err[:120]}', after
+    detail = f'（{err[:120]}）' if err else ''
+    return 'invalid_credentials', f'AnyRouter 自动重登失败{detail}', after
+
 
 def _resolve_anyrouter_target(targets: list[dict[str, Any]], origin: str) -> str | CDPTargetRef | None:
     for t in targets:
@@ -463,6 +738,17 @@ async def inspect_cdp_login_state(
         target = _resolve_anyrouter_target(await cdp.list_targets(), origin)
         if not target:
             return {'state': 'unavailable', 'message': f'Fedora Chrome 中未找到 {origin} 标签页'}
+        if hasattr(cdp, 'click_point') and hasattr(cdp, 'navigate'):
+            obs = await _observe_ui(cdp, target, origin)
+            if not obs or obs.get('wrongOrigin'):
+                return {'state': 'unavailable', 'message': '无法确认 AnyRouter 登录状态'}
+            if obs.get('hasChallenge'):
+                return {'state': 'challenge_required', 'message': '触发人机验证，需在 Fedora 浏览器人工处理'}
+            if obs.get('isLoginPage'):
+                return {'state': 'login_required', 'message': 'AnyRouter 会话未登录，请重新登录'}
+            if int(obs.get('bodyLen') or 0) > 10:
+                return {'state': 'ready', 'message': 'AnyRouter 已登录', 'quota_text': _extract_quota_text(obs)}
+            return {'state': 'unavailable', 'message': 'AnyRouter 页面尚未加载完成'}
         raw = await cdp.evaluate_async(target, _build_browser_status_script(origin, api_user))
     except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
         return {'state': 'unavailable', 'message': '无法连接 Fedora AnyRouter 浏览器'}
@@ -502,8 +788,18 @@ async def remote_cdp_password_login(
         return {'state': 'invalid_credentials', 'message': '请输入有效的账号和密码'}
     try:
         target = _resolve_anyrouter_target(await cdp.list_targets(), origin)
+        if not target and hasattr(cdp, 'create_target'):
+            target = await cdp.create_target(f'{origin}/sign-in')
         if not target:
             return {'state': 'unavailable', 'message': f'Fedora Chrome 中未找到 {origin} 标签页'}
+        if hasattr(cdp, 'clear_and_type') and hasattr(cdp, 'click_point') and hasattr(cdp, 'navigate'):
+            obs = await _observe_ui(cdp, target, origin)
+            if obs and not obs.get('wrongOrigin') and not obs.get('isLoginPage') and not obs.get('hasChallenge') and int(obs.get('bodyLen') or 0) > 10:
+                return {'state': 'ready', 'message': 'AnyRouter 已登录', 'quota_text': _extract_quota_text(obs)}
+            if not obs or not obs.get('isLoginPage'):
+                await cdp.navigate(target, f'{origin}/sign-in?redirect=%2Fdashboard')
+            state, msg, after = await _perform_ui_login(cdp, target, origin, user_clean, password)
+            return {'state': state, 'message': msg, 'quota_text': _extract_quota_text(after)}
         # Refuse to submit credentials if the session is already authenticated.
         current = await inspect_cdp_login_state(cdp, site=origin)
         if current.get('state') == 'ready':
@@ -618,15 +914,168 @@ async def run_cdp_checkin(
     site: str = DEFAULT_SITE,
     api_user: str = '',
     checkin_path: str = DEFAULT_CHECKIN_PATH,
+    username: str = '',
+    password: str = '',
     state_file: Path | None = None,
     force: bool = False,
     now: float | None = None,
+    poll_interval: float = 0.5,
 ) -> dict[str, Any]:
     with _state_lock(state_file):
         return await _run_cdp_checkin_locked(
             cdp, site=site, api_user=api_user, checkin_path=checkin_path,
+            username=username, password=password,
             state_file=state_file, force=force, now=now,
+            poll_interval=poll_interval,
         )
+
+
+async def _run_cdp_ui_checkin(
+    cdp: Any,
+    target: str | CDPTargetRef,
+    *,
+    origin: str,
+    today: str,
+    username: str = '',
+    password: str = '',
+    now: float | None = None,
+    poll_interval: float = 0.5,
+    created_fresh: bool = False,
+) -> dict[str, Any]:
+    """Drive the real AnyRouter UI via omp-browser-relay / CDP (no raw fetch bypass)."""
+    try:
+        if not created_fresh:
+            await cdp.navigate(target, f'{origin}/profile')
+
+        obs = await _wait_for_ui(
+            cdp, target, origin,
+            lambda d: bool(
+                d.get('hasChallenge')
+                or d.get('loginForm')
+                or d.get('profileNav')
+                or d.get('checkinBtn')
+                or d.get('alreadyCheckedIn')
+                or (d.get('readyState') == 'complete' and int(d.get('bodyLen') or 0) > 20)
+            ),
+            max_polls=24, poll_interval=poll_interval,
+        )
+        if not obs:
+            return _make_record(date_str=today, status='unavailable', message='无法读取 AnyRouter 页面状态', mode='cdp', site=origin, now=now)
+        if obs.get('wrongOrigin'):
+            return _make_record(date_str=today, status='unavailable', message='目标标签页已跳转离开 AnyRouter 域名', mode='cdp', site=origin, now=now)
+        if obs.get('hasChallenge'):
+            return _make_record(date_str=today, status='challenge_required', message='页面触发人机/安全验证，需人工在 Fedora 浏览器完成', mode='cdp', site=origin, now=now)
+
+        if obs.get('isLoginPage'):
+            user_clean = username.strip()
+            if not user_clean or not password:
+                return _make_record(
+                    date_str=today, status='login_required',
+                    message='AnyRouter 会话已失效，请在 Fedora 配置自动重登环境变量或人工登录',
+                    mode='cdp', site=origin, now=now,
+                )
+            login_state, login_msg, after_login = await _perform_ui_login(
+                cdp, target, origin, user_clean, password, poll_interval=poll_interval,
+            )
+            if login_state != 'ready':
+                mapped = 'challenge_required' if login_state == 'challenge_required' else (
+                    'unavailable' if login_state == 'unavailable' else 'login_required'
+                )
+                return _make_record(date_str=today, status=mapped, message=login_msg, mode='cdp', site=origin, now=now)
+            obs = await _wait_for_ui(
+                cdp, target, origin,
+                lambda d: bool(d.get('hasChallenge') or d.get('profileNav') or d.get('checkinBtn') or d.get('alreadyCheckedIn')),
+                max_polls=20, poll_interval=poll_interval,
+            ) or after_login or {}
+
+        if obs.get('hasChallenge'):
+            return _make_record(date_str=today, status='challenge_required', message='页面触发人机/安全验证，需人工在 Fedora 浏览器完成', mode='cdp', site=origin, now=now)
+        if obs.get('isLoginPage'):
+            return _make_record(date_str=today, status='login_required', message='AnyRouter 登录态未保持，请核对账号或人工登录', mode='cdp', site=origin, now=now)
+
+        if not obs.get('checkinBtn') and not obs.get('alreadyCheckedIn') and isinstance(obs.get('profileNav'), dict):
+            nav = obs['profileNav']
+            await cdp.click_point(target, float(nav['x']), float(nav['y']))
+            obs = await _wait_for_ui(
+                cdp, target, origin,
+                lambda d: bool(
+                    d.get('hasChallenge')
+                    or d.get('isLoginPage')
+                    or d.get('checkinBtn')
+                    or d.get('alreadyCheckedIn')
+                ),
+                max_polls=16, poll_interval=poll_interval,
+            ) or obs
+
+        if obs.get('hasChallenge'):
+            return _make_record(date_str=today, status='challenge_required', message='进入个人资料页触发人机/安全验证，需人工处理', mode='cdp', site=origin, now=now)
+        if obs.get('isLoginPage'):
+            return _make_record(date_str=today, status='login_required', message='进入个人资料页时登录态失效，请重新登录', mode='cdp', site=origin, now=now)
+
+        quota_text = _extract_quota_text(obs)
+        if obs.get('alreadyCheckedIn'):
+            return _make_record(
+                date_str=today, status='already_checked_in',
+                message='今日已签到', quota_text=quota_text, mode='cdp', site=origin, now=now,
+            )
+
+        btn = obs.get('checkinBtn')
+        if isinstance(btn, dict) and not btn.get('disabled'):
+            await cdp.click_point(target, float(btn['x']), float(btn['y']))
+            after = await _wait_for_ui(
+                cdp, target, origin,
+                lambda d: bool(
+                    d.get('hasChallenge')
+                    or d.get('isLoginPage')
+                    or d.get('alreadyCheckedIn')
+                    or (isinstance(d.get('checkinBtn'), dict) and d['checkinBtn'].get('disabled'))
+                    or any(h in str(d.get('toastText') or '').lower() for h in ('签到成功', '已签到', '重复签到', 'already', 'checked in', '奖励', '获得'))
+                ),
+                max_polls=16, poll_interval=poll_interval,
+            )
+            if not after:
+                return _make_record(date_str=today, status='error', message='已点击签到按钮，但未能确认页面结果', mode='cdp', site=origin, now=now)
+            if after.get('hasChallenge'):
+                return _make_record(date_str=today, status='challenge_required', message='点击签到后触发人机/安全验证，需人工处理', mode='cdp', site=origin, now=now)
+            if after.get('isLoginPage'):
+                return _make_record(date_str=today, status='login_required', message='点击签到后会话失效，请重新登录', mode='cdp', site=origin, now=now)
+
+            toast = str(after.get('toastText') or '').strip()
+            low_toast = toast.lower()
+            quota_after = _extract_quota_text(after) or quota_text
+            if any(h in low_toast for h in _ALREADY_HINTS):
+                return _make_record(
+                    date_str=today, status='already_checked_in',
+                    message=toast or '今日已签到', quota_text=quota_after, mode='cdp', site=origin, now=now,
+                )
+            if (after.get('alreadyCheckedIn')
+                    or (isinstance(after.get('checkinBtn'), dict) and after['checkinBtn'].get('disabled'))
+                    or any(h in low_toast for h in ('签到成功', '奖励', '获得', 'success'))):
+                return _make_record(
+                    date_str=today, status='checked_in',
+                    message=toast or '今日签到成功', quota_text=quota_after, mode='cdp', site=origin, now=now,
+                )
+            detail = f'（{toast[:100]}）' if toast else ''
+            return _make_record(
+                date_str=today, status='error',
+                message=f'已点击签到按钮，但页面未确认签到成功{detail}',
+                quota_text=quota_after, mode='cdp', site=origin, now=now,
+            )
+
+        path_hint = str(obs.get('pathname') or '')[:64]
+        return _make_record(
+            date_str=today, status='error',
+            message=f'未在页面中找到可点击的签到按钮（当前路径：{path_hint or "/"}）',
+            quota_text=quota_text, mode='cdp', site=origin, now=now,
+        )
+    except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+        return _make_record(
+            date_str=today, status='unavailable',
+            message='执行 AnyRouter 页面签到失败（浏览器通信中断）',
+            mode='cdp', site=origin, now=now,
+        )
+    finally:
+        password = ''
 
 
 async def _run_cdp_checkin_locked(
@@ -635,9 +1084,12 @@ async def _run_cdp_checkin_locked(
     site: str = DEFAULT_SITE,
     api_user: str = '',
     checkin_path: str = DEFAULT_CHECKIN_PATH,
+    username: str = '',
+    password: str = '',
     state_file: Path | None = None,
     force: bool = False,
     now: float | None = None,
+    poll_interval: float = 0.5,
 ) -> dict[str, Any]:
     origin = validate_site_origin(site)
     today = _today_str(now)
@@ -659,11 +1111,31 @@ async def _run_cdp_checkin_locked(
         return record
 
     target = _resolve_anyrouter_target(targets, origin)
+    created_fresh = False
+    if not target and hasattr(cdp, 'create_target'):
+        try:
+            target = await cdp.create_target(f'{origin}/profile')
+            created_fresh = True
+        except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+            target = None
+
     if not target:
         record = _make_record(
             date_str=today, status='unavailable',
             message=f'Fedora Chrome 中未找到已打开的 {origin} 标签页',
             mode='cdp', site=origin, now=now,
+        )
+        if state_file is not None:
+            save_state(state_file, record)
+        return record
+
+    if hasattr(cdp, 'navigate') and hasattr(cdp, 'click_point') and hasattr(cdp, 'clear_and_type'):
+        record = await _run_cdp_ui_checkin(
+            cdp, target,
+            origin=origin, today=today,
+            username=username, password=password,
+            now=now, poll_interval=poll_interval,
+            created_fresh=created_fresh,
         )
         if state_file is not None:
             save_state(state_file, record)
@@ -982,12 +1454,16 @@ async def run_configured(*, force: bool = False, environ: dict[str, str] | None 
             force=force,
         )
     if mode == 'cdp':
-        cdp_url = (env.get('BOTHEART_ANYROUTER_CHROME_CDP') or 'http://127.0.0.1:9223').strip()
+        cdp_url = (env.get('BOTHEART_ANYROUTER_CHROME_CDP') or 'http://127.0.0.1:9224').strip()
+        username = (env.get('BOTHEART_ANYROUTER_USERNAME') or '').strip()
+        password = env.get('BOTHEART_ANYROUTER_PASSWORD') or ''
         return await run_cdp_checkin(
             LoopbackAnyRouterCDP(cdp_url),
             site=site,
             api_user=api_user,
             checkin_path=checkin_path,
+            username=username,
+            password=password,
             state_file=state_file,
             force=force,
         )

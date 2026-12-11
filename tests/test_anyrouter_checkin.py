@@ -243,3 +243,175 @@ async def test_same_day_success_is_never_clobbered_by_transient_force_failure(tm
     failed = await run_cdp_checkin(cdp, state_file=state_file, force=True, now=now + 600)
     assert failed['status'] == 'unavailable'
     assert load_state(state_file)['status'] == 'checked_in'
+
+
+class FakeUIRelayCDP:
+    """Simulated omp-browser-relay client supporting navigation, typing, and clicking."""
+
+    def __init__(self, states: list[dict], *, has_target: bool = True):
+        self.states = list(states)
+        self.idx = 0
+        self.targets = [{
+            'type': 'page',
+            'url': 'https://anyrouter.top/dashboard',
+            'id': 'PAGE.1',
+            '_browserWsUrl': 'ws://127.0.0.1:9224/cdp',
+        }] if has_target else []
+        self.navigated: list[str] = []
+        self.created: list[str] = []
+        self.clicks: list[tuple[float, float]] = []
+        self.typed: list[tuple[float, float, str]] = []
+
+    async def list_targets(self):
+        return list(self.targets)
+
+    async def create_target(self, url: str):
+        self.created.append(url)
+        return {'ws_url': 'ws://127.0.0.1:9224/cdp', 'target_id': 'PAGE.NEW'}
+
+    async def navigate(self, target, url: str):
+        self.navigated.append(url)
+
+    async def click_point(self, target, x: float, y: float):
+        self.clicks.append((x, y))
+
+    async def clear_and_type(self, target, x: float, y: float, text: str):
+        self.typed.append((x, y, text))
+
+    async def evaluate_async(self, target, expression: str):
+        cur = self.states[min(self.idx, len(self.states) - 1)]
+        if self.idx + 1 < len(self.states):
+            self.idx += 1
+        return json.dumps(cur, ensure_ascii=False)
+
+
+async def test_ui_relay_checkin_navigates_to_profile_and_clicks_checkin(tmp_path):
+    state_file = tmp_path / 'ui_state.json'
+    cdp = FakeUIRelayCDP([
+        {
+            'wrongOrigin': False, 'pathname': '/dashboard/overview', 'readyState': 'complete', 'bodyLen': 120,
+            'hasChallenge': False, 'isLoginPage': False, 'loginForm': None,
+            'profileNav': {'x': 80.0, 'y': 260.0, 'href': '/dashboard/profile', 'text': '个人资料'},
+            'checkinBtn': None, 'alreadyCheckedIn': False, 'toastText': '', 'quota': 10_000_000, 'quotaDisplay': '',
+        },
+        {
+            'wrongOrigin': False, 'pathname': '/dashboard/profile', 'readyState': 'complete', 'bodyLen': 200,
+            'hasChallenge': False, 'isLoginPage': False, 'loginForm': None,
+            'profileNav': {'x': 80.0, 'y': 260.0, 'href': '/dashboard/profile', 'text': '个人资料'},
+            'checkinBtn': {'x': 640.0, 'y': 420.0, 'text': '立即签到', 'disabled': False},
+            'alreadyCheckedIn': False, 'toastText': '', 'quota': 10_000_000, 'quotaDisplay': '',
+        },
+        {
+            'wrongOrigin': False, 'pathname': '/dashboard/profile', 'readyState': 'complete', 'bodyLen': 200,
+            'hasChallenge': False, 'isLoginPage': False, 'loginForm': None,
+            'profileNav': {'x': 80.0, 'y': 260.0, 'href': '/dashboard/profile', 'text': '个人资料'},
+            'checkinBtn': {'x': 640.0, 'y': 420.0, 'text': '已签到', 'disabled': True},
+            'alreadyCheckedIn': True, 'toastText': '签到成功 +$2.00', 'quota': 11_000_000, 'quotaDisplay': '',
+        },
+    ])
+    res = await run_cdp_checkin(cdp, state_file=state_file, poll_interval=0.0)
+    assert res['status'] == 'checked_in'
+    assert '$22.00' in res['quota_text']
+    assert cdp.navigated == ['https://anyrouter.top/profile']
+    assert cdp.clicks == [(80.0, 260.0), (640.0, 420.0)]
+    assert load_state(state_file)['status'] == 'checked_in'
+
+
+async def test_ui_relay_auto_relogin_from_env_and_never_leaks_password(tmp_path):
+    state_file = tmp_path / 'relogin_state.json'
+    cdp = FakeUIRelayCDP([
+        # Initial observe -> redirected to sign-in
+        {
+            'wrongOrigin': False, 'pathname': '/sign-in', 'readyState': 'complete', 'bodyLen': 80,
+            'hasChallenge': False, 'isLoginPage': True,
+            'loginForm': {
+                'userPoint': {'x': 500.0, 'y': 300.0},
+                'passPoint': {'x': 500.0, 'y': 360.0},
+                'submitPoint': {'x': 500.0, 'y': 430.0},
+                'errorText': '',
+            },
+            'profileNav': None, 'checkinBtn': None, 'alreadyCheckedIn': False, 'toastText': '', 'quota': None, 'quotaDisplay': '',
+        },
+        # Re-observe inside _perform_ui_login
+        {
+            'wrongOrigin': False, 'pathname': '/sign-in', 'readyState': 'complete', 'bodyLen': 80,
+            'hasChallenge': False, 'isLoginPage': True,
+            'loginForm': {
+                'userPoint': {'x': 500.0, 'y': 300.0},
+                'passPoint': {'x': 500.0, 'y': 360.0},
+                'submitPoint': {'x': 500.0, 'y': 430.0},
+                'errorText': '',
+            },
+            'profileNav': None, 'checkinBtn': None, 'alreadyCheckedIn': False, 'toastText': '', 'quota': None, 'quotaDisplay': '',
+        },
+        # After submit -> landed on dashboard
+        {
+            'wrongOrigin': False, 'pathname': '/dashboard/overview', 'readyState': 'complete', 'bodyLen': 150,
+            'hasChallenge': False, 'isLoginPage': False, 'loginForm': None,
+            'profileNav': {'x': 80.0, 'y': 260.0, 'href': '/dashboard/profile', 'text': '个人资料'},
+            'checkinBtn': None, 'alreadyCheckedIn': False, 'toastText': '', 'quota': None, 'quotaDisplay': '当前余额约 $18.50',
+        },
+        # Dashboard ready wait
+        {
+            'wrongOrigin': False, 'pathname': '/dashboard/overview', 'readyState': 'complete', 'bodyLen': 150,
+            'hasChallenge': False, 'isLoginPage': False, 'loginForm': None,
+            'profileNav': {'x': 80.0, 'y': 260.0, 'href': '/dashboard/profile', 'text': '个人资料'},
+            'checkinBtn': None, 'alreadyCheckedIn': False, 'toastText': '', 'quota': None, 'quotaDisplay': '当前余额约 $18.50',
+        },
+        # Profile page already checked in
+        {
+            'wrongOrigin': False, 'pathname': '/dashboard/profile', 'readyState': 'complete', 'bodyLen': 180,
+            'hasChallenge': False, 'isLoginPage': False, 'loginForm': None,
+            'profileNav': {'x': 80.0, 'y': 260.0, 'href': '/dashboard/profile', 'text': '个人资料'},
+            'checkinBtn': None, 'alreadyCheckedIn': True, 'toastText': '', 'quota': None, 'quotaDisplay': '当前余额约 $18.50',
+        },
+    ], has_target=False)
+    res = await run_cdp_checkin(
+        cdp,
+        username='alice@example.com',
+        password='super-secret-password-999',
+        state_file=state_file,
+        poll_interval=0.0,
+    )
+    assert res['status'] == 'already_checked_in'
+    assert '$18.50' in res['quota_text']
+    assert cdp.created == ['https://anyrouter.top/profile']
+    assert cdp.typed == [(500.0, 300.0, 'alice@example.com'), (500.0, 360.0, 'super-secret-password-999')]
+    assert cdp.clicks == [(500.0, 430.0), (80.0, 260.0)]
+    persisted = state_file.read_text(encoding='utf-8')
+    assert 'super-secret-password-999' not in persisted
+    assert 'alice@example.com' not in persisted
+
+
+async def test_ui_relay_stops_immediately_on_challenge_without_typing_credentials():
+    cdp = FakeUIRelayCDP([
+        {
+            'wrongOrigin': False, 'pathname': '/sign-in', 'readyState': 'complete', 'bodyLen': 90,
+            'hasChallenge': True, 'isLoginPage': True,
+            'loginForm': {
+                'userPoint': {'x': 500.0, 'y': 300.0},
+                'passPoint': {'x': 500.0, 'y': 360.0},
+                'submitPoint': {'x': 500.0, 'y': 430.0},
+                'errorText': '',
+            },
+            'profileNav': None, 'checkinBtn': None, 'alreadyCheckedIn': False, 'toastText': '', 'quota': None, 'quotaDisplay': '',
+        },
+    ])
+    res = await run_cdp_checkin(cdp, username='alice', password='pw', poll_interval=0.0)
+    assert res['status'] == 'challenge_required'
+    assert cdp.typed == []
+    assert cdp.clicks == []
+
+
+async def test_ui_relay_reports_login_required_when_env_credentials_missing():
+    cdp = FakeUIRelayCDP([
+        {
+            'wrongOrigin': False, 'pathname': '/sign-in', 'readyState': 'complete', 'bodyLen': 80,
+            'hasChallenge': False, 'isLoginPage': True, 'loginForm': {'userPoint': {'x': 1, 'y': 1}, 'passPoint': {'x': 1, 'y': 2}, 'submitPoint': {'x': 1, 'y': 3}, 'errorText': ''},
+            'profileNav': None, 'checkinBtn': None, 'alreadyCheckedIn': False, 'toastText': '', 'quota': None, 'quotaDisplay': '',
+        },
+    ])
+    res = await run_cdp_checkin(cdp, poll_interval=0.0)
+    assert res['status'] == 'login_required'
+    assert cdp.typed == []
+    assert cdp.clicks == []

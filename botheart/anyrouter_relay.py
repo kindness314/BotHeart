@@ -186,7 +186,7 @@ async def request_anyrouter(socket_path: str, token: str, op: str = 'status') ->
     try:
         async with aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=socket_path),
-            timeout=aiohttp.ClientTimeout(total=25),
+            timeout=aiohttp.ClientTimeout(total=60),
             trust_env=False,
             auto_decompress=False,
             cookie_jar=aiohttp.DummyCookieJar(),
@@ -216,7 +216,7 @@ async def request_anyrouter_recovery(socket_path: str, token: str, payload: dict
     try:
         async with aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=socket_path),
-            timeout=aiohttp.ClientTimeout(total=25),
+            timeout=aiohttp.ClientTimeout(total=60),
             trust_env=False,
             auto_decompress=False,
             cookie_jar=aiohttp.DummyCookieJar(),

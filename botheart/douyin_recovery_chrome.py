@@ -441,6 +441,58 @@ class AiohttpCDPClient:
     async def reload(self, target: str | CDPTargetRef) -> None:
         await self._send_cdp(target, 'Page.reload', {'ignoreCache': False})
 
+    async def navigate(self, target: str | CDPTargetRef, url: str) -> None:
+        await self._send_cdp(target, 'Page.navigate', {'url': url})
+
+    async def create_target(self, url: str) -> CDPTargetRef:
+        async with aiohttp.ClientSession(timeout=self._timeout, trust_env=False,
+                                         cookie_jar=aiohttp.DummyCookieJar()) as session:
+            browser_ws = await self._browser_ws_url(session)
+            async with session.ws_connect(browser_ws, max_msg_size=4 * 1024 * 1024) as ws:
+                await ws.send_json({
+                    'id': 1,
+                    'method': 'Target.createTarget',
+                    'params': {'url': url},
+                })
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        payload = json.loads(msg.data)
+                        if payload.get('id') == 1:
+                            if 'error' in payload:
+                                raise RuntimeError('CDP Target.createTarget failed')
+                            tid = str((payload.get('result') or {}).get('targetId') or '')
+                            if not tid:
+                                raise RuntimeError('CDP Target.createTarget returned empty targetId')
+                            return CDPTargetRef(ws_url=browser_ws, target_id=tid)
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+        raise OSError('CDP closed during Target.createTarget')
+
+    async def clear_and_type(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
+        """Click an input at viewport CSS coordinates, clear existing value, and insert text."""
+        await self._send_cdp_commands(target, [
+            ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y}),
+            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'buttons': 1, 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'buttons': 0, 'clickCount': 1}),
+            ('Input.dispatchKeyEvent', {
+                'type': 'rawKeyDown', 'key': 'a', 'code': 'KeyA',
+                'windowsVirtualKeyCode': 65, 'nativeVirtualKeyCode': 65, 'modifiers': 2,
+            }),
+            ('Input.dispatchKeyEvent', {
+                'type': 'keyUp', 'key': 'a', 'code': 'KeyA',
+                'windowsVirtualKeyCode': 65, 'nativeVirtualKeyCode': 65, 'modifiers': 2,
+            }),
+            ('Input.dispatchKeyEvent', {
+                'type': 'rawKeyDown', 'key': 'Backspace', 'code': 'Backspace',
+                'windowsVirtualKeyCode': 8, 'nativeVirtualKeyCode': 8,
+            }),
+            ('Input.dispatchKeyEvent', {
+                'type': 'keyUp', 'key': 'Backspace', 'code': 'Backspace',
+                'windowsVirtualKeyCode': 8, 'nativeVirtualKeyCode': 8,
+            }),
+            ('Input.insertText', {'text': text}),
+        ])
+
     async def click_and_send_text(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
         """Focus the input box, insert fixed text, and trigger Douyin's publish button (or Enter fallback)."""
         focus_js = (
