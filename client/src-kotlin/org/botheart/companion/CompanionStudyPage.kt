@@ -8,6 +8,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -302,25 +306,34 @@ internal fun CompanionStudyPage(
                 restorable -> {
                     val detail = if (localStatus == FocusStore.PERMISSION) "恢复检测前请授予使用情况访问和通知权限。" else "检测已暂停，可以在结束时间前恢复。"
                     MonitorRow(ui.store.studySubject(), detail) {
-                        Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                            RowActionButton(label = "恢复检测", onClick = { ui.panel.resumeLocal() }, primary = true, enabled = canActOnTask)
-                            RowActionButton(label = "停止", onClick = { StudyMonitor.stop(activity) }, danger = true)
+                        Column(
+                            Modifier.width(IntrinsicSize.Max),
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                        ) {
+                            RowActionButton(label = "恢复检测", onClick = { ui.panel.resumeLocal() }, primary = true, enabled = canActOnTask, modifier = Modifier.fillMaxWidth())
+                            RowActionButton(label = "停止", onClick = { StudyMonitor.stop(activity) }, danger = true, modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
                 pending && task != null -> {
                     MonitorRow(task.subject(), "待开启 · ${monitorDate(task.endsAt())} 开考") {
-                        Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                            RowActionButton(label = "开始检测", onClick = { ui.panel.startCurrent() }, primary = true, enabled = canActOnTask)
-                            RowActionButton(label = "取消任务", onClick = { ui.panel.endRemote() }, danger = true, enabled = canActOnTask)
+                        Column(
+                            Modifier.width(IntrinsicSize.Max),
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                        ) {
+                            RowActionButton(label = "开始检测", onClick = { ui.panel.startCurrent() }, primary = true, enabled = canActOnTask, modifier = Modifier.fillMaxWidth())
+                            RowActionButton(label = "取消任务", onClick = { ui.panel.endRemote() }, danger = true, enabled = canActOnTask, modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
                 startedElsewhere && task != null -> {
                     MonitorRow(task.subject(), "任务已启动 · 此手机当前未检测") {
-                        Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
-                            RowActionButton(label = "在本机继续", onClick = { ui.panel.startCurrent() }, primary = true, enabled = canActOnTask)
-                            RowActionButton(label = "结束任务", onClick = { ui.panel.endRemote() }, danger = true, enabled = canActOnTask)
+                        Column(
+                            Modifier.width(IntrinsicSize.Max),
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                        ) {
+                            RowActionButton(label = "在本机继续", onClick = { ui.panel.startCurrent() }, primary = true, enabled = canActOnTask, modifier = Modifier.fillMaxWidth())
+                            RowActionButton(label = "结束任务", onClick = { ui.panel.endRemote() }, danger = true, enabled = canActOnTask, modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }

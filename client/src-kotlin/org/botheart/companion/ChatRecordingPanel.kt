@@ -76,11 +76,12 @@ internal fun ChatRecordingPanel(
                 style = MaterialTheme.typography.bodyMedium,
             )
             Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                val buttonSize = Modifier.weight(1f).fillMaxHeight().heightIn(min = 56.dp)
+                val buttonSize = Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp)
                 Button(
                     onClick = {
                         if (recording) finish(!cancelling) else start()
                     },
+                    shape = CompanionActionShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (cancelling) colors.error else colors.primary,
                         contentColor = if (cancelling) colors.onError else colors.onPrimary,
@@ -120,7 +121,7 @@ internal fun ChatRecordingPanel(
                         else -> "按住录音"
                     }, style = MaterialTheme.typography.titleMedium)
                 }
-                OutlinedButton(onClick = dismiss, modifier = buttonSize) {
+                OutlinedButton(onClick = dismiss, modifier = buttonSize, shape = CompanionActionShape) {
                     Text("取消", style = MaterialTheme.typography.titleMedium)
                 }
             }

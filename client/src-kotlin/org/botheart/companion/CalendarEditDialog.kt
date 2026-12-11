@@ -363,7 +363,7 @@ internal fun CalendarEditDialog(
                         }
                         if (eventId != null) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            RowActionButton(
+                            FormActionButton(
                                 label = "取消这项日程",
                                 onClick = { error = null; confirmCancel = true },
                                 enabled = !pending,

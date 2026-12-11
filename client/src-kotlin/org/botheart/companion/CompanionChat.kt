@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -198,13 +199,13 @@ private fun CompanionPairingPage(
                     if (state.credentialUnreadable) {
                         TextButton(onClick = retryCredential, enabled = !state.busy) { Text("重试读取凭据") }
                     }
-                    Button(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                    FormActionButton(
+                        label = if (state.busy) "正在配对…" else "配对本机",
                         onClick = pair,
+                        primary = true,
                         enabled = canPair,
-                    ) {
-                        Text(if (state.busy) "正在配对…" else "配对本机")
-                    }
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
             TextButton(onClick = openSettings, modifier = Modifier.padding(top = 7.dp).heightIn(min = 48.dp)) {
@@ -625,10 +626,15 @@ private fun ChatAttachmentTray(transcription: Boolean?, pick: (String) -> Unit, 
 
 @Composable
 private fun ChatAttachmentButton(label: String, icon: CompanionSymbol, activate: () -> Unit, modifier: Modifier) {
-    FilledTonalButton(onClick = activate, modifier = modifier, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)) {
+    FilledTonalButton(
+        onClick = activate,
+        modifier = modifier.height(64.dp),
+        shape = CompanionActionShape,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+    ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             CompanionIcon(icon, MaterialTheme.colorScheme.onSecondaryContainer)
-            Text(label, maxLines = 1)
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
         }
     }
 }

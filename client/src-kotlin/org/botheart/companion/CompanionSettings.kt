@@ -78,9 +78,12 @@ internal fun CompanionSettingsPage(
                     Text("尚未配对", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
                     OriginEditor(origin, state.busy, saveOrigin)
                     if (state.status.isNotEmpty()) CompanionStatus(state.status, state.busy)
-                    Button(onClick = goToChat, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text("前往聊天配对")
-                    }
+                    FormActionButton(
+                        label = "前往聊天配对",
+                        onClick = goToChat,
+                        primary = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             } else {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -96,11 +99,15 @@ internal fun CompanionSettingsPage(
             }
             if (state.pending != null) {
                 HorizontalDivider(color = colors.outlineVariant)
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("有一条消息待核对", style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
-                    TextButton(onClick = endCheck, enabled = !state.busy, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text("结束核对", color = if (state.busy) colors.onSurfaceVariant else colors.error)
-                    }
+                    FormActionButton(
+                        label = "结束核对",
+                        onClick = endCheck,
+                        enabled = !state.busy,
+                        danger = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
@@ -133,7 +140,7 @@ internal fun CompanionSettingsPage(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
-                    RowActionButton(
+                    FormActionButton(
                         label = "解除本机配对",
                         onClick = revoke,
                         enabled = !state.busy,
@@ -191,9 +198,13 @@ private fun OriginEditor(origin: String, busy: Boolean, saveOrigin: (String) -> 
     if (error != null) CompanionStatus(error.orEmpty(), false)
     if (savedAddress == address) CompanionStatus("服务地址已保存。", false)
     if (address != origin) {
-        Button(onClick = save, enabled = canSave, modifier = Modifier.heightIn(min = 48.dp)) {
-            Text("保存地址")
-        }
+        FormActionButton(
+            label = "保存地址",
+            onClick = save,
+            primary = true,
+            enabled = canSave,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

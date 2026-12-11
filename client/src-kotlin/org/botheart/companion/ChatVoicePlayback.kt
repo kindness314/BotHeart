@@ -7,8 +7,11 @@ import android.os.Handler
 import android.os.Looper
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -182,12 +185,22 @@ internal fun ChatVoiceControl(
     val playing = selected && playback.playing
     val failed = selected && playback.failed
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        FilledTonalButton(onClick = { toggle(attachment) }, enabled = enabled && !preparing) {
-            Text(when {
-                playing -> "暂停"
-                failed -> "重试"
-                else -> "播放"
-            })
+        FilledTonalButton(
+            onClick = { toggle(attachment) },
+            enabled = enabled && !preparing,
+            shape = CompanionActionShape,
+            modifier = Modifier.widthIn(min = 68.dp).height(36.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        ) {
+            Text(
+                when {
+                    playing -> "暂停"
+                    failed -> "重试"
+                    else -> "播放"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+            )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(when {

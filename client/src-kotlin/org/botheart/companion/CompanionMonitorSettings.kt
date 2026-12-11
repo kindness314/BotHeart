@@ -207,7 +207,10 @@ internal fun CompanionManualModePage(
                     },
                 )
             }
-            Button(
+            FormActionButton(
+                label = if (active) "停止考前模式" else "开启考前模式",
+                primary = true,
+                danger = active,
                 onClick = {
                     focus.clearFocus()
                     val current = store.status()
@@ -229,7 +232,7 @@ internal fun CompanionManualModePage(
                     }
                 },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            ) { Text(if (active) "停止考前模式" else "开启考前模式") }
+            )
         }
         Box(Modifier.bringIntoViewRequester(permissionSection)) {
             MonitorPermissionsSection(activity, permissions, openUsage, openNotifications)

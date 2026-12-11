@@ -153,8 +153,8 @@ internal fun RowActionButton(
     danger: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    val sizing = modifier.widthIn(min = 84.dp).height(40.dp)
-    val padding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+    val sizing = modifier.widthIn(min = 96.dp).height(40.dp)
+    val padding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
     if (primary) {
         Button(
             onClick = onClick,
@@ -165,7 +165,7 @@ internal fun RowActionButton(
             colors = if (danger) ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)
             else ButtonDefaults.buttonColors(),
         ) {
-            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
         }
     } else {
         OutlinedButton(
@@ -178,7 +178,7 @@ internal fun RowActionButton(
             colors = if (danger) ButtonDefaults.outlinedButtonColors(contentColor = colors.error)
             else ButtonDefaults.outlinedButtonColors(),
         ) {
-            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -190,9 +190,11 @@ internal fun FormActionButton(
     modifier: Modifier = Modifier,
     primary: Boolean = false,
     enabled: Boolean = true,
+    danger: Boolean = false,
 ) {
+    val colors = MaterialTheme.colorScheme
     val sizing = modifier.height(48.dp)
-    val padding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+    val padding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
     if (primary) {
         Button(
             onClick = onClick,
@@ -200,8 +202,10 @@ internal fun FormActionButton(
             modifier = sizing,
             shape = CompanionActionShape,
             contentPadding = padding,
+            colors = if (danger) ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)
+            else ButtonDefaults.buttonColors(),
         ) {
-            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
         }
     } else {
         OutlinedButton(
@@ -210,8 +214,11 @@ internal fun FormActionButton(
             modifier = sizing,
             shape = CompanionActionShape,
             contentPadding = padding,
+            border = BorderStroke(1.dp, if (danger && enabled) colors.error.copy(alpha = 0.55f) else colors.outline),
+            colors = if (danger) ButtonDefaults.outlinedButtonColors(contentColor = colors.error)
+            else ButtonDefaults.outlinedButtonColors(),
         ) {
-            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
         }
     }
 }
