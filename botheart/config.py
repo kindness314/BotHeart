@@ -155,11 +155,17 @@ class Settings(BaseSettings):
     asr_api_key: str = ""
     # ASR 模型名（如 whisper-1、FunAudioLLM/SenseVoiceSmall）
     asr_model: str = ""
-    # ---- GitHub 提醒 ----
-    # 监控仓库：逗号分隔的 owner/repo，例如 "NapNeko/NapCatQQ,owner/repo"
+    # ---- GitHub 提醒与项目发现 ----
+    # 监控仓库：逗号分隔的 owner/repo，例如 "NapNeko/NapCatQQ,owner/repo"（可留空，配合 github_owner_username 自动同步全部仓库）
     github_repos: str = ""
+    # 要自动监控其全部公开/授权仓库的 GitHub 用户名（例如 kindness314），按 github_repo_sync_hours 定时刷新
+    github_owner_username: str = ""
+    # 自动同步仓库列表与兴趣画像的间隔（小时）
+    github_repo_sync_hours: int = Field(6, ge=1, le=168)
     # 可选 GitHub Token（私有仓库或提高 API 限额；公开仓库可留空）
-    github_token: str = ""
+    github_token: str = Field("", repr=False)
+    # 可选 GitHub Token 密钥文件路径（0600 权限文件，优先于空 github_token 热读取）
+    github_token_file: str = ""
     # 开发部自动邀请专用组织凭据；不复用只读 GitHub Token。
     github_invite_token: str = Field("", repr=False)
     # 轮询间隔（分钟）
@@ -168,6 +174,14 @@ class Settings(BaseSettings):
     github_notify_channel: str = ""
     # 首次启动是否补发当前已有的 issue/PR（默认只提醒之后新增的）
     github_notify_existing: bool = False
+    # 是否定时主动推荐优秀开源项目（默认基于主人仓库技术栈自动筛选）
+    github_discover_enabled: bool = False
+    # 优秀项目主动推荐间隔（小时）
+    github_discover_interval_hours: int = Field(24, ge=6, le=168)
+    # 每日主动推荐首选小时（本地时间 0-23）
+    github_discover_hour: int = Field(10, ge=0, le=23)
+    # 可选额外关注方向（逗号分隔；留空则完全从主人仓库自动提炼）
+    github_discover_topics: str = ""
     # ---- 安全与限流 ----
     # Web 面板监听地址（原生运行时生效；Docker 内固定 0.0.0.0）
     web_host: str = "127.0.0.1"

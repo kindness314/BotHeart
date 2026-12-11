@@ -1139,7 +1139,7 @@ class AgentOrchestrator:
         def classify_call(name: str, args: dict) -> str:
             if name in {
                 'calculate', 'web_search', 'public_fetch', 'github_repository',
-                'github_latest_release', 'github_recent_releases', 'github_monitor_status',
+                'github_latest_release', 'github_recent_releases', 'github_monitor_status', 'github_discover',
                 'ysu_schedule', 'list_reminders', 'reminder_history',
                 'self_state', 'task_list', 'task_detail',
             }:

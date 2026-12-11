@@ -8,7 +8,7 @@ _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _AUTO = {
     "calc": frozenset({"calculate"}),
     "github_read": frozenset({"github_repository", "github_latest_release", "github_recent_releases"}),
-    "github_watch": frozenset({"github_monitor_status"}),
+    "github_watch": frozenset({"github_monitor_status", "github_discover"}),
     "public_reader": frozenset({"public_fetch"}),
     "web_search": frozenset({"web_search"}),
     "autonomous_reading": frozenset({"autonomous_reading"}),
