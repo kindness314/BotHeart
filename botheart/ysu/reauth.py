@@ -18,7 +18,8 @@ from botheart.ysu.queries import _bounded
 log = logging.getLogger(__name__)
 CREDENTIAL_NAME = 'botheart-ysu-login'
 _TTL = 180
-_COOLDOWN = 300
+_COOLDOWN = 1800
+_MAX_COOLDOWN = 4 * 3600
 
 
 class CASIPFrozen(Exception):
@@ -43,6 +44,7 @@ class CASReauthentication:
         self.original = b''
         self.view = {'state': 'idle'}
         self.next_attempt = 0.0
+        self._fail_streak = 0
         self.expiry: asyncio.TimerHandle | None = None
         self.task: asyncio.Task | None = None
         self.lock = asyncio.Lock()
@@ -61,7 +63,10 @@ class CASReauthentication:
         from requests import Session
         from ysu_sdk.cas import CASClient
 
-        self.original = read_cas_file(self.cookie_path)
+        try:
+            self.original = read_cas_file(self.cookie_path)
+        except FileNotFoundError:
+            self.original = b''
         credentials = self._credentials()
         session = Session()
         session.hooks['response'].append(_check_frozen_page)
@@ -98,7 +103,10 @@ class CASReauthentication:
     def _save(self, credential) -> dict:
         if not any(c.name == 'CASTGC' and c.domain == 'cer.ysu.edu.cn' and c.value for c in credential.cookies):
             raise ValueError('CAS did not issue a login cookie')
-        save_cas_file(self.cookie_path, credential.to_json(), expected=self.original)
+        # Always persist fresh interactive login credential; never silently drop it on concurrent session rotation.
+        save_cas_file(self.cookie_path, credential.to_json())
+        self._fail_streak = 0
+        self.next_attempt = 0.0
         return {'state': 'ready'}
 
     def _close(self) -> None:
@@ -129,6 +137,9 @@ class CASReauthentication:
             self.view = {'state': 'idle'}
         except Exception as exc:
             log.warning('YSU interactive authentication failed (%s)', type(exc).__name__)
+            self._fail_streak += 1
+            backoff = min(_MAX_COOLDOWN, _COOLDOWN * (2 ** min(self._fail_streak - 1, 3)))
+            self.next_attempt = max(self.next_attempt, monotonic() + backoff)
             self.view = {'state': 'failed'}
         if self.view['state'] in {'captcha', 'mfa'}:
             self.expiry = asyncio.get_running_loop().call_later(_TTL, self._expire)

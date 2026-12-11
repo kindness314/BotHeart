@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     llm_think_model: str = "gpt-4o"
     # pro 禁令：开启时禁止任何角色使用 pro 级模型（按模型名分词含 "pro" 判定），防高单价模型烧钱
     llm_block_pro: bool = True
+    # 费用禁令严格模式（默认关闭：缺 usage 与重启中断仅记录审计/告警，仅确认真实超额时锁死全站）
+    guardrail_lock_on_unknown_usage: bool = False
+    guardrail_lock_on_interrupted: bool = False
     llm_embed_model: str = "text-embedding-3-small"
     llm_temperature: float = Field(0.85, ge=0.0, le=2.0)
     # LLM 单次请求超时（秒）：超时断开防通道锁被占死（SDK 默认 600s 太长）

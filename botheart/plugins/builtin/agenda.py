@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
 from botheart.config import settings
 from botheart.core.agenda_reminders import RULES_SCHEMA, normalize_rules, rule_occurrences, validate_rule_times
+from botheart.core.clock import from_ts, local_tz, now_local
 from botheart.plugins.base import BotPlugin, PluginContext
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
 
@@ -18,15 +19,55 @@ from botheart.ysu.agenda import set_occurrence_override
 plugin = BotPlugin('agenda', description='拥有者私聊的私人日程')
 ORIGIN = 'personal-agenda'
 
+_TENTATIVE = re.compile(r'可能|也许|不一定|还没定|暂定|要不要|如果|大概|看情况')
+_STATEMENT_ONLY = re.compile(r'^\s*(?:安排是|计划是|我打算|听说|好像)')
 _WRITE_REQUESTS = {
-    'add': re.compile(r'^(?:(?:请|帮我|给我|请帮我)安排|(?:请|能不能|可以)?(?:帮我|给我)?'
-                      r'(?:记下|记一下|添加|登记|提醒我|把.+(?:加到|记到)日程))'),
-    'update': re.compile(r'^(?:请|帮我)?(?:把.+(?:改到|改成|推迟|提前)|改期|改到|改成|修改日程)'),
-    'cancel': re.compile(r'^(?:请|帮我|请帮我)?(?:取消(?!提醒)|删除|把.+(?:从日程删掉|取消))'),
+    'add': re.compile(
+        r'(?:(?:请|帮我|给我|请帮我|麻烦|能不能|可以)?\s*'
+        r'(?:安排(?:一下)?|记下|记一下|添加|新增|登记|建个?|加个?|新建|创建|设个?|设置|定个?|加上|放进|加到|记到|写入)\s*(?:日程|提醒)?'
+        r'|提醒我|记得提醒|帮我提醒|叫我)'
+    ),
+    'update': re.compile(
+        r'(?:改到|改为|改成|移到|挪到|推迟|提前|延后|改期|修改|调整|换成'
+        r'|不提醒|不用提醒|别提醒|取消提醒|改提醒|加上提醒|开启提醒)'
+    ),
+    'cancel': re.compile(
+        r'(?:取消|删掉|删除|删了|移除|撤销|去掉|作废|不去了|不上了|不用去了)'
+    ),
 }
-_TZ = timezone(timedelta(hours=8))
 _CHINESE = dict(zip('零〇一二两三四五六七八九', (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
 _NUMBER = '0-9零〇一二两三四五六七八九十'
+
+
+def _tz():
+    return local_tz()
+
+
+def _resolve_agenda_channel(msg: ChatMessage) -> tuple[str | None, str | None]:
+    if msg.platform == Platform.COMPANION:
+        if msg.paired_qq is None:
+            return None, '无法确定配对的 QQ 私聊，请在 App 中检查配对。'
+        return msg.paired_qq.key(), None
+    return msg.channel.key(), None
+
+
+def _title_matches_text(title: str, text: str) -> bool:
+    clean = title.strip()
+    if not clean:
+        return False
+    if clean in text:
+        return True
+    # Strip filler words and check character/word overlap so natural phrasing
+    # like "开个组会" matches "开组会" and "取消明天开会的日程" matches "开会".
+    norm_title = re.sub(r'[\s，。！？、,.!?\-—()（）「」《》的了个一下日程提醒]', '', clean).lower()
+    norm_text = re.sub(r'[\s，。！？、,.!?\-—()（）「」《》的了个一下]', '', text).lower()
+    if len(norm_title) < 2:
+        return norm_title in norm_text
+    if norm_title in norm_text:
+        return True
+    bigrams = {norm_title[i:i + 2] for i in range(len(norm_title) - 1)}
+    matched = sum(1 for bg in bigrams if bg in norm_text)
+    return matched >= max(1, (len(bigrams) + 1) // 2)
 
 
 def _number(text: str) -> int:
@@ -39,26 +80,34 @@ def _number(text: str) -> int:
 
 
 def _time_is_explicit(text: str, value: str, message_at: float) -> bool:
-    when = datetime.fromisoformat(value).astimezone(_TZ)
-    today = datetime.fromtimestamp(message_at, _TZ).date()
+    tz = _tz()
+    when = datetime.fromisoformat(value).astimezone(tz)
+    today = datetime.fromtimestamp(message_at, tz).date()
     day = when.date()
-    relative = {'今天': 0, '明天': 1, '后天': 2}
-    date_matches = day.isoformat() in text or f'{day.month}月{day.day}日' in text
+    relative = {'今天': 0, '明天': 1, '后天': 2, '大后天': 3}
+    date_matches = (
+        day.isoformat() in text
+        or f'{day.month}月{day.day}日' in text
+        or f'{day.month}月{day.day}号' in text
+        or f'{day.month:02d}-{day.day:02d}' in text
+    )
     date_matches |= any(word in text and today + timedelta(days=days) == day for word, days in relative.items())
     weekday = re.search(r'(这|本|下)?(?:周|星期)([一二三四五六日天])', text)
     if weekday:
-        target = '一二三四五六日天'.index(weekday[2]) % 7
+        target = min('一二三四五六日天'.index(weekday[2]), 6)
         offset = target - today.weekday()
-        if weekday[1] == '下' or (weekday[1] is None and offset < 0):
+        if weekday[1] == '下':
+            offset += 7
+        elif weekday[1] is None and offset < 0:
             offset += 7
         date_matches |= today + timedelta(days=offset) == day
     if not date_matches or when.second or when.microsecond:
         return False
     if re.search(rf'(?<!\d)0?{when.hour}:{when.minute:02d}(?!\d)', text):
         return True
-    for match in re.finditer(rf'(上午|下午|晚上|中午|凌晨)?\s*([{_NUMBER}]+)[点时](半|[{_NUMBER}]+分?)?', text):
+    for match in re.finditer(rf'(上午|下午|晚上|中午|凌晨|傍晚)?\s*([{_NUMBER}]+)[点时](半|[{_NUMBER}]+分?)?', text):
         hour = _number(match[2])
-        if match[1] in {'下午', '晚上', '中午'} and 0 <= hour < 12:
+        if match[1] in {'下午', '晚上', '中午', '傍晚'} and 0 <= hour < 12:
             hour += 12
         minute = 30 if match[3] == '半' else _number(match[3].removesuffix('分')) if match[3] else 0
         if (hour, minute) == (when.hour, when.minute):
@@ -68,11 +117,16 @@ def _time_is_explicit(text: str, value: str, message_at: float) -> bool:
 
 def _lead_is_explicit(text: str, minutes: int | None) -> bool:
     if minutes is None:
-        return not re.search(r'(?<!不)提醒', text)
-    if minutes == 0 and re.search(r'准时|到时|开始时', text):
+        return not re.search(r'(?<!不)(?<!别)(?<!取消)提醒', text) or bool(re.search(r'不提醒|不用提醒|别提醒|取消提醒', text))
+    if minutes == 0 and re.search(r'准时|到点|到时|开始时', text):
         return True
-    for match in re.finditer(rf'提前\s*([{_NUMBER}]+|半)\s*(分钟|小时|钟头)', text):
-        count = 30 if match[1] == '半' else _number(match[1]) * (1 if match[2] == '分钟' else 60)
+    for match in re.finditer(
+        rf'(?:提前\s*([{_NUMBER}]+|半个?)\s*(?:个)?(分钟|小时|钟头)|([{_NUMBER}]+|半个?)\s*(?:个)?(分钟|小时|钟头)前)',
+        text,
+    ):
+        num_s = match[1] or match[3]
+        unit = match[2] or match[4]
+        count = 30 if num_s.startswith('半') else _number(num_s) * (1 if unit == '分钟' else 60)
         if count == minutes:
             return True
     return False
@@ -146,18 +200,18 @@ async def _change_campus_event(ctx: PluginContext, channel: str, action: str, ev
     msg = ctx.msg
     text = msg.raw_text.strip()
     intent = {
-        'update': r'^(?:请帮我|请|帮我)?(?:把|将|修改|调整|改期|提前|推迟|取消提醒)',
-        'cancel': r'^(?:请帮我|请|帮我)?(?:取消(?!提醒)|跳过|移除|把.+(?:跳过|移除|从日程删掉))',
-        'restore': r'^(?:请帮我|请|帮我)?(?:恢复|撤销调整)',
+        'update': r'(?:改到|改为|改成|移到|挪到|修改|调整|改期|提前|推迟|延后|不提醒|取消提醒|不用提醒)',
+        'cancel': r'(?:取消|跳过|移除|删掉|删除|不去了|不上了)',
+        'restore': r'(?:恢复|撤销调整|还原)',
     }
-    target = re.split(r'改到|改为|改成|移到|推迟到|提前到', text, maxsplit=1)
+    target = re.split(r'改到|改为|改成|移到|推迟到|提前到|挪到', text, maxsplit=1)
     selector = target[0]
     dates = [event.get('school_date'), event.get('date')]
     dated = False
     for date in filter(None, dates):
         day = datetime.fromisoformat(date)
         dated |= any(label in selector for label in (date, date[5:], f'{day.month}月{day.day}日', f'{day.month}月{day.day}号'))
-    if (not re.match(intent[action], text) or (event_id not in selector and (event['title'] not in selector or not dated))
+    if (not re.search(intent[action], text) or (event_id not in selector and (not _title_matches_text(event['title'], selector) or not dated))
             or re.search(r'可能|也许|要不要|如果|别取消|不要取消', text)):
         raise ValueError('请明确给出要改的课程名称和原场次日期，或提供日程编号。')
     changes = None if action == 'restore' else {'cancelled': action == 'cancel'}
@@ -168,7 +222,7 @@ async def _change_campus_event(ctx: PluginContext, channel: str, action: str, ev
             if (_timestamp(starts_at) <= time.time()
                     or not _time_is_explicit(target[-1], starts_at, msg.timestamp)):
                 raise ValueError('请明确给出未来的个人日程日期和时间。')
-            changes['starts_at'] = datetime.fromtimestamp(_timestamp(starts_at), _TZ).isoformat()
+            changes['starts_at'] = from_ts(_timestamp(starts_at)).isoformat()
         if minutes is not None:
             if not (re.search(r'不提醒|取消提醒', text) if minutes == -1 else _lead_is_explicit(text, minutes)):
                 raise ValueError('请明确给出这场日程的提醒方式。')
@@ -216,12 +270,12 @@ async def change_personal_agenda(db, scheduler, channel: str, action: str, event
             raise ValueError('这项日程已完成。')
         event = dict(previous)
         if action == 'complete':
-            event['completed_at'] = datetime.fromtimestamp(now, _TZ).isoformat()
+            event['completed_at'] = from_ts(now).isoformat()
         else:
             if previous.get('minutes') is None or not remind_at:
                 raise ValueError('没有可延后的提醒。')
             at = _timestamp(remind_at)
-            event['remind_at'] = datetime.fromtimestamp(at, _TZ).isoformat()
+            event['remind_at'] = from_ts(at).isoformat()
             if event == previous:
                 return previous
             if at <= now or at > now + 2 * 86400:
@@ -247,7 +301,7 @@ async def change_personal_agenda(db, scheduler, channel: str, action: str, event
 
         event.update(id=event_id, title=title, minutes=minutes, source='personal')
         if start_changed or prior is None:
-            event['starts_at'] = datetime.fromtimestamp(start, _TZ).isoformat() if start is not None else None
+            event['starts_at'] = from_ts(start).isoformat() if start is not None else None
         if deadline:
             event['deadline'] = True
         if metadata is not None:
@@ -260,14 +314,14 @@ async def change_personal_agenda(db, scheduler, channel: str, action: str, event
         if preserve_end and prior is not None:
             if start_changed and start is not None and old_start and event.get('ends_at'):
                 duration = _timestamp(event['ends_at']) - _timestamp(old_start)
-                event['ends_at'] = datetime.fromtimestamp(start + duration, _TZ).isoformat()
+                event['ends_at'] = from_ts(start + duration).isoformat()
         elif ends_at is None:
             event.pop('ends_at', None)
         else:
             end = _timestamp(ends_at)
             if start is None or end <= start:
                 raise ValueError('结束时间须晚于开始时间。')
-            event['ends_at'] = datetime.fromtimestamp(end, _TZ).isoformat()
+            event['ends_at'] = from_ts(end).isoformat()
 
         if start is None:
             if not event.get('deadline') or minutes is not None or event.get('ends_at'):
@@ -341,7 +395,9 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
             or (msg.platform != Platform.CONSOLE and msg.sender_id != msg.channel.channel_id)
             or not await ctx.is_owner(msg) or ctx.scheduler is None):
         return {'error': '私人日程仅可在拥有者私聊中使用。'}
-    channel = msg.channel.key()
+    channel, channel_err = _resolve_agenda_channel(msg)
+    if channel_err or not channel:
+        return {'error': channel_err or '无法确定当前日程通道。'}
     key = f'agenda:personal:{channel}'
     now = time.time()
     try:
@@ -359,7 +415,11 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                     raise ValueError('查询结束时间必须晚于起始时间。')
                 rows = [row for row in events.values() if not row.get('cancelled') and not row.get('completed_at')
                         and row.get('starts_at') and first <= _timestamp(row['starts_at']) < last]
+                todos = [row for row in events.values() if not row.get('cancelled') and not row.get('completed_at')
+                         and not row.get('starts_at')]
                 result = {}
+                if todos:
+                    result['todos'] = todos
                 if channel == settings.ysu_owner_channel:
                     campus = await read_campus_agenda(ctx.db, channel)
                     undated = []
@@ -398,7 +458,13 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                 return {'proposal': proposal['event'], 'confirmation': code, 'migrate_ids': proposal['migrate_ids'],
                         'changed': False, 'instruction': f'请展示规则和将迁移的旧提醒，请本人发送「确认日程 {code}」。'}
             if action == 'confirm':
-                if not re.fullmatch(rf'(?:/)?确认日程\s+{re.escape(event_id)}[。！!]?', text) or not event_id:
+                active_pending = {k: v for k, v in pending.items() if now - v['created_at'] <= 86400}
+                if not event_id and re.fullmatch(r'(?:/)?确认日程[。！!]?', text) and len(active_pending) == 1:
+                    event_id = next(iter(active_pending))
+                if not event_id or not (
+                    re.fullmatch(rf'(?:/)?(?:确认日程|确认)\s+{re.escape(event_id)}[。！!]?', text)
+                    or (re.fullmatch(r'(?:/)?确认日程[。！!]?', text) and len(active_pending) == 1 and event_id in active_pending)
+                ):
                     raise ValueError('请由本人明确发送「确认日程 编号」。')
                 if event_id in events and not events[event_id].get('cancelled'):
                     return {'event': events[event_id], 'changed': False}
@@ -417,7 +483,7 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                 title = title.strip()
                 if not title or len(title) > 200 or not starts_at or _timestamp(starts_at) <= now:
                     raise ValueError('请提供 1 至 200 字的事项及未来的完整时间。')
-                starts_at = datetime.fromtimestamp(_timestamp(starts_at), _TZ).isoformat()
+                starts_at = from_ts(_timestamp(starts_at)).isoformat()
                 event_id = uuid5(NAMESPACE_URL, f'botheart:agenda:{channel}:{msg.id}:{title}:{starts_at}').hex[:12]
                 if event_id in events:
                     return {'event': events[event_id], 'changed': False}
@@ -426,9 +492,11 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                         return {'event': previous, 'changed': False}
                 event = {'id': event_id, 'title': title, 'starts_at': starts_at,
                          'minutes': None if minutes == -1 else minutes, 'source': 'personal'}
-                direct = (_WRITE_REQUESTS[action].match(text) and title in text
+                direct = (bool(_WRITE_REQUESTS[action].search(text))
+                          and not _STATEMENT_ONLY.match(text)
+                          and _title_matches_text(title, text)
                           and _time_is_explicit(text, starts_at, msg.timestamp)
-                          and not re.search(r'可能|也许|不一定|还没定|暂定|要不要|如果', text)
+                          and not _TENTATIVE.search(text)
                           and _lead_is_explicit(text, event['minutes']))
                 if not direct:
                     state['pending'] = {code: item for code, item in pending.items()
@@ -439,15 +507,15 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                         state['pending'][event_id] = {'created_at': now, 'event': event}
                         await ctx.db.kv_set(key, json.dumps(state, ensure_ascii=False))
                     return {'proposal': event, 'confirmation': event_id, 'changed': False,
-                            'instruction': f'尚未登记。请展示事项、时间、提醒设置，并请本人发送「确认日程 {event_id}」。'}
+                            'instruction': f'尚未登记。请展示事项、时间、提醒设置，并请本人发送「确认日程 {event_id}」（如仅此一条也可直接发「确认日程」）。'}
                 events[event_id] = event
             elif action in ('update', 'cancel'):
-                if not _WRITE_REQUESTS[action].match(text):
+                if not _WRITE_REQUESTS[action].search(text) or _TENTATIVE.search(text):
                     raise ValueError('请先确认本人明确要求修改或取消该日程。')
                 event = events.get(event_id)
                 if not event or event.get('cancelled') or event.get('completed_at'):
                     raise ValueError('找不到可修改的私人日程。')
-                if event_id not in text and event['title'] not in text:
+                if event_id not in text and not _title_matches_text(event['title'], text):
                     raise ValueError('请明确说出要修改或取消的日程名称。')
                 if action == 'cancel':
                     event['cancelled'] = True
@@ -455,19 +523,19 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                     starts_at = starts_at or event['starts_at']
                     if not starts_at or _timestamp(starts_at) <= now or len(title.strip()) > 200:
                         raise ValueError('请提供未来的完整时间和有效事项。')
-                    new_start = datetime.fromtimestamp(_timestamp(starts_at), _TZ).isoformat()
+                    new_start = from_ts(_timestamp(starts_at)).isoformat()
                     new_minutes = event['minutes'] if minutes is None else None if minutes == -1 else minutes
                     new_title = title.strip() or event['title']
                     if new_start != event['starts_at'] and not _time_is_explicit(text, starts_at, msg.timestamp):
                         raise ValueError('请明确给出改期后的日期和时间。')
-                    if new_title != event['title'] and new_title not in text:
+                    if new_title != event['title'] and not _title_matches_text(new_title, text):
                         raise ValueError('请明确给出新的事项名称。')
                     if new_minutes != event['minutes'] and not (
-                        re.search(r'不提醒|取消提醒', text) if new_minutes is None else _lead_is_explicit(text, new_minutes)
+                        re.search(r'不提醒|不用提醒|别提醒|取消提醒', text) if new_minutes is None else _lead_is_explicit(text, new_minutes)
                     ):
                         raise ValueError('请明确给出新的提醒时间。')
                     clear_rules = minutes == -1 and bool(event.get('reminder_rules'))
-                    if clear_rules and not re.search(r'不提醒|取消提醒', text):
+                    if clear_rules and not re.search(r'不提醒|不用提醒|别提醒|取消提醒', text):
                         raise ValueError('请明确要求取消日程提醒。')
                     if not clear_rules and (new_start, new_minutes, new_title) == (event['starts_at'], event['minutes'], event['title']):
                         return {'event': event, 'changed': False}
@@ -475,7 +543,7 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                         event['reminder_rules'] = []
                     if event.get('ends_at') and new_start != event['starts_at']:
                         duration = _timestamp(event['ends_at']) - _timestamp(event['starts_at'])
-                        event['ends_at'] = datetime.fromtimestamp(_timestamp(new_start) + duration, _TZ).isoformat()
+                        event['ends_at'] = from_ts(_timestamp(new_start) + duration).isoformat()
                     if new_start != event['starts_at'] or new_minutes != event['minutes']:
                         event.pop('remind_at', None)
                     event.update(starts_at=new_start, minutes=new_minutes, title=new_title)
@@ -508,14 +576,14 @@ async def agenda_tool(ctx: PluginContext, action: str, **kwargs) -> str:
     return json.dumps(await agenda(ctx, action, **kwargs), ensure_ascii=False)
 
 
-@plugin.on_message(pattern=r'^\s*/?确认日程(?:\s|$)', priority=60)
+@plugin.on_message(pattern=r'^\s*/?确认日程(?:\s|$|[。！!])', priority=60)
 async def confirm_message(ctx: PluginContext, msg: ChatMessage) -> str | None:
     if msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
         return None
-    match = re.fullmatch(r'\s*/?确认日程\s+([a-f0-9]{12})[。！!]?\s*', msg.raw_text)
+    match = re.fullmatch(r'\s*/?确认日程(?:\s+([a-f0-9]{12}))?[。！!]?\s*', msg.raw_text)
     if not match:
-        return '请发送「确认日程 编号」，编号在待确认的日程里。'
-    result = await agenda(ctx, 'confirm', event_id=match[1])
+        return '请发送「确认日程 编号」（如仅有一条待确认日程也可直接发送「确认日程」）。'
+    result = await agenda(ctx, 'confirm', event_id=match[1] or '')
     if 'error' in result:
         return result['error']
     event = result['event']
@@ -533,24 +601,27 @@ _REMINDER_COMMAND = re.compile(
 @plugin.on_message(pattern=_REMINDER_COMMAND.pattern, priority=60)
 async def personal_reminder_message(ctx: PluginContext, msg: ChatMessage) -> str | None:
     if (msg.is_self or msg.trigger != 'message' or msg.channel.channel_type != ChannelType.PRIVATE
-            or msg.platform != msg.channel.platform or msg.sender_id != msg.channel.channel_id
+            or msg.platform != msg.channel.platform
+            or (msg.platform != Platform.CONSOLE and msg.sender_id != msg.channel.channel_id)
             or not await ctx.is_owner(msg) or ctx.scheduler is None):
         return None
     match = _REMINDER_COMMAND.fullmatch(msg.raw_text)
     if match is None:
         return None
     target = next(value.strip() for value in match.groups()[:3] if value is not None)
-    channel = msg.channel.key()
+    channel, channel_err = _resolve_agenda_channel(msg)
+    if channel_err or not channel:
+        return channel_err
     async with ctx.db.transaction():
         state = await read_personal_agenda(ctx.db, channel)
         matches = [event for event in state['events'].values()
                    if not event.get('cancelled') and not event.get('completed_at')
-                   and target in (event['id'], event['title'])]
+                   and (target in (event['id'], event['title']) or _title_matches_text(event['title'], target))]
         if not matches:
             return None if match[2] else '找不到待处理的个人日程。'
         if len(matches) != 1:
             return '有多条同名日程，请用日程编号指定。'
-        now = datetime.now(_TZ)
+        now = now_local()
         at = now + (timedelta(days=1) if match[4] == '明天' else timedelta(minutes=30))
         try:
             event = await change_personal_agenda(ctx.db, ctx.scheduler, channel,

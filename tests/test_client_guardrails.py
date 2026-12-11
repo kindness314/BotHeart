@@ -56,7 +56,8 @@ async def test_unpriced_chat_never_sends(guardrails):
 
 
 @pytest.mark.parametrize("with_tools", [False, True])
-async def test_stream_without_usage_locks_and_blocks_next_request(guardrails, with_tools):
+async def test_stream_without_usage_locks_and_blocks_next_request(guardrails, monkeypatch, with_tools):
+    monkeypatch.setattr(settings, "guardrail_lock_on_unknown_usage", True)
     price(guardrails)
     sent = []
     async def create(**kwargs):
@@ -147,6 +148,7 @@ async def test_vision_denial_propagates_instead_of_ocr_fallback(guardrails, monk
 
 async def test_asr_success_without_usage_pauses(guardrails, monkeypatch):
     from botheart.core import asr
+    monkeypatch.setattr(settings, "guardrail_lock_on_unknown_usage", True)
     price(guardrails, operation="asr")
     monkeypatch.setattr(settings, "asr_model", "m")
     monkeypatch.setattr(settings, "asr_base_url", "http://endpoint/v1")
@@ -240,7 +242,8 @@ async def test_global_pause_stops_every_free_and_probe_exit(guardrails, monkeypa
     assert sent == []
 
 
-async def test_stream_closes_response_on_accounting_pause(guardrails):
+async def test_stream_closes_response_on_accounting_pause(guardrails, monkeypatch):
+    monkeypatch.setattr(settings, "guardrail_lock_on_unknown_usage", True)
     price(guardrails)
     closed = []
     class Response:
@@ -272,12 +275,13 @@ async def test_tool_guardrail_is_not_returned_as_model_retry_text(guardrails):
 async def test_orchestrator_returns_pause_without_another_model_attempt(guardrails):
     from botheart.agent.orchestrator import AgentOrchestrator
     orch = object.__new__(AgentOrchestrator)
+    orch.db = None
     calls = []
     async def blocked(*args):
         calls.append(True)
         raise GuardrailBlocked("费用未知")
     orch._generate_reply_inner = blocked
-    result = await orch._generate_reply(None, None)
+    result = await orch._generate_reply(None, SimpleNamespace(id="p"))
     assert "已暂停" in result.text
     assert calls == [True]
 
@@ -311,6 +315,7 @@ async def test_asr_remote_audio_download_checks_pause_before_transport(guardrail
 @pytest.mark.parametrize("operation", ["chat", "vision"])
 async def test_probe_accounts_success_and_does_not_hide_unknown_usage(guardrails, monkeypatch, operation):
     from botheart.core import model_probe
+    monkeypatch.setattr(settings, "guardrail_lock_on_unknown_usage", True)
     price(guardrails, operation=operation)
     async def create(**kwargs):
         return SimpleNamespace(usage=None)

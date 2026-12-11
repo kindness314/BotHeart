@@ -11,7 +11,7 @@ async def _context(ctx: PluginContext, msg: ChatMessage):
     current = ctx.msg if ctx.msg is not None else msg
     if (current.channel.channel_type != ChannelType.PRIVATE
             or current.platform != current.channel.platform
-            or current.sender_id != current.channel.channel_id):
+            or (current.platform.value != "console" and current.sender_id != current.channel.channel_id)):
         raise ValueError("身份关联只能在本人私聊中操作。")
     if (current.channel.key() != msg.channel.key()
             or current.sender_id != msg.sender_id or current.platform != msg.platform):
@@ -64,7 +64,8 @@ async def _unlink(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
 @plugin.command("配对手机", description="申请 BotHeart 安卓客户端的一次性配对码", permission="owner")
 async def _pair_phone(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
     if (ctx.msg is not msg or msg.channel.channel_type != ChannelType.PRIVATE
-            or msg.platform != msg.channel.platform or msg.sender_id != msg.channel.channel_id):
+            or msg.platform != msg.channel.platform or msg.platform.value not in {'qq', 'qqbot'}
+            or msg.sender_id != msg.channel.channel_id):
         await ctx.reply(msg, "请在本人 QQ 私聊申请配对码。")
         return
     try:

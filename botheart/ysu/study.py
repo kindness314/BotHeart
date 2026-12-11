@@ -240,6 +240,8 @@ def _choose_exam(exams: list[ExamSlot], subject: str, requested_day: str | None,
 
 
 async def study_reply(db: DB, msg: ChatMessage, person_id: str) -> str | None:
+    if db is None or msg is None:
+        return None
     channel = msg.channel
     if (msg.is_self or msg.trigger != 'message' or msg.platform != channel.platform
             or channel.channel_type != ChannelType.PRIVATE or msg.sender_id != channel.channel_id

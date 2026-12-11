@@ -5,10 +5,11 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from botheart.config import settings
+from botheart.core.clock import local_tz
 from botheart.plugins.builtin.agenda import read_personal_agenda
 from botheart.ysu.agenda import read as read_campus
 
-ZONE = timezone(timedelta(hours=8))
+ZONE = local_tz()
 WINDOW = 7 * 86400
 
 

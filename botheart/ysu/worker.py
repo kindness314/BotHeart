@@ -38,13 +38,17 @@ def _execute_one(query: Query, credential_file: str, meter_account: str, deadlin
     except Exception as exc:
         if monotonic() >= deadline:
             return _TIMEOUT
-        while exc is not None:
-            kind = type(exc).__name__
+        seen: set[int] = set()
+        cur: BaseException | None = exc
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            kind = type(cur).__name__
+            low = str(cur).lower()
             if kind == 'NotAuthenticatedError' or (
-                kind == 'NotLoggedInError' and str(exc) == 'session expired, redirected to CAS login page'
+                kind == 'NotLoggedInError' and 'cas' in low and ('login' in low or 'expired' in low or 'redirect' in low)
             ):
                 return CAS_LOGIN_REQUIRED
-            exc = exc.__cause__
+            cur = cur.__cause__ or cur.__context__
         return _UNAVAILABLE
 
 

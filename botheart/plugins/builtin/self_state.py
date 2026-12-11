@@ -21,5 +21,5 @@ async def _self_state(ctx: PluginContext, action: str = "status") -> str:
         return json.dumps({"error": "未知状态查询方式"}, ensure_ascii=False)
     person = await ctx.orchestrator.identity.resolve(ctx.msg.platform, ctx.msg.sender_id, ctx.msg.sender_name)
     result = await snapshot(ctx.orchestrator, person.id, ctx.msg.channel.key())
-    result["external_api_paused"] = ctx.guardrails.snapshot()["paused"]
+    result["external_api_paused"] = ctx.guardrails.is_paused()
     return json.dumps(result, ensure_ascii=False)

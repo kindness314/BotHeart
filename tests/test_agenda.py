@@ -100,3 +100,42 @@ async def test_agenda_confirmation_is_explicit_and_rescheduling_replaces_reminde
         assert '交报告' not in await _history(ctx, day)
     finally:
         await db.close()
+
+
+async def test_natural_semantic_create_cancel_sunday_and_companion_channel(tmp_path):
+    async with _agenda_context(tmp_path) as (ctx, say, start):
+        # 1. Natural phrasing with time before verb + "半小时前"
+        say('明天下午2点开会，帮我加个日程提醒，半小时前提醒')
+        added = await agenda(ctx, 'add', title='开会', starts_at=start.isoformat(), minutes=30)
+        assert added.get('changed') is True
+        eid = added['event']['id']
+
+        # 2. Natural cancellation including "取消日程提醒" phrasing & partial title
+        say('把明天开会的日程提醒取消掉')
+        cancelled = await agenda(ctx, 'cancel', event_id=eid)
+        assert cancelled.get('changed') is True
+        assert cancelled['event']['cancelled'] is True
+
+        # 3. "周天" must resolve to Sunday (weekday==6), NOT Monday (0)
+        from botheart.plugins.builtin.agenda import _time_is_explicit
+        from botheart.core.clock import local_tz
+        monday_ts = datetime(2026, 12, 7, 10, 0, tzinfo=local_tz()).timestamp()
+        sunday_dt = datetime(2026, 12, 13, 10, 0, tzinfo=local_tz())
+        monday_next = datetime(2026, 12, 14, 10, 0, tzinfo=local_tz())
+        assert _time_is_explicit('这周天上午10点理发', sunday_dt.isoformat(), monday_ts) is True
+        assert _time_is_explicit('这周天上午10点理发', monday_next.isoformat(), monday_ts) is False
+        assert _time_is_explicit('12月13号上午10点理发', sunday_dt.isoformat(), monday_ts) is True
+
+        # 4. Companion App chat writes to paired QQ channel so App schedule & QQ reminders stay unified
+        paired_qq = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+        comp_ch = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id='dev-1')
+        ctx.msg = ChatMessage(
+            platform=Platform.COMPANION, channel=comp_ch, sender_id='dev-1', sender_name='本人',
+            raw_text='帮我建个日程明天下午2点体检，提前15分钟提醒', paired_qq=paired_qq,
+        )
+        orig_is_owner = ctx.is_owner
+        ctx.is_owner = lambda m: orig_is_owner(SimpleNamespace(sender_id='owner'))
+        res = await agenda(ctx, 'add', title='体检', starts_at=start.isoformat(), minutes=15)
+        assert res.get('changed') is True
+        assert len(await ctx.scheduler.list_active(paired_qq.key())) == 1
+        assert await ctx.scheduler.list_active(comp_ch.key()) == []

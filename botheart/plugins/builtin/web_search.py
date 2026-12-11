@@ -40,8 +40,8 @@ _BING_TITLE_RE = re.compile(r'<h2[^>]*><a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re
 _BING_SNIPPET_RE = re.compile(r'<p[^>]*>(.*?)</p>', re.DOTALL)
 
 
-def _strip_tags(html: str) -> str:
-    return _TAG_RE.sub("", html).strip()
+def _strip_tags(raw: str) -> str:
+    return html.unescape(_TAG_RE.sub("", raw)).strip()
 
 def _unwrap_bing_url(url: str) -> str:
     """bing 结果链接是跳转壳（/ck/a?...&u=a1<base64url>），解码 u= 还原原始 URL；失败返回原样。"""
@@ -169,7 +169,7 @@ async def _web_search(ctx: PluginContext, query: str = "") -> str:
     except GuardrailBlocked:
         raise
     except Exception as exc:
-        return f"搜索失败：{exc}"
+        return f"搜索失败（{type(exc).__name__}），请稍后重试"
     formatted = _format(results)
     if results:
         _SEARCH_CACHE[cache_key] = (time.monotonic(), formatted)

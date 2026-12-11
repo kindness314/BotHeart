@@ -206,24 +206,23 @@ class AppContext:
             'interrupted_requests': '上次退出时仍有请求未结算', 'storage_failure': '禁令存储故障',
         }.get(incident.get('reason'), '费用禁令已触发')
         for platform_name, account in settings.owner_bindings():
-            if platform_name not in (Platform.QQ.value, Platform.QQBOT.value):
+            if platform_name not in (Platform.QQ.value, Platform.QQBOT.value, Platform.WEIXIN.value):
                 continue
             platform = Platform(platform_name)
             adapter = self.adapters.get(platform)
             if adapter is None or not adapter.connected:
                 continue
             channel = ChatChannel(platform=platform, channel_type=ChannelType.PRIVATE, channel_id=account)
-            claimed = await self.db.execute_mod(
-                'INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value '
-                'WHERE kv.value<>excluded.value', (f'guardrail-notice:{channel.key()}', incident['id']),
-            )
-            if claimed:
-                try:
-                    await adapter.send(channel, [text_segment(
-                        f'对外 API 已暂停：{reason}。事故编号 {incident["id"]}。请在管理面板的禁令页核实。',
-                    )])
-                except Exception:
-                    log.warning('费用事故通知结果未确认：%s', incident['id'], exc_info=True)
+            notice_key = f'guardrail-notice:{channel.key()}'
+            if await self.db.kv_get(notice_key) == incident['id']:
+                continue
+            try:
+                await adapter.send(channel, [text_segment(
+                    f'对外 API 已暂停：{reason}。事故编号 {incident["id"]}。请在管理面板的禁令页核实。',
+                )])
+                await self.db.kv_set(notice_key, incident['id'])
+            except Exception:
+                log.warning('费用事故通知结果未确认：%s', incident['id'], exc_info=True)
 
     async def _status_watcher(self) -> None:
         """周期性刷新服务状态缓存。"""
@@ -524,8 +523,17 @@ async def _safe_watch(plugins) -> None:
 
 
 async def _probe_models(ctx: AppContext) -> None:
-    """启动自检：供应商/模型名失效时自动改用端点上的可用模型，并回写状态。"""
+    """启动自检：先刷新自动报价避免 20s 延迟竞态，再检测模型并回写状态。"""
     from botheart.core.model_probe import probe_and_apply
+
+    try:
+        pre_report = await ctx.auto_pricing.refresh(reason="startup")
+        for w in pre_report.get("warnings") or []:
+            log.warning("自动报价: %s", w)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("启动前自动报价刷新失败（保留原价格）", exc_info=True)
 
     try:
         report = await probe_and_apply(settings)

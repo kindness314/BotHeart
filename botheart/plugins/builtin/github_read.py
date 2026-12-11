@@ -8,6 +8,7 @@ from collections import OrderedDict
 
 import httpx
 
+from botheart.config import settings
 from botheart.guardrails import GuardrailBlocked
 from botheart.plugins.base import BotPlugin, PluginContext
 
@@ -57,19 +58,27 @@ async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, rece
         _GITHUB_CACHE.move_to_end(url)
         return cached[1]
     try:
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "BotHeart", "X-GitHub-Api-Version": "2022-11-28"}
+        if settings.github_token:
+            headers["Authorization"] = f"Bearer {settings.github_token}"
         async with ctx.guardrails.request(_API, operation="github_read", billable=False):
             async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
-                async with client.stream(
-                    "GET", url,
-                    headers={"Accept": "application/vnd.github+json", "User-Agent": "BotHeart", "X-GitHub-Api-Version": "2022-11-28"},
-                ) as response:
-                    if response.status_code != 200:
-                        return _result(source=url, error=f"GitHub API HTTP {response.status_code} {response.reason_phrase}")
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(body) + len(chunk) > _MAX_BODY:
-                            return _result(source=url, error=f"GitHub API 响应超过 {_MAX_BODY} 字节限制")
-                        body.extend(chunk)
+                target_url = url
+                for _hop in range(2):
+                    async with client.stream("GET", target_url, headers=headers) as response:
+                        if response.status_code in (301, 302, 307, 308):
+                            loc = response.headers.get("location", "")
+                            if loc.startswith(_API + "/"):
+                                target_url = loc
+                                continue
+                        if response.status_code != 200:
+                            return _result(source=url, error=f"GitHub API HTTP {response.status_code} {response.reason_phrase}")
+                        body = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if len(body) + len(chunk) > _MAX_BODY:
+                                return _result(source=url, error=f"GitHub API 响应超过 {_MAX_BODY} 字节限制")
+                            body.extend(chunk)
+                        break
         payload = json.loads(body)
         if recent:
             if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):

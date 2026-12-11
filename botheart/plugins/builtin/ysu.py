@@ -14,12 +14,13 @@ from botheart.ysu.queries import Query, parse
 from botheart.ysu import agenda as campus_agenda
 from botheart.ysu import reminders
 from botheart.ysu.relay import query_remote
-from botheart.ysu.worker import run as _run
+from botheart.ysu.worker import CAS_LOGIN_REQUIRED, run as _run
 
 plugin = BotPlugin("ysu", description="燕山大学校务只读查询（拥有者指定私聊）")
 log = get_logger(__name__)
 _reminder_lock = asyncio.Lock()
 _refresh_task: asyncio.Task | None = None
+_auth_paused: bool = False
 
 _REPLY_LIMIT = 4500
 _SCHEDULE_PERIODS = {"今天": "today", "明天": "tomorrow", "这周": "week", "本周": "week", "下周": "next"}
@@ -177,15 +178,22 @@ async def _source_allowed(ctx: PluginContext, channel_key: str) -> bool:
 
 
 async def _sync_agenda(ctx: PluginContext, channel: str) -> dict:
+    global _auth_paused
     try:
         raw = await _query_result(Query('agenda-snapshot', period='week'), 'agenda-snapshot')
     except (OSError, ValueError):
         await campus_agenda.mark_failed(ctx.db, channel)
         return {'error': '教务同步失败，保留上次成功的日程。'}
+    if raw == CAS_LOGIN_REQUIRED:
+        await campus_agenda.mark_failed(ctx.db, channel)
+        _auth_paused = True
+        return {'error': CAS_LOGIN_REQUIRED, 'auth_failed': True}
     if not await _source_allowed(ctx, channel):
         return {'error': '当前会话不能同步燕大日程。'}
     try:
-        return await campus_agenda.refresh(ctx.scheduler, channel, raw)
+        result = await campus_agenda.refresh(ctx.scheduler, channel, raw)
+        _auth_paused = False
+        return result
     except ValueError as exc:
         return {'error': str(exc)}
 
@@ -253,24 +261,43 @@ async def change_agenda_reminders(ctx: PluginContext, msg: ChatMessage) -> str |
 
 
 async def _refresh_loop(ctx: PluginContext) -> None:
+    global _auth_paused
+    consecutive_failures = 0
     while True:
+        sleep_s = reminders.REFRESH_SECONDS
         try:
             channel = settings.ysu_owner_channel
+            if _auth_paused:
+                # 已确认 CAS 失效：暂停后台反复刷新，等待用户手动认证或发送「同步燕大日程」恢复。
+                await asyncio.sleep(reminders.REFRESH_SECONDS)
+                continue
             if await _source_allowed(ctx, channel):
                 async with _reminder_lock:
                     if (await campus_agenda.read(ctx.db, channel))['updated_at']:
                         result = await _sync_agenda(ctx, channel)
                         if 'error' in result:
-                            log.warning('燕大日程未刷新，保留上次快照')
+                            consecutive_failures += 1
+                            if result.get('auth_failed'):
+                                log.warning('燕大 CAS 授权已失效，已暂停后台自动刷新（手动重新认证或发送「同步燕大日程」后恢复）')
+                            else:
+                                if consecutive_failures == 1:
+                                    log.warning('燕大日程未刷新，保留上次快照（将退避重试）')
+                                sleep_s = min(6 * 3600, reminders.REFRESH_SECONDS * (2 ** min(consecutive_failures - 1, 2)))
+                        else:
+                            consecutive_failures = 0
                     else:
                         state = await reminders.read_state(ctx.db, channel)
                         if state['rules']:
                             await reminders.apply_snapshot(ctx.scheduler, channel, state, await _snapshot())
+                            consecutive_failures = 0
         except (ValueError, OSError):
-            log.warning('燕大提醒暂未刷新，保留既有规则')
+            consecutive_failures += 1
+            if consecutive_failures == 1:
+                log.warning('燕大提醒暂未刷新，保留既有规则（将退避重试）')
+            sleep_s = min(6 * 3600, reminders.REFRESH_SECONDS * (2 ** min(consecutive_failures - 1, 2)))
         except Exception:
             log.exception('燕大提醒刷新失败')
-        await asyncio.sleep(reminders.REFRESH_SECONDS)
+        await asyncio.sleep(sleep_s)
 
 
 @plugin.setup

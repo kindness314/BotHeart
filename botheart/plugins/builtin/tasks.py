@@ -397,10 +397,13 @@ async def _task_page(ctx: PluginContext, status: str = "", page: int = 1,
             tasks=tasks, total=total, page=page, pages=pages, limit=limit,
             next_page=page + 1 if page < pages else None,
         ), ensure_ascii=False)
-    stats = await store.stats()
-    head = f"任务板：总量 {stats['total']} ｜ " + " ｜ ".join(
-        f"{label_status(s)} {n}" for s, n in stats["counts"].items()
-    ) + f" ｜ 有认领人 {stats['assigned']} ｜ 无人认领 {stats['unassigned']} ｜ 逾期 {stats['overdue']}"
+    if reader is not None:
+        head = f"任务板：当前可见 {total} 条"
+    else:
+        stats = await store.stats()
+        head = f"任务板：总量 {stats['total']} ｜ " + " ｜ ".join(
+            f"{label_status(s)} {n}" for s, n in stats["counts"].items()
+        ) + f" ｜ 有认领人 {stats['assigned']} ｜ 无人认领 {stats['unassigned']} ｜ 逾期 {stats['overdue']}"
     meta = f"{title}：筛选总量 {total}，第 {page}/{pages} 页，每页 {limit} 条"
     if page > pages:
         return _read_error(mode, f"{cooldown_note}{head}\n{meta}\n页码超出范围，请选择 1 至 {pages} 页")

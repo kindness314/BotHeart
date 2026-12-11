@@ -54,7 +54,7 @@ def _url(value: str) -> URL:
             or any(ord(c) <= 32 or ord(c) == 127 or c == "\\" for c in value)):
         raise ValueError("无效的 URL")
     try:
-        url = URL(value, encoded=True)
+        url = URL(value, encoded=True) if value.isascii() else URL(value)
         host = url.raw_host
         if url.scheme != "https" or not host or url.user is not None:
             raise ValueError("只允许不含凭据的 HTTPS URL")

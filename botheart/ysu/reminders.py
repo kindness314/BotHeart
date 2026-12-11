@@ -10,7 +10,7 @@ from datetime import datetime
 from botheart.ysu.timetable import CAMPUS_TZ
 
 ORIGIN = 'ysu'
-REFRESH_SECONDS = 900
+REFRESH_SECONDS = 7200
 FRESH_SECONDS = 3 * REFRESH_SECONDS
 
 

@@ -34,6 +34,15 @@ def _format_time(timestamp: float) -> str:
     return from_ts(timestamp).strftime("%Y-%m-%d %H:%M")
 
 
+def _parse_run_at(raw: str) -> float:
+    text = raw.strip()
+    try:
+        dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        dt = datetime.strptime(text, "%Y-%m-%d %H:%M")
+    return to_ts(dt)
+
+
 def _format_rule(row: dict) -> str:
     days = row['weekdays']
     rule = "" if row['kind'] in {'once', 'source'} else (
@@ -115,7 +124,7 @@ async def _schedule(
                 return "delay_minutes 超出范围（1 分钟 ~ 30 天）"
             timestamp = time.time() + delay_minutes * 60
         elif run_at.strip():
-            timestamp = to_ts(datetime.strptime(run_at.strip(), "%Y-%m-%d %H:%M"))
+            timestamp = _parse_run_at(run_at)
             if timestamp <= time.time():
                 return "run_at 是过去的时间，无法登记"
         actor = await _actor(ctx)
@@ -227,7 +236,7 @@ async def _manage(ctx: PluginContext, reminder_id: str, action: str, content: st
         elif action == 'update' and changed:
             if content is not None and not content.strip():
                 return "提醒内容不能为空"
-            timestamp = to_ts(datetime.strptime(run_at, "%Y-%m-%d %H:%M")) if run_at is not None else None
+            timestamp = _parse_run_at(run_at) if run_at is not None else None
             row = await scheduler.update(reminder_id, channel_key, clock=daily_time, weekdays=weekdays,
                                          until=until_date, run_at=timestamp,
                                          content=content.strip()[:200] if content is not None else None,

@@ -74,6 +74,8 @@ async def workbench(ctx: PluginContext, action: str, thread_id: str = "", revisi
         raise
     except ValueError as exc:
         return _json({"error": f"工作续接未完成：{exc}"})
+    except Exception:
+        return _json({"error": "工作续接执行失败，请稍后重试"})
 
 
 @plugin.tool(

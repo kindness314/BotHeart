@@ -135,8 +135,18 @@ async def test_unknown_price_blocks_before_send_without_global_incident(service)
 
 
 @pytest.mark.parametrize("usage", [None, {}, {"cost": "0"}, {"prompt_tokens": 10}, {"prompt_tokens": -1, "completion_tokens": 0}, {"prompt_tokens": 10, "completion_tokens": "NaN"}])
-async def test_successful_unknown_usage_locks_without_claiming_zero(service, usage):
+async def test_successful_unknown_usage_audits_without_locking_by_default_and_locks_when_strict(service, monkeypatch, usage):
     service.set_prices([price(input_per_million="10")])
+    # Default: audit unknown usage with warning without locking the whole bot.
+    async with service.request(PROVIDER, "small") as call:
+        call.record_usage(usage)
+    snap = service.snapshot()
+    assert snap["paused"] is False
+    assert snap["calls"][0]["basis"] == "unknown"
+    assert snap["calls"][0].get("warning") == "unknown_usage"
+
+    # Strict opt-in: still locks with unknown_usage incident.
+    monkeypatch.setattr(settings, "guardrail_lock_on_unknown_usage", True, raising=False)
     with pytest.raises(GuardrailBlocked):
         async with service.request(PROVIDER, "small") as call:
             call.record_usage(usage)
@@ -418,7 +428,7 @@ def test_invalid_database_fails_closed_on_start(tmp_path):
         GuardrailService(path)
 
 
-async def test_restart_with_unsettled_request_locks_unknown(tmp_path, monkeypatch):
+async def test_restart_with_unsettled_request_audits_by_default_and_locks_when_strict(tmp_path, monkeypatch):
     import sqlite3
 
     monkeypatch.setattr(settings, "llm_block_pro", False)
@@ -430,14 +440,38 @@ async def test_restart_with_unsettled_request_locks_unknown(tmp_path, monkeypatc
     with sqlite3.connect(tmp_path / "guardrails.sqlite3") as conn:
         conn.execute("UPDATE calls SET payload=json_set(payload,'$.status','in_flight','$.cost_cny',NULL,'$.basis','unknown')")
     restarted = GuardrailService(tmp_path)
-    with pytest.raises(GuardrailBlocked):
-        restarted.check_open()
+    restarted.check_open()
     snapshot = restarted.snapshot()
-    assert snapshot["incident"]["reason"] == "interrupted_requests"
-    assert snapshot["incident"]["cost_cny"] is None
+    assert snapshot["paused"] is False
     assert snapshot["calls"][0]["status"] == "interrupted"
-    restarted.resume(snapshot["incident"]["id"], "核实崩溃请求", "admin")
+
+    # Strict opt-in still locks on interrupted_requests.
+    with sqlite3.connect(tmp_path / "guardrails.sqlite3") as conn:
+        conn.execute("UPDATE calls SET payload=json_set(payload,'$.status','in_flight','$.cost_cny',NULL,'$.basis','unknown')")
+    monkeypatch.setattr(settings, "guardrail_lock_on_interrupted", True, raising=False)
+    strict = GuardrailService(tmp_path)
+    with pytest.raises(GuardrailBlocked):
+        strict.check_open()
+    snap2 = strict.snapshot()
+    assert snap2["incident"]["reason"] == "interrupted_requests"
+    assert snap2["incident"]["cost_cny"] is None
+    strict.resume(snap2["incident"]["id"], "核实崩溃请求", "admin")
     GuardrailService(tmp_path).check_open()
+
+
+def test_store_prune_calls_keeps_recent_rows(tmp_path):
+    from botheart.guardrails.store import GuardrailStore
+    store = GuardrailStore(tmp_path / "g.sqlite3")
+    with store.transaction() as conn:
+        for i in range(250):
+            store.put_call(conn, {
+                "id": f"c{i:04d}",
+                "created_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}+00:00",
+                "status": "success",
+                "billable": True,
+            })
+    deleted = store.prune_calls(max_rows=200)
+    assert deleted == 50
 
 
 async def test_ordinary_task_cancellation_preserves_cancelled_error(service):

@@ -50,6 +50,7 @@ _STATE_TEXT = {
 }
 
 _task: asyncio.Task | None = None
+_streak_lock = asyncio.Lock()
 
 
 def _owner_channel() -> ChatChannel | None:
@@ -242,7 +243,8 @@ async def cmd_douyin(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
     else:
         arg = (args or "").strip().lower()
         if arg in ("renew", "续火花", "发火花"):
-            res = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "manual_renew")
+            async with _streak_lock:
+                res = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "manual_renew")
             today, _ = _streak_due_today()
             if str(res.get("status") or "") in _STREAK_DONE_STATUSES and str(res.get("date") or "") == today:
                 await ctx.db.kv_set(_KV_STREAK_NOTIFIED_DATE, today)

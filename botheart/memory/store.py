@@ -95,10 +95,10 @@ class MemoryStore:
             ))
 
     async def _embed_and_upsert(self, entry: MemoryEntry) -> None:
-        if not self.vector.available or self.db.in_transaction or entry.status != "active":
+        if not self.vector.available or (self.db is not None and self.db.in_transaction) or entry.status != "active":
             return
         params = (entry.id, entry.person_id, entry.content)
-        if not await self.db.query_one(f"SELECT 1 FROM memories WHERE {_PENDING_EMBED}", params):
+        if self.db is not None and not await self.db.query_one(f"SELECT 1 FROM memories WHERE {_PENDING_EMBED}", params):
             return
         vectors = await self._embed_batch([entry.content])
         if vectors and await self._upsert_pending(

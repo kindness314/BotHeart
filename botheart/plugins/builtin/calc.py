@@ -34,7 +34,7 @@ plugin = BotPlugin(
 
 def _eval_node(node: ast.AST) -> float:
     """递归求值表达式树，未知节点抛 ValueError。"""
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
         return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
         left = _eval_node(node.left)
@@ -42,7 +42,9 @@ def _eval_node(node: ast.AST) -> float:
         if type(node.op) is ast.Pow and (right > _POW_EXP_MAX or abs(left) > _RESULT_MAX):
             raise ValueError("幂运算指数过大")
         result = _BIN_OPS[type(node.op)](left, right)
-        if isinstance(result, (int, float)) and abs(result) > _RESULT_MAX:
+        if isinstance(result, complex) or not isinstance(result, (int, float)):
+            raise ValueError("结果超出实数计算范围")
+        if abs(result) > _RESULT_MAX:
             raise ValueError("结果超出可计算范围")
         return result
     if isinstance(node, ast.UnaryOp):

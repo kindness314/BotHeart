@@ -8,6 +8,7 @@ import time
 
 from botheart.config import settings
 from botheart.core.approval import APPROVAL_PANEL_ONLY, approval_args_preview, approval_args_text
+from botheart.guardrails import GuardrailBlocked
 from botheart.plugins.base import BotPlugin
 from botheart.schemas.message import ChannelType, SegmentType
 
@@ -64,7 +65,9 @@ async def _approve(ctx, msg, aid: str, *, only_pending: bool = False) -> str:
 @plugin.on_message(pattern=r'\A\s*[^/\s]', priority=60)
 async def approve_by_message(ctx, msg) -> str | None:
     if (msg.is_self or msg.trigger != 'message' or msg.platform != msg.channel.platform
-            or msg.channel.channel_type != ChannelType.PRIVATE or msg.sender_id != msg.channel.channel_id
+            or msg.channel.channel_type != ChannelType.PRIVATE
+            or (msg.platform.value != 'console' and msg.sender_id != msg.channel.channel_id)
+            or ctx.approval is None
             or any(segment.type != SegmentType.TEXT for segment in msg.segments) or not await ctx.is_owner(msg)):
         return None
     text = msg.raw_text.strip()
@@ -100,6 +103,8 @@ async def _explicit_consent(ctx, text: str) -> bool:
                 model=settings.llm_chat_model, temperature=0, thinking_disabled=True,
                 session_id='approval:intent',
             )
+    except GuardrailBlocked:
+        raise
     except Exception as exc:
         log.warning('审批语义分类不可用：%s', type(exc).__name__)
         return False
@@ -130,12 +135,12 @@ async def pending(ctx, msg, args: str) -> str:
                 'queued': '结果等待投递到来源会话', 'sent': '结果已投递到来源会话',
                 'claimed': '结果投递待确认', 'unknown': '结果投递未获确认',
             }
-            return f"{item['result_text']}\n{deliveries[item['result_state']]}"
-        dispatch = item['dispatch_state']
+            return f"{item['result_text']}\n{deliveries.get(item.get('result_state'), '结果状态未知')}"
+        dispatch = item.get('dispatch_state')
         if item['status'] == 'approved':
             return {'queued': '已批准，等待执行', 'claimed': '执行结果待确认',
                     'blocked': '来源会话不可用，未执行'}.get(dispatch, '执行结果无法确认')
-        return {'pending': '待审批', 'timeout': '审批已超时，未执行', 'rejected': '已拒绝，未执行'}[item['status']]
+        return {'pending': '待审批', 'timeout': '审批已超时，未执行', 'rejected': '已拒绝，未执行'}.get(item['status'], '状态未知')
     items = await ctx.approval.list(status="pending", limit=10)
     if not items:
         return "目前没有待审批的操作"

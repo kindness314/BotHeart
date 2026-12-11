@@ -215,7 +215,9 @@ async def _poll_repo(ctx: PluginContext, session: aiohttp.ClientSession, repo: s
                 resp.raise_for_status()
                 payload = await resp.json()
                 new_etag = resp.headers.get("ETag")
-    except aiohttp.ClientError as exc:
+    except GuardrailBlocked:
+        raise
+    except (aiohttp.ClientError, ValueError) as exc:
         log.warning("GitHub 请求失败 %s: %s", repo, exc)
         await ctx.db.kv_set(f"github:last_error:{repo}", f"请求失败: {exc}")
         code = getattr(exc, 'status', None)
@@ -283,21 +285,25 @@ async def _poll_repo(ctx: PluginContext, session: aiohttp.ClientSession, repo: s
     return fresh
 
 
+_poll_lock = asyncio.Lock()
+
+
 async def _poll_once(ctx: PluginContext) -> list[tuple[str, dict, str]]:
     repos = _repos()
     if not repos:
         return []
-    timeout = aiohttp.ClientTimeout(total=30)
-    results: list[tuple[str, dict, str]] = []
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        for repo in repos:
-            try:
-                fresh = await _poll_repo(ctx, session, repo)
-            except GuardrailBlocked:
-                await _record_check(ctx, repo, 'failed', error='请求被运行策略阻止')
-                raise
-            results.extend((repo, item, kind) for item, kind in fresh)
-    return results
+    async with _poll_lock:
+        timeout = aiohttp.ClientTimeout(total=30)
+        results: list[tuple[str, dict, str]] = []
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for repo in repos:
+                try:
+                    fresh = await _poll_repo(ctx, session, repo)
+                except GuardrailBlocked:
+                    await _record_check(ctx, repo, 'failed', error='请求被运行策略阻止')
+                    raise
+                results.extend((repo, item, kind) for item, kind in fresh)
+        return results
 
 
 async def _loop(ctx: PluginContext) -> None:

@@ -110,6 +110,7 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
             return await asyncio.to_thread(_read_local)
         remote_url = url or (path if path.startswith("http") else "")
         if remote_url:
+            get_guardrails().check_open()
             if not await asyncio.to_thread(_is_public_http_url, remote_url):
                 log.warning("拒绝下载非公网音频 URL: %s", file_id)
                 return None

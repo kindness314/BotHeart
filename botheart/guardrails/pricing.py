@@ -53,6 +53,8 @@ def catalog_prices(provider, models, payload, usd_cny):
             joined = ''.join(cells)
             if 'deepseek-flash' in joined and 'deepseek-v4-pro' in joined:
                 names = ['deepseek-flash', 'deepseek-v4-pro']
+            elif 'deepseek-chat' in joined and 'deepseek-reasoner' in joined:
+                names = ['deepseek-chat', 'deepseek-reasoner']
             if '缓存未命中' in joined: category = 'input_per_million'
             elif '缓存命中' in joined: category = 'cached_input_per_million'
             elif '百万tokens输出' in joined.replace(' ', ''): category = 'output_per_million'
@@ -78,8 +80,13 @@ def catalog_prices(provider, models, payload, usd_cny):
                 warnings.append(model['id'] + '：报价不是有限非负token单价，未导入')
     for model, operation in dict.fromkeys(models):
         canonical = model
-        if provider in DEEPSEEK_BASES and model in ('deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'):
-            canonical = 'deepseek-flash'
+        if provider in DEEPSEEK_BASES:
+            if model in ('deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-chat') and 'deepseek-flash' in rates:
+                canonical = 'deepseek-flash'
+            elif model == 'deepseek-reasoner' and 'deepseek-reasoner' not in rates and 'deepseek-v4-pro' in rates:
+                canonical = 'deepseek-v4-pro'
+            elif model in ('deepseek-flash', 'deepseek-v4-flash') and 'deepseek-flash' not in rates and 'deepseek-chat' in rates:
+                canonical = 'deepseek-chat'
         price = rates.get(canonical)
         if not price or len(price) != 3 or operation not in ('chat', 'vision'):
             warnings.append(f'{model}/{operation}：未找到能完整计算的官方报价，请人工核实')

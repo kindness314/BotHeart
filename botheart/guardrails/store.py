@@ -20,6 +20,7 @@ class GuardrailStore:
             conn.execute("CREATE TABLE IF NOT EXISTS prices (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS calls (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, payload TEXT NOT NULL)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_created_at ON calls(created_at DESC)")
             conn.execute("CREATE TABLE IF NOT EXISTS cost_control (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL)")
             conn.execute("INSERT OR IGNORE INTO cost_control(id,enabled) VALUES(1,1)")
             conn.execute("CREATE TABLE IF NOT EXISTS provider_cost_control (provider TEXT PRIMARY KEY, enabled INTEGER NOT NULL)")
@@ -63,22 +64,34 @@ class GuardrailStore:
             prices = conn.execute("SELECT payload FROM prices WHERE id=1").fetchone()
             return incident, epoch, json.loads(prices["payload"]) if prices else []
 
-    def recover_pending(self) -> None:
-        """进程退出时未结算的计费请求，重启按未知事故关闭门禁。"""
+    def recover_pending(self, *, lock_on_interrupted: bool = False) -> int:
+        """进程退出时未结算的请求标为 interrupted；默认仅记录审计，不锁死全局门禁。"""
         with self.transaction() as conn:
             rows = conn.execute("SELECT payload FROM calls WHERE json_extract(payload,'$.status')='in_flight'").fetchall()
             pending = [json.loads(row[0]) for row in rows]
             billable = [row for row in pending if row["billable"]]
             incident, _ = self.state(conn)
-            if billable and incident is None:
+            if lock_on_interrupted and billable and incident is None:
                 incident = {"id": uuid4().hex, "created_at": datetime.now(timezone.utc).isoformat(), "reason": "interrupted_requests", "cost_cny": None, "basis": "unknown", "in_flight": [row["id"] for row in billable], "resumed_at": None, "resumed_by": None, "resume_note": None}
                 conn.execute("INSERT INTO incidents(id,created_at,payload) VALUES(?,?,?)", (incident["id"], incident["created_at"], json.dumps(incident, ensure_ascii=False)))
                 conn.execute("UPDATE state SET incident_id=? WHERE id=1 AND incident_id IS NULL", (incident["id"],))
             for row in pending:
                 row["status"] = "interrupted"
-                if row["billable"] and incident is not None:
+                if lock_on_interrupted and row["billable"] and incident is not None:
                     row["incident_id"] = incident["id"]
                 self.put_call(conn, row)
+            return len(billable)
+
+    def prune_calls(self, max_rows: int = 5000) -> int:
+        """保留最近 max_rows 条已结算调用记录，防止 guardrails.sqlite3 无限膨胀。"""
+        keep = max(200, int(max_rows))
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM calls WHERE json_extract(payload,'$.status')!='in_flight' "
+                "AND rowid NOT IN (SELECT rowid FROM calls ORDER BY created_at DESC, rowid DESC LIMIT ?)",
+                (keep,),
+            )
+            return cur.rowcount or 0
 
     def history(self) -> tuple[list[dict], list[dict]]:
         with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:

@@ -58,20 +58,21 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
             return web.Response(text=CAS_LOGIN_REQUIRED, headers={'Cache-Control': 'no-store'})
         generation = credential_generation(credential_file) if credential_file is not None else ''
         is_background = operation.action in _BACKGROUND_SNAPSHOTS
-        if is_background and generation and pause_file is not None:
+        already_paused = False
+        if generation and pause_file is not None:
             try:
-                paused = pause_file.read_text(encoding='ascii') == generation
+                already_paused = pause_file.read_text(encoding='ascii') == generation
             except FileNotFoundError:
-                paused = False
-            if paused:
-                return web.Response(text=CAS_LOGIN_REQUIRED, headers={'Cache-Control': 'no-store'})
+                already_paused = False
+        if is_background and already_paused:
+            return web.Response(text=CAS_LOGIN_REQUIRED, headers={'Cache-Control': 'no-store'})
         result = await execute(operation)
         if result == CAS_LOGIN_REQUIRED:
-            if generation and pause_file is not None:
+            if generation and pause_file is not None and not already_paused:
                 temporary = pause_file.with_suffix('.sync-paused.tmp')
                 temporary.write_text(generation, encoding='ascii')
                 temporary.replace(pause_file)
-            if login is not None and not is_background:
+            if login is not None and not is_background and not already_paused:
                 await login.on_cas_rejected()
         return web.Response(text=result, headers={'Cache-Control': 'no-store'})
 

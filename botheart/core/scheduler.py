@@ -203,7 +203,8 @@ class SchedulerService:
                 hhmm = _clock(clock) if clock is not None else hhmm
                 days = _weekdays(weekdays) if weekdays is not None else days or _EVERY_DAY
                 end = (date.fromisoformat(until).isoformat() if until else "") if until is not None else end
-                at = _next_at(hhmm, days, end, now, row["last_fired_date"])
+                consumed = "" if clock is not None and hhmm != row["time_of_day"] else row["last_fired_date"]
+                at = _next_at(hhmm, days, end, now, consumed)
                 if at is None:
                     raise ValueError("截止日前没有下一次提醒")
             content = row["content"] if content is None else content
@@ -298,7 +299,27 @@ class SchedulerService:
 
     # ---- 后台循环 ----
 
+    async def _recover_claimed(self) -> None:
+        """启动时恢复因进程崩溃/中断滞留在 status='claimed' 的提醒任务。"""
+        now = time.time()
+        async with self.db.transaction():
+            stuck = await self.db.query("SELECT id, channel_key, run_at, valid_until, origin FROM scheduled_tasks WHERE status='claimed'")
+            for row in stuck:
+                at = float(row["run_at"] or 0.0)
+                valid_until = float(row["valid_until"] or 0.0)
+                origin = row["origin"] or ""
+                stale = (now > valid_until or now - at > 900) if origin else (now - at >= _DELIVERY_RETRY_SECONDS)
+                if stale:
+                    await self.db.execute("UPDATE scheduled_tasks SET status='done' WHERE id=? AND status='claimed'", (row["id"],))
+                else:
+                    await self.db.execute(
+                        "DELETE FROM reminder_deliveries WHERE reminder_id=? AND scheduled_at=? AND state='unknown'",
+                        (row["id"], at),
+                    )
+                    await self.db.execute("UPDATE scheduled_tasks SET status='active' WHERE id=? AND status='claimed'", (row["id"],))
+
     async def start(self) -> None:
+        await self._recover_claimed()
         self._task = asyncio.create_task(self._loop())
         log.info("定时提醒调度器已启动")
 
@@ -355,6 +376,45 @@ class SchedulerService:
     async def _fire_occurrence(self, task_id: str, candidate_at: float, now: float, today: str) -> None:
         dispatch = False
         try:
+            # Phase 1: read-only snapshot + network/permission checks OUTSIDE write transaction
+            # so slow IMAP/adapter checks never hold SQLite BEGIN IMMEDIATE lock.
+            pre_row = await self.db.query_one(_ACTIVE_TASKS + ' AND id=?', (task_id,))
+            if pre_row is None or task_id in self._in_flight:
+                return
+            pre_at = _pending_at(pre_row, now)
+            if pre_at != candidate_at:
+                return
+            pre_origin = pre_row['origin']
+            pre_channel_key = pre_row['channel_key']
+            pre_retry_offline = pre_origin in _QQ_CALENDAR_ORIGINS and pre_channel_key.startswith(('qq:', 'qqbot:'))
+            if pre_retry_offline:
+                now = time.time()
+            pre_stale = (now > pre_row['valid_until'] or now - pre_at > 900) if pre_origin else (
+                now - pre_at >= _DELIVERY_RETRY_SECONDS
+            )
+            pre_expired = bool(pre_row['until_date'] and today > pre_row['until_date'])
+            pre_state = 'stale' if pre_stale else 'expired' if pre_expired else 'unknown'
+            pre_channel = None
+            pre_adapter = None
+            if pre_state == 'unknown':
+                permission = self.source_permissions.get(pre_origin) if pre_origin else None
+                if pre_origin and (permission is None or not await permission(pre_channel_key)):
+                    pre_state = 'blocked'
+                else:
+                    target_state, pre_channel, pre_adapter = await self._delivery_target(pre_channel_key)
+                    if not pre_origin and target_state:
+                        return
+                    if pre_retry_offline and pre_channel is not None and pre_adapter is None:
+                        return
+                    if (pre_retry_offline or not pre_origin) and pre_adapter is not None:
+                        connected = getattr(pre_adapter, 'connected', None)
+                        if connected is None:
+                            connected = (await pre_adapter.get_profile()).connected
+                        if not connected:
+                            return
+                    pre_state = target_state or pre_state
+
+            # Phase 2: short atomic write transaction to claim/record occurrence
             async with self.db.transaction():
                 row = await self.db.query_one(_ACTIVE_TASKS + ' AND id=?', (task_id,))
                 if row is None or task_id in self._in_flight:
@@ -367,29 +427,22 @@ class SchedulerService:
                 retry_offline = origin in _QQ_CALENDAR_ORIGINS and channel_key.startswith(('qq:', 'qqbot:'))
                 if retry_offline:
                     now = time.time()
-                stale = (now > row['valid_until'] or now - at > 120) if origin else (
+                stale = (now > row['valid_until'] or now - at > 900) if origin else (
                     now - at >= _DELIVERY_RETRY_SECONDS
                 )
                 expired = row['until_date'] and today > row['until_date']
-                claim_state = 'stale' if stale else 'expired' if expired else 'unknown'
+                claim_state = 'stale' if stale else 'expired' if expired else pre_state
+                channel, adapter = pre_channel, pre_adapter
                 if claim_state == 'unknown':
-                    permission = self.source_permissions.get(origin) if origin else None
-                    if origin and (permission is None or not await permission(channel_key)):
-                        state, channel, adapter = 'blocked', None, None
-                    else:
-                        state, channel, adapter = await self._delivery_target(channel_key)
-                    if not origin and state:
+                    target_state, channel, adapter = await self._delivery_target(channel_key)
+                    if not origin and target_state:
                         return
                     if retry_offline and channel is not None and adapter is None:
                         return
                     if (retry_offline or not origin) and adapter is not None:
-                        # Network adapters expose live connection state without sending a request.
-                        connected = getattr(adapter, 'connected', None)
-                        if connected is None:
-                            connected = (await adapter.get_profile()).connected
-                        if not connected:
+                        if getattr(adapter, 'connected', True) is False:
                             return
-                    claim_state = state or claim_state
+                    claim_state = target_state or claim_state
                 if claim_state == 'unknown' and not origin:
                     suppressed, suppress_reason = await should_suppress_bedtime_reminder(self.db, channel_key, row, now)
                     if suppressed:

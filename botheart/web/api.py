@@ -1082,6 +1082,11 @@ class GuardrailCostBody(BaseModel):
     enabled: bool
 
 
+class GuardrailProviderCostBody(BaseModel):
+    provider: str
+    enabled: bool
+
+
 class GuardrailPriceImportBody(BaseModel):
     usd_cny: str | None = None
 
@@ -1188,8 +1193,23 @@ def create_api_router(deps: WebDeps) -> APIRouter:
 
     @api.put("/guardrails/cost")
     async def put_guardrail_cost(body: GuardrailCostBody) -> dict:
-        guards().set_cost_enabled(body.enabled)
-        if deps.guardrail_recover_fn is not None and not guards().snapshot()["paused"]:
+        try:
+            guards().set_cost_enabled(body.enabled)
+        except GuardrailBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if deps.guardrail_recover_fn is not None and not guards().is_paused():
+            await deps.guardrail_recover_fn()
+        return await get_guardrails_status()
+
+    @api.put("/guardrails/provider-cost")
+    async def put_guardrail_provider_cost(body: GuardrailProviderCostBody) -> dict:
+        try:
+            guards().set_provider_cost_enabled(body.provider, body.enabled)
+        except GuardrailBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if deps.guardrail_recover_fn is not None and not guards().is_paused():
             await deps.guardrail_recover_fn()
         return await get_guardrails_status()
 
@@ -1197,28 +1217,20 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     async def put_guardrail_prices(body: GuardrailPricesBody) -> dict:
         try:
             guards().set_prices(body.prices)
-        except GuardrailBlocked:
-            raise
+        except GuardrailBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if deps.guardrail_recover_fn is not None and not guards().snapshot()["paused"]:
+        if deps.guardrail_recover_fn is not None and not guards().is_paused():
             await deps.guardrail_recover_fn()
         return await get_guardrails_status()
 
     @api.post("/guardrails/prices/preview")
     async def preview_guardrail_prices(body: GuardrailPriceImportBody) -> dict:
+        from botheart.guardrails.auto_pricing import collect_targets
         from botheart.guardrails.pricing import fetch_prices
         import httpx
-        groups: dict[str, list[tuple[str, str]]] = {}
-        for provider, model, operation in (
-            (deps.settings.llm_base_url, deps.settings.llm_chat_model, "chat"),
-            (deps.settings.llm_base_url, deps.settings.llm_think_model, "chat"),
-            (deps.settings.llm_base_url, deps.settings.llm_embed_model, "embed"),
-            (deps.settings.vision_base_url or deps.settings.llm_base_url, deps.settings.vision_model, "vision"),
-            (deps.settings.asr_base_url or deps.settings.llm_base_url, deps.settings.asr_model, "asr"),
-        ):
-            if model:
-                groups.setdefault(provider.rstrip("/"), []).append((model, operation))
+        groups = collect_targets(deps.settings)
         prices, warnings = [], []
         for provider, models in groups.items():
             try:
@@ -1243,8 +1255,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=422, detail="请填写人工处理说明")
         try:
             guards().resume(body.incident_id, body.note.strip(), "web-admin")
-        except GuardrailBlocked:
-            raise
+        except GuardrailBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if deps.guardrail_recover_fn is not None:

@@ -103,14 +103,14 @@ class PluginContext:
 
     async def memory_add(
         self, person_id: str, content: str, kind: str = "core", source_channel: str = ""
-    ) -> None:
-        """写入一条记忆（经由 MemoryStore，写失败不阻断回复）。
+    ) -> bool:
+        """写入一条记忆（经由 MemoryStore，返回是否写入成功；GuardrailBlocked 照常上抛）。
 
         source_channel 记录来源通道，供群聊召回/命令按来源收紧；为空的旧写入仍按
         来源不明处理，不默认当公开内容。
         """
         if self.memory_store is None:
-            return
+            return False
         entry = MemoryEntry(
             person_id=person_id,
             kind=MemoryKind(kind) if isinstance(kind, str) else kind,
@@ -119,11 +119,11 @@ class PluginContext:
         )
         try:
             await self.memory_store.add(entry)
+            return True
         except GuardrailBlocked:
             raise
         except Exception:
-            # 记忆写失败不应影响消息回复
-            pass
+            return False
 
     async def is_owner(self, msg: ChatMessage) -> bool:
         """判断消息发送者是否为拥有者（走 loader 注入的判断函数）。"""

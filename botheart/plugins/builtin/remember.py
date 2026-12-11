@@ -14,8 +14,8 @@ plugin = BotPlugin(
     author="BotHeart",
 )
 
-# 搜索上限：忘记时最多扫描的记忆条数
-_MAX_SCAN = 100
+# 搜索上限：忘记时扫描足够覆盖全量核心记忆配额
+_MAX_SCAN = 1200
 
 
 @plugin.command("记住", aliases=("记得",), description="记住一件事：/记住 <内容>")
@@ -24,22 +24,25 @@ async def _remember(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     content = args.strip()
     if not content:
         return "想让我记住什么呢？格式：/记住 <内容>"
+    if ctx.memory_store is None:
+        return "记忆服务还没准备好，稍后再试吧~"
     max_chars = max(50, int(settings.memory_content_max_chars))
     if len(content) > max_chars:
         return f"内容太长了（最多 {max_chars} 字），精简一下再让我记住吧~"
     person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
-    if ctx.memory_store is not None:
-        is_owner = await ctx.is_owner(msg)
-        quota = max(settings.memory_core_max * 5, 200) if is_owner else max(settings.memory_core_max, 20)
-        existing = await ctx.memory_store.query(
-            person_id=person_id, kind=MemoryKind.CORE, limit=quota + 1, include_global=False,
-        )
-        if len(existing) >= quota:
-            return f"你的核心记忆已达到上限（{quota} 条），请先用 /忘了 清理一些旧记忆~"
-    await ctx.memory_add(
+    is_owner = await ctx.is_owner(msg)
+    quota = max(settings.memory_core_max * 5, 200) if is_owner else max(settings.memory_core_max, 20)
+    existing = await ctx.memory_store.query(
+        person_id=person_id, kind=MemoryKind.CORE, limit=quota + 1, include_global=False,
+    )
+    if len(existing) >= quota:
+        return f"你的核心记忆已达到上限（{quota} 条），请先用 /忘了 清理一些旧记忆~"
+    ok = await ctx.memory_add(
         person_id=person_id, content=content, kind="core",
         source_channel=msg.channel.key(),
     )
+    if not ok:
+        return "写入记忆失败了，稍后再试吧~"
     return f"好，我记住了：{content}"
 
 

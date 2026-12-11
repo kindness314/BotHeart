@@ -12,7 +12,8 @@ plugin = BotPlugin(
 # 展示范围与插件注册分离，后台/管理类命令仍由原分发器处理。
 _COMMON_COMMANDS = (
     "help", "任务", "任务板", "认领", "完成", "放弃", "任务状态", "任务详情",
-    "加入开发部", "关联身份", "calc", "roll", "time", "note", "notes", "记住", "忘了",
+    "生活", "邮箱", "ysu", "douyin", "anyrouter", "github", "dream", "审批",
+    "加入开发部", "关联身份", "配对手机", "whoami", "calc", "roll", "time", "note", "notes", "记住", "忘了",
 )
 
 

@@ -278,11 +278,11 @@ class PluginLoader:
             try:
                 async for changes in awatch(str(user_dir)):
                     for _change, path in changes:
-                        p = Path(path)
+                        p = Path(path).resolve()
                         if p.suffix != ".py":
                             continue
                         for name, (_import_name, mod_path) in self._paths.items():
-                            if Path(mod_path) == p:
+                            if Path(mod_path).resolve() == p:
                                 try:
                                     await self.reload(name)
                                 except GuardrailBlocked:
@@ -464,11 +464,15 @@ class PluginLoader:
             raise
         except Exception:
             log.exception("插件命令执行异常: /%s", cmd.name)
+            try:
+                await ctx.reply(msg, f"命令 /{cmd.name} 执行失败，请稍后重试。")
+            except Exception:
+                pass
             return True
         return True
 
     def _find_command(self, token: str) -> tuple[str, Command, str] | None:
-        """匹配所有已知命令并保留插件归属，禁用插件也能给出明确拒绝。"""
+        """匹配所有已知命令并保留插件归属；仅允许非 ASCII（中文）命令无空格粘连参数，避免 /notepad 误触发 /note。"""
         for plugin in self._plugins.values():
             for cmd in plugin.commands:
                 if token in (cmd.name,) + cmd.aliases:
@@ -476,7 +480,7 @@ class PluginLoader:
         for plugin in self._plugins.values():
             for cmd in plugin.commands:
                 for name in (cmd.name,) + cmd.aliases:
-                    if token.startswith(name) and len(token) > len(name):
+                    if not name.isascii() and token.startswith(name) and len(token) > len(name):
                         return plugin.name, cmd, token[len(name):]
         return None
 
@@ -550,6 +554,12 @@ class PluginLoader:
                     continue
                 if not self.is_allowed(plugin.name, channel_key):
                     return json.dumps({"error": f"插件 {plugin.name} 在当前会话不可用"}, ensure_ascii=False)
+                if plugin.name == 'autonomous_reading' and not settings.reading_enabled:
+                    return json.dumps({"error": "自主阅读插件当前未启用"}, ensure_ascii=False)
+                if plugin.name == 'ysu' and (not channel_key or channel_key != settings.ysu_owner_channel):
+                    return json.dumps({"error": "当前会话不能调用燕大查询工具"}, ensure_ascii=False)
+                if msg is not None and plugin.name in self._OWNER_ONLY_TOOL_PLUGINS and not await self._is_owner(msg):
+                    return json.dumps({"error": f"工具 {name} 仅限拥有者使用"}, ensure_ascii=False)
                 try:
                     kwargs = parse_tool_arguments(arguments_json)
                 except (ValueError, TypeError):

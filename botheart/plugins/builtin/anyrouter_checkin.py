@@ -30,6 +30,7 @@ _KV_NOTIFIED_DATE = "anyrouter:notified_date"
 _KV_NOTIFIED_PROBLEM = "anyrouter:notified_problem"
 
 _task: asyncio.Task | None = None
+_run_lock = asyncio.Lock()
 
 
 def _owner_channel() -> ChatChannel | None:
@@ -100,7 +101,10 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
     if (await ctx.db.kv_get(_KV_NOTIFIED_DATE)) == today:
         return {"status": "already_notified", "date": today}
 
-    result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "run")
+    async with _run_lock:
+        if (await ctx.db.kv_get(_KV_NOTIFIED_DATE)) == today:
+            return {"status": "already_notified", "date": today}
+        result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "run")
     status = str(result.get("status") or "unavailable")
 
     if status in _SUCCESS_STATUSES:
@@ -118,6 +122,8 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
         await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
         return result
 
+    if status == "unavailable":
+        return result
     problem_key = f"{today}:{status}"
     if (await ctx.db.kv_get(_KV_NOTIFIED_PROBLEM)) != problem_key:
         try:

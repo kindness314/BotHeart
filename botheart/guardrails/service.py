@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -20,6 +21,9 @@ from botheart.config import settings
 from .store import GuardrailStore
 
 THRESHOLD_CNY = Decimal("1.00")
+_CALLS_MAX_ROWS = 5000
+_PRUNE_EVERY_N_WRITES = 200
+log = logging.getLogger(__name__)
 
 # 只有这两处官方端点可产生自动价格；其他来源一律按人工价格处理。
 DEEPSEEK_SOURCE = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
@@ -223,13 +227,21 @@ class GuardrailService:
             path /= "guardrails.sqlite3"
         self._mutex = threading.RLock()
         self._store = GuardrailStore(path)
-        self._store.recover_pending()
+        lock_interrupted = bool(getattr(settings, "guardrail_lock_on_interrupted", False))
+        interrupted_count = self._store.recover_pending(lock_on_interrupted=lock_interrupted)
+        if interrupted_count and not lock_interrupted:
+            log.warning("禁令启动恢复：发现 %d 条重启中断的未结算计费请求，已记入审计日志（未锁定全局 API）", interrupted_count)
+        try:
+            self._store.prune_calls(_CALLS_MAX_ROWS)
+        except sqlite3.Error:
+            log.debug("启动清理 guardrails.calls 失败（不影响运行）", exc_info=True)
         self._incident, self._epoch, prices = self._store.load()
         self._prices = _prices(prices)
         self._cost_enabled = self._store.cost_enabled()
         self._provider_cost_enabled = self._store.provider_cost_enabled()
         self._active: dict[str, UsageCall] = {}
         self._storage_failed = False
+        self._writes_since_prune = 0
         self._incidents, self._calls = self._store.history()
 
     def _storage_error(self, exc: BaseException) -> GuardrailBlocked:
@@ -377,11 +389,12 @@ class GuardrailService:
     async def request(self, provider: str, model: str = "", operation: str = "chat", billable: bool = True):
         # check -> register -> yield 不含 await；同一事件循环锁定后不会再启动新发送。
         with self._mutex:
-            self.check_open()
-            self.check_model(model)
             provider = _provider(provider)
-            matched = next((row for row in self._prices if (row["provider"], row["model"], row["operation"]) == (provider, model, operation)), None)
             cost_enabled = self._cost_enabled and self._provider_cost_enabled.get(provider, True)
+            if self._storage_failed or (cost_enabled and self._incident is not None):
+                raise GuardrailBlocked("所有对外 API 已暂停，需管理员核实当前事故并人工恢复")
+            self.check_model(model)
+            matched = next((row for row in self._prices if (row["provider"], row["model"], row["operation"]) == (provider, model, operation)), None)
             if cost_enabled and billable and (matched is None or (operation == "search" and matched["per_request"] is None)):
                 raise GuardrailBlocked(f"尚未明确配置供应商 {provider} / {model} / {operation} 的计费价格，请先在禁令管理页配置")
             call = UsageCall(provider, model, operation, billable, copy.deepcopy(matched), self._epoch, asyncio.current_task())
@@ -414,7 +427,11 @@ class GuardrailService:
             should_calculate = call.billable and (status == "success" or call.usage_received)
             cost = call.cost() if should_calculate else None
             basis = (call.reported_basis or ("estimated_upper_bound" if call.price and call.price.get("price_kind") == "upper_bound" else "calculated")) if cost is not None else ("not_billable" if not call.billable else "unknown")
-            reason = "over_threshold" if cost is not None and cost > THRESHOLD_CNY else ("unknown_usage" if should_calculate and cost is None else None)
+            lock_unknown = bool(getattr(settings, "guardrail_lock_on_unknown_usage", False))
+            unknown_usage = should_calculate and cost is None
+            if unknown_usage and not lock_unknown:
+                log.warning("费用禁令告警：请求缺少可计费用量（provider=%s model=%s op=%s），仅记录审计不锁定全局 API", call.provider, call.model, call.operation)
+            reason = "over_threshold" if cost is not None and cost > THRESHOLD_CNY else ("unknown_usage" if unknown_usage and lock_unknown else None)
             blocked = False
             try:
                 with self._store.transaction() as conn:
@@ -437,10 +454,19 @@ class GuardrailService:
                                 self._store.put_call(conn, active.audit("in_flight"))
                     audit = call.audit(status, cost, basis)
                     audit["settled_at"] = _now()
+                    if unknown_usage and not lock_unknown:
+                        audit["warning"] = "unknown_usage"
                     if stale:
                         audit["stale_after_resume"] = True
                     self._store.put_call(conn, audit)
                     blocked = self._storage_failed or (self._cost_enabled and (existing is not None or stale))
+                self._writes_since_prune += 1
+                if self._writes_since_prune >= _PRUNE_EVERY_N_WRITES:
+                    self._writes_since_prune = 0
+                    try:
+                        self._store.prune_calls(_CALLS_MAX_ROWS)
+                    except sqlite3.Error:
+                        pass
                 if self._cost_enabled and self._incident is not None:
                     self._cancel_others(self._incident["id"])
             except (sqlite3.Error, OSError) as exc:
