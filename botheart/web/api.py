@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -2573,6 +2574,85 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             raise
         except Exception as exc:
             return {"reply": f"(调用失败：{exc})"}
+
+    @api.post("/chat/stream")
+    async def chat_stream(body: ChatTestBody):
+        """流式测试对话（NDJSON）：首字即时输出，工具轮与核验修正自动同步到前端。"""
+        text = body.text.strip()
+
+        async def event_stream():
+            def _line(payload: dict) -> str:
+                return json.dumps(payload, ensure_ascii=False) + "\n"
+
+            if not text:
+                yield _line({"type": "done", "reply": "(请输入要测试的内容)"})
+                return
+            if deps.plugins is not None and deps.adapters is not None:
+                try:
+                    msg = ChatMessage(
+                        platform=Platform.CONSOLE,
+                        channel=ChatChannel(
+                            platform=Platform.CONSOLE,
+                            channel_type=ChannelType.PRIVATE,
+                            channel_id="console",
+                        ),
+                        sender_id="console_user",
+                        sender_name="我",
+                        segments=[text_segment(text)],
+                        raw_text=text,
+                    )
+                    console = deps.adapters.get(Platform.CONSOLE)
+                    before = len(console.last_texts) if console is not None and hasattr(console, "last_texts") else -1
+                    consumed = await deps.plugins.dispatch_message(msg)
+                    if consumed and console is not None and before >= 0 and len(console.last_texts) > before:
+                        yield _line({"type": "done", "reply": console.last_texts[-1]})
+                        return
+                    if consumed:
+                        yield _line({"type": "done", "reply": "(命令已执行，无文本回复)"})
+                        return
+                except GuardrailBlocked as exc:
+                    yield _line({"type": "error", "detail": str(exc)})
+                    return
+                except Exception as exc:
+                    log.warning("流式测试对话插件分发失败（回退 LLM）: %s", exc, exc_info=True)
+            if deps.orchestrator is None:
+                yield _line({"type": "done", "reply": "(未就绪)"})
+                return
+
+            queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+            async def _on_chunk(kind: str, content: str) -> None:
+                await queue.put({"type": kind, "text": content})
+
+            async def _producer() -> None:
+                try:
+                    reply = await deps.orchestrator.handle_text(text, on_chunk=_on_chunk)
+                    await queue.put({"type": "done", "reply": str(reply) if reply else ""})
+                except GuardrailBlocked as exc:
+                    await queue.put({"type": "error", "detail": str(exc)})
+                except Exception as exc:
+                    await queue.put({"type": "error", "detail": f"调用失败：{exc}"})
+                finally:
+                    await queue.put(None)
+
+            task = asyncio.create_task(_producer())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield _line(item)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @api.get("/memories")
     async def list_memories(

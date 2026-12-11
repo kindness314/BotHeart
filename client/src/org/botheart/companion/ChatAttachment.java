@@ -9,6 +9,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import org.json.JSONArray;
@@ -21,6 +23,34 @@ record ChatAttachment(String id, String name, String mime, String localName, Str
     }
     static final int MAX_BYTES = 12 * 1024 * 1024;
     static final int MAX_COUNT = 4;
+    private static final long VIEWER_CACHE_TTL_MS = 24L * 3600_000L;
+    private static final long VIEWER_CACHE_MAX_BYTES = 32L * 1024 * 1024;
+
+    static void pruneViewerCache(Context context) {
+        var dir = new File(context.getCacheDir(), "chat-viewers");
+        File[] files = dir.listFiles();
+        if (files == null || files.length == 0) return;
+        long cutoff = System.currentTimeMillis() - VIEWER_CACHE_TTL_MS;
+        var kept = new ArrayList<File>(files.length);
+        long total = 0L;
+        for (File file : files) {
+            if (!file.isFile()) continue;
+            if (file.lastModified() < cutoff) {
+                file.delete();
+            } else {
+                kept.add(file);
+                total += file.length();
+            }
+        }
+        if (total > VIEWER_CACHE_MAX_BYTES) {
+            kept.sort(Comparator.comparingLong(File::lastModified));
+            for (File file : kept) {
+                if (total <= VIEWER_CACHE_MAX_BYTES) break;
+                long len = file.length();
+                if (file.delete()) total -= len;
+            }
+        }
+    }
     static final class Invalid extends IOException {
         Invalid(String message) { super(message); }
     }
@@ -133,6 +163,7 @@ record ChatAttachment(String id, String name, String mime, String localName, Str
         if (!id.equals(downloaded.optString("id"))) throw new IOException("Invalid attachment ID");
         byte[] bytes = Base64.decode(downloaded.getString("data"), Base64.DEFAULT);
         if (bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("Invalid attachment size");
+        pruneViewerCache(context);
         var file = temporaryFile(new File(context.getCacheDir(), "chat-viewers"), mime);
         try {
             Files.write(file.toPath(), bytes);

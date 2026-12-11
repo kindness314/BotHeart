@@ -1,6 +1,8 @@
 package org.botheart.companion
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -168,8 +170,7 @@ private fun JSONArray.calendarEvents(personal: Boolean): List<CalendarEvent> = L
     )
 }
 
-private fun readCalendar(connection: ChatConnection): BotCalendar {
-    val response = connection.call("GET", "agenda", null)
+private fun parseCalendar(response: JSONObject): BotCalendar {
     val campus = response.optJSONObject("campus")
     val events = response.getJSONArray("personal").calendarEvents(personal = true) +
         (campus?.getJSONArray("events")?.calendarEvents(personal = false) ?: emptyList())
@@ -184,8 +185,41 @@ private fun readCalendar(connection: ChatConnection): BotCalendar {
         }.orEmpty(), response.optBoolean("supports_event_metadata"), response.optBoolean("supports_agenda_patch"))
 }
 
+private fun readCalendarPayload(connection: ChatConnection): Pair<String, BotCalendar> {
+    val response = connection.call("GET", "agenda", null)
+    return response.toString() to parseCalendar(response)
+}
+
+private fun loadCachedCalendar(context: Context, scope: String): Pair<BotCalendar, Long>? {
+    val prefs = context.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE)
+    val raw = prefs.getString("json_$scope", null) ?: return null
+    val cachedAt = prefs.getLong("ts_$scope", 0L)
+    return try {
+        parseCalendar(JSONObject(raw)) to cachedAt
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun saveCachedCalendar(context: Context, scope: String, rawJson: String, nowMs: Long) {
+    context.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE)
+        .edit()
+        .putString("json_$scope", rawJson)
+        .putLong("ts_$scope", nowMs)
+        .apply()
+}
+
+private fun clearCachedCalendar(context: Context, scope: String) {
+    context.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE)
+        .edit()
+        .remove("json_$scope")
+        .remove("ts_$scope")
+        .apply()
+}
+
 @Composable
 internal fun CompanionCalendarPage(connection: ChatConnection?) {
+    val context = LocalContext.current
     val today = LocalDate.now(calendarZone)
     var selectedDate by rememberSaveable { mutableStateOf(today.toString()) }
     var monthView by rememberSaveable { mutableStateOf(false) }
@@ -199,7 +233,11 @@ internal fun CompanionCalendarPage(connection: ChatConnection?) {
     val selected = LocalDate.parse(selectedDate)
     val month = YearMonth.from(selected)
     var revision by remember { mutableIntStateOf(0) }
-    var snapshot by remember(connection) { mutableStateOf<BotCalendar?>(null) }
+    val initialCached = remember(connection) {
+        connection?.let { loadCachedCalendar(context, it.scope()) }
+    }
+    var snapshot by remember(connection) { mutableStateOf<BotCalendar?>(initialCached?.first) }
+    var cachedAt by remember(connection) { mutableStateOf(initialCached?.second ?: 0L) }
     var loading by remember(connection) { mutableStateOf(connection != null) }
     var failure by remember(connection) { mutableStateOf<String?>(null) }
     var detail by remember(connection) { mutableStateOf<CalendarEvent?>(null) }
@@ -211,16 +249,30 @@ internal fun CompanionCalendarPage(connection: ChatConnection?) {
         loading = true
         failure = null
         try {
-            snapshot = withContext(Dispatchers.IO) { readCalendar(connection) }
+            val (raw, parsed) = withContext(Dispatchers.IO) { readCalendarPayload(connection) }
+            val nowMs = System.currentTimeMillis()
+            snapshot = parsed
+            cachedAt = nowMs
+            withContext(Dispatchers.IO) { saveCachedCalendar(context, connection.scope(), raw, nowMs) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: Exception) {
             val revoked = (exception as? ChatConnection.Failure)?.code in setOf(401, 403)
             if (revoked) {
                 snapshot = null
+                cachedAt = 0L
                 detail = null
+                withContext(Dispatchers.IO) { clearCachedCalendar(context, connection.scope()) }
             }
-            failure = if (revoked) "设备授权不可用，请重新配对。" else "无法刷新 Bot 日程。"
+            failure = when {
+                revoked -> "设备授权不可用，请重新配对。"
+                snapshot != null && cachedAt > 0L -> {
+                    val mins = ((System.currentTimeMillis() - cachedAt) / 60_000L).coerceAtLeast(0L)
+                    if (mins <= 1L) "离线缓存（刚刚更新），暂无法刷新最新日程。"
+                    else "离线缓存（约 $mins 分钟前更新），暂无法刷新最新日程。"
+                }
+                else -> "无法刷新 Bot 日程。"
+            }
         } finally {
             loading = false
         }

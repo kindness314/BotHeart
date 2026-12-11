@@ -4495,11 +4495,81 @@ async function sendChat() {
   input.value = "";
   input.disabled = true;
   const sending = appendChat("bot", "…");
+  const box = $("#chatMessages");
+  const scrollIfBottom = () => {
+    if (box.scrollHeight - box.scrollTop - box.clientHeight < 96) {
+      box.scrollTop = box.scrollHeight;
+    }
+  };
   let replied = false;
   try {
-    const r = await api("/api/chat/test", { method: "POST", body: { text } }, { timeoutMs: 0 });
-    sending.textContent = r.reply || "（空回复）";
-    replied = true;
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = "Bearer " + token;
+    const resp = await fetch("/api/chat/stream", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text }),
+    });
+    if (resp.status === 401) {
+      showLogin();
+      const err = new Error("未授权，请先登录");
+      err.unauthorized = true;
+      throw err;
+    }
+    if (resp.status === 404 || !resp.body) {
+      const r = await api("/api/chat/test", { method: "POST", body: { text } }, { timeoutMs: 0 });
+      sending.textContent = r.reply || "（空回复）";
+      replied = true;
+    } else if (!resp.ok) {
+      let detail = resp.status + " " + resp.statusText;
+      try {
+        const j = await resp.json();
+        if (j && j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+      } catch (_) {}
+      throw new Error(detail);
+    } else {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let acc = "";
+      let done = false;
+      while (true) {
+        const { value, done: streamDone } = await reader.read();
+        if (streamDone) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const raw = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!raw) continue;
+          const ev = JSON.parse(raw);
+          if (ev.type === "delta" && ev.text) {
+            acc += ev.text;
+            sending.textContent = acc;
+            scrollIfBottom();
+          } else if (ev.type === "status") {
+            acc = "";
+            sending.textContent = ev.text || "正在处理…";
+            scrollIfBottom();
+          } else if (ev.type === "replace") {
+            acc = ev.text || "";
+            sending.textContent = acc || "…";
+            scrollIfBottom();
+          } else if (ev.type === "done") {
+            sending.textContent = (ev.reply !== undefined && ev.reply !== "" ? ev.reply : acc) || "（空回复）";
+            scrollIfBottom();
+            done = true;
+            replied = true;
+          } else if (ev.type === "error") {
+            throw new Error(ev.detail || "流式回复失败");
+          }
+        }
+      }
+      if (!done) {
+        sending.textContent = acc || "（空回复）";
+        replied = Boolean(acc);
+      }
+    }
   } catch (e) {
     /* 失败不抹掉这次输入：文本放回输入框，原因与下一步写在 bot 气泡里 */
     sending.textContent = "回复未完成：" + reasonOf(e) + "。输入内容仍可继续修改。";

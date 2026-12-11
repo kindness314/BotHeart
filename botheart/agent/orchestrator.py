@@ -340,12 +340,12 @@ class AgentOrchestrator:
                 await self._advance_inbound(msg.id, phase, 'dispatch_review' if phase == 'dispatching' else 'reply_review')
             log.exception("处理消息失败: %s", redact_secrets(msg.raw_text[:100]))
 
-    async def handle_text(self, text: str) -> str:
+    async def handle_text(self, text: str, *, on_chunk=None) -> str:
         lock = self._channel_locks.setdefault("console:private:console", asyncio.Lock())
         async with lock:
-            return await self._handle_text_locked(text)
+            return await self._handle_text_locked(text, on_chunk=on_chunk)
 
-    async def _handle_text_locked(self, text: str) -> str:
+    async def _handle_text_locked(self, text: str, *, on_chunk=None) -> str:
         """供 Web 测试台 / 控制台使用：返回完整回复文本（不发送）。"""
         text = (text or "")[: settings.max_message_chars]
         msg = ChatMessage(
@@ -365,7 +365,11 @@ class AgentOrchestrator:
         await self._record_channel(msg.channel)
         await self._save_history(msg, "user")
         await self.emotion.observe(text, is_user=True, channel_key=msg.channel.key())
-        result = await self._generate_reply(msg, person)
+        result = (
+            await self._generate_reply(msg, person, on_chunk=on_chunk)
+            if on_chunk is not None
+            else await self._generate_reply(msg, person)
+        )
         if not await self._reply_current(msg):
             return ''
         if result.text and not isinstance(result, _SystemNotice):
@@ -386,7 +390,7 @@ class AgentOrchestrator:
 
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
-        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
+        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None, on_chunk=None,
     ) -> str:
         """Generate a mobile private reply using the device's server-bound identity."""
         lock = self._channel_locks.setdefault(channel.key(), asyncio.Lock())
@@ -418,7 +422,11 @@ class AgentOrchestrator:
                             raise CompanionBusy('Companion attachment expired before message save')
                     await receipt.record('accepted')
             await self.emotion.observe(text, is_user=True, channel_key=channel.key())
-            result = await self._generate_reply(msg, person)
+            result = (
+            await self._generate_reply(msg, person, on_chunk=on_chunk)
+            if on_chunk is not None
+            else await self._generate_reply(msg, person)
+        )
             if not await self._reply_current(msg):
                 return ''
             if result.text and not isinstance(result, _SystemNotice):
@@ -661,7 +669,7 @@ class AgentOrchestrator:
         hist.append(now)
         return 0.0
 
-    async def _generate_reply(self, msg: ChatMessage, person, on_part=None) -> AgentResult:
+    async def _generate_reply(self, msg: ChatMessage, person, on_part=None, on_chunk=None) -> AgentResult:
         """Run the turn and return private notices separately from generated text."""
         token = CURRENT_TURN.set({"status": "正在构建本轮上下文"})
         try:
@@ -669,9 +677,13 @@ class AgentOrchestrator:
             if direct_reply is None:
                 direct_reply = await study_reply(self.db, msg, person.id)
             if direct_reply is not None:
+                if on_chunk is not None:
+                    await on_chunk("replace", direct_reply)
                 if on_part is not None:
                     await on_part(direct_reply)
                 return AgentResult(text=direct_reply, parts=[direct_reply])
+            if on_chunk is not None:
+                return await self._generate_reply_inner(msg, person, on_part, on_chunk=on_chunk)
             return await self._generate_reply_inner(msg, person, on_part)
         except HistoryContextBlocked as exc:
             text = f"对话已暂停：历史上下文未能安全压缩（{exc}）。原文已保留，本轮未生成回复；请检查历史压缩记录。"
@@ -793,7 +805,7 @@ class AgentOrchestrator:
             reading_context=await self._reading_context(channel),
             reading_notes=await self._reading_notes(channel))
 
-    async def _generate_reply_inner(self, msg: ChatMessage, person, on_part=None) -> AgentResult:
+    async def _generate_reply_inner(self, msg: ChatMessage, person, on_part=None, on_chunk=None) -> AgentResult:
         """构建上下文并驱动 LLM（流式 + 工具循环）。
 
         on_part: 可选回调，成句后立即推送（人话化流式）；为 None 时仅累积返回。
@@ -1165,8 +1177,12 @@ class AgentOrchestrator:
                         ):
                             if event == 'content':
                                 round_content.append(payload)
+                                if on_chunk is not None and not round_tools and payload:
+                                    await on_chunk('delta', payload)
                             elif event == 'tool_calls':
                                 round_tools = payload
+                                if on_chunk is not None and round_tools:
+                                    await on_chunk('status', '正在调用工具…')
                     else:
                         async for chunk in _stream_with_initial_retry(
                             lambda: self.llm.stream_chat(
@@ -1176,6 +1192,8 @@ class AgentOrchestrator:
                             retries=retries,
                         ):
                             round_content.append(chunk)
+                            if on_chunk is not None and chunk:
+                                await on_chunk('delta', chunk)
             except ToolCallStreamError as exc:
                 log.warning('跳过不完整的模型工具调用：%s', exc)
                 stop_reason = '模型工具调用不完整'
@@ -1364,11 +1382,14 @@ class AgentOrchestrator:
                     break
                 continue  # 执行工具后重入
             try:
+                raw_round = ''.join(round_content)
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                    reply = await self._finish_work_reply(msg, person, system, ''.join(round_content), evidence, confirmed_writes)
+                    reply = await self._finish_work_reply(msg, person, system, raw_round, evidence, confirmed_writes)
             except TimeoutError:
                 stop_reason = '已达到工具处理时限'
                 break
+            if on_chunk is not None and reply != raw_round:
+                await on_chunk('replace', reply)
             await feed(reply)
             needs_final_answer = False
             break  # 无工具调用：完成
@@ -1390,7 +1411,12 @@ class AgentOrchestrator:
                         retries=1,
                     ):
                         final_content.append(chunk)
-                    final_reply = await self._finish_work_reply(msg, person, system, ''.join(final_content), evidence, confirmed_writes)
+                        if on_chunk is not None and chunk:
+                            await on_chunk('delta', chunk)
+                    raw_final = ''.join(final_content)
+                    final_reply = await self._finish_work_reply(msg, person, system, raw_final, evidence, confirmed_writes)
+                    if on_chunk is not None and final_reply != raw_final:
+                        await on_chunk('replace', final_reply)
             except GuardrailBlocked:
                 raise
             except TimeoutError:

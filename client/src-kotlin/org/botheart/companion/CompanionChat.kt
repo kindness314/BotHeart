@@ -90,6 +90,7 @@ internal data class CompanionChatState(
     val busy: Boolean = false,
     val sending: Boolean = false,
     val openingAttachment: Boolean = false,
+    val loadingOlder: Boolean = false,
     val cachedAt: Long = 0L,
     val restoring: Boolean = false,
     val credentialUnreadable: Boolean = false,
@@ -314,8 +315,11 @@ private fun CompanionConversation(
                     if (state.hasOlder) {
                         item(key = "older") {
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                TextButton(onClick = loadOlder, enabled = !state.busy && recordingControls == null) {
-                                    Text("加载更早的消息")
+                                TextButton(
+                                    onClick = loadOlder,
+                                    enabled = !state.loadingOlder && (!state.busy || state.sending) && recordingControls == null,
+                                ) {
+                                    Text(if (state.loadingOlder) "正在加载更早的消息…" else "加载更早的消息")
                                 }
                             }
                         }

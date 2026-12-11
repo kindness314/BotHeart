@@ -257,6 +257,7 @@ class ComposeActivity : ComponentActivity() {
             busy = session.busy,
             sending = session.sending,
             openingAttachment = session.openingAttachment,
+            loadingOlder = session.loadingOlder,
             cachedAt = session.cachedAt,
             restoring = session.restoring,
             credentialUnreadable = session.credentialUnreadable,

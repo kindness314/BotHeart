@@ -48,6 +48,7 @@ final class ChatSession {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
     private final java.util.concurrent.ExecutorService attachmentWorker = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ExecutorService historyWorker = Executors.newSingleThreadExecutor();
     private final Set<Runnable> observers = new HashSet<>();
     private boolean started;
 
@@ -58,7 +59,7 @@ final class ChatSession {
     String scope;
     String pairCode = "";
     String status = "";
-    boolean busy, sending, openingAttachment;
+    boolean busy, sending, openingAttachment, loadingOlder;
     boolean restoring = true, credentialUnreadable;
     long cachedAt;
     Pending pending;
@@ -89,6 +90,7 @@ final class ChatSession {
         observer.run();
         if (!started) {
             started = true;
+            attachmentWorker.execute(() -> ChatAttachment.pruneViewerCache(context));
             restoreCredential();
         }
     }
@@ -259,7 +261,56 @@ final class ChatSession {
     private void refresh(String readyStatus) { readHistory(null, readyStatus); }
 
     void loadOlder() {
-        if (nextBefore != null) readHistory(nextBefore, PAIRED);
+        if (nextBefore == null || loadingOlder || connection == null || (busy && !sending)) return;
+        var current = connection;
+        var cursor = nextBefore;
+        loadingOlder = true;
+        changed();
+        historyWorker.execute(() -> {
+            try {
+                var response = current.messages(null, cursor);
+                main.post(() -> {
+                    loadingOlder = false;
+                    if (current != connection) {
+                        changed();
+                        return;
+                    }
+                    String identity = response.opt("chat_identity") instanceof String value ? value : "";
+                    if (!current.identity().isEmpty() && !identity.isEmpty() && !current.identity().equals(identity)) {
+                        authorizationLost();
+                        changed();
+                        return;
+                    }
+                    var history = response.optJSONArray("messages");
+                    if (history == null) {
+                        if (!sending) status = pendingStatus("无法读取更早的消息，请重试。");
+                        changed();
+                        return;
+                    }
+                    var page = new ArrayList<Line>(history.length());
+                    for (int index = 0; index < history.length(); index++) {
+                        var row = history.optJSONObject(index);
+                        if (row != null) page.add(new Line(row.optString("id", "legacy-" + index),
+                                "user".equals(row.optString("role")), row.optString("content"),
+                                ChatAttachment.read(row.optJSONArray("attachments"), false), row.optBoolean("attachment_removed")));
+                    }
+                    rows.addAll(0, page);
+                    nextBefore = response.opt("next_before") instanceof String next && !next.isEmpty() ? next : null;
+                    changed();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    loadingOlder = false;
+                    if (current != connection) {
+                        changed();
+                        return;
+                    }
+                    if (codeOf(error) == 401) authorizationLost();
+                    else if (!sending) status = pendingStatus("无法读取更早的消息，请重试。");
+                    changed();
+                });
+            }
+        });
     }
 
     private void readHistory(String before, String readyStatus) {
@@ -697,6 +748,7 @@ final class ChatSession {
         storage = null;
         supportsAttachments = false;
         openingAttachment = false;
+        loadingOlder = false;
         cachedAt = 0L;
         rows.clear();
     }

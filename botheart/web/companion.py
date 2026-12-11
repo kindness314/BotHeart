@@ -12,6 +12,7 @@ from collections import deque
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from io import BytesIO
+from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -62,6 +63,51 @@ class AttachmentUpload(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
     mime: str = Field(min_length=1, max_length=127, pattern=r'^[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+$')
     data: str = Field(min_length=1, max_length=MAX_UPLOAD_BODY)
+
+
+def _attachment_blob_dir(db) -> Path:
+    db_path = getattr(db, 'path', '') or ''
+    if db_path and str(db_path) != ':memory:':
+        return Path(db_path).parent / 'companion_attachments'
+    return Path(settings.data_dir) / 'companion_attachments'
+
+
+def _attachment_blob_path(db, attachment_id: str) -> Path:
+    if not re.fullmatch(r'[0-9a-f]{32}', attachment_id):
+        raise ValueError('Invalid attachment id')
+    return _attachment_blob_dir(db) / f'{attachment_id}.bin'
+
+
+def _write_attachment_blob(db, attachment_id: str, data: bytes) -> None:
+    target = _attachment_blob_path(db, attachment_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix('.tmp')
+    tmp.write_bytes(data)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, target)
+
+
+def _read_attachment_blob(db, attachment_id: str, db_body: bytes | None) -> bytes | None:
+    if db_body:
+        return bytes(db_body)
+    target = _attachment_blob_path(db, attachment_id)
+    if not target.is_file():
+        return None
+    try:
+        return target.read_bytes()
+    except OSError:
+        return None
+
+
+def _unlink_attachment_blobs(db, attachment_ids: list[str]) -> None:
+    for attachment_id in attachment_ids:
+        try:
+            _attachment_blob_path(db, attachment_id).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
 
 
 def _attachment_metadata(data: dict[str, str]) -> dict[str, str]:
@@ -630,9 +676,19 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers['Cache-Control'] = 'no-store'
         return {'study': task}
 
-    async def prune_abandoned_uploads(key: str) -> None:
-        await db.execute('DELETE FROM companion_attachments WHERE channel_key=? AND message_id IS NULL AND created_at<?',
-                         (key, time.time() - ATTACHMENT_UPLOAD_LIFETIME))
+    async def prune_abandoned_uploads(key: str) -> list[str]:
+        cutoff = time.time() - ATTACHMENT_UPLOAD_LIFETIME
+        rows = await db.query(
+            'SELECT id FROM companion_attachments WHERE channel_key=? AND message_id IS NULL AND created_at<?',
+            (key, cutoff),
+        )
+        stale_ids = [row['id'] for row in rows]
+        if stale_ids:
+            await db.execute(
+                'DELETE FROM companion_attachments WHERE channel_key=? AND message_id IS NULL AND created_at<?',
+                (key, cutoff),
+            )
+        return stale_ids
 
     async def attachment_storage(key: str) -> dict:
         row = await db.query_one(
@@ -648,8 +704,10 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         key = channel_of(device).key()
         async with db.transaction():
             await require_authorized(token)
-            await prune_abandoned_uploads(key)
+            stale_ids = await prune_abandoned_uploads(key)
             result = await attachment_storage(key)
+        if stale_ids:
+            await asyncio.to_thread(_unlink_attachment_blobs, db, stale_ids)
         response.headers['Cache-Control'] = 'no-store'
         return result
 
@@ -659,9 +717,16 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         key = channel_of(device).key()
         async with db.transaction():
             await require_authorized(token)
-            await prune_abandoned_uploads(key)
+            stale_ids = await prune_abandoned_uploads(key)
+            sent_rows = await db.query(
+                'SELECT id FROM companion_attachments WHERE channel_key=? AND message_id IS NOT NULL', (key,),
+            )
+            sent_ids = [row['id'] for row in sent_rows]
             await db.execute('DELETE FROM companion_attachments WHERE channel_key=? AND message_id IS NOT NULL', (key,))
             result = await attachment_storage(key)
+        to_unlink = stale_ids + sent_ids
+        if to_unlink:
+            await asyncio.to_thread(_unlink_attachment_blobs, db, to_unlink)
         response.headers['Cache-Control'] = 'no-store'
         return result
 
@@ -688,17 +753,29 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             raise HTTPException(422, '附件名称无效。')
         key = channel_of(device).key()
         item = {'id': uuid4().hex, 'name': name, 'mime': mime}
-        async with db.transaction():
-            await require_authorized(token)
-            await prune_abandoned_uploads(key)
-            storage = await attachment_storage(key)
-            full = storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES
-            if not full:
-                await db.execute(
-                    'INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
-                    (item['id'], key, name, mime, data, len(data), time.time()),
-                )
+        blob_written = False
+        stale_ids: list[str] = []
+        try:
+            await asyncio.to_thread(_write_attachment_blob, db, item['id'], data)
+            blob_written = True
+            async with db.transaction():
+                await require_authorized(token)
+                stale_ids = await prune_abandoned_uploads(key)
+                storage = await attachment_storage(key)
+                full = storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES
+                if not full:
+                    await db.execute(
+                        'INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
+                        (item['id'], key, name, mime, b'', len(data), time.time()),
+                    )
+        except BaseException:
+            if blob_written:
+                await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
+            raise
+        if stale_ids:
+            await asyncio.to_thread(_unlink_attachment_blobs, db, stale_ids)
         if full:
+            await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
             raise HTTPException(413, '附件存储已满。', headers={'X-BotHeart-Error': 'attachment_storage_full'})
         response.headers['Cache-Control'] = 'no-store'
         return item
@@ -715,8 +792,11 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         await require_authorized(token)
         if row is None:
             raise HTTPException(404, '附件不存在。')
+        payload = await asyncio.to_thread(_read_attachment_blob, db, attachment_id, row['body'])
+        if payload is None:
+            raise HTTPException(404, '附件文件不存在。')
         response.headers['Cache-Control'] = 'no-store'
-        return {**{field: row[field] for field in ('id', 'name', 'mime')}, 'data': b64encode(row['body']).decode('ascii')}
+        return {**{field: row[field] for field in ('id', 'name', 'mime')}, 'data': b64encode(payload).decode('ascii')}
 
     @router.delete('/attachments/{attachment_id}', status_code=204)
     async def delete_attachment(attachment_id: AttachmentID, auth=Depends(current_device)):
@@ -729,6 +809,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             )
             if not removed:
                 raise HTTPException(404, '附件不存在或仍在发送。')
+        await asyncio.to_thread(_unlink_attachment_blobs, db, [attachment_id])
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
 
     @router.post('/chat')
@@ -787,24 +868,37 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             attachments = []
             if ids:
                 from botheart.core.chat_attachments import describe_attachment
+                from botheart.guardrails import GuardrailBlocked
 
-                for attachment_id in ids:
-                    item = await db.query_one('SELECT name,mime,body FROM companion_attachments WHERE channel_key=? AND id=? AND request_id=?',
-                                              (channel.key(), attachment_id, receipt.request_id))
+                sem = asyncio.Semaphore(3)
+
+                async def _prepare_one(attachment_id: str) -> Segment:
+                    item = await db.query_one(
+                        'SELECT name,mime,body FROM companion_attachments WHERE channel_key=? AND id=? AND request_id=?',
+                        (channel.key(), attachment_id, receipt.request_id),
+                    )
                     if item is None:
                         raise CompanionBusy('Companion attachment expired before processing')
+                    payload = await asyncio.to_thread(_read_attachment_blob, db, attachment_id, item['body'])
+                    if payload is None:
+                        raise CompanionBusy('Companion attachment blob missing before processing')
                     mime, name = item['mime'], item['name']
-                    try:
-                        context = await describe_attachment(name, mime, item['body'])
-                    except ValueError as error:
-                        context = f'读取失败：{error}'
+                    async with sem:
+                        try:
+                            context = await describe_attachment(name, mime, payload)
+                        except GuardrailBlocked:
+                            raise
+                        except ValueError as error:
+                            context = f'读取失败：{error}'
                     kind = SegmentType.IMAGE if mime.startswith('image/') else (
                         SegmentType.VOICE if mime.startswith('audio/') else SegmentType.FILE)
                     metadata = {'companion_attachment_id': attachment_id, 'name': name, 'mime': mime,
                                 'attachment_context': context}
                     if kind == SegmentType.IMAGE:
-                        metadata['thumbnail'] = await asyncio.to_thread(_thumbnail, item['body'])
-                    attachments.append(Segment(type=kind, data=metadata))
+                        metadata['thumbnail'] = await asyncio.to_thread(_thumbnail, payload)
+                    return Segment(type=kind, data=metadata)
+
+                attachments = list(await asyncio.gather(*(_prepare_one(aid) for aid in ids)))
             await require_authorized(token)
             kwargs = {'receipt': receipt, 'paired_qq': paired_qq}
             if attachments:
