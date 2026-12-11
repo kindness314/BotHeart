@@ -104,18 +104,40 @@ class _Extraction:
     async def render(self) -> str:
         lines = []
         remaining = _MAX_TEXT
-        for part in self.parts:
+        visual_results: dict[int, tuple[str, str] | ValueError] = {}
+        visual_indices = [idx for idx, part in enumerate(self.parts) if isinstance(part, _Visual)]
+        if len(visual_indices) > 1:
+            sem = asyncio.Semaphore(3)
+
+            async def _run_visual(idx: int, visual: _Visual) -> None:
+                async with sem:
+                    try:
+                        visual_results[idx] = await _describe_visual(visual.data)
+                    except GuardrailBlocked:
+                        raise
+                    except ValueError as exc:
+                        visual_results[idx] = exc
+
+            await asyncio.gather(*(_run_visual(idx, self.parts[idx]) for idx in visual_indices))
+        for idx, part in enumerate(self.parts):
             if remaining <= 0:
                 self.note('内容超过长度限制，已截断。')
                 break
             if isinstance(part, _Visual):
-                try:
-                    text, note = await _describe_visual(part.data)
-                except GuardrailBlocked:
-                    raise
-                except ValueError as exc:
-                    self.note(f'{part.label}无法识别（{exc}）')
-                    continue
+                if idx in visual_results:
+                    res = visual_results[idx]
+                    if isinstance(res, ValueError):
+                        self.note(f'{part.label}无法识别（{res}）')
+                        continue
+                    text, note = res
+                else:
+                    try:
+                        text, note = await _describe_visual(part.data)
+                    except GuardrailBlocked:
+                        raise
+                    except ValueError as exc:
+                        self.note(f'{part.label}无法识别（{exc}）')
+                        continue
                 if note:
                     self.note(f'{part.label}：{note}')
                 line = f'【{part.label}】\n{text}'

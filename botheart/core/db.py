@@ -516,11 +516,70 @@ class DB:
                 await _enable_wal(conn)
                 await conn.execute('PRAGMA synchronous=NORMAL')
                 await self._run_migrations(conn, current)
+                async with _immediate_transaction(conn):
+                    await self._ensure_usage_report_requests(conn)
+                await self._attach_reading_corpus(conn)
             except BaseException:
                 await conn.close()
                 raise
             self._conn = conn
         log.info('数据库就绪: %s', self.path)
+
+    async def _attach_reading_corpus(self, conn: aiosqlite.Connection) -> None:
+        """如存在独立阅读语料库 reading_corpus.sqlite3，则透明挂载，保持主库轻量化。"""
+        if not self.path or self.path == ':memory:':
+            return
+        corpus_path = Path(self.path).parent / 'reading_corpus.sqlite3'
+        if not corpus_path.is_file():
+            return
+        try:
+            await conn.execute('ATTACH DATABASE ? AS reading_corpus', (str(corpus_path),))
+        except Exception:
+            log.warning('挂载阅读语料库失败: %s', corpus_path, exc_info=True)
+
+    async def _ensure_usage_report_requests(self, conn: aiosqlite.Connection) -> None:
+        # Keep additive feature tables readable by older releases without a schema version bump.
+        await _execute_schema(conn, '''
+            CREATE TABLE IF NOT EXISTS usage_report_request_grants (device_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS usage_report_requests (
+                id TEXT PRIMARY KEY, channel_key TEXT NOT NULL, person_id TEXT NOT NULL,
+                source_id TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,
+                status TEXT CHECK (status IN ('sent', 'uncertain')),
+                UNIQUE (channel_key, person_id, source_id)
+            );
+            CREATE TABLE IF NOT EXISTS usage_report_request_devices (
+                device_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (device_id, request_id)
+            );
+        ''')
+        await conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS delete_device_usage_report_requests AFTER DELETE ON companion_devices
+            BEGIN
+                DELETE FROM usage_report_request_grants WHERE device_id=OLD.id;
+            END
+        ''')
+        await conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS revoke_device_usage_report_requests AFTER DELETE ON usage_report_request_grants
+            BEGIN
+                DELETE FROM usage_report_request_devices WHERE device_id=OLD.device_id;
+            END
+        ''')
+        for name, event in (
+            ('delete', 'AFTER DELETE ON bindings'),
+            ('change', '''AFTER UPDATE OF platform,external_id,person_id,is_owner ON bindings
+                WHEN OLD.platform IS NOT NEW.platform OR OLD.external_id IS NOT NEW.external_id
+                    OR OLD.person_id IS NOT NEW.person_id OR (OLD.is_owner=1 AND NEW.is_owner IS NOT 1)'''),
+        ):
+            await conn.execute(f'''
+                CREATE TRIGGER IF NOT EXISTS {name}_binding_usage_report_grants {event}
+                BEGIN
+                    DELETE FROM usage_report_request_grants WHERE device_id IN (
+                        SELECT id FROM companion_devices WHERE person_id=OLD.person_id AND (
+                            (OLD.platform='companion' AND channel_id=OLD.external_id)
+                            OR (OLD.is_owner=1 AND platform=OLD.platform AND account=OLD.external_id)
+                        )
+                    );
+                END
+            ''')
 
     async def _run_migrations(self, conn: aiosqlite.Connection, current: int) -> None:
         snapshot_checked = False
@@ -878,6 +937,7 @@ class DB:
                     conn.row_factory = aiosqlite.Row
                     await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
                     await conn.execute('PRAGMA synchronous=NORMAL')
+                    await self._attach_reading_corpus(conn)
                 except BaseException:
                     await conn.close()
                     raise

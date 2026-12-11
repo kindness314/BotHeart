@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from botheart.ysu import timetable
 from botheart.ysu.cas_storage import read_cas_file, save_cas_file
 from botheart.ysu.timetable import report, school_date, text
+from botheart.ysu.go_catalog import parse_operation
 
 if TYPE_CHECKING:
     from requests import Session
@@ -66,6 +67,7 @@ class Query:
     day: date | None = None
     end: date | None = None
     sections: tuple[int, int] = (0, 0)
+    options: tuple[str, ...] = ()
 
 
 def _term(value: str) -> str:
@@ -104,6 +106,9 @@ def parse(args: str) -> Query:
     if len(args) > 180:
         raise ValueError("query arguments are too long")
     action, *words = args.split() or ["help"]
+    if action == 'go':
+        operation, options, page = parse_operation(words)
+        return Query(action, code=operation, options=options, page=page)
     if action in {"help", "gpa", "completion", "warnings", "campuses", "labor", "labor-activities",
                   "innovation-batches", "ecard"} and not words:
         return Query(action)

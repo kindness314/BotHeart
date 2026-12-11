@@ -196,7 +196,8 @@ class QQBotClient:
         return self._session
 
     async def _request(self, method: str, path: str, *, body: dict | None = None,
-                       auth: bool = True, timeout: float = _TIMEOUT_S) -> dict:
+                       auth: bool = True, timeout: float = _TIMEOUT_S,
+                       _retried: bool = False) -> dict:
         """发请求并归一化错误：非 2xx 或响应含 code/err_code 非 0 → QQBotError。"""
         headers = {"Content-Type": "application/json"}
         if auth:
@@ -213,6 +214,10 @@ class QQBotClient:
             raise QQBotError(f"请求 {path} 超时") from exc
         except aiohttp.ClientError as exc:
             raise QQBotError(f"请求 {path} 失败: {exc}") from exc
+        if status == 401 and auth and not _retried:
+            log.warning("QQBot API %s 返回 401，作废令牌并重试一次", path)
+            self.invalidate_token()
+            return await self._request(method, path, body=body, auth=auth, timeout=timeout, _retried=True)
         payload: Any = None
         if text:
             try:

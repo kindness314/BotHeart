@@ -1188,6 +1188,65 @@ class ReadingStore:
             (reflection_id,),
         )
 
+    async def adopted_reflections_fingerprint(self) -> tuple[int, float]:
+        row = await self.db.query_one(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), 0.0) AS latest"
+            " FROM reading_reflections WHERE decision = 'adopt' AND answer != ''"
+        )
+        if not row:
+            return 0, 0.0
+        return int(row["cnt"] or 0), float(row["latest"] or 0.0)
+
+    async def adopted_reflections_for_recall(self) -> list[dict]:
+        """读取全部已采纳且非空的阅读回应，供按话题按需召回缓存使用。"""
+        return await self.db.query(
+            "SELECT id, topic, question, answer, updated_at FROM reading_reflections"
+            " WHERE decision = 'adopt' AND answer != ''"
+            " ORDER BY updated_at DESC, id DESC"
+        )
+
+    async def freshest_reflection(self, *, max_age_hours: int = 72) -> dict | None:
+        """读取最近 max_age_hours 小时内最新一条非空阅读回应（刚写完未审或已采纳），供自然聊起。"""
+        cutoff = time.time() - max(1, int(max_age_hours)) * 3600
+        return await self.db.query_one(
+            "SELECT id, topic, question, answer, status, decision, updated_at FROM reading_reflections"
+            " WHERE (status = 'answered' OR decision = 'adopt') AND answer != '' AND updated_at >= ?"
+            " ORDER BY updated_at DESC, id DESC LIMIT 1",
+            (cutoff,),
+        )
+
+    async def prune_failed_events(self, *, keep_failed: int = 500) -> int:
+        """清理历史离线抽取失败事件噪音，保留全部自主阅读/采纳/审阅事件。"""
+        keep = max(50, int(keep_failed))
+        return await self.db.execute_mod(
+            "DELETE FROM reading_events WHERE kind = 'failed'"
+            " AND id NOT IN (SELECT id FROM reading_events WHERE kind = 'failed' ORDER BY id DESC LIMIT ?)",
+            (keep,),
+        )
+
+    async def archive_stale_observing_candidates(
+        self, *, older_than_days: int = 30, reason: str = "旧候选池长期积压，已收敛归档至阅读回应主线"
+    ) -> int:
+        """把长期积压的 observing 旧候选安全归档为 rejected，不触碰已采纳条目。"""
+        cutoff = time.time() - max(1, int(older_than_days)) * 86400
+        rows = await self.db.query(
+            "SELECT id, revision FROM reading_candidates WHERE status = 'observing' AND updated_at < ?",
+            (cutoff,),
+        )
+        archived = 0
+        for row in rows:
+            try:
+                await self.transition(
+                    row["id"],
+                    to_status=CandidateStatus.REJECTED,
+                    expected_revision=int(row["revision"]),
+                    reason=reason,
+                )
+                archived += 1
+            except (CandidateNotFound, CandidateRevisionConflict, CandidateTransitionError):
+                continue
+        return archived
+
     async def add_event(
         self, *, kind: str, detail: str = "", candidate_id: str = "", work_id: str = ""
     ) -> None:

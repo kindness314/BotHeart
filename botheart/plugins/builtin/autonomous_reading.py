@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 from botheart import config
@@ -22,11 +23,11 @@ def _json(**values) -> str:
 
 async def _material(service, work, source: str, offset: int) -> dict:
     if source == "archive":
-        return read_archive_passage(config.settings.data_dir / "reading-full-round1", work.id, offset)
+        return await asyncio.to_thread(read_archive_passage, config.settings.data_dir / "reading-full-round1", work.id, offset)
     if source == "local":
         if work.text != "user_provided":
             raise ValueError("该书目未授权使用用户自备原文目录")
-        passages, files = load_local_passages_with_sources(config.settings.reading_path, work.id)
+        passages, files = await asyncio.to_thread(load_local_passages_with_sources, config.settings.reading_path, work.id)
         if offset >= len(passages):
             raise ValueError(f"段落序号超出范围，共 {len(passages)} 段")
         return {
@@ -72,8 +73,20 @@ async def _run_reading_action(
         return _json(works=[{"id": w.id, "title": w.title, "author": w.author,
                              "kind": w.kind, "tags": w.tags, "text_policy": w.text}
                             for w in works])
+    if action == "reflections":
+        q = (question or "").strip()
+        if hasattr(service, "search_adopted_reflections"):
+            rows = await service.search_adopted_reflections(q, limit=5)
+        else:
+            rows = await service.store.list_reflections(limit=5, decision="adopt")
+        return _json(reflections=[{
+            "id": r.get("id", ""),
+            "topic": r.get("topic", ""),
+            "question": (r.get("question") or "")[:160],
+            "answer": (r.get("answer") or "")[:360],
+        } for r in rows])
     if action not in {"read", "reflect"}:
-        return _json(error="action 必须是 catalog、read 或 reflect")
+        return _json(error="action 必须是 catalog、read、reflect 或 reflections")
     needs_owner = action == "reflect" or source in {"local", "archive"}
     if needs_owner and not trusted_internal and (ctx.msg is None or not await ctx.is_owner(ctx.msg)):
         return _json(error="仅拥有者可发起阅读反思或读取本地/归档原文")
@@ -118,13 +131,13 @@ async def _run_reading_action(
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["catalog", "read", "reflect"],
-                       "description": "catalog 浏览书目；read 读取材料；reflect 读取材料并保存回应"},
+            "action": {"type": "string", "enum": ["catalog", "read", "reflect", "reflections"],
+                       "description": "catalog 浏览书目；read 读取材料；reflect 读取材料并保存回应；reflections 回顾自己已采纳的往期阅读回应"},
             "work_id": {"type": "string", "description": "书目中的作品 ID"},
             "source": {"type": "string", "enum": ["local", "archive", "viewpoints"],
                        "description": "local 用户材料；archive 既有文本归档；viewpoints 数据库抽取观点"},
             "offset": {"type": "integer", "minimum": 0, "description": "材料序号，从 0 开始"},
-            "question": {"type": "string", "description": "reflect 时可选的问题"},
+            "question": {"type": "string", "description": "reflect 时可选的问题，或 reflections 时的搜索主题"},
         },
         "required": ["action"],
     },

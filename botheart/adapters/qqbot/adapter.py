@@ -18,6 +18,7 @@ import asyncio
 import base64
 import re
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -102,6 +103,7 @@ class QQBotAdapter(Adapter):
         self._quota: dict[tuple[str, str], _InboundQuota] = {}  # (channel_key, msg_id) → 配额
         self._latest_inbound: dict[str, str] = {}  # channel_key → 最近 msg_id
         self._reference_messages: dict[tuple[str, str], str] = {}
+        self._seen_inbound: OrderedDict[tuple[str, str], float] = OrderedDict()  # (channel_key, msg_id) → 首次入站时间
         self._reply_target: ContextVar[tuple[asyncio.Task | None, str, str] | None] = ContextVar(
             "qqbot_reply_target", default=None,
         )
@@ -156,6 +158,7 @@ class QQBotAdapter(Adapter):
                 self._quota.clear()
                 self._latest_inbound.clear()
                 self._reference_messages.clear()
+                self._seen_inbound.clear()
             self._last_error = ""
             await self._start_if_ready()
             log.info("QQ 官方 bot 已按新配置重建（state=%s）", self.state)
@@ -275,6 +278,23 @@ class QQBotAdapter(Adapter):
             mentioned=event_type == "GROUP_AT_MESSAGE_CREATE",
         )
 
+    def _is_duplicate_inbound(self, channel_key: str, msg_id: str, now: float) -> bool:
+        """去重平台重复推送的同一入站 msg_id（600s 窗口 + 上限 2048 条）。"""
+        if not msg_id:
+            return False
+        cutoff = now - 600.0
+        while self._seen_inbound:
+            first_key, first_ts = next(iter(self._seen_inbound.items()))
+            if first_ts < cutoff or len(self._seen_inbound) > 2048:
+                self._seen_inbound.pop(first_key, None)
+            else:
+                break
+        key = (channel_key, msg_id)
+        if key in self._seen_inbound:
+            return True
+        self._seen_inbound[key] = now
+        return False
+
     async def _dispatch_inbound(self, channel: ChatChannel, data: dict, *,
                                 sender_id: str, sender_name: str, mentioned: bool) -> None:
         received_at = data.get("_received_at")
@@ -282,6 +302,9 @@ class QQBotAdapter(Adapter):
             received_at = self._now()
         timestamp = self._parse_timestamp(data.get("timestamp"), received_at)
         msg_id = str(data.get("id") or "")
+        if self._is_duplicate_inbound(channel.key(), msg_id, received_at):
+            log.debug("忽略重复入站 QQ 消息: channel=%s msg_id=%s", channel.key(), msg_id)
+            return
         reference_id = self._scene_index(data, 'msg_idx')
         if msg_id:
             self._track_inbound(channel.key(), msg_id, min(timestamp, received_at), reference_id)

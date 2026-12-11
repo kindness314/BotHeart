@@ -1288,6 +1288,122 @@ class ReadingService:
             return ""
         return _WHITESPACE_RE.sub(" ", summary["content"] or "").strip()
 
+    @staticmethod
+    def _recall_terms(text: str) -> set[str]:
+        terms: set[str] = set()
+        for tok in re.findall(r"[A-Za-z0-9]{2,}|[\u4e00-\u9fff]{2,}", (text or "").lower()):
+            if tok.isascii():
+                terms.add(tok)
+            else:
+                if len(tok) <= 4:
+                    terms.add(tok)
+                for i in range(len(tok) - 1):
+                    terms.add(tok[i:i + 2])
+        return terms
+
+    async def _cached_adopted_reflections(self) -> list[tuple[dict, set[str], set[str]]]:
+        fp = await self.store.adopted_reflections_fingerprint()
+        cache_fp = getattr(self, "_reflection_recall_fp", None)
+        cache_rows = getattr(self, "_reflection_recall_rows", None)
+        if cache_fp == fp and cache_rows is not None:
+            return cache_rows
+        raw_rows = await self.store.adopted_reflections_for_recall()
+        indexed = []
+        for row in raw_rows:
+            topic_terms = self._recall_terms(row.get("topic") or "")
+            body_terms = self._recall_terms(f"{row.get('question') or ''} {row.get('answer') or ''}")
+            indexed.append((row, topic_terms, body_terms))
+        self._reflection_recall_fp = fp
+        self._reflection_recall_rows = indexed
+        return indexed
+
+    async def search_adopted_reflections(self, query: str, *, limit: int = 3) -> list[dict]:
+        """按话题检索已采纳的阅读回应；空查询返回最近几条。"""
+        settings = config.settings
+        if not settings.reading_enabled or not self.store:
+            return []
+        cap = max(1, min(int(limit), 10))
+        indexed = await self._cached_adopted_reflections()
+        if not indexed:
+            return []
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return [row for row, _, _ in indexed[:cap]]
+        q_terms = self._recall_terms(clean_q)
+        if not q_terms:
+            return []
+        scored: list[tuple[float, float, dict]] = []
+        for row, topic_terms, body_terms in indexed:
+            topic_hits = len(q_terms & topic_terms)
+            body_hits = len(q_terms & body_terms)
+            score = topic_hits * 3.0 + body_hits * 1.0
+            if topic_hits >= 1 or body_hits >= 2:
+                scored.append((score, float(row.get("updated_at") or 0.0), row))
+        scored.sort(key=lambda item: (-item[0], -item[1]))
+        return [row for _, _, row in scored[:cap]]
+
+    async def recall_reflections(self, query: str, *, limit: int = 2) -> str:
+        """对话尾置动态上下文：按本轮话题按需唤起 1-2 条已采纳的阅读回应，短寒暄返回空串。"""
+        settings = config.settings
+        if not settings.reading_enabled or not self.store:
+            return ""
+        clean_q = (query or "").strip()
+        if len(clean_q) < 4:
+            return ""
+        q_terms = self._recall_terms(clean_q)
+        if len(q_terms) < 2:
+            return ""
+        indexed = await self._cached_adopted_reflections()
+        if not indexed:
+            return ""
+        scored: list[tuple[float, float, dict]] = []
+        for row, topic_terms, body_terms in indexed:
+            topic_hits = len(q_terms & topic_terms)
+            body_hits = len(q_terms & body_terms)
+            score = topic_hits * 3.5 + body_hits * 1.0
+            # 需要明确命中书名/主题，或至少 3 个重叠双字词，避免无关闲聊乱注入
+            if topic_hits >= 1 or body_hits >= 3:
+                scored.append((score, float(row.get("updated_at") or 0.0), row))
+        if not scored:
+            return ""
+        scored.sort(key=lambda item: (-item[0], -item[1]))
+        lines: list[str] = []
+        for _, _, row in scored[:max(1, min(int(limit), 3))]:
+            topic = _WHITESPACE_RE.sub(" ", (row.get("topic") or "阅读")).strip()[:40]
+            ans = _WHITESPACE_RE.sub(" ", (row.get("answer") or "")).strip()
+            if not ans:
+                continue
+            excerpt = ans[:180] + ("…" if len(ans) > 180 else "")
+            lines.append(f"- 《{topic}》：{excerpt}")
+        return "\n".join(lines)
+
+    async def fresh_reflection_cue(self, channel_key: str, *, max_age_hours: int = 72) -> tuple[str, str]:
+        """取最近刚读完但尚未在该私聊通道提示过的一条阅读感悟，返回 ``(id, 摘要文本)``。"""
+        settings = config.settings
+        if not settings.reading_enabled or not self.store or not channel_key:
+            return "", ""
+        row = await self.store.freshest_reflection(max_age_hours=max_age_hours)
+        if not row:
+            return "", ""
+        rid = str(row.get("id") or "")
+        if not rid:
+            return "", ""
+        kv_key = f"reading:surfaced_reflection:{channel_key}"
+        if await self.db.kv_get(kv_key) == rid:
+            return "", ""
+        topic = _WHITESPACE_RE.sub(" ", (row.get("topic") or "阅读")).strip()[:40]
+        ans = _WHITESPACE_RE.sub(" ", (row.get("answer") or "")).strip()
+        if not ans:
+            return "", ""
+        excerpt = ans[:180] + ("…" if len(ans) > 180 else "")
+        return rid, f"《{topic}》：{excerpt}"
+
+    async def mark_reflection_surfaced(self, channel_key: str, reflection_id: str) -> None:
+        """标记该阅读感悟已在对应私聊通道提供给「心」参考，避免每轮重复提示。"""
+        if not channel_key or not reflection_id:
+            return
+        await self.db.kv_set(f"reading:surfaced_reflection:{channel_key}", reflection_id)
+
     async def _extract(self, work_id: str, index: int, chunk: str) -> tuple[str | None, str]:
         """调一次模型；异常不冒出，转成 ``(None, 原因)`` 让该段作废。"""
         try:

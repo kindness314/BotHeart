@@ -36,6 +36,7 @@ from botheart.life import busy_key, store_busy
 from botheart.mail163 import MailError
 from botheart.plugins.builtin.agenda import change_personal_agenda, read_personal_agenda
 from botheart.schemas.message import ChatChannel, ChannelType, Platform, Segment, SegmentType
+from botheart.web.usage_reports import UsageReportDelivery, UsageRequestPreference, parse_usage_report
 from botheart.ysu import agenda, study
 from botheart.ysu.relay import login_remote
 from botheart.ysu.study import StudyConflict, StudyTasks
@@ -168,6 +169,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
     router = APIRouter(prefix='/companion/v1')
     devices = CompanionDevices(db)
     study_tasks = StudyTasks(db)
+    usage_reports = UsageReportDelivery(db, devices, getattr(scheduler, 'adapters', None))
     exam_cache = study.ExamCache()
     pairing_attempts: deque[tuple[float, str, object]] = deque()
     next_receipt_prune = float('-inf')
@@ -200,6 +202,28 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             (platform, sender, person_id),
         ):
             raise HTTPException(403, '只有 163 邮箱所有者的配对设备可以接收提醒。')
+
+    @router.get('/usage-report-requests')
+    async def list_usage_report_requests(response: Response, auth=Depends(current_device)):
+        response.headers['Cache-Control'] = 'no-store'
+        return await usage_reports.list_requests(auth[0])
+
+    @router.post('/usage-report-requests')
+    async def set_usage_report_requests(body: UsageRequestPreference, response: Response, auth=Depends(current_device)):
+        response.headers['Cache-Control'] = 'no-store'
+        return {'enabled': await usage_reports.set_requests_enabled(auth[0], body.enabled)}
+
+    @router.post('/usage-reports')
+    async def submit_usage_report(request: Request, response: Response, auth=Depends(current_device)):
+        report = await parse_usage_report(request)
+        token, _ = auth
+        status = await usage_reports.deliver(token, report)
+        if status == 'offline' or (status == 'blocked' and report.kind == 'custom'):
+            raise HTTPException(503, '配对 QQ 暂时无法投递，请稍后重试。')
+        if status == 'blocked':
+            raise HTTPException(403, '配对 QQ 私聊当前不允许接收报告。')
+        response.headers['Cache-Control'] = 'no-store'
+        return {'status': status}
 
     @router.get('/mail-alerts')
     async def current_mail_alerts(
