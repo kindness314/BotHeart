@@ -267,6 +267,8 @@ class ComposeActivity : ComponentActivity() {
             cachedAt = session.cachedAt,
             restoring = session.restoring,
             credentialUnreadable = session.credentialUnreadable,
+            recentNotices = session.recentNotices,
+            syncedEmotionLabel = session.syncedEmotionLabel,
             status = session.status.displayChatStatus(),
         )
         draft = session.draft

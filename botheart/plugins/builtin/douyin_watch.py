@@ -221,6 +221,7 @@ async def poll_streak_once(ctx: PluginContext, *, now: float | None = None) -> d
 
 
 async def _loop(ctx: PluginContext) -> None:
+    await asyncio.sleep(3)
     while True:
         try:
             await poll_once(ctx)

@@ -16,7 +16,8 @@ from uuid import uuid4
 import aiosqlite
 
 log = logging.getLogger(__name__)
-_BUSY_TIMEOUT_MS = 5000
+_BUSY_TIMEOUT_MS = 15000
+_WRITE_RETRY_DELAYS = (0.15, 0.4)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS persons (
@@ -501,6 +502,7 @@ class DB:
         self._tx_conn: aiosqlite.Connection | None = None
         self._tx_owner: asyncio.Task[Any] | None = None
         self._tx_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
 
     async def init(self) -> None:
         if self.in_transaction:
@@ -991,30 +993,48 @@ class DB:
     def _transaction_connection(self) -> aiosqlite.Connection | None:
         return self._tx_conn if self.in_transaction else None
 
+    @staticmethod
+    def _is_locked_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return isinstance(exc, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+    async def _run_write(self, op):
+        tx = self._transaction_connection()
+        if tx is not None:
+            return await op(tx, False)
+        async with self._write_lock:
+            for attempt in range(len(_WRITE_RETRY_DELAYS) + 1):
+                try:
+                    return await op(self.conn, True)
+                except sqlite3.OperationalError as exc:
+                    if not self._is_locked_error(exc) or attempt >= len(_WRITE_RETRY_DELAYS):
+                        raise
+                    await asyncio.sleep(_WRITE_RETRY_DELAYS[attempt])
+
     async def execute(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回 lastrowid。"""
-        tx = self._transaction_connection()
-        conn = tx if tx is not None else self.conn
-        cur = await conn.execute(sql, params)
-        if tx is None:
-            await conn.commit()
-        return cur.lastrowid or 0
+        async def _op(conn: aiosqlite.Connection, commit: bool) -> int:
+            cur = await conn.execute(sql, params)
+            if commit:
+                await conn.commit()
+            return cur.lastrowid or 0
+        return await self._run_write(_op)
 
     async def execute_mod(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回受影响行数（条件更新判成败用）。"""
-        tx = self._transaction_connection()
-        conn = tx if tx is not None else self.conn
-        cur = await conn.execute(sql, params)
-        if tx is None:
-            await conn.commit()
-        return cur.rowcount
+        async def _op(conn: aiosqlite.Connection, commit: bool) -> int:
+            cur = await conn.execute(sql, params)
+            if commit:
+                await conn.commit()
+            return cur.rowcount
+        return await self._run_write(_op)
 
     async def execute_many(self, sql: str, seq: list[tuple]) -> None:
-        tx = self._transaction_connection()
-        conn = tx if tx is not None else self.conn
-        await conn.executemany(sql, seq)
-        if tx is None:
-            await conn.commit()
+        async def _op(conn: aiosqlite.Connection, commit: bool) -> None:
+            await conn.executemany(sql, seq)
+            if commit:
+                await conn.commit()
+        await self._run_write(_op)
 
     async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         conn = self._transaction_connection() or self.conn

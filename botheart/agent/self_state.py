@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from datetime import datetime
 
 from botheart.config import settings
+from botheart.core import clock
 from botheart.memory.scope import related_person_ids, visible_channels
 from botheart.guardrails import get_guardrails
 from botheart.schemas.message import Platform
@@ -26,7 +27,7 @@ async def snapshot(orch, person_id: str, channel_key: str, *, workbench_snapshot
         " ORDER BY occurred_at DESC LIMIT 3", params)
     turn = CURRENT_TURN.get()
     state = {
-        "observed_at": datetime.now().astimezone().isoformat(timespec="minutes"),
+        "observed_at": clock.format_readable_ts(clock.now_local().timestamp()),
         "storage": {"raw_messages": messages["total"], "own_sent_messages": messages["self_messages"] or 0,
                     "scope": "当前群聊" if ":group:" in channel_key else "当前身份及已验证关联的私聊",
                     "verified_identity_count": len(await related_person_ids(orch.db, person_id))},

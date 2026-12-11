@@ -28,6 +28,7 @@ final class ChatSession {
     private static ChatSession instance;
 
     record Line(String id, boolean mine, String text, List<ChatAttachment> attachments, boolean attachmentRemoved) {}
+    record SyncNotice(long ts, String source, String text) {}
     record Pending(String id, String draft, List<ChatAttachment> attachments) {
         String text() { return textOf(draft); }
     }
@@ -65,6 +66,7 @@ final class ChatSession {
     long lastSyncedAt;
     long lastPluginNoticeAt;
     String syncedEmotionLabel = "";
+    List<SyncNotice> recentNotices = List.of();
     Pending pending;
     List<Line> rows = new ArrayList<>();
     List<ChatAttachment> staged = List.of();
@@ -328,6 +330,23 @@ final class ChatSession {
         if (!label.isEmpty()) syncedEmotionLabel = label;
         long noticeAt = sync.optLong("last_plugin_notice_at", 0L);
         if (noticeAt > 0L) lastPluginNoticeAt = noticeAt;
+        var arr = sync.optJSONArray("recent_notices");
+        if (arr != null) {
+            var parsed = new ArrayList<SyncNotice>(arr.length());
+            for (int i = 0; i < arr.length(); i++) {
+                var item = arr.optJSONObject(i);
+                if (item != null) {
+                    String text = item.optString("text", "").trim();
+                    if (!text.isEmpty()) {
+                        parsed.add(new SyncNotice(
+                                item.optLong("ts", 0L),
+                                item.optString("source", "插件"),
+                                text));
+                    }
+                }
+            }
+            recentNotices = List.copyOf(parsed);
+        }
     }
 
     void loadOlder() {

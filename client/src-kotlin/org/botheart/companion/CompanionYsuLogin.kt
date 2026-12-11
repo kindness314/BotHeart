@@ -5,6 +5,7 @@ import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,8 +13,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,6 +24,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 internal data class YsuLogin(
@@ -54,59 +56,90 @@ internal fun YsuLoginPanel(
 ) {
     val state = login?.state
     val challenge = login?.takeIf { it.state == "captcha" || it.state == "mfa" }
+    val canStart = state in setOf(null, "idle", "expired", "stale", "failed", "ip_frozen")
+    LaunchedEffect(state) {
+        if (state == "processing") {
+            repeat(15) {
+                delay(2_000)
+                onRefresh()
+            }
+        }
+    }
     val detail = when (state) {
         "captcha" -> "请输入教务系统显示的图形验证码。"
         "mfa" -> if (login?.method == "sms") "请输入学校发送到手机的短信验证码。" else "请输入今日校园提供的验证码。"
-        "processing" -> "教务系统正在处理本次认证。稍后可查看认证状态。"
+        "processing" -> "教务系统正在拉取验证信息，稍候将自动刷新…"
         "ready" -> "认证已完成，可以重新读取考试安排。"
-        "expired", "stale" -> "这次验证已失效。稍后重试读取考试可发起新一轮。"
+        "idle" -> "燕大授权已失效或尚未开始验证，点击下方「重新认证」发起登录。"
+        "expired", "stale" -> "这次验证已失效，点击「重新认证」发起新一轮。"
         "ip_frozen" -> "教务系统暂时限制了服务端出口，教务查询已暂停。待解封并重新登录后恢复。"
-        "failed" -> "本次认证失败。稍后重试，或在服务端重新登录。"
+        "failed" -> "本次认证失败，可点击「重新认证」重试。"
         "unconfigured" -> "服务端尚未启用手机端验证，请先在服务端完成配置。"
         "unavailable" -> "暂时无法读取燕大认证状态。"
-        else -> "考试暂时无法读取。若教务系统要求重新登录，可查看认证状态。"
+        else -> "考试暂时无法读取。若教务系统要求重新登录，可点击「重新认证」。"
     }
     MonitorRow("燕大认证", detail)
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (challenge != null) {
-                var code by remember(challenge.challengeId) { mutableStateOf("") }
-                if (state == "captcha") {
-                    val image = remember(challenge.image) {
-                        runCatching {
-                            val bytes = Base64.decode(challenge.image, Base64.DEFAULT)
-                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                            if (bounds.outWidth !in 1..2048 || bounds.outHeight !in 1..2048) null
-                            else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                        }.getOrNull()
-                    }
-                    if (image != null) {
-                        Surface(color = Color.White, shape = RoundedCornerShape(10.dp)) {
-                            Image(image, contentDescription = "燕大图形验证码", modifier = Modifier.padding(8.dp))
-                        }
+        if (challenge != null) {
+            var code by remember(challenge.challengeId) { mutableStateOf("") }
+            if (state == "captcha") {
+                val image = remember(challenge.image) {
+                    runCatching {
+                        val bytes = Base64.decode(challenge.image, Base64.DEFAULT)
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        if (bounds.outWidth !in 1..2048 || bounds.outHeight !in 1..2048) null
+                        else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    }.getOrNull()
+                }
+                if (image != null) {
+                    Surface(color = Color.White, shape = RoundedCornerShape(10.dp)) {
+                        Image(image, contentDescription = "燕大图形验证码", modifier = Modifier.padding(8.dp))
                     }
                 }
-                OutlinedTextField(
-                    value = code,
-                    onValueChange = { value -> if (value.matches(Regex("[A-Za-z0-9]{0,12}"))) code = value },
-                    label = { Text(if (state == "captcha") "图形验证码" else "验证码") },
-                    enabled = !busy,
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TextButton(enabled = !busy && code.isNotEmpty(), onClick = {
+            }
+            OutlinedTextField(
+                value = code,
+                onValueChange = { value -> if (value.matches(Regex("[A-Za-z0-9]{0,12}"))) code = value },
+                label = { Text(if (state == "captcha") "图形验证码" else "验证码") },
+                enabled = !busy,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            FormActionButton(
+                label = "提交验证码",
+                onClick = {
                     val entered = code
                     code = ""
                     onSubmit(challenge.challengeId, entered)
-                }) { Text("提交验证码") }
-            } else {
-                TextButton(onClick = onRefresh, enabled = !busy) { Text("查看认证状态") }
-                if (state == "ip_frozen") {
-                    TextButton(onClick = onStart, enabled = !busy) { Text("解封后重新认证") }
-                } else {
-                    TextButton(onClick = onRetry, enabled = !busy) { Text("重试读取考试") }
-                }
+                },
+                enabled = !busy && code.isNotEmpty(),
+                primary = true,
+            )
+        } else {
+            if (canStart) {
+                FormActionButton(
+                    label = if (state == "ip_frozen") "解封后重新认证" else "重新认证",
+                    onClick = onStart,
+                    enabled = !busy,
+                    primary = true,
+                )
             }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FormActionButton(
+                    label = "刷新状态",
+                    onClick = onRefresh,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                )
+                FormActionButton(
+                    label = "重试读考试",
+                    onClick = onRetry,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }

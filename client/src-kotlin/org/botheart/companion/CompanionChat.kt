@@ -95,6 +95,8 @@ internal data class CompanionChatState(
     val cachedAt: Long = 0L,
     val restoring: Boolean = false,
     val credentialUnreadable: Boolean = false,
+    val recentNotices: List<ChatSession.SyncNotice> = emptyList(),
+    val syncedEmotionLabel: String = "",
     val status: String = "",
 )
 
@@ -130,6 +132,47 @@ internal fun CompanionChatPage(
     } else {
         CompanionConversation(state, draft, onDraftChange, send, refresh, endCheck, loadOlder, recordingControls, pickAttachment,
             record, openAttachment, voice, toggleVoice, removeAttachment, deleteSentAttachment)
+    }
+}
+
+@Composable
+private fun CrossChannelNoticesStrip(notices: List<ChatSession.SyncNotice>) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val fmt = remember { java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA) }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { expanded = !expanded },
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "近期插件与提醒（${notices.size} 条）",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    if (expanded) "收起" else "展开",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            if (expanded) {
+                notices.forEach { notice ->
+                    val whenText = if (notice.ts() > 0L) fmt.format(java.util.Date(notice.ts())) else "近期"
+                    Text(
+                        "[$whenText · ${notice.source()}] ${notice.text()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -272,6 +315,9 @@ private fun CompanionConversation(
                 "${state.status} 当前显示本地缓存（约 ${mins} 分钟前）。"
             } else state.status
             CompanionStatus(bannerText, state.busy || state.openingAttachment, Modifier.padding(start = 20.dp, top = 12.dp, end = 20.dp))
+        }
+        if (state.recentNotices.isNotEmpty()) {
+            CrossChannelNoticesStrip(state.recentNotices)
         }
         if (count == 0) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {

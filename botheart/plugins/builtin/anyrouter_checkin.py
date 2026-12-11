@@ -138,6 +138,7 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
 
 
 async def _loop(ctx: PluginContext) -> None:
+    await asyncio.sleep(5)
     while True:
         try:
             await poll_once(ctx)
