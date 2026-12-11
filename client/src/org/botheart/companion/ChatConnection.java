@@ -96,6 +96,7 @@ record ChatConnection(String origin, String token, String identity) {
             case "attachments/storage" -> 10_000;
             case "mail-alerts" -> 30_000;
             case "usage-report-requests" -> 10_000;
+            case "bedtime-presence" -> 10_000;
             default -> 180_000;
         });
         connection.setRequestMethod(method);

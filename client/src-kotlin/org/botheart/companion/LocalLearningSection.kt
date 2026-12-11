@@ -40,7 +40,7 @@ internal fun LocalLearningRow(activity: ComponentActivity, store: FocusStore, op
     val scope = rememberCoroutineScope()
 
     MonitorRow("自主学习", "未允许应用累计超过 ${store.studyMinutes()} 分钟时提醒。") {
-        Button(onClick = { error = null; missingPermissions = false; editing = true }) { Text("开始学习") }
+        RowActionButton(label = "开始学习", onClick = { error = null; missingPermissions = false; editing = true }, primary = true)
     }
     if (editing) {
         val minutes = duration.toIntOrNull()?.takeIf { it in 1..1440 }

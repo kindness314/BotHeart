@@ -90,10 +90,9 @@ internal fun CompanionSettingsPage(
                     if (state.status.isNotEmpty()) CompanionStatus(state.status, state.busy)
                 }
                 HorizontalDivider(color = colors.outlineVariant)
-                Column(Modifier.padding(horizontal = 4.dp, vertical = 4.dp)) {
-                    CompanionDouyinRecovery(connection)
-                    CompanionAnyRouterRecovery(connection)
-                }
+                CompanionDouyinRecovery(connection)
+                HorizontalDivider(color = colors.outlineVariant)
+                CompanionAnyRouterRecovery(connection)
             }
             if (state.pending != null) {
                 HorizontalDivider(color = colors.outlineVariant)
@@ -134,13 +133,13 @@ internal fun CompanionSettingsPage(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
-                    TextButton(
+                    RowActionButton(
+                        label = "解除本机配对",
                         onClick = revoke,
                         enabled = !state.busy,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text("解除本机配对", color = if (state.busy) colors.onSurfaceVariant else colors.error)
-                    }
+                        danger = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
@@ -216,7 +215,7 @@ private fun SettingsRow(title: String, detail: String, symbol: CompanionSymbol, 
             Text(title, style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
             Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
-        OutlinedButton(onClick = action) { Text(actionLabel) }
+        RowActionButton(label = actionLabel, onClick = action)
     }
 }
 

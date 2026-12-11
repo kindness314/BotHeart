@@ -174,4 +174,16 @@ final class FocusStore {
     void bedtimeAlert(long measuredThrough) {
         prefs.edit().putLong(BEDTIME_ALERT_AT_KEY, measuredThrough).apply();
     }
+
+    boolean bedtimeQqLinkage() { return prefs.getBoolean("bedtime_qq_linkage", true); }
+
+    void setBedtimeQqLinkage(boolean enabled) {
+        prefs.edit().putBoolean("bedtime_qq_linkage", enabled).apply();
+    }
+
+    long bedtimePresenceLastSync() { return prefs.getLong("bedtime_presence_last_sync", 0L); }
+
+    void setBedtimePresenceLastSync(long epochMs) {
+        prefs.edit().putLong("bedtime_presence_last_sync", epochMs).apply();
+    }
 }

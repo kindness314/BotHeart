@@ -52,8 +52,8 @@ private fun callAnyRouter(
 @Composable
 internal fun CompanionAnyRouterRecovery(connection: ChatConnection) {
     var shown by remember(connection) { mutableStateOf(false) }
-    TextButton(onClick = { shown = true }, modifier = Modifier.heightIn(min = 48.dp)) {
-        Text("恢复 AnyRouter 登录")
+    MonitorRow("AnyRouter 自动签到", "检查签到状态或远程重登") {
+        RowActionButton(label = "管理", onClick = { shown = true })
     }
     if (shown) AnyRouterRecoveryDialog(connection) { shown = false }
 }

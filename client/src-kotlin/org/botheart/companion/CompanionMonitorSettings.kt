@@ -64,16 +64,16 @@ internal fun CompanionStudySettingsPage(
     MonitorPage {
         MonitorSection("学习提醒") {
             MonitorRow("未允许 App 的累计时长", "超过 $savedMinutes 分钟提醒，下次开始学习时生效。") {
-                TextButton(onClick = { draftMinutes = savedMinutes.toString() }) { Text("修改") }
+                RowActionButton(label = "修改", onClick = { draftMinutes = savedMinutes.toString() })
             }
         }
         MonitorSection("复习豁免应用") {
             MonitorRow("AI 例外应用") {
-                TextButton(onClick = { picker = MonitorAppMode.AiExceptions }) { Text("管理") }
+                RowActionButton(label = "管理", onClick = { picker = MonitorAppMode.AiExceptions })
             }
             MonitorDivider()
             MonitorRow("其他例外应用") {
-                TextButton(onClick = { picker = MonitorAppMode.OtherExceptions }) { Text("管理") }
+                RowActionButton(label = "管理", onClick = { picker = MonitorAppMode.OtherExceptions })
             }
             MonitorDivider()
             MonitorRow("例外设置在下次开启复习检测时生效。")
@@ -161,10 +161,14 @@ internal fun CompanionManualModePage(
             }, "所选应用每累计达到一次设定时长，就提醒一次，直到开考或手动停止。")
             MonitorDivider()
             MonitorRow("开考时间", dateLabel) {
-                TextButton(enabled = !active, onClick = {
-                    focus.clearFocus()
-                    pickDate = true
-                }) { Text(if (dateLabel == null) "选择" else "修改") }
+                RowActionButton(
+                    label = if (dateLabel == null) "选择" else "修改",
+                    enabled = !active,
+                    onClick = {
+                        focus.clearFocus()
+                        pickDate = true
+                    },
+                )
             }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
@@ -194,10 +198,14 @@ internal fun CompanionManualModePage(
                 }
             }
             MonitorRow("监测应用", if (apps.isEmpty()) null else "已选择 ${apps.size} 个应用") {
-                TextButton(enabled = !active, onClick = {
-                    focus.clearFocus()
-                    pickApps = true
-                }) { Text(if (apps.isEmpty()) "选择" else "管理") }
+                RowActionButton(
+                    label = if (apps.isEmpty()) "选择" else "管理",
+                    enabled = !active,
+                    onClick = {
+                        focus.clearFocus()
+                        pickApps = true
+                    },
+                )
             }
             Button(
                 onClick = {
@@ -269,11 +277,11 @@ private fun MonitorPermissionsSection(
 ) {
     MonitorSection("系统权限") {
         MonitorRow("使用情况访问", if (permissions.usage) "已授权" else "未授权") {
-            TextButton(onClick = openUsage) { Text(if (permissions.usage) "管理" else "授权") }
+            RowActionButton(label = if (permissions.usage) "管理" else "授权", onClick = openUsage)
         }
         MonitorDivider()
         MonitorRow("检测提醒通知", if (permissions.studyNotifications) "已开启" else "未开启") {
-            TextButton(onClick = openNotifications) { Text(if (permissions.studyNotifications) "管理" else "开启") }
+            RowActionButton(label = if (permissions.studyNotifications) "管理" else "开启", onClick = openNotifications)
         }
         MonitorDivider()
         MonitorOverlayPermission(activity)

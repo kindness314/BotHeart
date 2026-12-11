@@ -50,17 +50,27 @@ public final class FocusService extends Service {
     private final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable pollAgain = this::poll;
     private final Runnable repeatBedtime = this::repeatBedtimeAlert;
+    private final Runnable confirmBedtimeIdle = () -> reportBedtimePresence(System.currentTimeMillis(), true);
     private final BroadcastReceiver clockChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+            String action = intent.getAction();
+            long now = System.currentTimeMillis();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 clearBedtimeAlert();
-                bedtimeResetAt = System.currentTimeMillis();
+                bedtimeResetAt = now;
+                screenOffSinceMs = now;
                 bedtime = null;
                 dismissPopup();
-            }
-            if (Intent.ACTION_TIME_CHANGED.equals(intent.getAction())) {
+                reportBedtimePresence(now, true);
+                scheduleIdleConfirmation(now);
+            } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
+                if (isPhoneActivelyUsed()) {
+                    screenOffSinceMs = 0L;
+                    main.removeCallbacks(confirmBedtimeIdle);
+                    reportBedtimePresence(now, true);
+                }
+            } else if (Intent.ACTION_TIME_CHANGED.equals(action)) {
                 if (manual != null) manual = manual.replay();
-                long now = System.currentTimeMillis();
                 if (study != null && now < study.rule.end()) study = studyTracker(now);
                 clearBedtimeAlert();
                 bedtimeResetAt = now;
@@ -76,6 +86,7 @@ public final class FocusService extends Service {
     private String pendingBedtimeText;
     private String pendingBedtimeId;
     private long bedtimeResetAt;
+    private long screenOffSinceMs;
     private AlertDialog popup;
     private final List<String> popupMessages = new ArrayList<>(3);
     private int foregroundModes;
@@ -175,6 +186,16 @@ public final class FocusService extends Service {
         live.clearBedtimeAlert();
         live.bedtime = null;
         live.poll();
+        live.reportBedtimePresence(System.currentTimeMillis(), true);
+    }
+
+    static void bedtimeLinkageChanged(Context context, boolean enabled) {
+        var store = new FocusStore(context);
+        if (!enabled) {
+            BedtimePresenceReporter.reportDisabled(context, store.bedtimeStart(), store.bedtimeEnd());
+        } else if (live != null) {
+            live.reportBedtimePresence(System.currentTimeMillis(), true);
+        }
     }
 
     static void restoreBedtime(Context context, boolean foreground) {
@@ -429,6 +450,7 @@ public final class FocusService extends Service {
         }
         if (bedtimeWindow != null) {
             next = Math.min(next, now < bedtimeWindow.start() ? bedtimeWindow.start() : bedtimeWindow.end());
+            reportBedtimePresence(now, false);
         }
         if (samples.isEmpty()) {
             main.postDelayed(pollAgain, Math.max(1, next - now));
@@ -517,6 +539,44 @@ public final class FocusService extends Service {
         if (study != null && samples.contains(study) && study.finalSample(until)) finishStudy(FocusStore.ENDED);
         configure(now);
         if (!stopping) main.postDelayed(pollAgain, delay);
+    }
+
+    private boolean isPhoneActivelyUsed() {
+        var power = getSystemService(PowerManager.class);
+        var keyguard = getSystemService(KeyguardManager.class);
+        return power != null && power.isInteractive() && (keyguard == null || !keyguard.isKeyguardLocked());
+    }
+
+    private void scheduleIdleConfirmation(long now) {
+        main.removeCallbacks(confirmBedtimeIdle);
+        if (store == null || !hasMode(BEDTIME) || !store.bedtimeQqLinkage()) return;
+        BedtimeWindow window = bedtimeWindow != null ? bedtimeWindow : store.bedtimeWindow(now);
+        if (BedtimePresenceReporter.inReportingWindow(window, now)) {
+            main.postDelayed(confirmBedtimeIdle, BedtimePresenceReporter.SUPPRESS_AFTER_SEC * 1000L + 5_000L);
+        }
+    }
+
+    private void reportBedtimePresence(long now, boolean force) {
+        if (destroyed || store == null || !hasMode(BEDTIME)) return;
+        BedtimeWindow window = bedtimeWindow != null ? bedtimeWindow : store.bedtimeWindow(now);
+        if (!BedtimePresenceReporter.inReportingWindow(window, now)) return;
+        boolean linkageEnabled = store.bedtimeQqLinkage();
+        if (!linkageEnabled) return;
+        boolean inUse = isPhoneActivelyUsed();
+        if (inUse) {
+            screenOffSinceMs = 0L;
+        } else if (screenOffSinceMs == 0L) {
+            screenOffSinceMs = bedtimeResetAt > 0L ? bedtimeResetAt : now;
+        }
+        BedtimePresenceReporter.reportIfNeeded(
+                this,
+                true,
+                inUse,
+                screenOffSinceMs,
+                store.bedtimeStart(),
+                store.bedtimeEnd(),
+                force
+        );
     }
 
     private boolean canRepeatBedtime(long now) {
@@ -658,6 +718,7 @@ public final class FocusService extends Service {
 
     @Override public void onDestroy() {
         destroyed = true;
+        main.removeCallbacks(confirmBedtimeIdle);
         clearBedtimeAlert();
         dismissPopup();
         if (live == this) {

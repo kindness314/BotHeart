@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
@@ -284,7 +285,7 @@ internal fun CompanionStudyPage(
         if (manualRunning) {
             MonitorSection("考前模式") {
                 MonitorRow("考前检测", if (manualStatus == FocusStore.PENDING) "正在启动检测" else focusTimeRemaining(ui.store.exam(), now)) {
-                    TextButton(onClick = { FocusService.stopManual(activity) }) { Text("停止") }
+                    RowActionButton(label = "停止", onClick = { FocusService.stopManual(activity) }, danger = true)
                 }
             }
         }
@@ -295,37 +296,37 @@ internal fun CompanionStudyPage(
             when {
                 active || starting -> {
                     MonitorRow(ui.store.studySubject(), if (active) focusTimeRemaining(ui.store.studyEnd(), now) else "正在启动检测") {
-                        TextButton(onClick = { StudyMonitor.stop(activity) }) { Text("停止") }
+                        RowActionButton(label = "停止", onClick = { StudyMonitor.stop(activity) }, danger = true)
                     }
                 }
                 restorable -> {
                     val detail = if (localStatus == FocusStore.PERMISSION) "恢复检测前请授予使用情况访问和通知权限。" else "检测已暂停，可以在结束时间前恢复。"
                     MonitorRow(ui.store.studySubject(), detail) {
-                        Column {
-                            TextButton(onClick = { ui.panel.resumeLocal() }, enabled = canActOnTask) { Text("恢复检测") }
-                            TextButton(onClick = { StudyMonitor.stop(activity) }) { Text("停止") }
+                        Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
+                            RowActionButton(label = "恢复检测", onClick = { ui.panel.resumeLocal() }, primary = true, enabled = canActOnTask)
+                            RowActionButton(label = "停止", onClick = { StudyMonitor.stop(activity) }, danger = true)
                         }
                     }
                 }
                 pending && task != null -> {
                     MonitorRow(task.subject(), "待开启 · ${monitorDate(task.endsAt())} 开考") {
-                        Column {
-                            TextButton(onClick = { ui.panel.startCurrent() }, enabled = canActOnTask) { Text("开始检测") }
-                            TextButton(onClick = { ui.panel.endRemote() }, enabled = canActOnTask) { Text("取消任务") }
+                        Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
+                            RowActionButton(label = "开始检测", onClick = { ui.panel.startCurrent() }, primary = true, enabled = canActOnTask)
+                            RowActionButton(label = "取消任务", onClick = { ui.panel.endRemote() }, danger = true, enabled = canActOnTask)
                         }
                     }
                 }
                 startedElsewhere && task != null -> {
                     MonitorRow(task.subject(), "任务已启动 · 此手机当前未检测") {
-                        Column {
-                            TextButton(onClick = { ui.panel.startCurrent() }, enabled = canActOnTask) { Text("在本机继续") }
-                            TextButton(onClick = { ui.panel.endRemote() }, enabled = canActOnTask) { Text("结束任务") }
+                        Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)) {
+                            RowActionButton(label = "在本机继续", onClick = { ui.panel.startCurrent() }, primary = true, enabled = canActOnTask)
+                            RowActionButton(label = "结束任务", onClick = { ui.panel.endRemote() }, danger = true, enabled = canActOnTask)
                         }
                     }
                 }
                 loadingTask -> MonitorLoading("正在检查复习任务…")
                 taskUnavailable -> MonitorRow("无法读取复习任务") {
-                    TextButton(onClick = { ui.panel.refresh() }) { Text("重试") }
+                    RowActionButton(label = "重试", onClick = { ui.panel.refresh() })
                 }
             }
         }
@@ -335,7 +336,7 @@ internal fun CompanionStudyPage(
                 if (!manualRunning) {
                     if (canStartLearning) MonitorDivider()
                     MonitorRow("考前模式", "设置开考时间和监测应用") {
-                        TextButton(onClick = openManualMode) { Text("设置") }
+                        RowActionButton(label = "设置", onClick = openManualMode)
                     }
                 }
             }
@@ -359,7 +360,7 @@ internal fun CompanionStudyPage(
                 connection == null -> MonitorRow("尚未连接", "请在设置中连接 BotHeart 后查看考试。")
                 exams == null && !selection.refreshFailed -> MonitorLoading("正在读取考试安排…")
                 exams == null && login == null -> MonitorRow("暂时无法读取考试安排") {
-                    TextButton(onClick = { reload++ }) { Text("重试") }
+                    RowActionButton(label = "重试", onClick = { reload++ })
                 }
                 exams == null -> Unit
                 exams.isEmpty() -> MonitorRow("暂无考试安排")
@@ -374,10 +375,14 @@ internal fun CompanionStudyPage(
                                 exam.subject,
                                 examSchedule(exam),
                             ) {
-                                OutlinedButton(onClick = {
-                                    selectedId = if (selected) null else exam.id
-                                    selection.error = null
-                                }, enabled = !selection.sending) { Text(if (selected) "取消选择" else "选择") }
+                                RowActionButton(
+                                    label = if (selected) "收起" else "选择",
+                                    onClick = {
+                                        selectedId = if (selected) null else exam.id
+                                        selection.error = null
+                                    },
+                                    enabled = !selection.sending,
+                                )
                             }
                             if (selected) {
                                 val blocked = active || restorable || pending || startedElsewhere
@@ -389,9 +394,12 @@ internal fun CompanionStudyPage(
                                     },
                                     selection.error,
                                 ) {
-                                    Button(onClick = { selectExam(exam.id) }, enabled = !blocked && !selection.sending) {
-                                        Text("开始复习")
-                                    }
+                                    RowActionButton(
+                                        label = "开始复习",
+                                        onClick = { selectExam(exam.id) },
+                                        primary = true,
+                                        enabled = !blocked && !selection.sending,
+                                    )
                                 }
                             }
                         }
@@ -405,7 +413,7 @@ internal fun CompanionStudyPage(
             StudyInboxRow(activity)
             MonitorDivider()
             MonitorRow("检测设置", "管理权限及复习豁免应用") {
-                OutlinedButton(onClick = openStudySettings) { Text("管理") }
+                RowActionButton(label = "管理", onClick = openStudySettings)
             }
         }
     }

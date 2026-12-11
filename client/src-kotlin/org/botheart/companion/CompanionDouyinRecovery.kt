@@ -52,8 +52,8 @@ private fun readRecovery(connection: ChatConnection, action: String?): DouyinRec
 @Composable
 internal fun CompanionDouyinRecovery(connection: ChatConnection) {
     var shown by remember(connection) { mutableStateOf(false) }
-    TextButton(onClick = { shown = true }, modifier = Modifier.heightIn(min = 48.dp)) {
-        Text("恢复抖音登录")
+    MonitorRow("抖音续火花登录", "查看服务端登录状态或扫码恢复") {
+        RowActionButton(label = "管理", onClick = { shown = true })
     }
     if (shown) DouyinRecoveryDialog(connection) { shown = false }
 }

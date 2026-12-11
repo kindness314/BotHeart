@@ -24,6 +24,13 @@ from botheart.config import settings
 from botheart.anyrouter_relay import request_anyrouter_recovery
 from botheart.core.db import loads_json
 from botheart.douyin_recovery import request_recovery
+from botheart.identity.bedtime_presence import (
+    DEFAULT_BEDTIME_END_MIN,
+    DEFAULT_BEDTIME_START_MIN,
+    DEFAULT_SUPPRESS_AFTER_SEC,
+    read_bedtime_presence,
+    record_bedtime_presence,
+)
 from botheart.identity.companion import CompanionBusy, CompanionDevices, CompanionReceipt, prune_companion_receipts
 from botheart.life import busy_key, store_busy
 from botheart.mail163 import MailError
@@ -145,6 +152,16 @@ class BusyInterval(BaseModel):
 class BusySnapshot(BaseModel):
     model_config = ConfigDict(extra='forbid')
     intervals: list[BusyInterval] = Field(max_length=200)
+
+
+class BedtimePresenceReport(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool = Field(default=True, strict=True)
+    in_use: bool = Field(strict=True)
+    screen_off_since: float | None = Field(default=None, ge=0)
+    bedtime_start_min: int = Field(default=DEFAULT_BEDTIME_START_MIN, strict=True, ge=0, le=1439)
+    bedtime_end_min: int = Field(default=DEFAULT_BEDTIME_END_MIN, strict=True, ge=0, le=1439)
+    suppress_after_sec: int = Field(default=DEFAULT_SUPPRESS_AFTER_SEC, strict=True, ge=60, le=3600)
 
 
 def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
@@ -475,6 +492,33 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             await require_authorized(token)
             await db.execute('DELETE FROM kv WHERE key=?', (busy_key(agenda_channel(device)),))
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+
+    @router.get('/bedtime-presence')
+    async def get_bedtime_presence(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        async with db.transaction():
+            await require_authorized(token)
+            state = await read_bedtime_presence(db, agenda_channel(device))
+        response.headers['Cache-Control'] = 'no-store'
+        return {'state': state}
+
+    @router.post('/bedtime-presence')
+    async def report_bedtime_presence(body: BedtimePresenceReport, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        async with db.transaction():
+            await require_authorized(token)
+            state = await record_bedtime_presence(
+                db,
+                agenda_channel(device),
+                enabled=body.enabled,
+                in_use=body.in_use,
+                screen_off_since=body.screen_off_since,
+                bedtime_start_min=body.bedtime_start_min,
+                bedtime_end_min=body.bedtime_end_min,
+                suppress_after_sec=body.suppress_after_sec,
+            )
+        response.headers['Cache-Control'] = 'no-store'
+        return {'state': state}
 
     @router.get('/agenda')
     async def list_agenda(response: Response, auth=Depends(current_device)):

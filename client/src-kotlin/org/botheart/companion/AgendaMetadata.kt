@@ -1,8 +1,12 @@
 package org.botheart.companion
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -10,6 +14,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 
 internal const val DEFAULT_AGENDA_CATEGORY = "个人日程"
 internal val agendaCategories = listOf(
@@ -50,6 +57,33 @@ internal fun <T> AgendaChoice(label: String, choices: List<Pair<T, String>>, ena
     var expanded by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { expanded = true }, enabled = enabled) { Text("$label ▾") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            choices.forEach { (value, text) ->
+                DropdownMenuItem(text = { Text(text) }, onClick = { expanded = false; onSelect(value) })
+            }
+        }
+    }
+}
+
+@Composable
+internal fun <T> AgendaChoiceField(
+    label: String,
+    choices: List<Pair<T, String>>,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onSelect: (T) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier) {
+        OutlinedButton(
+            onClick = { expanded = true },
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = CompanionActionShape,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        ) {
+            Text("$label ▾", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             choices.forEach { (value, text) ->
                 DropdownMenuItem(text = { Text(text) }, onClick = { expanded = false; onSelect(value) })

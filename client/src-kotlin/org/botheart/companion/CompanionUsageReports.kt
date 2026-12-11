@@ -88,41 +88,49 @@ internal fun CompanionUsageReportsPage(
         MonitorSection(if (custom) "自定义总结" else "按日期统计") {
             if (!custom) {
                 MonitorRow("按日期查看用机总结", "包含起止日，最多 56 天") {
-                    TextButton(onClick = { custom = true }) { Text("自定义总结") }
+                    RowActionButton(label = "自定义", onClick = { custom = true })
                 }
             } else {
                 MonitorRow("起始日期", startText) {
-                    TextButton(onClick = { editingStart = true }, enabled = !collecting && delivery != "sending") { Text("选择起始日期") }
+                    RowActionButton(label = "修改", onClick = { editingStart = true }, enabled = !collecting && delivery != "sending")
                 }
                 MonitorRow("结束日期", endText) {
-                    TextButton(onClick = { editingStart = false }, enabled = !collecting && delivery != "sending") { Text("选择结束日期") }
+                    RowActionButton(label = "修改", onClick = { editingStart = false }, enabled = !collecting && delivery != "sending")
                 }
                 val valid = UsageReport.validCustomRange(start, end, today)
                 if (!valid) MonitorRow("请选择有效范围，起止日期均计入，最多 56 天")
                 if (!permissions.usage) MonitorRow("访问 Android 近期用机记录需要授权") {
-                    TextButton(onClick = openUsage) { Text("去授权") }
+                    RowActionButton(label = "去授权", onClick = openUsage)
                 }
                 MonitorRow(if (collecting) "正在读取用机记录" else "应用明细仅在本机查看") {
-                    TextButton(enabled = valid && !collecting && delivery != "sending", onClick = {
-                        collecting = true
-                        collectionFailed = false
-                        customReport = null
-                        delivery = ""
-                        scope.launch {
-                            try {
-                                customReport = withContext(Dispatchers.IO) { UsageReportJob.custom(activity, start, end) }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                collectionFailed = true
-                            } finally {
-                                collecting = false
+                    RowActionButton(
+                        label = "生成总结",
+                        primary = true,
+                        enabled = valid && !collecting && delivery != "sending",
+                        onClick = {
+                            collecting = true
+                            collectionFailed = false
+                            customReport = null
+                            delivery = ""
+                            scope.launch {
+                                try {
+                                    customReport = withContext(Dispatchers.IO) { UsageReportJob.custom(activity, start, end) }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    collectionFailed = true
+                                } finally {
+                                    collecting = false
+                                }
                             }
-                        }
-                    }) { Text("生成总结") }
+                        },
+                    )
                 }
                 if (collectionFailed) MonitorRow("生成失败，请重新生成")
-                TextButton(onClick = { custom = false }) { Text("返回日报与周报") }
+                MonitorDivider()
+                MonitorRow("切换回常规统计") {
+                    RowActionButton(label = "返回", onClick = { custom = false })
+                }
             }
         }
         if (custom) {
@@ -136,31 +144,39 @@ internal fun CompanionUsageReportsPage(
                     else -> if (connection == null) "配对手机后可发送" else "发送汇总和建议"
                 }
                 MonitorRow("QQ 投递", sendStatus) {
-                    TextButton(enabled = connection != null && delivery !in setOf("sending", "sent", "uncertain"), onClick = {
-                        if (connection != null) {
-                            delivery = "sending"
-                            scope.launch {
-                                try {
-                                    delivery = withContext(Dispatchers.IO) {
-                                        UsageReportRequests.send(activity, connection, report)
+                    RowActionButton(
+                        label = if (delivery == "failed") "重试" else "发送到 QQ",
+                        primary = true,
+                        enabled = connection != null && delivery !in setOf("sending", "sent", "uncertain"),
+                        onClick = {
+                            if (connection != null) {
+                                delivery = "sending"
+                                scope.launch {
+                                    try {
+                                        delivery = withContext(Dispatchers.IO) {
+                                            UsageReportRequests.send(activity, connection, report)
+                                        }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        delivery = "failed"
                                     }
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    delivery = "failed"
                                 }
                             }
-                        }
-                    }) { Text(if (delivery == "failed") "重试" else "发送到 QQ") }
+                        },
+                    )
                 }
             }
         }
         if (!custom) MonitorSection("查看报告") {
             MonitorRow(if (weekly) "用机周报" else "用机日报") {
-                TextButton(onClick = {
-                    weekly = !weekly
-                    selectedDate = null
-                }) { Text(if (weekly) "查看日报" else "查看周报") }
+                RowActionButton(
+                    label = if (weekly) "看日报" else "看周报",
+                    onClick = {
+                        weekly = !weekly
+                        selectedDate = null
+                    },
+                )
             }
             if (report == null) {
                 MonitorRow(if (enabled) "报告生成后会显示在这里" else "开启推送后生成报告")
@@ -191,7 +207,7 @@ internal fun CompanionUsageReportsPage(
                     val minutes = row.getInt("minutes")
                     val time = if (minutes == 0) "不足 1 分钟" else duration(minutes)
                     MonitorRow(label, "$time · $category") {
-                        TextButton(onClick = { editingApp = pkg to label }) { Text("改分类") }
+                        RowActionButton(label = "改分类", onClick = { editingApp = pkg to label })
                     }
                 }
             }
@@ -207,17 +223,17 @@ internal fun CompanionUsageReportsPage(
             }
             if (connection == null) MonitorRow("配对手机后可开启 QQ 推送")
             if (!permissions.usage) MonitorRow("使用情况访问") {
-                TextButton(onClick = openUsage) { Text("去授权") }
+                RowActionButton(label = "去授权", onClick = openUsage)
             }
             if (!notify) MonitorRow("用机报告通知") {
-                TextButton(onClick = openNotifications) { Text("去授权") }
+                RowActionButton(label = "去授权", onClick = openNotifications)
             }
             if (enableFailed) MonitorRow("无法开启推送，请检查权限后重试")
             for (week in listOf(false, true)) {
                 val minute = remember(revision, week) { UsageReportJob.minute(activity, week) }
                 MonitorDivider()
                 MonitorRow(if (week) "每周一·上周周报" else "每天·昨日用机日报", LocalTime.ofSecondOfDay(minute * 60L).toString()) {
-                    TextButton(onClick = { editingTime = week }) { Text("修改") }
+                    RowActionButton(label = "修改", onClick = { editingTime = week })
                 }
             }
         }

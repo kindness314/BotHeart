@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta
 from botheart.core.clock import from_ts, to_ts
 from botheart.core.db import DB
 from botheart.core.outbound_history import record_feature_message
+from botheart.identity.bedtime_presence import should_suppress_bedtime_reminder
 from botheart.logging import get_logger
 from botheart.schemas.message import (
     ChannelType,
@@ -389,9 +390,16 @@ class SchedulerService:
                         if not connected:
                             return
                     claim_state = state or claim_state
+                if claim_state == 'unknown' and not origin:
+                    suppressed, suppress_reason = await should_suppress_bedtime_reminder(self.db, channel_key, row, now)
+                    if suppressed:
+                        claim_state = 'skipped'
+                        log.info("早睡提醒联动跳过: id=%s channel=%s reason=%s", task_id, channel_key, suppress_reason)
                 following = None
                 if row['kind'] == 'recurring' and not expired:
                     following = _next_at(row['time_of_day'], row['weekdays'], row['until_date'], now)
+                elif row['kind'] == 'daily' and claim_state == 'skipped' and not expired:
+                    following = _next_at(row['time_of_day'], _EVERY_DAY, row['until_date'], now)
                 defer_finish = retry_offline and claim_state == 'unknown'
                 if not await self._record_occurrence(row, at, now, claim_state, following, defer_finish=defer_finish):
                     return

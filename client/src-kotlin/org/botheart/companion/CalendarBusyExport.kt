@@ -12,11 +12,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -204,22 +204,48 @@ internal fun CalendarBusySection(connection: ChatConnection) {
             if (working) Text("正在更新服务端忙碌时段…", style = MaterialTheme.typography.bodySmall)
             feedback.confirmed?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             feedback.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-            if (granted) {
-                Button(enabled = !working, onClick = {
-                    granted = context.calendarPermissionGranted()
-                    if (granted) CalendarBusyExport.update(context, connection, remove = false)
-                }) { Text("上传忙碌时段") }
-            } else if (denied) {
+            if (denied && !granted) {
                 Text("请在系统设置中允许读取日历。", style = MaterialTheme.typography.bodySmall)
-                TextButton(enabled = !working, onClick = {
-                    appSettings.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
-                }) { Text("应用权限设置") }
-            } else {
-                Button(enabled = !working, onClick = { requestCalendar.launch(Manifest.permission.READ_CALENDAR) }) {
-                    Text("授权读取日历")
-                }
             }
-            OutlinedButton(enabled = !working, onClick = { confirmingClear = true }) { Text("清除已上传时段") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (granted) {
+                    FormActionButton(
+                        label = "上传忙碌时段",
+                        onClick = {
+                            granted = context.calendarPermissionGranted()
+                            if (granted) CalendarBusyExport.update(context, connection, remove = false)
+                        },
+                        primary = true,
+                        enabled = !working,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else if (denied) {
+                    FormActionButton(
+                        label = "应用权限设置",
+                        onClick = {
+                            appSettings.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
+                        },
+                        primary = true,
+                        enabled = !working,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    FormActionButton(
+                        label = "授权读取日历",
+                        onClick = { requestCalendar.launch(Manifest.permission.READ_CALENDAR) },
+                        primary = true,
+                        enabled = !working,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                FormActionButton(
+                    label = "清除已上传",
+                    onClick = { confirmingClear = true },
+                    primary = false,
+                    enabled = !working,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
     if (confirmingClear) {

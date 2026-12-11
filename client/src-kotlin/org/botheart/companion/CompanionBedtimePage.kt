@@ -74,6 +74,7 @@ internal fun CompanionBedtimePage(
 ) {
     val store = remember(activity) { FocusStore(activity) }
     var state by remember(store) { mutableStateOf(bedtimeState(store)) }
+    var qqLinkage by remember(store) { mutableStateOf(store.bedtimeQqLinkage()) }
     var message by remember { mutableStateOf<String?>(null) }
     var editing by rememberSaveable { mutableStateOf(false) }
     var settings by remember { mutableStateOf(BedtimeSettings.read(store)) }
@@ -117,15 +118,29 @@ internal fun CompanionBedtimePage(
                 message,
             ) {
                 if (state.enabled && state.status == FocusStore.INTERRUPTED) {
-                    TextButton(onClick = {
-                        FocusService.restoreBedtime(activity, true)
-                        update()
-                    }) { Text("重试") }
+                    RowActionButton(
+                        label = "重试",
+                        onClick = {
+                            FocusService.restoreBedtime(activity, true)
+                            update()
+                        },
+                    )
                 }
             }
             MonitorDivider()
             MonitorRow("监测时段和提醒阈值") {
-                TextButton(onClick = { editing = true }) { Text("修改") }
+                RowActionButton(label = "修改", onClick = { editing = true })
+            }
+            MonitorDivider()
+            MonitorRow(
+                "联动 QQ 早睡提醒",
+                "在睡前时段仅同步亮屏/息屏状态。息屏满 10 分钟后停掉当晚后续 QQ 固定早睡提醒；若再次亮屏使用则自动恢复，断网时保守照常提醒。",
+            ) {
+                Switch(checked = qqLinkage, onCheckedChange = { enabled ->
+                    qqLinkage = enabled
+                    store.setBedtimeQqLinkage(enabled)
+                    FocusService.bedtimeLinkageChanged(activity, enabled)
+                })
             }
         }
         ReminderPermissionsSection(activity, permissions, openUsage)
@@ -249,11 +264,7 @@ internal fun ReminderPermissionsSection(activity: ComponentActivity, permissions
 @Composable
 private fun ReminderPermissionRow(title: String, detail: String, allowed: Boolean, open: () -> Unit) {
     MonitorRow(title, detail, Modifier.clickable(role = Role.Button, onClick = open)) {
-        Text(
-            if (allowed) "已授权 · 管理" else "去授权",
-            color = MaterialTheme.colorScheme.primary,
-            style = MaterialTheme.typography.labelLarge,
-        )
+        RowActionButton(label = if (allowed) "管理" else "去授权", onClick = open)
     }
 }
 

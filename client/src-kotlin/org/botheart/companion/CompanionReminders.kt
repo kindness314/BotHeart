@@ -43,7 +43,7 @@ internal fun CompanionRemindersPage(
                 bedtimeStatus == FocusStore.INTERRUPTED -> "提醒已中断"
                 else -> "已开启"
             }) {
-                OutlinedButton(onClick = openBedtime) { Text("设置") }
+                RowActionButton(label = "设置", onClick = openBedtime)
             }
             MonitorDivider()
             MonitorRow("163 新邮件", detail = when {
@@ -51,7 +51,7 @@ internal fun CompanionRemindersPage(
                 !mailPermission -> "通知权限已关闭"
                 else -> mailCheck
             }) {
-                OutlinedButton(onClick = openMail) { Text("管理") }
+                RowActionButton(label = "管理", onClick = openMail)
             }
         }
         ReminderPermissionsSection(activity, permissions, openUsage)
@@ -76,17 +76,20 @@ internal fun CompanionMailAlertsPage(activity: ComponentActivity, paired: Boolea
             if (!paired) MonitorRow("配对邮箱所有者的设备后可开启。")
             if (!canNotify) {
                 MonitorRow("通知权限已关闭") {
-                    TextButton(onClick = openNotifications) { Text("管理权限") }
+                    RowActionButton(label = "去开启", onClick = openNotifications)
                 }
             }
             if (scheduleFailed) MonitorRow("无法安排后台检查，请重试。")
             if (enabled && canNotify) {
                 MonitorRow("手动检查") {
-                    TextButton(onClick = { scheduleFailed = !MailAlertJob.checkNow(activity) }) { Text("立即检查") }
+                    RowActionButton(label = "立即检查", onClick = { scheduleFailed = !MailAlertJob.checkNow(activity) })
                 }
             }
             MonitorRow("后台检查") {
-                TextButton(
+                RowActionButton(
+                    label = if (enabled) "关闭提醒" else "开启提醒",
+                    primary = !enabled,
+                    danger = enabled,
                     enabled = enabled || (paired && canNotify),
                     onClick = {
                         scheduleFailed = false
@@ -96,7 +99,7 @@ internal fun CompanionMailAlertsPage(activity: ComponentActivity, paired: Boolea
                             scheduleFailed = !MailAlertJob.enable(activity)
                         }
                     },
-                ) { Text(if (enabled) "关闭邮件提醒" else "开启邮件提醒") }
+                )
             }
         }
     }

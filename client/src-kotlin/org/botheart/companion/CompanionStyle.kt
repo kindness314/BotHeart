@@ -9,12 +9,18 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -38,6 +44,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -134,6 +141,80 @@ private val CompanionShapes = Shapes(
 )
 
 internal val CompanionCardShape = RoundedCornerShape(24.dp)
+internal val CompanionActionShape = RoundedCornerShape(12.dp)
+
+@Composable
+internal fun RowActionButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+) {
+    val colors = MaterialTheme.colorScheme
+    val sizing = modifier.widthIn(min = 84.dp).height(40.dp)
+    val padding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+    if (primary) {
+        Button(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = sizing,
+            shape = CompanionActionShape,
+            contentPadding = padding,
+            colors = if (danger) ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)
+            else ButtonDefaults.buttonColors(),
+        ) {
+            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = sizing,
+            shape = CompanionActionShape,
+            contentPadding = padding,
+            border = BorderStroke(1.dp, if (danger && enabled) colors.error.copy(alpha = 0.55f) else colors.outline),
+            colors = if (danger) ButtonDefaults.outlinedButtonColors(contentColor = colors.error)
+            else ButtonDefaults.outlinedButtonColors(),
+        ) {
+            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+internal fun FormActionButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+) {
+    val sizing = modifier.height(48.dp)
+    val padding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+    if (primary) {
+        Button(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = sizing,
+            shape = CompanionActionShape,
+            contentPadding = padding,
+        ) {
+            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = sizing,
+            shape = CompanionActionShape,
+            contentPadding = padding,
+        ) {
+            Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
 
 @Composable
 internal fun CompanionTheme(
