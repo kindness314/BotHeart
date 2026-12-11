@@ -11,6 +11,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from botheart.core.clock import from_ts
+from botheart.core.outbound_history import record_safe_plugin_event
 from botheart.mail163 import (
     RECENT_WINDOW, Account, Mailbox, MailError, Message, Reference, Snapshot,
     configured_account, connect, message_id_digest,
@@ -475,6 +476,22 @@ async def _run(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     return _HELP
 
 
+_SAFE_ACTION_LABELS = {
+    '最近': '查看最近邮件列表',
+    '搜索': '搜索邮件',
+    '待处理': '查看待处理邮件',
+    '分类预览': '查看邮件分类预览',
+    '打开': '查看一封邮件详情',
+    '等回复': '标记邮件等待回复',
+    '跟进状态': '查看邮件跟进状态',
+    '取消跟进': '取消邮件跟进',
+    '草稿': '整理邮件回复草稿',
+    '截止': '从邮件提取截止事项',
+    '确认截止': '确认登记邮件截止日程',
+    '帮助': '查看邮箱命令帮助',
+}
+
+
 # Apply the complete private-channel check ourselves so rejected uses get no plugin reply.
 @plugin.command('邮箱', description='指定 QQ 拥有者私聊的 163 邮箱')
 async def command(ctx: PluginContext, msg: ChatMessage, _args: str) -> None:
@@ -484,8 +501,10 @@ async def command(ctx: PluginContext, msg: ChatMessage, _args: str) -> None:
     try:
         if not await _authorized(ctx, msg):
             return
+        raw_arg = command_parts[1] if len(command_parts) == 2 else ''
+        action = raw_arg.split(maxsplit=1)[0] if raw_arg.strip() else '帮助'
         try:
-            response = await _run(ctx, msg, command_parts[1] if len(command_parts) == 2 else '')
+            response = await _run(ctx, msg, raw_arg)
         except MailError as exc:
             response = str(exc)
         except Exception:
@@ -493,6 +512,13 @@ async def command(ctx: PluginContext, msg: ChatMessage, _args: str) -> None:
             response = '邮箱操作暂时无法完成，请检查服务配置或稍后重试。'
         if response and await _authorized(ctx, msg):
             await ctx.reply(msg, response, record_history=False)
+            action_label = _SAFE_ACTION_LABELS.get(action, '使用邮箱功能')
+            await record_safe_plugin_event(
+                getattr(ctx, 'db', None),
+                msg.channel,
+                'mail163',
+                f'主人刚通过 /邮箱 执行了「{action_label}」（为保护隐私，邮件内容未保存）',
+            )
     except Exception:
         # The known command is consumed even if verification or delivery fails.
         return

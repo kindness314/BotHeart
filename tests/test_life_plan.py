@@ -59,8 +59,8 @@ async def test_life_commands_use_the_same_tasks_and_prepare_opt_in_digest(tmp_pa
         async def owner(message):
             return message.sender_id == 'owner'
 
-        async def reply(message, text, *, record_history):
-            assert message is msg and record_history is False
+        async def reply(message, text, *, record_history=True):
+            assert message is msg and record_history is True
             replies.append(text)
 
         ctx = SimpleNamespace(db=db, scheduler=scheduler, msg=msg, is_owner=owner, reply=reply, send_permission=None)

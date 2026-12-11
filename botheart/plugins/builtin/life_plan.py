@@ -176,7 +176,7 @@ async def command(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
     except (ValueError, OverflowError) as error:
         text = str(error)
     if await ctx.is_owner(msg):
-        await ctx.reply(msg, text, record_history=False)
+        await ctx.reply(msg, text)
 
 
 async def _prepare_briefs(ctx, now):

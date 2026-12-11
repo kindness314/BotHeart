@@ -24,6 +24,7 @@ from botheart import mail_alerts
 from botheart.config import settings
 from botheart.anyrouter_relay import request_anyrouter_recovery
 from botheart.core.db import loads_json
+from botheart.core.outbound_history import list_recent_safe_plugin_events
 from botheart.douyin_recovery import request_recovery
 from botheart.identity.bedtime_presence import (
     DEFAULT_BEDTIME_END_MIN,
@@ -319,6 +320,68 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers['Cache-Control'] = 'no-store'
         return {'token': token, 'chat_identity': _chat_identity(device)}
 
+    async def _build_sync_state(device: dict, channel_key: str) -> dict:
+        from botheart.memory.experience import redact_secrets
+
+        now = time.time()
+        paired_key = f"{device['platform']}:private:{device['account']}"
+        channels = list(dict.fromkeys([paired_key, channel_key]))
+        emotion_label = ''
+        emotion_desc = ''
+        emo_engine = getattr(orchestrator, 'emotion', None)
+        if emo_engine is not None:
+            try:
+                if hasattr(emo_engine, '_load'):
+                    await emo_engine._load(paired_key)
+                state = emo_engine.get_state(paired_key)
+                emotion_label = str(getattr(state, 'label', '') or '')
+                emotion_desc = str(state.describe()) if hasattr(state, 'describe') else ''
+            except Exception:
+                log.debug('读取 Companion 同步情绪失败', exc_info=True)
+        ph = ','.join('?' for _ in channels)
+        qq_row = await db.query_one(
+            "SELECT MAX(ts) AS last_ts FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0",
+            (paired_key,),
+        )
+        notice_rows = await db.query(
+            f"SELECT origin, content, ts FROM messages WHERE channel_key IN ({ph}) AND role='assistant' "
+            "AND COALESCE(recalled_at,0)=0 AND origin IN ('plugin','reminder','proactive') AND ts>=? "
+            "ORDER BY ts DESC, rowid DESC LIMIT 8",
+            (*channels, now - 24 * 3600),
+        )
+        origin_labels = {'plugin': '插件', 'reminder': '提醒', 'proactive': '主动联系'}
+        notices: list[dict] = []
+        for r in notice_rows:
+            preview = ' '.join(redact_secrets((r.get('content') or '').strip()).split())[:120]
+            if not preview:
+                continue
+            notices.append({
+                'ts': int(float(r.get('ts') or 0) * 1000),
+                'source': origin_labels.get(str(r.get('origin') or ''), '插件'),
+                'text': preview,
+            })
+        safe_events = await list_recent_safe_plugin_events(db, channels, since_ts=now - 24 * 3600, limit=5)
+        for ev in safe_events:
+            summary = str(ev.get('summary') or '').strip()
+            if summary:
+                notices.append({
+                    'ts': int(float(ev.get('ts') or 0) * 1000),
+                    'source': str(ev.get('plugin') or '插件'),
+                    'text': summary[:120],
+                })
+        notices.sort(key=lambda item: item['ts'], reverse=True)
+        notices = notices[:5]
+        paired_last_ts = int(float(qq_row['last_ts']) * 1000) if qq_row and qq_row.get('last_ts') else 0
+        last_notice_ts = notices[0]['ts'] if notices else 0
+        return {
+            'emotion_label': emotion_label,
+            'emotion_desc': emotion_desc,
+            'paired_qq_last_at': paired_last_ts,
+            'last_plugin_notice_at': last_notice_ts,
+            'recent_notices': notices,
+            'server_ts': int(now * 1000),
+        }
+
     @router.get('/messages')
     async def messages(
         response: Response, auth=Depends(current_device),
@@ -380,6 +443,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 row['attachment_removed'] = True
         response.headers['Cache-Control'] = 'no-store'
         result['messages'] = list(reversed(rows))
+        if before is None:
+            result['sync_state'] = await _build_sync_state(device, channel_key)
         return result
 
     @router.get('/study')

@@ -112,7 +112,7 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
         if result_date != today:
             return result
         try:
-            await ctx.send_text(channel, format_checkin_notice(result), record_history=False)
+            await ctx.send_text(channel, format_checkin_notice(result))
         except GuardrailBlocked:
             raise
         except Exception:
@@ -127,7 +127,7 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
     problem_key = f"{today}:{status}"
     if (await ctx.db.kv_get(_KV_NOTIFIED_PROBLEM)) != problem_key:
         try:
-            await ctx.send_text(channel, format_checkin_notice(result), record_history=False)
+            await ctx.send_text(channel, format_checkin_notice(result))
         except GuardrailBlocked:
             raise
         except Exception:
@@ -170,7 +170,7 @@ async def cmd_anyrouter(ctx: PluginContext, msg: ChatMessage, args: str) -> None
             await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
         reply = format_checkin_notice(result)
     try:
-        await ctx.reply(msg, reply, record_history=False)
+        await ctx.reply(msg, reply)
     except (PluginSendError, PermissionError):
         raise StopProcessing from None
 

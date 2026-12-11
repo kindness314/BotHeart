@@ -59,9 +59,12 @@ final class ChatSession {
     String scope;
     String pairCode = "";
     String status = "";
-    boolean busy, sending, openingAttachment, loadingOlder;
+    boolean busy, sending, openingAttachment, loadingOlder, silentRefreshing;
     boolean restoring = true, credentialUnreadable;
     long cachedAt;
+    long lastSyncedAt;
+    long lastPluginNoticeAt;
+    String syncedEmotionLabel = "";
     Pending pending;
     List<Line> rows = new ArrayList<>();
     List<ChatAttachment> staged = List.of();
@@ -260,6 +263,73 @@ final class ChatSession {
 
     private void refresh(String readyStatus) { readHistory(null, readyStatus); }
 
+    void refreshIfStale(long maxAgeMs) {
+        if (connection == null || busy || sending || restoring || silentRefreshing) return;
+        if (pending != null) {
+            refresh();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (lastSyncedAt > 0L && now - lastSyncedAt < maxAgeMs) return;
+        var current = connection;
+        silentRefreshing = true;
+        historyWorker.execute(() -> {
+            try {
+                var response = current.messages(null, null);
+                main.post(() -> {
+                    silentRefreshing = false;
+                    if (current != connection || busy || sending || pending != null) return;
+                    String identity = response.opt("chat_identity") instanceof String value ? value : "";
+                    if (!current.identity().isEmpty() && !identity.isEmpty() && !current.identity().equals(identity)) {
+                        authorizationLost();
+                        changed();
+                        return;
+                    }
+                    var history = response.optJSONArray("messages");
+                    if (history == null) return;
+                    var page = new ArrayList<Line>(history.length());
+                    for (int index = 0; index < history.length(); index++) {
+                        var row = history.optJSONObject(index);
+                        if (row != null) page.add(new Line(row.optString("id", "legacy-" + index),
+                                "user".equals(row.optString("role")), row.optString("content"),
+                                ChatAttachment.read(row.optJSONArray("attachments"), false), row.optBoolean("attachment_removed")));
+                    }
+                    boolean rowsChanged = !page.equals(rows);
+                    if (rowsChanged) {
+                        rows = page;
+                        nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
+                        saveCachedHistory();
+                    }
+                    supportsAttachments = response.optBoolean("supports_attachments");
+                    supportsAttachmentStorage = response.optBoolean("supports_attachment_storage");
+                    supportsVoiceTranscription = response.opt("supports_voice_transcription") instanceof Boolean enabled ? enabled : null;
+                    maxTextChars = Math.max(1, Math.min(4000, response.optInt("max_text_chars", DEFAULT_TEXT_LIMIT)));
+                    applySyncState(response);
+                    changed();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    silentRefreshing = false;
+                    if (current != connection) return;
+                    if (codeOf(error) == 401) {
+                        authorizationLost();
+                        changed();
+                    }
+                });
+            }
+        });
+    }
+
+    private void applySyncState(JSONObject response) {
+        lastSyncedAt = System.currentTimeMillis();
+        var sync = response.optJSONObject("sync_state");
+        if (sync == null) return;
+        String label = sync.optString("emotion_label", "");
+        if (!label.isEmpty()) syncedEmotionLabel = label;
+        long noticeAt = sync.optLong("last_plugin_notice_at", 0L);
+        if (noticeAt > 0L) lastPluginNoticeAt = noticeAt;
+    }
+
     void loadOlder() {
         if (nextBefore == null || loadingOlder || connection == null || (busy && !sending)) return;
         var current = connection;
@@ -357,8 +427,12 @@ final class ChatSession {
                         "user".equals(row.optString("role")), row.optString("content"),
                         ChatAttachment.read(row.optJSONArray("attachments"), false), row.optBoolean("attachment_removed")));
             }
-            if (before == null) rows = page;
-            else rows.addAll(0, page);
+            if (before == null) {
+                rows = page;
+                applySyncState(response);
+            } else {
+                rows.addAll(0, page);
+            }
             saveCachedHistory();
             nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
             supportsAttachments = response.optBoolean("supports_attachments");
@@ -594,6 +668,7 @@ final class ChatSession {
                 }
                 var stickers = ChatAttachment.read(response.optJSONArray("reply_attachments"), false);
                 if (!stickers.isEmpty()) rows.add(new Line("stickers-" + sent.id(), false, "", stickers, false));
+                lastSyncedAt = System.currentTimeMillis();
                 saveCachedHistory();
             }
         }, error -> {

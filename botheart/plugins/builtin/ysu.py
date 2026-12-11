@@ -102,7 +102,7 @@ async def _reply(ctx: PluginContext, msg: ChatMessage, query: Query, args: str) 
     if not await _authorized(ctx, msg):
         raise StopProcessing
     try:
-        await ctx.reply(msg, output, record_history=False)
+        await ctx.reply(msg, output)
     except (PluginSendError, PermissionError):
         # The loader must consume the turn even when delivery could not be confirmed.
         raise StopProcessing from None

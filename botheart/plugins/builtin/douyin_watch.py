@@ -143,7 +143,7 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> str:
         previous_alert = await ctx.db.kv_get(_KV_ALERT_STATE) or ""
         if previous_alert != state:
             try:
-                await ctx.send_text(channel, _alert_message(state), record_history=False)
+                await ctx.send_text(channel, _alert_message(state))
             except GuardrailBlocked:
                 raise
             except Exception:
@@ -161,7 +161,6 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> str:
             await ctx.send_text(
                 channel,
                 "✅ 抖音登录已恢复（原账号与消息页正常；不会自动补发消息）。",
-                record_history=False,
             )
         except GuardrailBlocked:
             raise
@@ -194,7 +193,7 @@ async def poll_streak_once(ctx: PluginContext, *, now: float | None = None) -> d
 
     if status in _STREAK_DONE_STATUSES:
         try:
-            await ctx.send_text(channel, format_streak_notice(result), record_history=False)
+            await ctx.send_text(channel, format_streak_notice(result))
         except GuardrailBlocked:
             raise
         except Exception:
@@ -211,7 +210,7 @@ async def poll_streak_once(ctx: PluginContext, *, now: float | None = None) -> d
     problem_key = f"{today}:{status}"
     if (await ctx.db.kv_get(_KV_STREAK_NOTIFIED_PROBLEM)) != problem_key:
         try:
-            await ctx.send_text(channel, format_streak_notice(result), record_history=False)
+            await ctx.send_text(channel, format_streak_notice(result))
         except GuardrailBlocked:
             raise
         except Exception:
@@ -259,7 +258,7 @@ async def cmd_douyin(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
                     lines.append(format_streak_notice(st))
             reply = "\n".join(lines)
     try:
-        await ctx.reply(msg, reply, record_history=False)
+        await ctx.reply(msg, reply)
     except (PluginSendError, PermissionError):
         raise StopProcessing from None
 

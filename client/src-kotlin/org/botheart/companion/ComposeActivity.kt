@@ -158,11 +158,17 @@ class ComposeActivity : ComponentActivity() {
         UsageReportJob.restore(this)
         UsageReportRequests.restore(this)
         usageRequestPoll = lifecycleScope.launch(Dispatchers.IO) {
+            var tick = 0
             while (isActive) {
                 UsageReportRequests.poll(applicationContext)
+                if (tick > 0 && tick % 6 == 0 && destination == Destination.Chat) {
+                    runOnUiThread { session.refreshIfStale(25_000L) }
+                }
+                tick++
                 delay(5_000)
             }
         }
+        session.refreshIfStale(15_000L)
         FocusService.reconcile(this)
         readPermissions()
     }
