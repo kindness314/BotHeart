@@ -392,6 +392,12 @@ public final class ChatSession {
             }
             recentNotices = List.copyOf(parsed);
         }
+        String topNotice = recentNotices.isEmpty() ? "" : recentNotices.get(0).text();
+        settings.edit()
+                .putString("widget_emotion", syncedEmotionLabel)
+                .putString("widget_notice", topNotice)
+                .apply();
+        CompanionWidgetProvider.requestUpdate(context);
     }
 
     void loadOlder() {

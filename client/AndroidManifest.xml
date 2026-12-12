@@ -31,7 +31,31 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
+        <activity android:name=".QuickActionActivity" android:exported="true"
+            android:excludeFromRecents="true" android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="botheart" android:host="action" />
+            </intent-filter>
+        </activity>
+        <receiver android:name=".CompanionWidgetProvider" android:exported="false" android:label="BotHeart · 心">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/companion_widget_info" />
+        </receiver>
+        <service android:name=".BedtimeTileService" android:exported="true"
+            android:icon="@drawable/heartbeat" android:label="BotHeart 睡前守护"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <provider android:name=".ChatAttachmentProvider"
             android:authorities="${applicationId}.chat.files" android:exported="false"
             android:grantUriPermissions="true">

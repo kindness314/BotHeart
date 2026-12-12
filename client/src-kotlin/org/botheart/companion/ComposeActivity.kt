@@ -224,6 +224,14 @@ class ComposeActivity : ComponentActivity() {
                 destination = Destination.Bedtime
                 directOpen++
             }
+            section == "calendar" -> {
+                destination = Destination.Calendar
+                directOpen++
+            }
+            section == "chat" -> {
+                destination = Destination.Chat
+                directOpen++
+            }
             section == "usage-daily" || section == "usage-weekly" -> {
                 destination = Destination.UsageReports
                 usageWeekly = section == "usage-weekly"

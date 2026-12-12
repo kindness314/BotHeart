@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_description">BotHeart 今日日程、情绪与一键报入睡快捷微件</string>
+    <string name="shortcut_sleep_short">我睡了</string>
+    <string name="shortcut_sleep_long">告诉心我睡了（停今夜催睡）</string>
+    <string name="shortcut_chat_short">和心私聊</string>
+    <string name="shortcut_chat_long">打开 BotHeart 私聊</string>
+    <string name="shortcut_calendar_short">今日日程</string>
+    <string name="shortcut_calendar_long">查看今日课表与日程</string>
+</resources>

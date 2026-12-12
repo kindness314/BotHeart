@@ -77,6 +77,13 @@ final class BedtimePresenceReporter {
         enqueueLatest(context.getApplicationContext(), false, true, 0L, startMin, endMin);
     }
 
+    /** 桌面微件 / 小爱捷径 / NFC 床头贴一键报入睡：立刻上报已息屏超过静默阈值，停掉今夜后续固定催睡。 */
+    static void reportSleepNow(Context context, int startMin, int endMin) {
+        long nowMs = System.currentTimeMillis();
+        long backdatedOffMs = nowMs - (SUPPRESS_AFTER_SEC + 15L) * 1000L;
+        enqueueLatest(context.getApplicationContext(), true, false, backdatedOffMs, startMin, endMin);
+    }
+
     private static void enqueueLatest(
             Context app,
             boolean enabled,

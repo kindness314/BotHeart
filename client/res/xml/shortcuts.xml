@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="botheart_sleep_now"
+        android:enabled="true"
+        android:icon="@drawable/heartbeat"
+        android:shortcutShortLabel="@string/shortcut_sleep_short"
+        android:shortcutLongLabel="@string/shortcut_sleep_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="botheart://action/sleep"
+            android:targetPackage="org.botheart.companion"
+            android:targetClass="org.botheart.companion.QuickActionActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="botheart_open_chat"
+        android:enabled="true"
+        android:icon="@drawable/heartbeat"
+        android:shortcutShortLabel="@string/shortcut_chat_short"
+        android:shortcutLongLabel="@string/shortcut_chat_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="botheart://action/chat"
+            android:targetPackage="org.botheart.companion"
+            android:targetClass="org.botheart.companion.QuickActionActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="botheart_open_calendar"
+        android:enabled="true"
+        android:icon="@drawable/heartbeat"
+        android:shortcutShortLabel="@string/shortcut_calendar_short"
+        android:shortcutLongLabel="@string/shortcut_calendar_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="botheart://action/calendar"
+            android:targetPackage="org.botheart.companion"
+            android:targetClass="org.botheart.companion.QuickActionActivity" />
+    </shortcut>
+</shortcuts>

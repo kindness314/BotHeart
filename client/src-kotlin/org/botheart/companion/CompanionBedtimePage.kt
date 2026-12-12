@@ -144,6 +144,29 @@ internal fun CompanionBedtimePage(
             }
         }
         ReminderPermissionsSection(activity, permissions, openUsage)
+        MonitorSection("HyperOS / 小爱 / NFC 联动") {
+            MonitorRow(
+                "我准备睡了（立刻停今夜催睡）",
+                "立刻告诉心你已准备入睡，停掉当晚后续 QQ 固定早睡提醒。",
+            ) {
+                RowActionButton(label = "报入睡", onClick = {
+                    BedtimePresenceReporter.reportSleepNow(activity, store.bedtimeStart(), store.bedtimeEnd())
+                    CompanionWidgetProvider.requestUpdate(activity)
+                    android.widget.Toast.makeText(activity, "已告诉心你准备睡了，今晚不再催睡", android.widget.Toast.LENGTH_SHORT).show()
+                })
+            }
+            MonitorDivider()
+            MonitorRow(
+                "小爱捷径 / NFC 床头贴深链",
+                "链接：botheart://action/sleep（也可在桌面添加「BotHeart · 心」微件，或在控制中心添加「睡前守护」磁贴）。",
+            ) {
+                RowActionButton(label = "复制链接", onClick = {
+                    val clip = activity.getSystemService(android.content.ClipboardManager::class.java)
+                    clip?.setPrimaryClip(android.content.ClipData.newPlainText("BotHeart Sleep", "botheart://action/sleep"))
+                    android.widget.Toast.makeText(activity, "已复制 botheart://action/sleep", android.widget.Toast.LENGTH_SHORT).show()
+                })
+            }
+        }
     }
     if (editing) {
         BedtimeSettingsDialog(settings, dismiss = { editing = false }) { start, end, minutes ->
