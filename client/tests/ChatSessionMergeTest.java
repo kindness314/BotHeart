@@ -25,4 +25,15 @@ public final class ChatSessionMergeTest {
         var merged = ChatSession.mergeLatestPage(existing, latest);
         assertEquals(latest, merged);
     }
+
+    @Test
+    public void appliesStreamingDeltaAndReplaceEvents() {
+        String text = ChatSession.applyStreamEvent("", "delta", "你好");
+        text = ChatSession.applyStreamEvent(text, "delta", "，我在");
+        assertEquals("你好，我在", text);
+        text = ChatSession.applyStreamEvent(text, "replace", "修正后的回复");
+        assertEquals("修正后的回复", text);
+        text = ChatSession.applyStreamEvent(text, "status", "正在调用工具…");
+        assertEquals("修正后的回复", text);
+    }
 }

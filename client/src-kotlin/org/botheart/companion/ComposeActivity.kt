@@ -149,6 +149,7 @@ class ComposeActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        session.setForeground(true)
         session.attach(chatChanged)
     }
 
@@ -183,6 +184,7 @@ class ComposeActivity : ComponentActivity() {
         attachmentPreview = null
         dismissRecording()
         voice.stop()
+        session.setForeground(false)
         session.detach(chatChanged)
         super.onStop()
     }
@@ -262,6 +264,8 @@ class ComposeActivity : ComponentActivity() {
             checking = session.canCheckPending(),
             busy = session.busy,
             sending = session.sending,
+            streamingText = session.streamingText,
+            streamingStatus = session.streamingStatus,
             openingAttachment = session.openingAttachment,
             loadingOlder = session.loadingOlder,
             cachedAt = session.cachedAt,
@@ -544,6 +548,7 @@ class ComposeActivity : ComponentActivity() {
                                                 voice.stop()
                                                 session.send()
                                             },
+                                            stopGenerating = session::stopGenerating,
                                             recordingControls = if (recordingPanel) ({
                                                 ChatRecordingPanel(recording, ::startRecording, ::finishRecording, ::dismissRecording)
                                             }) else null,

@@ -90,6 +90,8 @@ internal data class CompanionChatState(
     val checking: Boolean = false,
     val busy: Boolean = false,
     val sending: Boolean = false,
+    val streamingText: String = "",
+    val streamingStatus: String = "",
     val openingAttachment: Boolean = false,
     val loadingOlder: Boolean = false,
     val cachedAt: Long = 0L,
@@ -106,6 +108,7 @@ internal fun CompanionChatPage(
     draft: String,
     onDraftChange: (String) -> Unit,
     send: () -> Unit,
+    stopGenerating: () -> Unit = {},
     recordingControls: (@Composable () -> Unit)?,
     pickAttachment: (String) -> Unit,
     record: () -> Unit,
@@ -130,7 +133,7 @@ internal fun CompanionChatPage(
     } else if (state.connection == null) {
         CompanionPairingPage(state, pairCode, onPairCodeChange, pair, openSettings, retryCredential)
     } else {
-        CompanionConversation(state, draft, onDraftChange, send, refresh, endCheck, loadOlder, recordingControls, pickAttachment,
+        CompanionConversation(state, draft, onDraftChange, send, stopGenerating, refresh, endCheck, loadOlder, recordingControls, pickAttachment,
             record, openAttachment, voice, toggleVoice, removeAttachment, deleteSentAttachment)
     }
 }
@@ -264,6 +267,7 @@ private fun CompanionConversation(
     draft: String,
     onDraftChange: (String) -> Unit,
     send: () -> Unit,
+    stopGenerating: () -> Unit,
     refresh: () -> Unit,
     endCheck: () -> Unit,
     loadOlder: () -> Unit,
@@ -286,7 +290,8 @@ private fun CompanionConversation(
     val canAdd = editing && state.supportsAttachments && state.staged.size < ChatAttachment.MAX_COUNT
     BackHandler(enabled = showAttachments && canAdd) { showAttachments = false }
     val pending = state.pending?.takeIf { state.checking }
-    val count = state.rows.size + (if (pending == null) 0 else 1) + (if (state.hasOlder) 1 else 0)
+    val showStreaming = state.sending && (state.streamingText.isNotEmpty() || state.streamingStatus.isNotEmpty())
+    val count = state.rows.size + (if (pending == null) 0 else 1) + (if (showStreaming) 1 else 0) + (if (state.hasOlder) 1 else 0)
     val list = rememberLazyListState()
     val showScrollBottom by remember(count) {
         derivedStateOf {
@@ -296,14 +301,17 @@ private fun CompanionConversation(
     }
     var viewedCount by rememberSaveable(state.scope) { mutableIntStateOf(0) }
     var viewedTail by rememberSaveable(state.scope) { mutableStateOf<String?>(null) }
-    val tail = pending?.let { "pending-${it.id()}" } ?: state.rows.lastOrNull()?.id()
-    LaunchedEffect(count, tail) {
+    val tail = if (showStreaming) "streaming-${pending?.id() ?: "live"}"
+        else pending?.let { "pending-${it.id()}" } ?: state.rows.lastOrNull()?.id()
+    LaunchedEffect(count, tail, state.streamingText.length) {
+        val latestVisible = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         if (tail != viewedTail) {
-            val latestVisible = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             if (count > 0 && (viewedCount == 0 || latestVisible >= viewedCount - 1 || pending != null)) {
                 list.scrollToItem(count - 1)
             }
             viewedTail = tail
+        } else if (showStreaming && count > 0 && latestVisible >= count - 2) {
+            list.scrollToItem(count - 1)
         }
         viewedCount = count
     }
@@ -384,6 +392,15 @@ private fun CompanionConversation(
                                 scope = state.scope)
                         }
                     }
+                    if (showStreaming) {
+                        item(key = "streaming-reply") {
+                            val label = if (state.streamingStatus.isNotBlank())
+                                "$CHAT_ASSISTANT_NAME · ${state.streamingStatus}"
+                            else "$CHAT_ASSISTANT_NAME · 正在回复"
+                            val bodyText = state.streamingText.ifEmpty { state.streamingStatus.ifEmpty { "…" } }
+                            ChatBubble(false, label, bodyText, emptyList(), false, openAttachment, voice, toggleVoice)
+                        }
+                    }
                 }
                 if (showScrollBottom) {
                     SmallFloatingActionButton(
@@ -441,7 +458,7 @@ private fun CompanionConversation(
             }
         }
         ChatComposer(
-            draft, onDraftChange, state.maxTextChars, editing, state.staged.isNotEmpty(), state.supportsAttachments, canAdd,
+            draft, onDraftChange, state.maxTextChars, editing, state.sending, state.staged.isNotEmpty(), state.supportsAttachments, canAdd,
             attachmentsExpanded = showAttachments && canAdd,
             toggleAttachments = {
                 focus.clearFocus()
@@ -452,6 +469,7 @@ private fun CompanionConversation(
                 showAttachments = false
                 send()
             },
+            stopGenerating = stopGenerating,
         )
         if (recordingControls != null) {
             recordingControls()
@@ -687,9 +705,9 @@ private fun ChatAttachmentButton(label: String, icon: CompanionSymbol, activate:
 
 @Composable
 private fun ChatComposer(
-    draft: String, changeDraft: (String) -> Unit, maxTextChars: Int, enabled: Boolean, hasAttachments: Boolean,
+    draft: String, changeDraft: (String) -> Unit, maxTextChars: Int, enabled: Boolean, sending: Boolean, hasAttachments: Boolean,
     supportsAttachments: Boolean, canAdd: Boolean, attachmentsExpanded: Boolean,
-    toggleAttachments: () -> Unit, onInputFocus: () -> Unit, send: () -> Unit,
+    toggleAttachments: () -> Unit, onInputFocus: () -> Unit, send: () -> Unit, stopGenerating: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val tooLong = Character.codePointCount(draft, 0, draft.length) > maxTextChars
@@ -742,16 +760,30 @@ private fun ChatComposer(
                     }
                 },
             )
-            IconButton(
-                onClick = send,
-                enabled = canSend,
-                modifier = Modifier.size(48.dp).semantics { contentDescription = "发送消息" },
-            ) {
-                Box(
-                    Modifier.size(36.dp).background(if (canSend) colors.primary else colors.surfaceContainerHigh, CircleShape),
-                    contentAlignment = Alignment.Center,
+            if (sending) {
+                IconButton(
+                    onClick = stopGenerating,
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "停止生成" },
                 ) {
-                    CompanionIcon(CompanionSymbol.Send, if (canSend) colors.onPrimary else colors.onSurfaceVariant, Modifier.size(22.dp))
+                    Box(
+                        Modifier.size(36.dp).background(colors.errorContainer, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CompanionIcon(CompanionSymbol.Stop, colors.onErrorContainer, Modifier.size(20.dp))
+                    }
+                }
+            } else {
+                IconButton(
+                    onClick = send,
+                    enabled = canSend,
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "发送消息" },
+                ) {
+                    Box(
+                        Modifier.size(36.dp).background(if (canSend) colors.primary else colors.surfaceContainerHigh, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CompanionIcon(CompanionSymbol.Send, if (canSend) colors.onPrimary else colors.onSurfaceVariant, Modifier.size(22.dp))
+                    }
                 }
             }
         }

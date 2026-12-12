@@ -103,6 +103,7 @@ public final class FocusService extends Service {
         manager.createNotificationChannel(new NotificationChannel(MONITOR, "后台运行状态", NotificationManager.IMPORTANCE_LOW));
         manager.createNotificationChannel(new NotificationChannel(ALERT, "学习与作息提醒", NotificationManager.IMPORTANCE_HIGH));
         MailAlertJob.createChannel(manager);
+        ChatReplyReceiver.createChannel(manager);
         for (String retired : new String[]{"bedtime_alert", "study_inbox"}) {
             if (manager.getNotificationChannel(retired) != null) manager.deleteNotificationChannel(retired);
         }

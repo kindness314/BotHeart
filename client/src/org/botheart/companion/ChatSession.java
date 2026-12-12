@@ -13,7 +13,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -72,7 +75,13 @@ public final class ChatSession {
     List<ChatAttachment> staged = List.of();
     boolean supportsAttachments;
     boolean supportsAttachmentStorage;
+    boolean supportsStreaming;
     Boolean supportsVoiceTranscription;
+    String streamingText = "";
+    String streamingStatus = "";
+    private volatile boolean foreground;
+    private final AtomicBoolean streamCancelled = new AtomicBoolean(false);
+    private final AtomicReference<HttpsURLConnection> activeStreamConn = new AtomicReference<>(null);
     int maxTextChars = DEFAULT_TEXT_LIMIT;
     String nextBefore;
     AttachmentStorage storage;
@@ -101,6 +110,37 @@ public final class ChatSession {
     }
 
     void detach(Runnable observer) { observers.remove(observer); }
+
+    void setForeground(boolean active) {
+        foreground = active;
+        if (active) ChatReplyReceiver.cancelNotification(context);
+    }
+
+    static void notifyExternalMessage() {
+        var current = instance;
+        if (current != null) current.main.post(() -> current.refreshIfStale(0L));
+    }
+
+    static String applyStreamEvent(String current, String type, String text) {
+        String base = current == null ? "" : current;
+        String piece = text == null ? "" : text;
+        if ("delta".equals(type)) return base + piece;
+        if ("replace".equals(type)) return piece;
+        return base;
+    }
+
+    void stopGenerating() {
+        if (!sending) return;
+        streamCancelled.set(true);
+        var conn = activeStreamConn.getAndSet(null);
+        if (conn != null) {
+            historyWorker.execute(() -> {
+                try { conn.disconnect(); } catch (Exception ignored) { }
+            });
+        }
+        streamingStatus = "正在停止生成…";
+        changed();
+    }
 
     void retryCredential() {
         if (!busy && credentialUnreadable) restoreCredential();
@@ -308,6 +348,7 @@ public final class ChatSession {
                     }
                     supportsAttachments = response.optBoolean("supports_attachments");
                     supportsAttachmentStorage = response.optBoolean("supports_attachment_storage");
+                    supportsStreaming = response.optBoolean("supports_streaming");
                     supportsVoiceTranscription = response.opt("supports_voice_transcription") instanceof Boolean enabled ? enabled : null;
                     maxTextChars = Math.max(1, Math.min(4000, response.optInt("max_text_chars", DEFAULT_TEXT_LIMIT)));
                     applySyncState(response);
@@ -460,6 +501,7 @@ public final class ChatSession {
             nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
             supportsAttachments = response.optBoolean("supports_attachments");
             supportsAttachmentStorage = response.optBoolean("supports_attachment_storage");
+            supportsStreaming = response.optBoolean("supports_streaming");
             supportsVoiceTranscription = response.opt("supports_voice_transcription") instanceof Boolean enabled ? enabled : null;
             maxTextChars = Math.max(1, Math.min(4000, response.optInt("max_text_chars", DEFAULT_TEXT_LIMIT)));
             if (checking == null) {
@@ -637,11 +679,16 @@ public final class ChatSession {
         var current = connection;
         String owner = scope;
         boolean canDeleteUploads = supportsAttachmentStorage;
+        boolean useStream = supportsStreaming;
         var sent = new Pending(UUID.randomUUID().toString(), draft, staged);
         pending = sent;
         draft = "";
         staged = List.of();
         sending = true;
+        streamingText = "";
+        streamingStatus = "";
+        streamCancelled.set(false);
+        activeStreamConn.set(null);
         perform("正在等待 BotHeart 回复…", () -> {
             savePending(sent, sent.attachments().isEmpty());
             var uploaded = new ArrayList<ChatAttachment>(sent.attachments().size());
@@ -664,7 +711,33 @@ public final class ChatSession {
             }
             JSONObject response;
             try {
-                response = current.call("POST", "chat", body);
+                if (useStream) {
+                    try {
+                        response = current.callStream("chat/stream", body, event -> {
+                            String type = event.optString("type", "");
+                            String piece = event.optString("text", "");
+                            main.post(() -> {
+                                if (!sending || streamCancelled.get()) return;
+                                if ("delta".equals(type) || "replace".equals(type)) {
+                                    streamingText = applyStreamEvent(streamingText, type, piece);
+                                    streamingStatus = "";
+                                    changed();
+                                } else if ("status".equals(type)) {
+                                    streamingStatus = piece;
+                                    changed();
+                                }
+                            });
+                        }, streamCancelled, activeStreamConn::set);
+                    } catch (ChatConnection.Failure failure) {
+                        if (failure.code == 404 && !streamCancelled.get()) {
+                            response = current.call("POST", "chat", body);
+                        } else {
+                            throw failure;
+                        }
+                    }
+                } else {
+                    response = current.call("POST", "chat", body);
+                }
             } catch (Exception failure) {
                 if (canDeleteUploads && (failure instanceof ChatConnection.NotSent || explicitlyRejected(failure))) {
                     discardUploads(current, uploaded);
@@ -678,6 +751,9 @@ public final class ChatSession {
             }
             return new Posted(response, uploaded);
         }, posted -> {
+            streamingText = "";
+            streamingStatus = "";
+            activeStreamConn.set(null);
             var response = posted.response();
             var outcome = resolve(pending, response, true);
             if (outcome == ChatReceipt.UNCONFIRMED) status = UNCONFIRMED;
@@ -686,8 +762,12 @@ public final class ChatSession {
                 var attachments = ChatAttachment.read(response.optJSONArray("attachments"), false);
                 if (attachments.isEmpty()) attachments = posted.attachments().stream().map(ChatAttachment::remoteOnly).toList();
                 rows.add(new Line("sent-" + sent.id(), true, sent.text(), attachments, false));
-                if (response.opt("reply") instanceof String reply && !reply.isBlank()) {
-                    rows.add(new Line("reply-" + sent.id(), false, reply, List.of(), false));
+                String replyText = response.opt("reply") instanceof String reply && !reply.isBlank() ? reply : "";
+                if (!replyText.isEmpty()) {
+                    rows.add(new Line("reply-" + sent.id(), false, replyText, List.of(), false));
+                    if (!foreground) {
+                        ChatReplyReceiver.notifyReply(context, sent.text(), replyText);
+                    }
                 }
                 var stickers = ChatAttachment.read(response.optJSONArray("reply_attachments"), false);
                 if (!stickers.isEmpty()) rows.add(new Line("stickers-" + sent.id(), false, "", stickers, false));
@@ -695,8 +775,14 @@ public final class ChatSession {
                 saveCachedHistory();
             }
         }, error -> {
+            streamingText = "";
+            streamingStatus = "";
+            activeStreamConn.set(null);
             int code = codeOf(error);
-            if (error instanceof TrackingNotSaved) {
+            if (error instanceof ChatConnection.StreamCancelled) {
+                status = "已停止生成，正在同步对话…";
+                main.post(() -> refresh("已停止生成"));
+            } else if (error instanceof TrackingNotSaved) {
                 restorePendingDraft(sent, "无法保存发送记录，消息尚未发送。请重试。");
             } else if (error instanceof UploadFailed upload) {
                 var cause = (Exception) upload.getCause();
@@ -865,7 +951,13 @@ public final class ChatSession {
         staged = List.of();
         studyFromSend = null;
         supportsAttachmentStorage = false;
+        supportsStreaming = false;
         supportsVoiceTranscription = null;
+        streamingText = "";
+        streamingStatus = "";
+        streamCancelled.set(false);
+        activeStreamConn.set(null);
+        ChatReplyReceiver.cancelNotification(context);
         maxTextChars = DEFAULT_TEXT_LIMIT;
         nextBefore = null;
         storage = null;

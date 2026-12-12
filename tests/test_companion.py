@@ -1027,3 +1027,133 @@ async def test_usage_report_requests_succeeds_with_device_id_and_ysu_login_resum
     finally:
         ysu_plugin._auth_paused = False
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_companion_chat_stream_emits_ndjson_events_and_receipt(tmp_path):
+    import json
+
+    db = DB(tmp_path / 'stream.db')
+    await db.init()
+    try:
+        headers = await owner_headers(db, 'owner')
+
+        async def streaming_handler(channel, person_id, text, *, receipt=None, paired_qq=None, on_chunk=None):
+            assert text == '你好呀'
+            assert on_chunk is not None
+            if receipt is not None:
+                await receipt.record('accepted')
+            await on_chunk('status', '正在调用工具…')
+            await on_chunk('delta', '你好')
+            await on_chunk('delta', '，我在。')
+            return '你好，我在。'
+
+        async with companion_client(db, streaming_handler) as client:
+            meta = (await client.get('/companion/v1/messages', headers=headers)).json()
+            assert meta['supports_streaming'] is True
+
+            req_id = str(uuid4())
+            resp = await client.post(
+                '/companion/v1/chat/stream',
+                headers=headers,
+                json={'text': '你好呀', 'request_id': req_id},
+            )
+            assert resp.status_code == 200
+            assert resp.headers['content-type'].startswith('application/x-ndjson')
+            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+            assert events[0] == {'type': 'status', 'text': '正在调用工具…'}
+            assert events[1] == {'type': 'delta', 'text': '你好'}
+            assert events[2] == {'type': 'delta', 'text': '，我在。'}
+            assert events[-1]['type'] == 'done'
+            assert events[-1]['reply'] == '你好，我在。'
+            assert events[-1]['receipt'] == {'request_id': req_id, 'status': 'completed'}
+
+            # Duplicate request_id returns cached receipt status immediately in done event
+            dup = await client.post(
+                '/companion/v1/chat/stream',
+                headers=headers,
+                json={'text': '你好呀', 'request_id': req_id},
+            )
+            assert dup.status_code == 200
+            dup_events = [json.loads(line) for line in dup.text.splitlines() if line.strip()]
+            assert dup_events == [{'type': 'done', 'receipt': {'request_id': req_id, 'status': 'completed'}}]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_companion_chat_stream_cancel_settles_partial_reply_and_receipt(tmp_path):
+    import json
+
+    db = DB(tmp_path / 'stream-cancel.db')
+    await db.init()
+    try:
+        headers = await owner_headers(db, 'owner')
+        first_chunk_sent = asyncio.Event()
+        cancelled_seen = asyncio.Event()
+
+        async def slow_handler(channel, person_id, text, *, receipt=None, paired_qq=None, on_chunk=None):
+            if receipt is not None:
+                await db.execute(
+                    "INSERT INTO messages(id,channel_key,role,content,ts) VALUES(?,?,'user',?,1.0)",
+                    (receipt.request_id, channel.key(), text),
+                )
+                await receipt.record('accepted')
+            await on_chunk('delta', '说到一半')
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled_seen.set()
+                raise
+            return '说到一半后面'
+
+        app = FastAPI()
+        app.include_router(companion_router(db, SimpleNamespace(handle_companion=slow_handler)))
+        req_id = str(uuid4())
+        body_bytes = json.dumps({'text': '讲个长故事', 'request_id': req_id}).encode()
+        sent_body = False
+        chunks: list[bytes] = []
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {'type': 'http.request', 'body': body_bytes, 'more_body': False}
+            await first_chunk_sent.wait()
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            if message['type'] == 'http.response.body' and message.get('body'):
+                chunks.append(message['body'])
+                first_chunk_sent.set()
+
+        scope = {
+            'type': 'http',
+            'asgi': {'version': '3.0'},
+            'http_version': '1.1',
+            'method': 'POST',
+            'scheme': 'https',
+            'path': '/companion/v1/chat/stream',
+            'raw_path': b'/companion/v1/chat/stream',
+            'query_string': b'',
+            'headers': [
+                (b'authorization', headers['Authorization'].encode()),
+                (b'content-type', b'application/json'),
+            ],
+            'client': ('127.0.0.1', 12345),
+            'server': ('example.invalid', 443),
+        }
+        await app(scope, receive, send)
+        assert cancelled_seen.is_set()
+        assert json.loads(chunks[0].decode().strip()) == {'type': 'delta', 'text': '说到一半'}
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='https://example.invalid') as client:
+            check = (
+                await client.get('/companion/v1/messages', headers={**headers, 'X-BotHeart-Request-Id': req_id})
+            ).json()
+            assert check['receipt'] == {'request_id': req_id, 'status': 'completed'}
+            contents = [m['content'] for m in check['messages']]
+            assert '讲个长故事' in contents
+            assert '说到一半' in contents
+    finally:
+        await db.close()

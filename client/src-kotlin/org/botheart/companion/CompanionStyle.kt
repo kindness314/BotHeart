@@ -275,7 +275,7 @@ internal fun ChatAvatar(modifier: Modifier = Modifier) {
 }
 
 internal enum class CompanionSymbol {
-    Menu, More, Chat, Study, Calendar, Bedtime, Settings, Close, Arrow, Send, Check, Lock, Bell, Pulse, Refresh, Add,
+    Menu, More, Chat, Study, Calendar, Bedtime, Settings, Close, Arrow, Send, Stop, Check, Lock, Bell, Pulse, Refresh, Add,
     Today, Photo, File, Microphone,
 }
 
@@ -398,6 +398,9 @@ internal fun CompanionIcon(symbol: CompanionSymbol, color: Color, modifier: Modi
                 line(12f, 18.5f, 12f, 5.5f)
                 line(12f, 5.5f, 6f, 11.5f)
                 line(12f, 5.5f, 18f, 11.5f)
+            }
+            CompanionSymbol.Stop -> {
+                drawRoundRect(color, at(7.5f, 7.5f), Size(9f * unit, 9f * unit), CornerRadius(2f * unit))
             }
             CompanionSymbol.Check -> {
                 line(5f, 12f, 10f, 17f)

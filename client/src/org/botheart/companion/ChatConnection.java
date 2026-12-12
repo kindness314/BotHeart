@@ -5,7 +5,9 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -14,7 +16,9 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -134,8 +138,79 @@ public record ChatConnection(String origin, String token, String identity) {
         } finally { connection.disconnect(); }
     }
 
+    JSONObject callStream(String route, JSONObject body, Consumer<JSONObject> onEvent,
+            AtomicBoolean cancelled, Consumer<HttpsURLConnection> activeConnection) throws Exception {
+        if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+        HttpsURLConnection connection;
+        try { connection = (HttpsURLConnection) URI.create(origin + "/companion/v1/" + route).toURL().openConnection(); }
+        catch (IOException failure) { throw new NotSent(failure); }
+        connection.setInstanceFollowRedirects(false);
+        connection.setConnectTimeout(10_000);
+        connection.setReadTimeout(180_000);
+        connection.setRequestMethod("POST");
+        if (!token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);
+        connection.setRequestProperty("Accept", "application/x-ndjson");
+        if (activeConnection != null) activeConnection.accept(connection);
+        try {
+            if (body != null) {
+                byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+                connection.setRequestProperty("Content-Type", "application/json");
+                connection.setFixedLengthStreamingMode(data.length);
+                connection.setDoOutput(true);
+                OutputStream stream;
+                try { stream = connection.getOutputStream(); }
+                catch (IOException failure) {
+                    if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                    throw new NotSent(failure);
+                }
+                try (var out = stream) {
+                    if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                    out.write(data);
+                }
+            }
+            int code = connection.getResponseCode();
+            if (code != 200) {
+                throw new Failure(code, connection.getHeaderField("X-BotHeart-Error"));
+            }
+            JSONObject done = null;
+            try (var reader = new BufferedReader(new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    JSONObject event = new JSONObject(trimmed);
+                    String type = event.optString("type", "");
+                    if ("done".equals(type)) {
+                        done = event;
+                        break;
+                    } else if ("error".equals(type)) {
+                        throw new Failure(event.optInt("code", 500), event.optString("detail", ""));
+                    } else if (onEvent != null) {
+                        onEvent.accept(event);
+                    }
+                }
+            } catch (IOException failure) {
+                if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                throw failure;
+            }
+            if (done == null) {
+                if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                throw new IOException("Stream ended before completion");
+            }
+            return done;
+        } finally {
+            if (activeConnection != null) activeConnection.accept(null);
+            connection.disconnect();
+        }
+    }
+
     static final class NotSent extends IOException {
         NotSent(IOException cause) { super(cause); }
+    }
+
+    static final class StreamCancelled extends IOException {
+        StreamCancelled() { super("Stream cancelled by user"); }
     }
 
     static final class Failure extends IOException {

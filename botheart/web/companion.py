@@ -1,7 +1,9 @@
 """Mobile chat routes with their own device authentication."""
 import asyncio
+import contextlib
 import hashlib
 import imaplib
+import inspect
 import json
 import logging
 import math
@@ -17,6 +19,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import UUID4, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from PIL import Image, ImageOps
 
@@ -410,7 +413,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         channel_key = channel_of(device).key()
         from botheart.core.chat_attachments import voice_transcription_configured
 
-        result = {'supports_attachments': True, 'supports_attachment_storage': True, 'chat_identity': _chat_identity(device),
+        result = {'supports_attachments': True, 'supports_attachment_storage': True, 'supports_streaming': True,
+                  'chat_identity': _chat_identity(device),
                   'max_text_chars': _max_chat_text_chars(),
                   'supports_voice_transcription': voice_transcription_configured()}
         # Read the receipt first so an accepted receipt is followed by a history read after its commit.
@@ -898,10 +902,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         await asyncio.to_thread(_unlink_attachment_blobs, db, [attachment_id])
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
 
-    @router.post('/chat')
-    async def chat(body: ChatInput, response: Response, auth=Depends(current_device)):
-        nonlocal next_receipt_prune
-        token, device = auth
+    def _validate_chat_input(body: ChatInput) -> tuple[str, list[str]]:
         text = body.text.strip()
         limit = _max_chat_text_chars()
         if len(body.text) > limit:
@@ -911,18 +912,12 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             raise HTTPException(422, '请输入私聊正文或添加附件。')
         if ids and (body.request_id is None or len(set(ids)) != len(ids)):
             raise HTTPException(422, '附件消息需要请求编号和不重复的附件。')
-        response.headers['Cache-Control'] = 'no-store'
-        channel = channel_of(device)
-        paired_qq = ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
-                                channel_id=device['account'])
-        if body.request_id is None:
-            try:
-                reply = await orchestrator.handle_companion(channel, device['person_id'], text, paired_qq=paired_qq)
-            except CompanionBusy:
-                raise HTTPException(429, '上一条消息仍在处理，请稍后刷新对话。') from None
-            await require_authorized(token)
-            return {'reply': reply}
+        return text, ids
 
+    async def _claim_chat_receipt(
+        token: str, channel: ChatChannel, body: ChatInput, text: str, ids: list[str],
+    ) -> tuple[CompanionReceipt, dict | None]:
+        nonlocal next_receipt_prune
         receipt = CompanionReceipt(db, channel.key(), str(body.request_id))
         fingerprint = json.dumps([text, ids], ensure_ascii=False) if ids else text
         text_hash = hashlib.sha256(fingerprint.encode()).hexdigest()
@@ -937,7 +932,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 previous = await receipt.read()
                 if previous['text_hash'] != text_hash:
                     raise HTTPException(409, '此请求编号已用于其他消息。')
-                return receipt.payload(previous['status'])
+                return receipt, receipt.payload(previous['status'])
             if await receipt.was_saved():
                 raise HTTPException(409, '此请求编号的历史消息已保存。请刷新确认。')
             for attachment_id in ids:
@@ -948,62 +943,101 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 )
                 if not changed:
                     raise HTTPException(404, '附件不存在或已发送。', headers={'X-BotHeart-Error': 'attachment_unavailable'})
+        return receipt, None
 
-        # The claim commits before the turn starts. A cancellation or restart must leave it in place.
-        try:
-            attachments = []
-            if ids:
-                from botheart.core.chat_attachments import describe_attachment
-                from botheart.guardrails import GuardrailBlocked
+    async def _prepare_chat_attachments(
+        channel: ChatChannel, receipt: CompanionReceipt, ids: list[str],
+    ) -> list[Segment]:
+        if not ids:
+            return []
+        from botheart.core.chat_attachments import describe_attachment
+        from botheart.guardrails import GuardrailBlocked
 
-                sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(3)
 
-                async def _prepare_one(attachment_id: str) -> Segment:
-                    item = await db.query_one(
-                        'SELECT name,mime,body FROM companion_attachments WHERE channel_key=? AND id=? AND request_id=?',
-                        (channel.key(), attachment_id, receipt.request_id),
+        async def _prepare_one(attachment_id: str) -> Segment:
+            item = await db.query_one(
+                'SELECT name,mime,body FROM companion_attachments WHERE channel_key=? AND id=? AND request_id=?',
+                (channel.key(), attachment_id, receipt.request_id),
+            )
+            if item is None:
+                raise CompanionBusy('Companion attachment expired before processing')
+            payload = await asyncio.to_thread(_read_attachment_blob, db, attachment_id, item['body'])
+            if payload is None:
+                raise CompanionBusy('Companion attachment blob missing before processing')
+            mime, name = item['mime'], item['name']
+            async with sem:
+                try:
+                    context = await describe_attachment(name, mime, payload)
+                except GuardrailBlocked:
+                    raise
+                except ValueError as error:
+                    context = f'读取失败：{error}'
+            kind = SegmentType.IMAGE if mime.startswith('image/') else (
+                SegmentType.VOICE if mime.startswith('audio/') else SegmentType.FILE)
+            metadata = {'companion_attachment_id': attachment_id, 'name': name, 'mime': mime,
+                        'attachment_context': context}
+            if kind == SegmentType.IMAGE:
+                metadata['thumbnail'] = await asyncio.to_thread(_thumbnail, payload)
+            return Segment(type=kind, data=metadata)
+
+        return list(await asyncio.gather(*(_prepare_one(aid) for aid in ids)))
+
+    async def _settle_failed_receipt(receipt: CompanionReceipt) -> str:
+        async with db.transaction():
+            saved = await receipt.read()
+            status = saved['status'] if saved else 'rejected'
+            # Saving the user message, linking attachments and accepting its receipt share one transaction.
+            if status == 'pending':
+                await db.execute(
+                    'UPDATE companion_attachments SET request_id=NULL '
+                    'WHERE channel_key=? AND request_id=? AND message_id IS NULL',
+                    receipt.key,
+                )
+                await receipt.record('rejected')
+                status = 'rejected'
+        return status
+
+    async def _settle_cancelled_stream(
+        channel: ChatChannel, receipt: CompanionReceipt | None, partial_text: str,
+    ) -> None:
+        if receipt is None:
+            return
+        from botheart.memory.experience import redact_secrets
+
+        text_clean = partial_text.strip()
+        async with db.transaction():
+            saved = await receipt.read()
+            status = saved['status'] if saved else ''
+            if status == 'pending':
+                await db.execute(
+                    'UPDATE companion_attachments SET request_id=NULL '
+                    'WHERE channel_key=? AND request_id=? AND message_id IS NULL',
+                    receipt.key,
+                )
+                await receipt.record('rejected')
+            elif status == 'accepted':
+                if text_clean:
+                    await db.execute(
+                        'INSERT INTO messages(id,channel_key,role,content,sender_id,sender_name,segments_json,ts) '
+                        'VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING',
+                        (
+                            f'partial-{receipt.request_id}',
+                            channel.key(),
+                            'assistant',
+                            redact_secrets(text_clean),
+                            'self',
+                            'BotHeart',
+                            '[]',
+                            time.time(),
+                        ),
                     )
-                    if item is None:
-                        raise CompanionBusy('Companion attachment expired before processing')
-                    payload = await asyncio.to_thread(_read_attachment_blob, db, attachment_id, item['body'])
-                    if payload is None:
-                        raise CompanionBusy('Companion attachment blob missing before processing')
-                    mime, name = item['mime'], item['name']
-                    async with sem:
-                        try:
-                            context = await describe_attachment(name, mime, payload)
-                        except GuardrailBlocked:
-                            raise
-                        except ValueError as error:
-                            context = f'读取失败：{error}'
-                    kind = SegmentType.IMAGE if mime.startswith('image/') else (
-                        SegmentType.VOICE if mime.startswith('audio/') else SegmentType.FILE)
-                    metadata = {'companion_attachment_id': attachment_id, 'name': name, 'mime': mime,
-                                'attachment_context': context}
-                    if kind == SegmentType.IMAGE:
-                        metadata['thumbnail'] = await asyncio.to_thread(_thumbnail, payload)
-                    return Segment(type=kind, data=metadata)
+                await receipt.record('completed')
 
-                attachments = list(await asyncio.gather(*(_prepare_one(aid) for aid in ids)))
-            await require_authorized(token)
-            kwargs = {'receipt': receipt, 'paired_qq': paired_qq}
-            if attachments:
-                kwargs['attachments'] = attachments
-            reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
-        except Exception as error:
-            if not isinstance(error, (CompanionBusy, HTTPException)):
-                log.exception('Companion chat failed: request_id=%s', receipt.request_id)
-            async with db.transaction():
-                saved = await receipt.read()
-                status = saved['status']
-                # Saving the user message, linking attachments and accepting its receipt share one transaction.
-                if status == 'pending':
-                    await db.execute('UPDATE companion_attachments SET request_id=NULL '
-                                     'WHERE channel_key=? AND request_id=? AND message_id IS NULL', receipt.key)
-                    await receipt.record('rejected')
-                    status = 'rejected'
-            await require_authorized(token)
-            return receipt.payload(status)
+    async def _finalize_chat_result(
+        device: dict, channel: ChatChannel, receipt: CompanionReceipt,
+        reply: str, attachments: list[Segment],
+    ) -> dict:
         await receipt.record('completed')
         result = {'reply': reply, **receipt.payload('completed')}
         if attachments:
@@ -1014,8 +1048,149 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             task = await study_tasks.by_request(person_id, owner_channel, 'app', f'{channel.key()}:{receipt.request_id}')
             if task is not None:
                 result['study'] = task
+        return result
+
+    @router.post('/chat')
+    async def chat(body: ChatInput, response: Response, auth=Depends(current_device)):
+        token, device = auth
+        text, ids = _validate_chat_input(body)
+        response.headers['Cache-Control'] = 'no-store'
+        channel = channel_of(device)
+        paired_qq = ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
+                                channel_id=device['account'])
+        if body.request_id is None:
+            try:
+                reply = await orchestrator.handle_companion(channel, device['person_id'], text, paired_qq=paired_qq)
+            except CompanionBusy:
+                raise HTTPException(429, '上一条消息仍在处理，请稍后刷新对话。') from None
+            await require_authorized(token)
+            return {'reply': reply}
+
+        receipt, early_payload = await _claim_chat_receipt(token, channel, body, text, ids)
+        if early_payload is not None:
+            return early_payload
+
+        # The claim commits before the turn starts. A cancellation or restart must leave it in place.
+        try:
+            attachments = await _prepare_chat_attachments(channel, receipt, ids)
+            await require_authorized(token)
+            kwargs = {'receipt': receipt, 'paired_qq': paired_qq}
+            if attachments:
+                kwargs['attachments'] = attachments
+            reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
+        except Exception as error:
+            if not isinstance(error, (CompanionBusy, HTTPException)):
+                log.exception('Companion chat failed: request_id=%s', receipt.request_id)
+            status = await _settle_failed_receipt(receipt)
+            await require_authorized(token)
+            return receipt.payload(status)
+        result = await _finalize_chat_result(device, channel, receipt, reply, attachments)
         await require_authorized(token)
         return result
+
+    @router.post('/chat/stream')
+    async def chat_stream(body: ChatInput, auth=Depends(current_device)):
+        token, device = auth
+        text, ids = _validate_chat_input(body)
+        channel = channel_of(device)
+        paired_qq = ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
+                                channel_id=device['account'])
+        receipt: CompanionReceipt | None = None
+        early_payload: dict | None = None
+        if body.request_id is not None:
+            receipt, early_payload = await _claim_chat_receipt(token, channel, body, text, ids)
+
+        def _ndjson(payload: dict) -> str:
+            return json.dumps(payload, ensure_ascii=False) + '\n'
+
+        supports_on_chunk = 'on_chunk' in inspect.signature(orchestrator.handle_companion).parameters
+
+        async def event_stream():
+            if early_payload is not None:
+                yield _ndjson({'type': 'done', **early_payload})
+                return
+
+            queue: asyncio.Queue[dict | None] = asyncio.Queue()
+            partial = {'text': ''}
+
+            async def _on_chunk(kind: str, content: str) -> None:
+                if kind == 'delta':
+                    partial['text'] += content
+                elif kind == 'replace':
+                    partial['text'] = content
+                await queue.put({'type': kind, 'text': content})
+
+            async def _producer() -> None:
+                attachments: list[Segment] = []
+                try:
+                    if receipt is not None and ids:
+                        await queue.put({'type': 'status', 'text': '正在读取附件…'})
+                        attachments = await _prepare_chat_attachments(channel, receipt, ids)
+                    await require_authorized(token)
+                    kwargs: dict = {'paired_qq': paired_qq}
+                    if receipt is not None:
+                        kwargs['receipt'] = receipt
+                    if attachments:
+                        kwargs['attachments'] = attachments
+                    if supports_on_chunk:
+                        kwargs['on_chunk'] = _on_chunk
+                    reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
+                    if receipt is not None:
+                        result = await _finalize_chat_result(device, channel, receipt, reply, attachments)
+                        await require_authorized(token)
+                        await queue.put({'type': 'done', **result})
+                    else:
+                        await require_authorized(token)
+                        await queue.put({'type': 'done', 'reply': reply})
+                except asyncio.CancelledError:
+                    raise
+                except HTTPException as exc:
+                    if receipt is not None:
+                        status = await _settle_failed_receipt(receipt)
+                        await queue.put({'type': 'error', 'code': exc.status_code, 'detail': str(exc.detail),
+                                         **receipt.payload(status)})
+                    else:
+                        await queue.put({'type': 'error', 'code': exc.status_code, 'detail': str(exc.detail)})
+                except CompanionBusy:
+                    if receipt is not None:
+                        status = await _settle_failed_receipt(receipt)
+                        await queue.put({'type': 'done', **receipt.payload(status)})
+                    else:
+                        await queue.put({'type': 'error', 'code': 429, 'detail': '上一条消息仍在处理，请稍后刷新对话。'})
+                except Exception:
+                    log.exception('Companion stream chat failed: request_id=%s',
+                                  receipt.request_id if receipt is not None else 'none')
+                    if receipt is not None:
+                        status = await _settle_failed_receipt(receipt)
+                        await queue.put({'type': 'done', **receipt.payload(status)})
+                    else:
+                        await queue.put({'type': 'error', 'code': 500, 'detail': '回复生成失败，请稍后重试。'})
+                finally:
+                    await queue.put(None)
+
+            task = asyncio.create_task(_producer())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield _ndjson(item)
+            finally:
+                if not task.done():
+                    import anyio
+
+                    task.cancel()
+                    with anyio.CancelScope(shield=True):
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
+                        with contextlib.suppress(Exception):
+                            await _settle_cancelled_stream(channel, receipt, partial['text'])
+
+        return StreamingResponse(
+            event_stream(),
+            media_type='application/x-ndjson',
+            headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+        )
 
     @router.delete('/device', status_code=204)
     async def revoke(auth=Depends(current_device)):
