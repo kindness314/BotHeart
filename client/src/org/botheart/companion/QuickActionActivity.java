@@ -1,13 +1,18 @@
 package org.botheart.companion;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.widget.Toast;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
- * 透明快捷动作入口：承接小爱捷径、小米智能场景、NFC 床头贴与桌面微件深链。
+ * 透明快捷动作入口：承接小爱捷径、小米智能场景与 NFC 床头贴深链。
+ * #28：对外导出的 BROWSABLE 深链执行变更状态操作（sleep / bedtime-toggle）前，
+ * 必须携带匹配本机 quickActionToken 的 ?token= 参数，否则强制弹出人工确认框，防止恶意网页静默触发。
  */
 public final class QuickActionActivity extends Activity {
     static final String ACTION_SLEEP = "sleep";
@@ -24,17 +29,80 @@ public final class QuickActionActivity extends Activity {
         return clean.trim().toLowerCase(java.util.Locale.ROOT);
     }
 
+    static String parseToken(Uri uri) {
+        if (uri == null) return "";
+        try {
+            String token = uri.getQueryParameter("token");
+            return token == null ? "" : token.trim();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    static boolean isMutatingAction(String action) {
+        return ACTION_SLEEP.equals(action) || ACTION_BEDTIME_TOGGLE.equals(action);
+    }
+
+    static boolean isAuthorizedToken(String expected, String provided) {
+        if (expected == null || expected.isBlank() || provided == null || provided.isBlank()) return false;
+        return MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                provided.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    static String buildAuthorizedDeepLink(String action, String token) {
+        String cleanAction = action == null ? ACTION_SLEEP : action.trim();
+        String cleanToken = token == null ? "" : token.trim();
+        if (cleanToken.isEmpty()) return "botheart://action/" + cleanAction;
+        return "botheart://action/" + cleanAction + "?token=" + cleanToken;
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         handle(getIntent());
-        finish();
     }
 
     private void handle(Intent intent) {
-        String action = parseAction(intent == null ? null : intent.getData());
+        Uri uri = intent == null ? null : intent.getData();
+        String action = parseAction(uri);
+        if (!isMutatingAction(action)) {
+            switch (action) {
+                case ACTION_CALENDAR -> openMain("calendar");
+                case ACTION_CHAT -> openMain("chat");
+                default -> openMain("chat");
+            }
+            finish();
+            return;
+        }
+
+        var store = new FocusStore(getApplicationContext());
+        if (isAuthorizedToken(store.quickActionToken(), parseToken(uri))) {
+            executeMutating(action, store);
+            finish();
+            return;
+        }
+
+        String prompt = ACTION_SLEEP.equals(action)
+                ? "外部链接请求同步「我准备睡了」，今晚将停止后续 QQ 催睡。确认执行吗？"
+                : "外部链接请求切换「睡前守护」开关。确认执行吗？";
+        var dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle("确认快捷操作")
+                .setMessage(prompt)
+                .setPositiveButton("确认执行", (d, which) -> {
+                    executeMutating(action, store);
+                    finish();
+                })
+                .setNegativeButton("取消", (d, which) -> finish())
+                .setOnCancelListener(d -> finish())
+                .create();
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.show();
+    }
+
+    private void executeMutating(String action, FocusStore store) {
         var app = getApplicationContext();
-        var store = new FocusStore(app);
         switch (action) {
             case ACTION_SLEEP -> {
                 Toast.makeText(app, "正在同步入睡状态…", Toast.LENGTH_SHORT).show();
@@ -60,9 +128,7 @@ public final class QuickActionActivity extends Activity {
                 }
                 CompanionWidgetProvider.requestUpdate(app);
             }
-            case ACTION_CALENDAR -> openMain("calendar");
-            case ACTION_CHAT -> openMain("chat");
-            default -> openMain("chat");
+            default -> { }
         }
     }
 

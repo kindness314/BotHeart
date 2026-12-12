@@ -22,7 +22,7 @@ from botheart.core.bus import EVENT_PLUGIN_LOADED, EVENT_PLUGIN_UNLOADED, EventB
 from botheart.core.tool_policy import parse_tool_arguments
 from botheart.logging import get_logger
 from botheart.guardrails import GuardrailBlocked
-from botheart.schemas.message import ChatMessage
+from botheart.schemas.message import ChannelType, ChatMessage, Platform
 
 from botheart.plugins.base import BotPlugin, Command, PluginContext, Rule, StopProcessing
 from botheart.plugins.session_policy import PluginSessionPolicy
@@ -365,14 +365,43 @@ class PluginLoader:
         return commands
 
     async def _is_owner(self, msg: ChatMessage) -> bool:
-        """拥有者判断：settings.owner_binding 匹配，或 bindings 表中 is_owner。"""
+        """拥有者判断：settings.owner_binding 匹配、bindings.is_owner=1，或已授权伴侣 App 关联拥有者 QQ（#11）。"""
         if settings.matches_owner(msg.platform.value, msg.sender_id):
             return True
         row = await self.db.query_one(
-            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=?",
+            "SELECT person_id, is_owner FROM bindings WHERE platform=? AND external_id=?",
             (msg.platform.value, msg.sender_id),
         )
-        return bool(row and row.get("is_owner"))
+        if row and row.get("is_owner"):
+            return True
+        # 伴侣 App 跨端拥有者授权：校验服务端有效配对设备与关联 QQ 拥有者身份同属一人（#11）
+        if (
+            msg.platform == Platform.COMPANION
+            and msg.channel.channel_type == ChannelType.PRIVATE
+            and msg.paired_qq is not None
+            and msg.sender_id == msg.channel.channel_id
+        ):
+            from botheart.identity.companion import CompanionDevices
+
+            pairing = await CompanionDevices(self.db).authorized_pairing_for_channel(msg.channel.channel_id)
+            if pairing is None:
+                return False
+            pq = msg.paired_qq
+            if pairing.get("platform") != pq.platform.value or pairing.get("account") != pq.channel_id:
+                return False
+            if row and row.get("person_id") and pairing.get("person_id") and row["person_id"] != pairing["person_id"]:
+                return False
+            if settings.matches_owner(pq.platform.value, pq.channel_id):
+                return True
+            qq_row = await self.db.query_one(
+                "SELECT person_id, is_owner FROM bindings WHERE platform=? AND external_id=?",
+                (pq.platform.value, pq.channel_id),
+            )
+            if qq_row and qq_row.get("is_owner"):
+                if pairing.get("person_id") and qq_row.get("person_id") and qq_row["person_id"] != pairing["person_id"]:
+                    return False
+                return True
+        return False
 
     # ---- 消息分发 ----
 

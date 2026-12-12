@@ -209,7 +209,8 @@ final class StudyPanel {
         taskVersion++;
         if (StudyLifecycle.shouldStopLocal(monitoring.studyStatus(), monitoring.studyId(), monitoring.studyEnd(),
                 System.currentTimeMillis(), latest == null ? null : latest.id(), latest == null ? null : latest.status())) {
-            StudyMonitor.stop(activity);
+            StudyStopSyncJob.clearLocallyStartedIfMatches(activity, monitoring.studyId());
+            FocusService.stopStudyFromRemote(activity);
         }
     }
 
@@ -235,7 +236,7 @@ final class StudyPanel {
         if (task == null) return;
         if (task.status().equals("stopped")) {
             if (task.id().equals(id)) options.edit().remove("locally_started").apply();
-            if (task.id().equals(localId) && StudyLifecycle.canRestore(localStatus)) StudyMonitor.stop(activity);
+            if (task.id().equals(localId) && StudyLifecycle.canRestore(localStatus)) FocusService.stopStudyFromRemote(activity);
             return;
         }
         if (reporting || preparing != null || loading) return;
@@ -258,6 +259,7 @@ final class StudyPanel {
         worker.execute(() -> {
             try {
                 var saved = status.equals("started") ? acknowledgeStart(current, taskId) : update(current, taskId, status);
+                if (status.equals("stopped")) StudyStopSyncJob.clearPendingIfMatches(activity, taskId);
                 activity.runOnUiThread(() -> {
                     if (status.equals("started")) monitoring.confirmStudy(taskId);
                     if (activity.isDestroyed() || current != connection) return;
@@ -307,7 +309,7 @@ final class StudyPanel {
     }
 
     private void stopLocal(String taskId) {
-        if (taskId != null && taskId.equals(monitoring.studyId())) StudyMonitor.stop(activity);
+        if (taskId != null && taskId.equals(monitoring.studyId())) FocusService.stopStudyFromRemote(activity);
     }
 
     private static StudyTask acknowledgeStart(ChatConnection current, String taskId) throws Exception {

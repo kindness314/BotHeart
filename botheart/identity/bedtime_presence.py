@@ -107,9 +107,11 @@ async def record_bedtime_presence(
     bedtime_start_min: int = DEFAULT_BEDTIME_START_MIN,
     bedtime_end_min: int = DEFAULT_BEDTIME_END_MIN,
     suppress_after_sec: int = DEFAULT_SUPPRESS_AFTER_SEC,
+    manual_sleep: bool = False,
+    manual_wake: bool = False,
     now: float | None = None,
 ) -> dict:
-    """保存伴侣 App 上报的早睡在用状态，按周期维护入睡确认与唤醒恢复。"""
+    """保存伴侣 App 上报的早睡在用状态，按周期维护手动入睡（#33）与自动息屏确认。"""
     ts = float(time.time() if now is None else now)
     prior = await read_bedtime_presence(db, channel_key) or {}
     start_min = int(bedtime_start_min) % 1440
@@ -120,13 +122,25 @@ async def record_bedtime_presence(
 
     clean_off_since: float | None = None
     asleep_cycle: str | None = None
+    prior_manual = prior.get("manual_sleep_cycle")
+    manual_sleep_cycle: str | None = prior_manual if (cycle is not None and prior_manual == cycle) else None
 
-    if not enabled:
+    if not enabled or manual_wake:
         asleep_cycle = None
+        manual_sleep_cycle = None
+    elif manual_sleep:
+        # 显式手动「我准备睡了」：在当晚睡前周期内生效，不被短暂亮屏看时间/设闹钟覆盖（#33）
+        clean_off_since = ts
+        if cycle is not None:
+            manual_sleep_cycle = cycle
+            asleep_cycle = cycle
     elif in_use:
-        # 只要重新亮屏使用，立刻清除当晚入睡标记，恢复当晚后续提醒。
         clean_off_since = None
-        asleep_cycle = None
+        if manual_sleep_cycle is not None:
+            # 当晚已显式报入睡：保留当晚静默，直到次日周期自然过期或用户显式点「我醒了」
+            asleep_cycle = manual_sleep_cycle
+        else:
+            asleep_cycle = None
     else:
         if screen_off_since is not None and (ts - 16 * 3600) <= float(screen_off_since) <= ts + 60:
             clean_off_since = min(float(screen_off_since), ts)
@@ -138,7 +152,7 @@ async def record_bedtime_presence(
             clean_off_since = ts
 
         if cycle is not None:
-            if prior.get("asleep_cycle") == cycle:
+            if manual_sleep_cycle == cycle or prior.get("asleep_cycle") == cycle:
                 asleep_cycle = cycle
             elif clean_off_since is not None and (ts - clean_off_since) >= threshold:
                 asleep_cycle = cycle
@@ -152,6 +166,7 @@ async def record_bedtime_presence(
         "suppress_after_sec": threshold,
         "reported_at": ts,
         "asleep_cycle": asleep_cycle,
+        "manual_sleep_cycle": manual_sleep_cycle,
     }
     await db.kv_set(presence_key(channel_key), json.dumps(state, ensure_ascii=False))
     return state
@@ -177,6 +192,10 @@ async def should_suppress_bedtime_reminder(
     reminder_cycle = cycle_for_moment(from_ts(ts), start_min, end_min)
     if reminder_cycle is None:
         return False, "outside_bedtime_window"
+
+    # #33: 当晚显式手动报入睡优先于短暂亮屏状态，次日周期自然失效
+    if data.get("manual_sleep_cycle") == reminder_cycle:
+        return True, "manual_sleep_confirmed"
 
     if data.get("in_use", True):
         return False, "phone_in_use"

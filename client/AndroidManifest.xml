@@ -62,6 +62,8 @@
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/chat_attachment_paths" />
         </provider>
         <service android:name=".StudyInboxJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
+        <service android:name=".StudyStopSyncJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
+        <service android:name=".QuickReplyJobService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
         <service android:name=".MailAlertJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
         <service android:name=".UsageReportJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
         <service android:name=".MonitorWatchdogJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
@@ -72,6 +74,7 @@
             </intent-filter>
         </receiver>
         <receiver android:name=".ChatReplyReceiver" android:exported="false" />
+        <receiver android:name=".WidgetActionReceiver" android:exported="false" />
         <service android:name=".FocusService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-enabled study and bedtime reminders observe local foreground usage and post threshold alerts." />

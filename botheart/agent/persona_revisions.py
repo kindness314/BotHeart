@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 import uuid
@@ -24,6 +25,7 @@ log = get_logger(__name__)
 
 AUTHORS = {"admin", "heart", "import"}
 DECISIONS = {"approved", "rejected"}
+_FILE_LOCKS: dict[Path, asyncio.Lock] = {}
 
 
 class PersonaRevisionConflict(ValueError):
@@ -109,37 +111,64 @@ class PersonaRevisionService:
     async def decide(
         self, revision_id: str, *, status: str, note: str, expected_revision: int
     ) -> dict:
-        """人工决定：approved 落盘，rejected 只记录。"""
+        """人工决定：串行化文件与数据库状态，先在写事务内锁定版本再原子落盘，失败则回滚文件与事务（#37）。"""
         if status not in DECISIONS:
             raise ValueError(f"未知决定：{status}")
-        row = await self.get(revision_id)
-        if row is None:
-            raise KeyError(revision_id)
-        if row["status"] != "pending":
-            raise PersonaRevisionConflict(f"修订已是 {row['status']}，不能再决定")
-        if int(row["revision"]) != int(expected_revision):
-            raise PersonaRevisionConflict(
-                f"修订已变更（期望 revision {expected_revision}，实际 {row['revision']}）"
-            )
-        if status == "approved":
-            current = file_sha(self.manager.path)
-            if row["base_sha"] and current != row["base_sha"]:
-                raise PersonaRevisionConflict("人设文件在提议之后被改过，需要基于当前版本重新提议")
-            card = parse_card(row["content"])
-            self._assert_principles_unchanged(card)
-            await self.manager.save(card)
-        now = time.time()
-        changed = await self.db.execute_mod(
-            "UPDATE persona_revisions SET status = ?, decision_note = ?, revision = revision + 1,"
-            " decided_at = ?, updated_at = ? WHERE id = ? AND revision = ?",
-            (status, note, now, now, revision_id, int(expected_revision)),
-        )
-        if changed == 0:
-            raise PersonaRevisionConflict("修订已被并发修改")
-        log.info("人设修订 %s 已%s", revision_id, "批准并生效" if status == "approved" else "否决")
-        result = await self.get(revision_id)
-        assert result is not None
-        return result
+        path = Path(self.manager.path)
+        lock = _FILE_LOCKS.setdefault(path.resolve(), asyncio.Lock())
+        async with lock:
+            prev_bytes: bytes | None = None
+            file_written = False
+            try:
+                async with self.db.transaction():
+                    row = await self.get(revision_id)
+                    if row is None:
+                        raise KeyError(revision_id)
+                    if row["status"] != "pending":
+                        raise PersonaRevisionConflict(f"修订已是 {row['status']}，不能再决定")
+                    if int(row["revision"]) != int(expected_revision):
+                        raise PersonaRevisionConflict(
+                            f"修订已变更（期望 revision {expected_revision}，实际 {row['revision']}）"
+                        )
+                    card: PersonaCard | None = None
+                    if status == "approved":
+                        current = file_sha(path)
+                        if row["base_sha"] and current != row["base_sha"]:
+                            raise PersonaRevisionConflict("人设文件在提议之后被改过，需要基于当前版本重新提议")
+                        card = parse_card(row["content"])
+                        self._assert_principles_unchanged(card)
+                        prev_bytes = path.read_bytes() if path.exists() else None
+                    now = time.time()
+                    changed = await self.db.execute_mod(
+                        "UPDATE persona_revisions SET status = ?, decision_note = ?, revision = revision + 1,"
+                        " decided_at = ?, updated_at = ? WHERE id = ? AND status = 'pending' AND revision = ?",
+                        (status, note, now, now, revision_id, int(expected_revision)),
+                    )
+                    if changed == 0:
+                        raise PersonaRevisionConflict("修订已被并发修改")
+                    if status == "approved" and card is not None:
+                        await self.manager.save(card)
+                        file_written = True
+            except BaseException:
+                if file_written:
+                    try:
+                        if prev_bytes is not None:
+                            tmp = path.with_suffix(path.suffix + ".rollback.tmp")
+                            tmp.write_bytes(prev_bytes)
+                            tmp.replace(path)
+                        elif path.exists():
+                            path.unlink()
+                        if hasattr(self.manager, "_cache_key"):
+                            self.manager._cache_key = None
+                        if hasattr(self.manager, "_cache_card"):
+                            self.manager._cache_card = None
+                    except Exception:
+                        log.exception("人设修订回滚文件失败: %s", path)
+                raise
+            log.info("人设修订 %s 已%s", revision_id, "批准并生效" if status == "approved" else "否决")
+            result = await self.get(revision_id)
+            assert result is not None
+            return result
 
     async def get(self, revision_id: str) -> dict | None:
         return await self.db.query_one(

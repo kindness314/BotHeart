@@ -95,6 +95,14 @@ class CompanionDevices:
         return bool(await self.db.query_one(self._authorized_devices + 'WHERE d.channel_id=? AND d.last_seen_at>? LIMIT 1',
                                             (channel_id, cutoff)))
 
+    async def authorized_pairing_for_channel(self, channel_id: str) -> dict | None:
+        """返回该伴侣私聊通道当前有效的配对记录（platform/account/person_id），失效或未配对返回 None（#11）。"""
+        cutoff = time.time() - settings.companion_device_idle_days * 86400
+        return await self.db.query_one(
+            self._authorized_devices + 'WHERE d.channel_id=? AND d.last_seen_at>? ORDER BY d.last_seen_at DESC LIMIT 1',
+            (channel_id, cutoff),
+        )
+
     async def list_devices(self) -> list[dict]:
         return await self.db.query('SELECT id,platform,account,created_at,last_seen_at,label FROM companion_devices '
                                    'ORDER BY created_at DESC,id')

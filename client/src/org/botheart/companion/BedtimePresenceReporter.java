@@ -14,6 +14,7 @@ import org.json.JSONObject;
  */
 final class BedtimePresenceReporter {
     enum SleepReportResult { SUCCESS, OUTSIDE_WINDOW, UNPAIRED, FAILED }
+    enum WakeReportResult { SUCCESS, UNPAIRED, FAILED }
     static final int SUPPRESS_AFTER_SEC = 600; // 10 分钟
     private static final long HEARTBEAT_MS = 10 * 60_000L;
     private static final long PRE_WINDOW_GRACE_MS = 15 * 60_000L;
@@ -91,7 +92,42 @@ final class BedtimePresenceReporter {
         return SleepReportResult.OUTSIDE_WINDOW;
     }
 
-    /** 桌面微件 / 小爱捷径 / NFC 床头贴一键报入睡：按服务端返回 state.asleep_cycle 如实反馈是否已抑制当晚催睡。 */
+    static WakeReportResult classifyWakeResponse(JSONObject response) {
+        if (response == null) return WakeReportResult.FAILED;
+        var state = response.optJSONObject("state");
+        if (state == null) return WakeReportResult.FAILED;
+        if (state.isNull("manual_sleep_cycle") || state.optString("manual_sleep_cycle", "").trim().isEmpty()) {
+            return WakeReportResult.SUCCESS;
+        }
+        return WakeReportResult.FAILED;
+    }
+
+    static JSONObject buildManualSleepBody(int startMin, int endMin, long nowMs) throws Exception {
+        long backdatedOffMs = nowMs - (SUPPRESS_AFTER_SEC + 15L) * 1000L;
+        return new JSONObject()
+                .put("enabled", true)
+                .put("in_use", false)
+                .put("manual_sleep", true)
+                .put("manual_wake", false)
+                .put("bedtime_start_min", startMin)
+                .put("bedtime_end_min", endMin)
+                .put("suppress_after_sec", SUPPRESS_AFTER_SEC)
+                .put("screen_off_since", backdatedOffMs / 1000.0);
+    }
+
+    static JSONObject buildManualWakeBody(int startMin, int endMin) throws Exception {
+        return new JSONObject()
+                .put("enabled", true)
+                .put("in_use", true)
+                .put("manual_sleep", false)
+                .put("manual_wake", true)
+                .put("bedtime_start_min", startMin)
+                .put("bedtime_end_min", endMin)
+                .put("suppress_after_sec", SUPPRESS_AFTER_SEC)
+                .put("screen_off_since", JSONObject.NULL);
+    }
+
+    /** 桌面微件 / 小爱捷径 / NFC 床头贴一键报入睡：显式标记 manual_sleep=true，按服务端 state.asleep_cycle 如实反馈。 */
     static void reportSleepNow(Context context, int startMin, int endMin, Consumer<SleepReportResult> onResult) {
         Context app = context.getApplicationContext();
         Handler main = new Handler(Looper.getMainLooper());
@@ -104,13 +140,7 @@ final class BedtimePresenceReporter {
                 } else {
                     long nowMs = System.currentTimeMillis();
                     long backdatedOffMs = nowMs - (SUPPRESS_AFTER_SEC + 15L) * 1000L;
-                    var body = new JSONObject()
-                            .put("enabled", true)
-                            .put("in_use", false)
-                            .put("bedtime_start_min", startMin)
-                            .put("bedtime_end_min", endMin)
-                            .put("suppress_after_sec", SUPPRESS_AFTER_SEC)
-                            .put("screen_off_since", backdatedOffMs / 1000.0);
+                    var body = buildManualSleepBody(startMin, endMin, nowMs);
                     JSONObject resp = connection.call("POST", "bedtime-presence", body);
                     outcome = classifySleepResponse(resp);
                     if (outcome == SleepReportResult.SUCCESS || outcome == SleepReportResult.OUTSIDE_WINDOW) {
@@ -130,6 +160,42 @@ final class BedtimePresenceReporter {
             }
             if (onResult != null) {
                 SleepReportResult finalOutcome = outcome;
+                main.post(() -> onResult.accept(finalOutcome));
+            }
+        });
+    }
+
+    /** #33：显式报「我醒了」，解除当晚 manual_sleep 静默并恢复 QQ 早睡提醒。 */
+    static void reportManualWake(Context context, int startMin, int endMin, Consumer<WakeReportResult> onResult) {
+        Context app = context.getApplicationContext();
+        Handler main = new Handler(Looper.getMainLooper());
+        WORKER.execute(() -> {
+            WakeReportResult outcome;
+            try {
+                var connection = ChatConnection.load(app);
+                if (connection == null) {
+                    outcome = WakeReportResult.UNPAIRED;
+                } else {
+                    var body = buildManualWakeBody(startMin, endMin);
+                    JSONObject resp = connection.call("POST", "bedtime-presence", body);
+                    outcome = classifyWakeResponse(resp);
+                    if (outcome == WakeReportResult.SUCCESS) {
+                        long sentMs = System.currentTimeMillis();
+                        synchronized (BedtimePresenceReporter.class) {
+                            lastEnabled = true;
+                            lastInUse = true;
+                            lastSentAtMs = sentMs;
+                            confirmedOffSinceMs = 0L;
+                        }
+                        new FocusStore(app).setBedtimePresenceLastSync(sentMs);
+                    }
+                }
+            } catch (Exception failure) {
+                Log.w("BedtimePresence", "Manual wake report failed: " + failure.getClass().getSimpleName());
+                outcome = WakeReportResult.FAILED;
+            }
+            if (onResult != null) {
+                WakeReportResult finalOutcome = outcome;
                 main.post(() -> onResult.accept(finalOutcome));
             }
         });

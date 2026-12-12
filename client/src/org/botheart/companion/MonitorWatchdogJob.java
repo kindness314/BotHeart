@@ -32,6 +32,7 @@ public final class MonitorWatchdogJob extends JobService {
                 android.util.Log.w("MonitorWatchdog", "Unable to schedule monitor recovery check");
             }
         }
+        StudyInboxJob.syncSchedule(context);
     }
 
     static boolean studyInProgress(FocusStore store) {

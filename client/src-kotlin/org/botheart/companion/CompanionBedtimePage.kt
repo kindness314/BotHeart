@@ -75,6 +75,7 @@ internal fun CompanionBedtimePage(
     val store = remember(activity) { FocusStore(activity) }
     var state by remember(store) { mutableStateOf(bedtimeState(store)) }
     var qqLinkage by remember(store) { mutableStateOf(store.bedtimeQqLinkage()) }
+    var actionToken by remember(store) { mutableStateOf(store.quickActionToken()) }
     var message by remember { mutableStateOf<String?>(null) }
     var editing by rememberSaveable { mutableStateOf(false) }
     var settings by remember { mutableStateOf(BedtimeSettings.read(store)) }
@@ -134,7 +135,7 @@ internal fun CompanionBedtimePage(
             MonitorDivider()
             MonitorRow(
                 "联动 QQ 早睡提醒",
-                "在睡前时段仅同步亮屏/息屏状态。息屏满 10 分钟后停掉当晚后续 QQ 固定早睡提醒；若再次亮屏使用则自动恢复，断网时保守照常提醒。",
+                "在睡前时段仅同步亮屏/息屏状态。息屏满 10 分钟后停掉当晚后续 QQ 固定早睡提醒；手动报入睡后短暂亮屏不误解，点「恢复提醒」或跨周期自动解除。",
             ) {
                 Switch(checked = qqLinkage, onCheckedChange = { enabled ->
                     qqLinkage = enabled
@@ -166,14 +167,40 @@ internal fun CompanionBedtimePage(
             }
             MonitorDivider()
             MonitorRow(
-                "小爱捷径 / NFC 床头贴深链",
-                "链接：botheart://action/sleep（也可在桌面添加「BotHeart · 心」微件，或在控制中心添加「睡前守护」磁贴）。",
+                "我醒了（恢复今夜催睡）",
+                "若报过入睡后又醒来使用手机，点这里手动解除当晚静默，恢复后续 QQ 早睡提醒。",
             ) {
-                RowActionButton(label = "复制链接", onClick = {
-                    val clip = activity.getSystemService(android.content.ClipboardManager::class.java)
-                    clip?.setPrimaryClip(android.content.ClipData.newPlainText("BotHeart Sleep", "botheart://action/sleep"))
-                    android.widget.Toast.makeText(activity, "已复制 botheart://action/sleep", android.widget.Toast.LENGTH_SHORT).show()
+                RowActionButton(label = "恢复提醒", onClick = {
+                    val app = activity.applicationContext
+                    android.widget.Toast.makeText(app, "正在恢复今晚早睡提醒…", android.widget.Toast.LENGTH_SHORT).show()
+                    BedtimePresenceReporter.reportManualWake(app, store.bedtimeStart(), store.bedtimeEnd()) { result ->
+                        CompanionWidgetProvider.requestUpdate(app)
+                        val msg = when (result) {
+                            BedtimePresenceReporter.WakeReportResult.SUCCESS -> "已解除今晚静默，QQ 早睡提醒已恢复"
+                            BedtimePresenceReporter.WakeReportResult.UNPAIRED -> "本机尚未配对，无法同步状态"
+                            BedtimePresenceReporter.WakeReportResult.FAILED -> "恢复提醒失败，请检查网络后重试"
+                        }
+                        android.widget.Toast.makeText(app, msg, android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 })
+            }
+            MonitorDivider()
+            MonitorRow(
+                "小爱捷径 / NFC 床头贴深链",
+                "已带本机鉴权令牌（尾号 ${actionToken.takeLast(6)}），外部未带令牌链接需弹窗确认；也可在桌面添加「BotHeart · 心」微件。",
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    RowActionButton(label = "复制链接", onClick = {
+                        val link = QuickActionActivity.buildAuthorizedDeepLink(QuickActionActivity.ACTION_SLEEP, actionToken)
+                        val clip = activity.getSystemService(android.content.ClipboardManager::class.java)
+                        clip?.setPrimaryClip(android.content.ClipData.newPlainText("BotHeart Sleep", link))
+                        android.widget.Toast.makeText(activity, "已复制带令牌的入睡深链", android.widget.Toast.LENGTH_SHORT).show()
+                    })
+                    RowActionButton(label = "重置令牌", onClick = {
+                        actionToken = store.rotateQuickActionToken()
+                        android.widget.Toast.makeText(activity, "已重置深链令牌，旧链接将需要弹窗确认", android.widget.Toast.LENGTH_SHORT).show()
+                    })
+                }
             }
         }
     }

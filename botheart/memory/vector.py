@@ -60,6 +60,7 @@ class VectorStore:
         self._initializing = False
         self._next_retry_at = 0.0
         self._retry_delay = _RETRY_INITIAL_DELAY
+        self._recreated = False
 
     async def init(self) -> None:
         """确认集合与嵌入维度兼容后启用语义检索。"""
@@ -89,6 +90,7 @@ class VectorStore:
                 )
                 if not created:
                     raise RuntimeError("Qdrant 未确认创建向量集合")
+                self._recreated = True
             else:
                 info = await asyncio.wait_for(client.get_collection(self.collection), timeout=_QDRANT_TIMEOUT)
                 existing = info.config.params.vectors
@@ -142,6 +144,18 @@ class VectorStore:
             self.client = None
             self._defer_retry()
             await self._close_client(client)
+
+    async def point_count(self) -> int | None:
+        """查询当前 Qdrant 集合中的向量点数量，用于检测集合被清空或重建（R2-13）。"""
+        client = self.client
+        if not self.available or client is None:
+            return None
+        try:
+            info = await asyncio.wait_for(client.get_collection(self.collection), timeout=_QDRANT_TIMEOUT)
+            return int(getattr(info, "points_count", 0) or 0)
+        except Exception as exc:
+            await self._handle_operation_failure(client, exc)
+            return None
 
     async def upsert(self, id: str, vector: list[float], payload: dict[str, str]) -> bool:
         """只有 Qdrant 确认写入完成才返回 True。"""

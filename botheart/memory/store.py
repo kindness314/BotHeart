@@ -106,10 +106,49 @@ class MemoryStore:
         ):
             entry.embedding = vectors[0]
 
+    async def _reset_stale_embedded_on_rebuild(self, batch_limit: int) -> int:
+        """检测 Qdrant 集合被重建为空后，分批重置 SQLite 中过期 embedded_at 以便限速回填（R2-13）。"""
+        recreated = bool(getattr(self.vector, "_recreated", False))
+        now = time.time()
+        last_check = float(getattr(self, "_last_rebuild_check_at", 0.0) or 0.0)
+        if not recreated and now - last_check < 300.0:
+            return 0
+        self._last_rebuild_check_at = now
+        point_count_fn = getattr(self.vector, "point_count", None)
+        if not callable(point_count_fn):
+            return 0
+        pts = await point_count_fn()
+        if pts is None or pts > 0:
+            if recreated and pts is not None and pts > 0:
+                self.vector._recreated = False
+            return 0
+        # 集合当前为空：所有 SQLite 标记 embedded_at>0 的有效记忆均已不在集合内，
+        # 一次性清零标记后由 backfill_vectors(limit) 按批限速回填，避免首批写入后 pts>0 导致后续遗漏。
+        stale = await self.db.query_one(
+            "SELECT COUNT(*) AS c FROM memories WHERE status='active' AND embedded_at>0"
+        )
+        stale_count = int((stale or {}).get("c") or 0)
+        if stale_count <= 0:
+            if recreated:
+                self.vector._recreated = False
+            return 0
+        reset_n = await self.db.execute_mod(
+            "UPDATE memories SET embedded_at=0 WHERE status='active' AND embedded_at>0"
+        )
+        if reset_n:
+            log.warning(
+                "检测到 Qdrant 向量集合为空但 SQLite 有 %d 条历史已向量记忆，已重置 %d 条待分批限速回填",
+                stale_count, reset_n,
+            )
+        if recreated:
+            self.vector._recreated = False
+        return reset_n
+
     async def backfill_vectors(self, limit: int = _VECTOR_WORK_LIMIT) -> int:
         """回填一批待同步的 active 记忆，返回本次确认并登记的条数。"""
         if not self.vector.available or self.db.in_transaction or limit <= 0:
             return 0
+        await self._reset_stale_embedded_on_rebuild(limit)
         rows = await self.db.query(
             "SELECT id, person_id, content, source_channel, kind FROM memories WHERE status='active' AND embedded_at=0"
             " ORDER BY created_at, id LIMIT ?",

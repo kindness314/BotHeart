@@ -254,6 +254,8 @@ public record ChatConnection(String origin, String token, String identity) {
                     .remove("widget_gen")
                     .commit();
             app.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE).edit().clear().commit();
+            QuickReplyJobService.clearQueuedAndCancelLocked(app);
+            StudyStopSyncJob.clearPending(app);
             ChatReplyReceiver.cancelNotificationAndPendingLocked(app);
             CompanionWidgetProvider.requestUpdate(app);
         }

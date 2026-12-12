@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.net.Uri;
 import android.widget.RemoteViews;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -96,9 +95,9 @@ public final class CompanionWidgetProvider extends AppWidgetProvider {
     }
 
     private static PendingIntent sleepActionIntent(Context context, int reqCode) {
-        var intent = new Intent(Intent.ACTION_VIEW, Uri.parse("botheart://action/sleep"), context, QuickActionActivity.class)
-                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        return PendingIntent.getActivity(
+        var intent = new Intent(context, WidgetActionReceiver.class)
+                .setAction(WidgetActionReceiver.ACTION_WIDGET_SLEEP);
+        return PendingIntent.getBroadcast(
                 context, reqCode, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 

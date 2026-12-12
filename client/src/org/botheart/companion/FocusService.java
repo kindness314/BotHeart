@@ -158,7 +158,9 @@ public final class FocusService extends Service {
         studyQueued = true;
         if (restorable) store.finishStudy(FocusStore.PENDING);
         else store.prepareStudy(id, subject, endsAt, exemptions);
+        StudyStopSyncJob.clearPendingIfMatches(context, id);
         MonitorWatchdogJob.update(context);
+        StudyInboxJob.syncSchedule(context);
         return true;
     }
 
@@ -169,13 +171,34 @@ public final class FocusService extends Service {
     }
 
     static boolean stopStudy(Context context) {
+        return stopStudyInternal(context, true);
+    }
+
+    static boolean stopStudyFromRemote(Context context) {
+        return stopStudyInternal(context, false);
+    }
+
+    private static boolean stopStudyInternal(Context context, boolean syncRemote) {
         var store = new FocusStore(context);
         if (!studyQueued && !StudyLifecycle.canRestore(store.studyStatus())) return false;
+        String stoppedId = store.studyId();
+        boolean shouldSync = syncRemote && shouldSyncLocalStudyStop(context, store, stoppedId);
         studyQueued = false;
         store.finishStudy(FocusStore.STOPPED);
+        if (shouldSync) StudyStopSyncJob.enqueueStop(context, stoppedId);
         if (live != null) live.poll();
         MonitorWatchdogJob.update(context);
+        StudyInboxJob.syncSchedule(context);
         return true;
+    }
+
+    static boolean shouldSyncLocalStudyStop(Context context, FocusStore store, String studyId) {
+        if (studyId == null || studyId.isBlank()) return false;
+        if (store.studyAcknowledged()) return true;
+        String locallyStarted = context.getApplicationContext()
+                .getSharedPreferences("study_panel", Context.MODE_PRIVATE)
+                .getString("locally_started", "");
+        return studyId.equals(locallyStarted);
     }
 
     static boolean enableBedtime(Context context) {
@@ -301,7 +324,7 @@ public final class FocusService extends Service {
             } else if (STOP_STUDY.equals(action) && Objects.equals(intent.getIdentifier(), store.studyId())
                     && StudyLifecycle.canRestore(store.studyStatus())) {
                 studyQueued = false;
-                finishStudy(FocusStore.STOPPED);
+                finishStudy(FocusStore.STOPPED, true);
             } else if (STOP_BEDTIME.equals(action)) {
                 bedtimeQueued = false;
                 store.disableBedtime();
@@ -727,10 +750,20 @@ public final class FocusService extends Service {
     }
 
     private void finishStudy(String status) {
+        finishStudy(status, FocusStore.ENDED.equals(status));
+    }
+
+    private void finishStudy(String status, boolean syncRemoteStop) {
+        String finishedId = studyId != null ? studyId : store.studyId();
+        boolean shouldSync = syncRemoteStop && shouldSyncLocalStudyStop(this, store, finishedId);
         study = null;
         studyId = null;
         store.finishStudy(status);
-        if (FocusStore.ENDED.equals(status) || FocusStore.STOPPED.equals(status)) MonitorWatchdogJob.update(this);
+        if (shouldSync) StudyStopSyncJob.enqueueStop(this, finishedId);
+        if (FocusStore.ENDED.equals(status) || FocusStore.STOPPED.equals(status)) {
+            MonitorWatchdogJob.update(this);
+            StudyInboxJob.syncSchedule(this);
+        }
     }
 
     private void shutdown() {

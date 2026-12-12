@@ -5,7 +5,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.telecom.TelecomManager;
+import java.security.SecureRandom;
 import java.time.ZoneId;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -185,5 +187,20 @@ public final class FocusStore {
 
     void setBedtimePresenceLastSync(long epochMs) {
         prefs.edit().putLong("bedtime_presence_last_sync", epochMs).apply();
+    }
+
+    /** #28：本地快捷动作深链鉴权令牌（小爱捷径 / NFC 携带 ?token= 可免确认直达）。 */
+    synchronized String quickActionToken() {
+        String existing = prefs.getString("quick_action_token", "");
+        if (existing != null && !existing.isBlank()) return existing;
+        return rotateQuickActionToken();
+    }
+
+    synchronized String rotateQuickActionToken() {
+        byte[] raw = new byte[18];
+        new SecureRandom().nextBytes(raw);
+        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+        prefs.edit().putString("quick_action_token", token).commit();
+        return token;
     }
 }

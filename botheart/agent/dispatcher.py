@@ -43,6 +43,7 @@ def _merge_burst(batch: list[ChatMessage]) -> ChatMessage:
     return latest.model_copy(update={
         'raw_text': merged_text,
         'segments': [text_segment(merged_text)],
+        'burst_messages': list(batch),
     })
 
 

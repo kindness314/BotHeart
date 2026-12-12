@@ -680,7 +680,12 @@ class GrowthService:
         return list(merged.values())
 
     async def select(
-        self, context: GrowthContext, limit: int = MAX_SELECTED, *, query_text: str = ""
+        self,
+        context: GrowthContext,
+        limit: int = MAX_SELECTED,
+        *,
+        query_text: str = "",
+        extra_channels: tuple[str, ...] | list[str] = (),
     ) -> list[GrowthItem]:
         """本次 prompt 可用的有效 active trait（最多 limit 条，硬上限 6）。
 
@@ -696,18 +701,32 @@ class GrowthService:
         count = min(max(count, 0), MAX_SELECTED)
         if count == 0:
             return []
+        channels = list(dict.fromkeys([c for c in (context.channel_key, *extra_channels) if c]))
+        if not channels:
+            return []
+        c_marks = ",".join("?" for _ in channels)
         q_terms = _relevance_terms(query_text) if query_text else set()
-        fetch_limit = max(count * 4, 24) if q_terms else count
+        fetch_limit = max(count * 4, 24) if q_terms else max(count * 2, count)
+        # #42: 允许合并同一人物已授权私聊通道的 active trait，但每条仍严格按其自身 channel_key 校验有效证据
         rows = await self.db.query(
             "SELECT i.id FROM growth_items i"
-            " WHERE i.channel_key=? AND i.person_id=? AND i.status=? AND i.kind=?"
+            f" WHERE i.channel_key IN ({c_marks}) AND i.person_id=? AND i.status=? AND i.kind=?"
             " AND EXISTS (SELECT 1 FROM growth_evidence ev JOIN experiences e ON e.id = ev.experience_id"
             "   WHERE ev.item_id = i.id AND ev.role = 'support' AND e.channel_key = i.channel_key"
             f"   AND{_EVIDENCE_VALID})"
             " ORDER BY i.updated_at DESC, i.created_at DESC, i.id LIMIT ?",
-            (context.channel_key, context.person_id, STATUS_ACTIVE, KIND_TRAIT, fetch_limit),
+            (*channels, context.person_id, STATUS_ACTIVE, KIND_TRAIT, fetch_limit),
         )
-        items = [await self._item(r["id"]) for r in rows]
+        seen_keys: set[str] = set()
+        items: list[GrowthItem] = []
+        for r in rows:
+            it = await self._item(r["id"])
+            ckey = _content_key(it.content)
+            if ckey and ckey in seen_keys:
+                continue
+            if ckey:
+                seen_keys.add(ckey)
+            items.append(it)
         if q_terms and len(items) > count:
             items.sort(
                 key=lambda it: (
@@ -720,14 +739,19 @@ class GrowthService:
         return items[:count]
 
     async def select_context_with_provenance(
-        self, context: GrowthContext, limit: int = MAX_SELECTED, *, query_text: str = ""
+        self,
+        context: GrowthContext,
+        limit: int = MAX_SELECTED,
+        *,
+        query_text: str = "",
+        extra_channels: tuple[str, ...] | list[str] = (),
     ) -> tuple[str, list[GrowthItem]]:
         """返回 `(成长段正文, 实际入选的 active trait 列表)`，供编排器记录注入溯源与防自激。"""
         if not (context.person_id or "").strip():
             return "", []
         lines: list[str] = []
         selected: list[GrowthItem] = []
-        for item in await self.select(context, limit, query_text=query_text):
+        for item in await self.select(context, limit, query_text=query_text, extra_channels=extra_channels):
             content = _WHITESPACE.sub(" ", item.content or "").strip()
             if not content:
                 continue

@@ -28,10 +28,35 @@ public final class StudyInboxJob extends JobService {
         generation++;
         prefs(context).edit().putBoolean("enabled", enabled).apply();
         if (!enabled) {
-            scheduler.cancel(JOB);
             context.getSystemService(NotificationManager.class).cancel(NOTICE);
+            syncSchedule(context);
         }
         return true;
+    }
+
+    /** R2-14：当 QQ 复习通知开启或本机有进行中的复习监测时保持后台轮询，以便远端停止时能在后台关闭 FocusService。 */
+    static void syncSchedule(Context context) {
+        var scheduler = context.getSystemService(JobScheduler.class);
+        if (scheduler == null) return;
+        boolean needJob = enabled(context) || MonitorWatchdogJob.studyInProgress(new FocusStore(context));
+        if (needJob) {
+            if (scheduler.getPendingJob(JOB) == null) schedule(context, scheduler);
+        } else {
+            scheduler.cancel(JOB);
+            var manager = context.getSystemService(NotificationManager.class);
+            if (manager != null) manager.cancel(NOTICE);
+        }
+    }
+
+    static boolean shouldStopLocalFromBackground(String localStatus, String localId, long localEnd, long now, StudyTask remote) {
+        return StudyLifecycle.shouldStopLocal(
+                localStatus,
+                localId,
+                localEnd,
+                now,
+                remote == null ? null : remote.id(),
+                remote == null ? null : remote.status()
+        );
     }
 
     private static boolean schedule(Context context, JobScheduler scheduler) {
@@ -46,14 +71,23 @@ public final class StudyInboxJob extends JobService {
     }
 
     @Override public boolean onStartJob(JobParameters params) {
-        if (!enabled(this)) return false;
+        boolean inboxEnabled = enabled(this);
+        boolean localActive = MonitorWatchdogJob.studyInProgress(new FocusStore(this));
+        if (!inboxEnabled && !localActive) {
+            syncSchedule(this);
+            return false;
+        }
         long startedGeneration = generation;
         worker = new Thread(() -> {
             var completed = Thread.currentThread();
             StudyTask task;
             try {
                 var connection = ChatConnection.load(this);
-                task = connection == null ? null : StudyTask.parse(connection.call("GET", "study", null).optJSONObject("study"));
+                if (connection == null) {
+                    getMainExecutor().execute(() -> finish(completed, params));
+                    return;
+                }
+                task = StudyTask.parse(connection.call("GET", "study", null).optJSONObject("study"));
             } catch (Exception unavailable) {
                 android.util.Log.d("StudyInbox", "Study inbox unavailable");
                 getMainExecutor().execute(() -> finish(completed, params));
@@ -62,7 +96,9 @@ public final class StudyInboxJob extends JobService {
             getMainExecutor().execute(() -> {
                 if (worker != completed) return;
                 try {
+                    reconcileRemoteStop(task);
                     updateNotice(task, startedGeneration);
+                    syncSchedule(this);
                 } finally {
                     finish(completed, params);
                 }
@@ -70,6 +106,14 @@ public final class StudyInboxJob extends JobService {
         }, "study-inbox");
         worker.start();
         return true;
+    }
+
+    private void reconcileRemoteStop(StudyTask task) {
+        var store = new FocusStore(this);
+        if (shouldStopLocalFromBackground(store.studyStatus(), store.studyId(), store.studyEnd(), System.currentTimeMillis(), task)) {
+            StudyStopSyncJob.clearLocallyStartedIfMatches(this, store.studyId());
+            FocusService.stopStudyFromRemote(this);
+        }
     }
 
     @Override public boolean onStopJob(JobParameters params) {

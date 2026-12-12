@@ -69,6 +69,7 @@ class ChatMessage(BaseModel):
     trigger: str = "message"  # 触发方式："message" 普通消息 | "poke" 戳一戳
     mentioned: bool = False  # 群聊中是否 @ 了机器人（adapter 剥离 @ 段去噪后，供触发判定）
     paired_qq: ChatChannel | None = None  # App 服务端校验后绑定的 QQ 私聊会话
+    burst_messages: list["ChatMessage"] = Field(default_factory=list, exclude=True)  # 连发聚合保留逐条原始消息身份（#41）
 
 
 class OutgoingMessage(BaseModel):

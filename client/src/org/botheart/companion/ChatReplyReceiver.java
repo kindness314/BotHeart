@@ -11,9 +11,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
-import java.util.UUID;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
 /** Handles Android notification shade direct quick-reply via RemoteInput, bound to pairing generation + scope. */
@@ -25,7 +22,6 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
     static final String EXTRA_PAIRING_GEN = "botheart_reply_pairing_gen";
     static final int NOTICE_ID = 748;
     private static final int OPEN_REQ = 749, REPLY_REQ_BASE = 750;
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
 
     static void createChannel(NotificationManager manager) {
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "对话新回复", NotificationManager.IMPORTANCE_DEFAULT));
@@ -76,7 +72,7 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
         notifyState(context, pairingGen, scope, userText, replyText, false);
     }
 
-    private static void notifyState(
+    static void notifyState(
             Context context, String pairingGen, String scope, String userText, String assistantText, boolean silent
     ) {
         if (assistantText == null || assistantText.isBlank()
@@ -151,7 +147,7 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
         };
     }
 
-    private static boolean stillMatches(Context app, String expectedGen, String expectedScope) {
+    static boolean stillMatches(Context app, String expectedGen, String expectedScope) {
         if (!expectedGen.equals(ChatConnection.activePairingGen(app))) return false;
         try {
             var latestConn = ChatConnection.load(app);
@@ -161,7 +157,7 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
         }
     }
 
-    private static void cancelOnlyIfUnpaired(Context app) {
+    static void cancelOnlyIfUnpaired(Context app) {
         synchronized (ChatConnection.PAIRING_NOTIFY_LOCK) {
             if (ChatConnection.activePairingGen(app).isEmpty()) {
                 cancelNotification(app);
@@ -172,10 +168,11 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || !ACTION_QUICK_REPLY.equals(intent.getAction())) return;
+        Context app = context.getApplicationContext();
         String expectedGen = intent.getStringExtra(EXTRA_PAIRING_GEN);
         String expectedScope = intent.getStringExtra(EXTRA_SCOPE);
         if (expectedGen == null || expectedGen.isBlank() || expectedScope == null || expectedScope.isBlank()) {
-            cancelOnlyIfUnpaired(context.getApplicationContext());
+            cancelOnlyIfUnpaired(app);
             return;
         }
         Bundle results = RemoteInput.getResultsFromIntent(intent);
@@ -185,46 +182,17 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
         String text = ChatSession.textOf(raw.toString());
         if (text.isEmpty() || text.startsWith("/")) return;
 
-        Context app = context.getApplicationContext();
-        PendingResult pending = goAsync();
-        WORKER.execute(() -> {
-            try {
-                if (!stillMatches(app, expectedGen, expectedScope)) {
-                    cancelOnlyIfUnpaired(app);
-                    return;
-                }
-                var connection = ChatConnection.load(app);
-                if (connection == null || !expectedScope.equals(connection.scope())
-                        || !expectedGen.equals(ChatConnection.activePairingGen(app))) {
-                    cancelOnlyIfUnpaired(app);
-                    return;
-                }
-                notifyState(app, expectedGen, expectedScope, text, "正在等待回复…", true);
-                String requestId = UUID.randomUUID().toString();
-                var body = new JSONObject()
-                        .put("text", text)
-                        .put("request_id", requestId);
-                var response = connection.call("POST", "chat", body);
-                // Re-verify active pairing generation & scope after network call; never clobber a newer pairing's notice
-                if (!stillMatches(app, expectedGen, expectedScope)) {
-                    cancelOnlyIfUnpaired(app);
-                    return;
-                }
-                String display = formatQuickReplyOutcome(requestId, response);
-                notifyState(app, expectedGen, expectedScope, text, display, false);
-                ChatSession.notifyExternalMessage();
-            } catch (Exception error) {
-                if (!stillMatches(app, expectedGen, expectedScope)) {
-                    cancelOnlyIfUnpaired(app);
-                    return;
-                }
-                String hint = (error instanceof ChatConnection.NotSent)
-                        ? "网络不可用，消息未发送，请打开 BotHeart 重试。"
-                        : "发送结果未明，请打开 BotHeart 刷新确认，避免重复发送。";
-                notifyState(app, expectedGen, expectedScope, text, hint, true);
-            } finally {
-                pending.finish();
+        // #03：不再在 BroadcastReceiver.goAsync() 里执行长网络请求，立即持久化并交由 QuickReplyJobService 发送。
+        if (!expectedGen.equals(ChatConnection.activePairingGen(app))) {
+            cancelOnlyIfUnpaired(app);
+            return;
+        }
+        if (!QuickReplyJobService.enqueue(app, expectedGen, expectedScope, text)) {
+            if (!expectedGen.equals(ChatConnection.activePairingGen(app))) {
+                cancelOnlyIfUnpaired(app);
+            } else {
+                notifyState(app, expectedGen, expectedScope, text, "无法调度后台发送，请打开 BotHeart 重试。", true);
             }
-        });
+        }
     }
 }

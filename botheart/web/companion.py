@@ -231,6 +231,8 @@ class BedtimePresenceReport(BaseModel):
     bedtime_start_min: int = Field(default=DEFAULT_BEDTIME_START_MIN, strict=True, ge=0, le=1439)
     bedtime_end_min: int = Field(default=DEFAULT_BEDTIME_END_MIN, strict=True, ge=0, le=1439)
     suppress_after_sec: int = Field(default=DEFAULT_SUPPRESS_AFTER_SEC, strict=True, ge=60, le=3600)
+    manual_sleep: bool = Field(default=False, strict=True)
+    manual_wake: bool = Field(default=False, strict=True)
 
 
 def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
@@ -697,6 +699,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 bedtime_start_min=body.bedtime_start_min,
                 bedtime_end_min=body.bedtime_end_min,
                 suppress_after_sec=body.suppress_after_sec,
+                manual_sleep=body.manual_sleep,
+                manual_wake=body.manual_wake,
             )
         response.headers['Cache-Control'] = 'no-store'
         return {'state': state}
