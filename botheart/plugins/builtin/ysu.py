@@ -5,8 +5,11 @@ import asyncio
 import json
 import re
 import time
+from datetime import datetime
 
 from botheart.config import settings
+from botheart.core.clock import local_tz
+from botheart.core.outbound_history import record_safe_plugin_event
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext, PluginSendError, StopProcessing
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
@@ -16,11 +19,20 @@ from botheart.ysu import reminders
 from botheart.ysu.relay import query_remote
 from botheart.ysu.worker import CAS_LOGIN_REQUIRED, run as _run
 
-plugin = BotPlugin("ysu", description="燕山大学校务只读查询（拥有者指定私聊）")
+plugin = BotPlugin("ysu", description="燕山大学校务只读查询与主动巡检（拥有者指定私聊）")
 log = get_logger(__name__)
 _reminder_lock = asyncio.Lock()
+_patrol_lock = asyncio.Lock()
 _refresh_task: asyncio.Task | None = None
 _auth_paused: bool = False
+
+_PATROL_INTERVAL_SECONDS = 4 * 3600
+_ECARD_LOW_YUAN = 20.0
+_METER_LOW_KWH = 15.0
+_KV_PATROL_LAST_TS = "ysu:patrol:last_ts"
+_KV_PATROL_ECARD_ALERT_DATE = "ysu:patrol:ecard_alert_date"
+_KV_PATROL_METER_ALERT_DATE = "ysu:patrol:meter_alert_date"
+_KV_PATROL_SEEN_GRADES = "ysu:patrol:seen_grades"
 
 
 def resume_auth() -> bool:
@@ -96,6 +108,17 @@ async def _authorized(ctx: PluginContext, msg: ChatMessage) -> bool:
     return bool(msg.sender_id and msg.sender_id == expected_sender and await ctx.is_owner(msg))
 
 
+async def _authorized_tool(ctx: PluginContext, msg: ChatMessage) -> bool:
+    if await _authorized(ctx, msg):
+        return True
+    if (ctx is None or ctx.msg is not msg or msg.is_self or msg.trigger != "message"
+            or msg.platform != Platform.COMPANION or msg.channel.channel_type != ChannelType.PRIVATE
+            or msg.paired_qq is None or not settings.ysu_owner_channel
+            or msg.paired_qq.key() != settings.ysu_owner_channel):
+        return False
+    return bool(await ctx.is_owner(msg))
+
+
 async def _query_result(query: Query, args: str) -> str:
     if settings.ysu_relay_socket or settings.ysu_relay_token:
         return await query_remote(args, settings.ysu_relay_socket, settings.ysu_relay_token)
@@ -121,6 +144,10 @@ async def _reply(ctx: PluginContext, msg: ChatMessage, query: Query, args: str) 
 @plugin.command("ysu", aliases=("燕大",), description="燕大校务只读查询，/ysu help 查看用法", permission="owner")
 async def command(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
     if not await _authorized(ctx, msg):
+        return
+    if args.strip().lower() in ("patrol", "巡检"):
+        report = await run_campus_patrol(ctx, msg.channel.key(), force=True, notify=False)
+        await ctx.reply(msg, report["summary"])
         return
     try:
         query = parse(args)
@@ -149,7 +176,7 @@ async def schedule_phrase(ctx: PluginContext, msg: ChatMessage) -> None:
 async def schedule_tool(ctx: PluginContext, period: str = 'week', term: str = '') -> str:
     msg = ctx.msg
     denied = {'error': '仅指定拥有者私聊可查询课表。'}
-    if msg is None or not await _authorized(ctx, msg):
+    if msg is None or not await _authorized_tool(ctx, msg):
         return json.dumps(denied, ensure_ascii=False)
     if not re.fullmatch(r'today|tomorrow|week|next|week:[1-9][0-9]?|[0-9]{4}-[0-9]{2}-[0-9]{2}', period) or (
             term and not re.fullmatch(r'[0-9]{4}-[0-9]{4}-[12]', term)):
@@ -160,11 +187,226 @@ async def schedule_tool(ctx: PluginContext, period: str = 'week', term: str = ''
     except ValueError:
         return json.dumps({'error': '请提供有效的时间范围和学期。'}, ensure_ascii=False)
     output = await _query_result(query, args)
-    if not await _authorized(ctx, msg):
+    if not await _authorized_tool(ctx, msg):
         return json.dumps(denied, ensure_ascii=False)
     if '北京时间' not in output.partition('\n')[0]:
         return json.dumps({'error': output[:300], 'period': period}, ensure_ascii=False)
     return json.dumps({'period': period, 'schedule': output}, ensure_ascii=False)
+
+
+@plugin.tool(
+    'ysu_campus_info',
+    description=('只读查询本人燕大校务与生活信息：成绩(grades)、学分绩点(gpa)、校园一卡通余额(ecard)、'
+                 '宿舍空调用电/电费(meter)、本学期考试(exams)、官方待缴费用(unpaid)、学业预警(warnings)、教学楼代码列表(buildings)。'
+                 '当用户自然语言询问「我一卡通还剩多少钱」「宿舍还有多少度电」「出新成绩了吗」「绩点多少」「最近有什么考试」时调用。'),
+    parameters={'type': 'object', 'properties': {
+        'kind': {'type': 'string', 'enum': ['grades', 'gpa', 'ecard', 'meter', 'exams', 'unpaid', 'warnings', 'buildings']},
+        'term': {'type': 'string', 'description': '可选学期 YYYY-YYYY-1 或 YYYY-YYYY-2（仅 grades/exams 支持）'},
+        'page': {'type': 'integer', 'minimum': 1, 'maximum': 20, 'description': '可选页码，默认 1'},
+    }, 'required': ['kind'], 'additionalProperties': False},
+)
+async def campus_info_tool(ctx: PluginContext, kind: str, term: str = '', page: int = 1) -> str:
+    global _auth_paused
+    msg = ctx.msg
+    denied = {'error': '仅指定拥有者私聊可查询燕大校务信息。'}
+    if msg is None or not await _authorized_tool(ctx, msg):
+        return json.dumps(denied, ensure_ascii=False)
+    if term and not re.fullmatch(r'[0-9]{4}-[0-9]{4}-[12]', term):
+        return json.dumps({'error': '学期格式应为 YYYY-YYYY-1 或 YYYY-YYYY-2。'}, ensure_ascii=False)
+    if type(page) is not int or not 1 <= page <= 20:
+        page = 1
+    if kind == 'grades':
+        parts = ['grades'] + ([term] if term else []) + ([str(page)] if page > 1 else [])
+    elif kind == 'exams':
+        parts = ['exams'] + ([term] if term else [])
+    elif kind in ('unpaid', 'buildings'):
+        parts = [kind] + ([str(page)] if page > 1 else [])
+    else:
+        parts = [kind]
+    args = ' '.join(parts)
+    try:
+        query = parse(args)
+        output = await _query_result(query, args)
+    except (ValueError, OSError) as exc:
+        return json.dumps({'error': f'燕大查询暂不可用：{exc}', 'kind': kind}, ensure_ascii=False)
+    if output == CAS_LOGIN_REQUIRED:
+        _auth_paused = True
+        return json.dumps({'error': CAS_LOGIN_REQUIRED, 'kind': kind, 'auth_failed': True}, ensure_ascii=False)
+    if len(output) > _REPLY_LIMIT:
+        output = output[:_REPLY_LIMIT].rsplit('\n', 1)[0] + '\n结果已截断。'
+    return json.dumps({'kind': kind, 'result': output}, ensure_ascii=False)
+
+
+@plugin.tool(
+    'ysu_empty_rooms',
+    description=('只读查询燕大某教学楼指定日期和节次的空教室。若不知道教学楼代码，请先调用 ysu_campus_info(kind="buildings") 获取。'
+                 'sections 格式如 "1-2"、"3-4"、"5-6"、"7-8"、"9-10"。'),
+    parameters={'type': 'object', 'properties': {
+        'building_code': {'type': 'string', 'description': '教学楼代码（先从 buildings 获取）'},
+        'day': {'type': 'string', 'description': '日期 YYYY-MM-DD，默认今天'},
+        'sections': {'type': 'string', 'description': '节次，例如 3-4 或 5-6'},
+        'page': {'type': 'integer', 'minimum': 1, 'maximum': 20},
+    }, 'required': ['building_code', 'sections'], 'additionalProperties': False},
+)
+async def empty_rooms_tool(ctx: PluginContext, building_code: str, sections: str, day: str = '', page: int = 1) -> str:
+    global _auth_paused
+    msg = ctx.msg
+    denied = {'error': '仅指定拥有者私聊可查询空教室。'}
+    if msg is None or not await _authorized_tool(ctx, msg):
+        return json.dumps(denied, ensure_ascii=False)
+    target_day = day.strip() or datetime.now(local_tz()).date().isoformat()
+    if type(page) is not int or not 1 <= page <= 20:
+        page = 1
+    args = f'rooms {building_code.strip()} {target_day} {sections.strip()}' + (f' {page}' if page > 1 else '')
+    try:
+        query = parse(args)
+        output = await _query_result(query, args)
+    except (ValueError, OSError) as exc:
+        return json.dumps({'error': f'空教室查询失败：{exc}'}, ensure_ascii=False)
+    if output == CAS_LOGIN_REQUIRED:
+        _auth_paused = True
+        return json.dumps({'error': CAS_LOGIN_REQUIRED, 'auth_failed': True}, ensure_ascii=False)
+    return json.dumps({'building': building_code.strip(), 'day': target_day, 'sections': sections.strip(), 'result': output},
+                      ensure_ascii=False)
+
+
+def parse_ecard_balance(output: str) -> float | None:
+    match = re.search(r'校园一卡通余额\s*([0-9]+(?:\.[0-9]+)?)\s*元', output or '')
+    return float(match.group(1)) if match else None
+
+
+def parse_meter_remaining(output: str) -> list[tuple[str, float]]:
+    results: list[tuple[str, float]] = []
+    for match in re.finditer(r'([^\n·]+?)\s*·\s*剩余\s*([0-9]+(?:\.[0-9]+)?)\s*kWh', output or ''):
+        results.append((match.group(1).strip(), float(match.group(2))))
+    return results
+
+
+def parse_grade_lines(output: str) -> list[str]:
+    lines: list[str] = []
+    for raw in (output or '').splitlines():
+        line = raw.strip()
+        if re.match(r'^20\d{2}-20\d{2}-[12]\s+.+·\s*成绩\s+', line):
+            lines.append(line)
+    return lines
+
+
+async def _send_patrol_alert(ctx: PluginContext, channel_key: str, text: str) -> bool:
+    parts = channel_key.split(':', 2)
+    if len(parts) != 3 or parts[1] != 'private' or not parts[2]:
+        return False
+    channel = ChatChannel(platform=Platform(parts[0]), channel_type=ChannelType.PRIVATE, channel_id=parts[2])
+    sent = False
+    try:
+        await ctx.send_text(channel, text)
+        sent = True
+    except Exception:
+        log.warning('燕大主动巡检 QQ 提醒发送失败，将仅记录至伴侣通知条')
+    try:
+        await record_safe_plugin_event(ctx.db, channel_key, 'ysu', text)
+    except Exception:
+        pass
+    return sent
+
+
+async def run_campus_patrol(
+    ctx: PluginContext,
+    channel_key: str,
+    *,
+    now: float | None = None,
+    force: bool = False,
+    notify: bool = True,
+) -> dict:
+    """主动巡检：低一卡通余额预警、低宿舍电费预警、新成绩自动播报（首轮建基线不刷屏）。"""
+    global _auth_paused
+    ts = time.time() if now is None else now
+    today_iso = datetime.fromtimestamp(ts, local_tz()).date().isoformat()
+    if _auth_paused and not force:
+        return {'status': 'auth_paused', 'alerts': [], 'summary': '燕大 CAS 登录已暂停，重新登录后恢复巡检。'}
+
+    async with _patrol_lock:
+        if not force:
+            raw_last = await ctx.db.kv_get(_KV_PATROL_LAST_TS)
+            try:
+                if raw_last and ts - float(raw_last) < _PATROL_INTERVAL_SECONDS:
+                    return {'status': 'skipped', 'alerts': [], 'summary': '距上次校园巡检未满周期。'}
+            except ValueError:
+                pass
+
+        alerts: list[str] = []
+        summary_parts: list[str] = []
+
+        # 1. 一卡通余额
+        try:
+            ecard_out = await _query_result(Query('ecard'), 'ecard')
+            if ecard_out == CAS_LOGIN_REQUIRED:
+                _auth_paused = True
+                return {'status': 'auth_failed', 'alerts': [], 'summary': CAS_LOGIN_REQUIRED}
+            bal = parse_ecard_balance(ecard_out)
+            if bal is not None:
+                summary_parts.append(f'一卡通余额：{bal:.2f} 元')
+                if bal < _ECARD_LOW_YUAN:
+                    last_date = (await ctx.db.kv_get(_KV_PATROL_ECARD_ALERT_DATE)) or ''
+                    if force or last_date != today_iso:
+                        alerts.append(f'💳 一卡通低余额预警：当前仅剩 {bal:.2f} 元（低于 {_ECARD_LOW_YUAN:.0f} 元），记得及时充值。')
+                        if notify:
+                            await ctx.db.kv_set(_KV_PATROL_ECARD_ALERT_DATE, today_iso)
+        except (OSError, ValueError) as exc:
+            summary_parts.append(f'一卡通查询失败（{exc}）')
+
+        # 2. 宿舍电费
+        try:
+            meter_out = await _query_result(Query('meter'), 'meter')
+            meters = parse_meter_remaining(meter_out)
+            if meters:
+                summary_parts.append('电表：' + '；'.join(f'{name} 剩 {rem:.2f} kWh' for name, rem in meters))
+                low_meters = [(name, rem) for name, rem in meters if rem < _METER_LOW_KWH]
+                if low_meters:
+                    last_date = (await ctx.db.kv_get(_KV_PATROL_METER_ALERT_DATE)) or ''
+                    if force or last_date != today_iso:
+                        detail = '、'.join(f'{name} 仅剩 {rem:.2f} kWh' for name, rem in low_meters)
+                        alerts.append(f'⚡ 宿舍低电量预警：{detail}（低于 {_METER_LOW_KWH:.0f} kWh），记得及时购电。')
+                        if notify:
+                            await ctx.db.kv_set(_KV_PATROL_METER_ALERT_DATE, today_iso)
+        except (OSError, ValueError):
+            pass
+
+        # 3. 新成绩检测（首次建基线静默保存，后续新增才播报）
+        try:
+            grades_out = await _query_result(Query('grades', page=1), 'grades')
+            if grades_out == CAS_LOGIN_REQUIRED:
+                _auth_paused = True
+                return {'status': 'auth_failed', 'alerts': [], 'summary': CAS_LOGIN_REQUIRED}
+            current_grades = parse_grade_lines(grades_out)
+            if current_grades:
+                raw_seen = await ctx.db.kv_get(_KV_PATROL_SEEN_GRADES)
+                if not raw_seen:
+                    await ctx.db.kv_set(_KV_PATROL_SEEN_GRADES, json.dumps(current_grades, ensure_ascii=False))
+                    summary_parts.append(f'成绩基线已建立（{len(current_grades)} 条）')
+                else:
+                    try:
+                        seen = set(json.loads(raw_seen))
+                    except Exception:
+                        seen = set()
+                    new_grades = [line for line in current_grades if line not in seen]
+                    if new_grades:
+                        merged = list(dict.fromkeys([*new_grades, *seen]))[:64]
+                        await ctx.db.kv_set(_KV_PATROL_SEEN_GRADES, json.dumps(merged, ensure_ascii=False))
+                        alerts.append('🎓 燕大新成绩出炉：\n' + '\n'.join(f'· {line}' for line in new_grades[:8]))
+                        summary_parts.append(f'发现 {len(new_grades)} 条新成绩')
+                    else:
+                        summary_parts.append('成绩无新增')
+        except (OSError, ValueError) as exc:
+            summary_parts.append(f'成绩检查失败（{exc}）')
+
+        await ctx.db.kv_set(_KV_PATROL_LAST_TS, str(ts))
+        if notify and alerts:
+            await _send_patrol_alert(ctx, channel_key, '\n\n'.join(alerts))
+
+        summary = '【燕大校园巡检】\n' + ('\n'.join(summary_parts) if summary_parts else '暂无可读取数据。')
+        if alerts:
+            summary += '\n\n' + '\n\n'.join(alerts)
+        return {'status': 'ok', 'alerts': alerts, 'summary': summary}
 
 
 async def _snapshot() -> dict:
@@ -300,6 +542,8 @@ async def _refresh_loop(ctx: PluginContext) -> None:
                         if state['rules']:
                             await reminders.apply_snapshot(ctx.scheduler, channel, state, await _snapshot())
                             consecutive_failures = 0
+                if not _auth_paused:
+                    await run_campus_patrol(ctx, channel)
         except (ValueError, OSError):
             consecutive_failures += 1
             if consecutive_failures == 1:

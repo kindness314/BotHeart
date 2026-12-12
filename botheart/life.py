@@ -121,3 +121,105 @@ def brief_text(events, campus, day, now):
     if not lines:
         return ''
     return f'{day:%m月%d日}安排（北京时间）\n' + '\n'.join(lines[:16]) + ('\n其余安排请查看日历。' if len(lines) > 16 else '')
+
+
+def early_class_warning(events, day, *, cutoff_minutes: int = 8 * 60 + 30) -> dict | None:
+    """Detect whether `day` has an early-morning class/event (06:00 ~ cutoff_minutes, default 08:30)."""
+    first = int(datetime.combine(day, datetime.min.time(), ZONE).timestamp())
+    last = first + 86400
+    earliest: tuple[int, dict] | None = None
+    for event in events:
+        if event.get('deadline') or not event.get('starts_at'):
+            continue
+        at = timestamp(event['starts_at'])
+        if not (first <= at < last):
+            continue
+        local = datetime.fromtimestamp(at, ZONE)
+        minutes_of_day = local.hour * 60 + local.minute
+        if 6 * 60 <= minutes_of_day <= cutoff_minutes:
+            if earliest is None or at < earliest[0]:
+                place = '线上' if event.get('attendance') == 'online' else (event.get('location') or '')
+                earliest = (at, {
+                    'time': local.strftime('%H:%M'),
+                    'title': str(event.get('title') or '').strip(),
+                    'location': '' if place == '—' else str(place).strip(),
+                })
+    return earliest[1] if earliest is not None else None
+
+
+async def _read_open_tasks_summary(db, limit: int = 5) -> list[dict]:
+    try:
+        rows = await db.query(
+            "SELECT id,title,status,priority,due_at FROM tasks "
+            "WHERE status IN ('todo','in_progress','blocked') "
+            "ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, "
+            "CASE WHEN COALESCE(due_at,0)<=0 THEN 1 ELSE 0 END, due_at ASC, updated_at DESC LIMIT ?",
+            (limit,),
+        )
+        return list(rows)
+    except Exception:
+        return []
+
+
+async def _read_automation_status_lines(db, today_iso: str) -> list[str]:
+    lines: list[str] = []
+    if settings.douyin_recovery_owner_channel and settings.douyin_recovery_socket:
+        watch_state = (await db.kv_get('douyin:watch:last_state') or '').strip()
+        streak_date = (await db.kv_get('douyin:streak:notified_date') or '').strip()
+        if watch_state in ('login_required', 'account_mismatch'):
+            lines.append('抖音：⚠️ 登录异常，请检查恢复')
+        elif streak_date == today_iso:
+            lines.append('抖音：🔥 今日火花已续')
+        elif settings.douyin_streak_enabled:
+            lines.append(f"抖音：⏳ 今日火花待续（计划 {settings.douyin_streak_time or '09:00'}）")
+    if settings.anyrouter_owner_channel and settings.anyrouter_relay_socket:
+        ar_date = (await db.kv_get('anyrouter:notified_date') or '').strip()
+        ar_prob = (await db.kv_get('anyrouter:notified_problem') or '').strip()
+        if ar_date == today_iso:
+            lines.append('AnyRouter：✅ 今日已签到')
+        elif ar_prob.startswith(f'{today_iso}:'):
+            lines.append(f"AnyRouter：⚠️ 今日签到异常（{ar_prob.split(':', 1)[1]}）")
+        else:
+            lines.append(f"AnyRouter：⏳ 待签到（计划 {settings.anyrouter_checkin_time or '08:30'}）")
+    return lines
+
+
+async def build_rich_brief(db, channel: str, day, now: int, *, mode: str = 'morning') -> str:
+    """Build a unified one-screen brief fusing YSU classes, personal agenda, task board, and automation status."""
+    events, campus = await active_events(db, channel)
+    base = brief_text(events, campus, day, now)
+    early = early_class_warning(events, day) if mode == 'evening' else None
+    tasks = await _read_open_tasks_summary(db, limit=5)
+    today_iso = datetime.fromtimestamp(now, ZONE).date().isoformat()
+    auto_lines = await _read_automation_status_lines(db, today_iso)
+
+    if not base and not early and not tasks and not auto_lines:
+        return ''
+
+    sections: list[str] = []
+    if early is not None:
+        loc = f" · {early['location']}" if early['location'] else ''
+        sections.append(f"⏰ 早八预警：明天 {early['time']} 有「{early['title']}」{loc}，今晚记得早点休息。")
+
+    if base:
+        sections.append(base)
+    else:
+        sections.append(f'{day:%m月%d日}安排（北京时间）\n暂无课程或定时日程。')
+
+    if tasks:
+        status_map = {'todo': '待办', 'in_progress': '进行中', 'blocked': '阻塞'}
+        prio_map = {'urgent': '紧急', 'high': '高', 'normal': '', 'low': ''}
+        task_lines = []
+        for t in tasks:
+            st = status_map.get(str(t.get('status') or ''), str(t.get('status') or ''))
+            pr = prio_map.get(str(t.get('priority') or ''), '')
+            tag = f"{st}/{pr}" if pr else st
+            due_val = float(t.get('due_at') or 0)
+            due = f"（截止 {datetime.fromtimestamp(due_val, ZONE):%m-%d}）" if due_val > 0 else ''
+            task_lines.append(f"· [{tag}] {t['id']} {t['title']}{due}")
+        sections.append('【任务板待办】\n' + '\n'.join(task_lines))
+
+    if auto_lines:
+        sections.append('【自动化状态】\n' + '\n'.join(f'· {item}' for item in auto_lines))
+
+    return '\n\n'.join(sections)

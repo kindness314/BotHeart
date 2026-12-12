@@ -2,28 +2,33 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from datetime import date, datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
-from botheart.life import (ZONE, WINDOW, active_events, brief_text, free_slots, local_text,
+from botheart.life import (ZONE, WINDOW, active_events, brief_text, build_rich_brief,
+                           early_class_warning, free_slots, local_text,
                            occupied_intervals, read_busy, timestamp)
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext
 from botheart.plugins.builtin.agenda import _can_deliver, change_personal_agenda
 from botheart.schemas.message import ChannelType, ChatMessage, Platform
 
-plugin = BotPlugin('life_plan', description='拥有者私聊的生活待办、忙闲和出门计划')
+plugin = BotPlugin('life_plan', description='拥有者私聊的生活待办、忙闲、晨晚简报和出门计划')
 log = get_logger(__name__)
 ORIGIN = 'life-brief'
+ORIGIN_MORNING = 'life-morning-brief'
 KEY = 'life:brief:'
+MORNING_KEY = 'life:morning-brief:'
 _briefs = None
 _HELP = '''/生活 待办
 /生活 添加待办 YYYY-MM-DD HH:MM 提前分钟 事项（不提醒填 -）
 /生活 添加待办 - 买洗衣液（无截止时间）
 /生活 空档 明天 13:00 18:00 60
-/生活 简报 明天
+/生活 晨报 / /生活 晚报 / /生活 简报 明天
+/生活 晨报开启 [07:30] 或 /生活 晨报关闭
 /生活 简报开启 21:30 或 /生活 简报关闭
 /生活 出门 YYYY-MM-DD HH:MM 路程分钟 预留分钟 目的地
 把「出门」改成「登记出门」确认登记。时间均为北京时间。'''
@@ -114,10 +119,29 @@ async def _run(ctx, msg, args, now):
                 clock = _clock(today, words[1]).strftime('%H:%M')
                 await ctx.db.kv_set(KEY + channel, clock)
                 await ctx.scheduler.replace_source(channel, ORIGIN, {}, now, now=now)
-                return f'明日简报已开启，每天 {clock} 检查，次日有日程或有逾期待办时发送。'
+                return f'晚间明日简报（含早八预警）已开启，每天 {clock} 检查并发送。'
             await ctx.db.execute('DELETE FROM kv WHERE key=?', (KEY + channel,))
             await ctx.scheduler.replace_source(channel, ORIGIN, {}, now, now=now)
             return '已关闭明日简报。'
+    if action in ('晨报开启', '晨报关闭'):
+        if ctx.scheduler is None:
+            raise ValueError('日程提醒服务暂不可用。')
+        if action == '晨报开启' and len(words) > 2 or action == '晨报关闭' and len(words) != 1:
+            return _HELP
+        async with ctx.db.transaction():
+            if action == '晨报开启':
+                clock = _clock(today, words[1] if len(words) == 2 else '07:30').strftime('%H:%M')
+                await ctx.db.kv_set(MORNING_KEY + channel, clock)
+                await ctx.scheduler.replace_source(channel, ORIGIN_MORNING, {}, now, now=now)
+                return f'晨间一屏简报已开启，每天 {clock} 发送今日课表、待办、任务板与自动化状态。'
+            await ctx.db.execute('DELETE FROM kv WHERE key=?', (MORNING_KEY + channel,))
+            await ctx.scheduler.replace_source(channel, ORIGIN_MORNING, {}, now, now=now)
+            return '已关闭晨间简报。'
+    if action == '晨报' and len(words) == 1:
+        return await build_rich_brief(ctx.db, channel, today, now, mode='morning') or f'{today:%m月%d日}暂无安排。'
+    if action == '晚报' and len(words) == 1:
+        tomorrow = today + timedelta(days=1)
+        return await build_rich_brief(ctx.db, channel, tomorrow, now, mode='evening') or f'{tomorrow:%m月%d日}暂无安排。'
     events, campus = await active_events(ctx.db, channel)
     if action == '待办' and len(words) == 1:
         tasks = [row for row in events if row.get('deadline')]
@@ -131,7 +155,8 @@ async def _run(ctx, msg, args, now):
         return '\n'.join(lines) + ('\n仅显示前 15 项。' if len(tasks) > 15 else '')
     if action == '简报' and len(words) <= 2:
         day = _date(words[1], today) if len(words) == 2 else today + timedelta(days=1)
-        return brief_text(events, campus, day, now) or f'{day:%m月%d日}暂无安排。'
+        mode = 'evening' if day > today else 'morning'
+        return await build_rich_brief(ctx.db, channel, day, now, mode=mode) or f'{day:%m月%d日}暂无安排。'
     if action == '空档' and len(words) == 5:
         day = _date(words[1], today)
         first, last = (int(_clock(day, value).timestamp()) for value in words[2:4])
@@ -179,26 +204,62 @@ async def command(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
         await ctx.reply(msg, text)
 
 
+@plugin.tool(
+    'life_daily_brief',
+    description=('只读查询拥有者今日或明日的一屏综合简报，融合燕大课表、私人日程与待办、任务板未完成任务、'
+                 '抖音/AnyRouter 自动化状态，以及次日早八预警。适合回答「今天有什么安排」「明天有早八吗」「看看晨报/晚报」。'),
+    parameters={'type': 'object', 'properties': {
+        'day': {'type': 'string', 'enum': ['today', 'tomorrow'], 'description': 'today 查今日晨报，tomorrow 查明日安排与早八预警'},
+    }, 'additionalProperties': False},
+)
+async def daily_brief_tool(ctx: PluginContext, day: str = 'today') -> str:
+    msg = ctx.msg
+    if msg is None or msg.is_self or msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
+        return json.dumps({'error': '仅拥有者私聊可查看个人综合简报。'}, ensure_ascii=False)
+    if msg.platform == Platform.COMPANION:
+        if msg.paired_qq is None:
+            return json.dumps({'error': '伴侣端未关联 QQ 私聊。'}, ensure_ascii=False)
+        channel = msg.paired_qq.key()
+    else:
+        channel = msg.channel.key()
+    now = int(time.time())
+    today = datetime.fromtimestamp(now, ZONE).date()
+    target = today + timedelta(days=1) if day == 'tomorrow' else today
+    mode = 'evening' if day == 'tomorrow' else 'morning'
+    events, _ = await active_events(ctx.db, channel)
+    early = early_class_warning(events, target)
+    brief = await build_rich_brief(ctx.db, channel, target, now, mode=mode)
+    return json.dumps({
+        'date': target.isoformat(),
+        'mode': mode,
+        'has_early_class': early is not None,
+        'early_class': early,
+        'brief': brief or f'{target:%m月%d日}暂无安排。',
+    }, ensure_ascii=False)
+
+
 async def _prepare_briefs(ctx, now):
     local = datetime.fromtimestamp(now, ZONE)
-    rows = await ctx.db.query("SELECT key,value FROM kv WHERE key LIKE 'life:brief:%'")
-    for row in rows:
-        channel = row['key'][len(KEY):]
-        if not await _allowed(ctx, channel):
-            continue
-        scheduled = _clock(local.date(), row['value'])
-        at = int(scheduled.timestamp())
-        if not now < at <= now + 300:
-            continue
-        async with ctx.db.transaction():
-            if await ctx.db.kv_get(row['key']) != row['value']:
+    schedules = (
+        (KEY, ORIGIN, local.date() + timedelta(days=1), 'evening'),
+        (MORNING_KEY, ORIGIN_MORNING, local.date(), 'morning'),
+    )
+    for prefix, origin, target_day, mode in schedules:
+        rows = await ctx.db.query("SELECT key,value FROM kv WHERE key LIKE ?", (f'{prefix}%',))
+        for row in rows:
+            channel = row['key'][len(prefix):]
+            if not await _allowed(ctx, channel):
                 continue
-            events, campus = await active_events(ctx.db, channel)
-            text = brief_text(events, None, local.date() + timedelta(days=1), now)
-            if text and campus and campus['status'] != 'current':
-                text += '\n教务日程尚未确认是最新版本。'
-            reminders = {local.date().isoformat(): (at, text)} if text else {}
-            await ctx.scheduler.replace_source(channel, ORIGIN, reminders, at + 120, now=now)
+            scheduled = _clock(local.date(), row['value'])
+            at = int(scheduled.timestamp())
+            if not now < at <= now + 300:
+                continue
+            async with ctx.db.transaction():
+                if await ctx.db.kv_get(row['key']) != row['value']:
+                    continue
+                text = await build_rich_brief(ctx.db, channel, target_day, now, mode=mode)
+                reminders = {local.date().isoformat(): (at, text)} if text else {}
+                await ctx.scheduler.replace_source(channel, origin, reminders, at + 120, now=now)
 
 
 async def _brief_loop(ctx):
@@ -215,6 +276,7 @@ async def _start(ctx):
     global _briefs
     if ctx.scheduler is not None:
         ctx.scheduler.source_permissions[ORIGIN] = lambda channel: _allowed(ctx, channel)
+        ctx.scheduler.source_permissions[ORIGIN_MORNING] = lambda channel: _allowed(ctx, channel)
         _briefs = asyncio.create_task(_brief_loop(ctx))
 
 
@@ -223,6 +285,7 @@ async def _stop(ctx):
     global _briefs
     if ctx.scheduler is not None:
         ctx.scheduler.source_permissions.pop(ORIGIN, None)
+        ctx.scheduler.source_permissions.pop(ORIGIN_MORNING, None)
     if _briefs is not None:
         _briefs.cancel()
         await asyncio.gather(_briefs, return_exceptions=True)

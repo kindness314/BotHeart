@@ -100,3 +100,89 @@ async def test_life_commands_use_the_same_tasks_and_prepare_opt_in_digest(tmp_pa
         assert len(await scheduler.list_active(chan.key())) == 1
     finally:
         await db.close()
+
+
+async def test_morning_brief_evening_early_class_warning_and_tool(tmp_path, monkeypatch):
+    import json
+    from botheart.config import settings
+    from botheart.life import early_class_warning
+    from botheart.plugins.builtin.life_plan import daily_brief_tool
+    from botheart.tasks import TaskStore
+
+    db = DB(tmp_path / 'rich-brief.db')
+    await db.init()
+    try:
+        chan = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id='owner')
+        await db.kv_set(chan.key(), '0')
+        msg = ChatMessage(platform=chan.platform, channel=chan, sender_id='owner', sender_name='本人')
+        scheduler = SchedulerService(db, None)
+        replies = []
+
+        async def owner(message):
+            return message.sender_id in ('owner', 'app-dev')
+
+        async def reply(message, text, *, record_history=True):
+            replies.append(text)
+
+        ctx = SimpleNamespace(db=db, scheduler=scheduler, msg=msg, is_owner=owner, reply=reply, send_permission=None)
+
+        now = datetime.now(ZONE)
+        tomorrow = now.date() + timedelta(days=1)
+        early_start = datetime.combine(tomorrow, datetime.min.time(), ZONE).replace(hour=8, minute=0)
+        async with db.transaction():
+            await change_personal_agenda(
+                db, scheduler, chan.key(), 'add', 'early-class-1',
+                '高等数学', early_start.isoformat(), 15, None,
+            )
+
+        # Open task on task board
+        store = TaskStore(db)
+        await store.init()
+        await store.create(title='提交实验报告', priority='high', created_by='owner', created_by_name='本人')
+
+        # Automation status KV
+        today_iso = now.date().isoformat()
+        monkeypatch.setattr(settings, 'douyin_recovery_owner_channel', chan.key())
+        monkeypatch.setattr(settings, 'douyin_recovery_socket', '/tmp/dy.sock')
+        monkeypatch.setattr(settings, 'anyrouter_owner_channel', chan.key())
+        monkeypatch.setattr(settings, 'anyrouter_relay_socket', '/tmp/ar.sock')
+        await db.kv_set('douyin:streak:notified_date', today_iso)
+        await db.kv_set('anyrouter:notified_date', today_iso)
+
+        # Verify early_class_warning helper directly
+        events_only = [{'title': '高等数学', 'starts_at': early_start.isoformat(), 'location': '三教201'}]
+        warn = early_class_warning(events_only, tomorrow)
+        assert warn is not None and warn['time'] == '08:00' and warn['title'] == '高等数学'
+        assert early_class_warning([{'title': '截止作业', 'starts_at': early_start.isoformat(), 'deadline': True}], tomorrow) is None
+
+        # Evening brief command includes 早八预警 + 任务板 + 自动化状态
+        await command(ctx, msg, '晚报')
+        evening_text = replies[-1]
+        assert '早八预警' in evening_text
+        assert '08:00' in evening_text and '高等数学' in evening_text
+        assert '提交实验报告' in evening_text
+        assert '今日火花已续' in evening_text
+        assert '今日已签到' in evening_text
+
+        # Morning scheduled brief
+        await command(ctx, msg, '晨报开启 07:30')
+        assert '07:30' in replies[-1]
+        morning_ts = int(datetime.combine(now.date(), datetime.min.time(), ZONE).replace(hour=7, minute=28).timestamp())
+        await _prepare_briefs(ctx, morning_ts)
+        morning_jobs = [row for row in await scheduler.list_active(chan.key()) if row['origin'] == 'life-morning-brief']
+        assert len(morning_jobs) == 1
+        assert '提交实验报告' in morning_jobs[0]['content']
+        await command(ctx, msg, '晨报关闭')
+        assert all(row['origin'] != 'life-morning-brief' for row in await scheduler.list_active(chan.key()))
+
+        # Companion App LLM tool works via paired_qq
+        app_chan = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id='app-dev')
+        app_msg = ChatMessage(platform=Platform.COMPANION, channel=app_chan, sender_id='app-dev',
+                              sender_name='我', paired_qq=chan)
+        app_ctx = SimpleNamespace(db=db, scheduler=scheduler, msg=app_msg, is_owner=owner)
+        tool_out = json.loads(await daily_brief_tool(app_ctx, day='tomorrow'))
+        assert tool_out['has_early_class'] is True
+        assert tool_out['early_class']['time'] == '08:00'
+        assert '早八预警' in tool_out['brief']
+    finally:
+        await db.close()
