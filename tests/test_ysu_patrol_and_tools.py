@@ -86,11 +86,21 @@ async def test_campus_patrol_alerts_low_balances_and_new_grades_without_spam(tmp
         ysu_plugin._auth_paused = False
 
         sent_texts: list[str] = []
+        fail_send = False
 
         async def send_text(channel, text):
+            if fail_send:
+                raise RuntimeError("qq send offline")
             sent_texts.append(text)
 
-        ctx = SimpleNamespace(db=db, send_text=send_text)
+        async def is_owner(actor):
+            row = await db.query_one(
+                "SELECT is_owner FROM bindings WHERE platform=? AND external_id=?",
+                (actor.platform.value, actor.sender_id),
+            )
+            return bool(row and row["is_owner"])
+
+        ctx = SimpleNamespace(db=db, send_text=send_text, is_owner=is_owner)
 
         state = {
             "ecard": "校园一卡通余额 12.40 元 · 状态 正常",
@@ -102,6 +112,17 @@ async def test_campus_patrol_alerts_low_balances_and_new_grades_without_spam(tmp
             return state[args]
 
         monkeypatch.setattr(ysu_plugin, "_query_result", fake_query)
+
+        # Disabled / non-owner channel must be rejected before querying campus API
+        r0 = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0, force=False)
+        assert r0["status"] == "disabled"
+        assert sent_texts == []
+
+        await db.execute("INSERT INTO persons(id,name) VALUES('p-owner','我')")
+        await db.execute(
+            "INSERT INTO bindings(platform,external_id,person_id,is_owner) VALUES('qqbot','owner','p-owner',1)"
+        )
+        await db.kv_set(owner_key, "0")
 
         # Round 1: low ecard + low meter alert sent; grades baseline established silently
         r1 = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0, force=False)
@@ -116,20 +137,29 @@ async def test_campus_patrol_alerts_low_balances_and_new_grades_without_spam(tmp
         assert r2["status"] == "ok" and r2["alerts"] == []
         assert len(sent_texts) == 1
 
-        # Round 3 (new grade arrives!): broadcasts new grade & syncs safe plugin event
+        # Round 3 (new grade arrives!): broadcasts new grade via QQ without duplicate safe_event
         state["grades"] += "\n2026-2027-1 编译原理 · 成绩 95 · 学分 3.0 · 绩点 4.5"
         r3 = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0 + 10 * 3600, force=False)
         assert r3["status"] == "ok" and len(r3["alerts"]) == 1
         assert "编译原理" in sent_texts[-1]
+        events_ok = await list_recent_safe_plugin_events(db, [owner_key], since_ts=0, limit=5)
+        assert events_ok == []
+
+        # Round 3b: when QQ send fails, falls back to safe plugin event for Companion sync
+        fail_send = True
+        state["grades"] += "\n2026-2027-1 计算机网络 · 成绩 96 · 学分 3.0 · 绩点 4.6"
+        r3b = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0 + 15 * 3600, force=False)
+        assert r3b["status"] == "ok" and len(r3b["alerts"]) == 1
         events = await list_recent_safe_plugin_events(db, [owner_key], since_ts=0, limit=5)
-        assert any("编译原理" in ev["summary"] for ev in events)
+        assert any("计算机网络" in ev["summary"] for ev in events)
+        fail_send = False
 
         # CAS expired pauses future patrols
         state["ecard"] = CAS_LOGIN_REQUIRED
-        r4 = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0 + 15 * 3600, force=False)
+        r4 = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0 + 20 * 3600, force=False)
         assert r4["status"] == "auth_failed"
         assert ysu_plugin._auth_paused is True
-        r5 = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0 + 20 * 3600, force=False)
+        r5 = await ysu_plugin.run_campus_patrol(ctx, owner_key, now=1_796_000_000.0 + 25 * 3600, force=False)
         assert r5["status"] == "auth_paused"
     finally:
         ysu_plugin._auth_paused = False

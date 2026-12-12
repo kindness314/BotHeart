@@ -140,7 +140,7 @@ public record ChatConnection(String origin, String token, String identity) {
 
     JSONObject callStream(String route, JSONObject body, Consumer<JSONObject> onEvent,
             AtomicBoolean cancelled, Consumer<HttpsURLConnection> activeConnection) throws Exception {
-        if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+        if (cancelled != null && cancelled.get()) throw new StreamCancelledBeforeSend();
         HttpsURLConnection connection;
         try { connection = (HttpsURLConnection) URI.create(origin + "/companion/v1/" + route).toURL().openConnection(); }
         catch (IOException failure) { throw new NotSent(failure); }
@@ -160,11 +160,11 @@ public record ChatConnection(String origin, String token, String identity) {
                 OutputStream stream;
                 try { stream = connection.getOutputStream(); }
                 catch (IOException failure) {
-                    if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                    if (cancelled != null && cancelled.get()) throw new StreamCancelledBeforeSend();
                     throw new NotSent(failure);
                 }
                 try (var out = stream) {
-                    if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                    if (cancelled != null && cancelled.get()) throw new StreamCancelledBeforeSend();
                     out.write(data);
                 }
             }
@@ -213,6 +213,10 @@ public record ChatConnection(String origin, String token, String identity) {
         StreamCancelled() { super("Stream cancelled by user"); }
     }
 
+    static final class StreamCancelledBeforeSend extends IOException {
+        StreamCancelledBeforeSend() { super("Stream cancelled before sending request body"); }
+    }
+
     static final class Failure extends IOException {
         final int code;
         final String reason;
@@ -230,17 +234,76 @@ public record ChatConnection(String origin, String token, String identity) {
         return generator.generateKey();
     }
 
-    void save(Context context) throws Exception {
-        var cipher = Cipher.getInstance(AES);
-        cipher.init(Cipher.ENCRYPT_MODE, key(true));
-        cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
-        byte[] credential = (identity + "\n" + token).getBytes(StandardCharsets.UTF_8);
-        var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
-        if (!prefs.edit().putString("origin", origin).putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
-                .putString("token", Base64.encodeToString(cipher.doFinal(credential), Base64.NO_WRAP)).commit()) {
-            throw new IOException("Unable to save device credential");
+    static final Object PAIRING_NOTIFY_LOCK = new Object();
+
+    static String activePairingGen(Context context) {
+        synchronized (PAIRING_NOTIFY_LOCK) {
+            var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
+            if (prefs.getString("token", "").isEmpty()) return "";
+            return prefs.getString("pairing_gen", "");
         }
-        UsageReportRequests.pairingSaved(context, this);
+    }
+
+    static void clearPairingDisplayCaches(Context context) {
+        synchronized (PAIRING_NOTIFY_LOCK) {
+            Context app = context.getApplicationContext();
+            app.getSharedPreferences("chat_state", Context.MODE_PRIVATE).edit()
+                    .remove("widget_emotion")
+                    .remove("widget_notice")
+                    .remove("widget_scope")
+                    .remove("widget_gen")
+                    .commit();
+            app.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE).edit().clear().commit();
+            ChatReplyReceiver.cancelNotificationAndPendingLocked(app);
+            CompanionWidgetProvider.requestUpdate(app);
+        }
+    }
+
+    private static String nextPairingGen(Context context) {
+        var meta = context.getApplicationContext().getSharedPreferences("chat_pairing_meta", Context.MODE_PRIVATE);
+        long next = meta.getLong("seq", 0L) + 1L;
+        meta.edit().putLong("seq", next).commit();
+        return "p" + next;
+    }
+
+    static String ensureLegacyPairingGen(Context context) {
+        synchronized (PAIRING_NOTIFY_LOCK) {
+            Context app = context.getApplicationContext();
+            var prefs = app.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
+            if (prefs.getString("token", "").isEmpty()) return "";
+            String existing = prefs.getString("pairing_gen", "");
+            if (!existing.isEmpty()) return existing;
+            // 存量已配对设备首次升级时安全补发一次 pairing_gen 并清理不可信旧展示缓存（R4-04）
+            String migrated = nextPairingGen(app);
+            prefs.edit().putString("pairing_gen", migrated).commit();
+            app.getSharedPreferences("chat_state", Context.MODE_PRIVATE).edit()
+                    .remove("widget_emotion")
+                    .remove("widget_notice")
+                    .remove("widget_scope")
+                    .remove("widget_gen")
+                    .commit();
+            CompanionWidgetProvider.requestUpdate(app);
+            return migrated;
+        }
+    }
+
+    void save(Context context) throws Exception {
+        synchronized (PAIRING_NOTIFY_LOCK) {
+            clearPairingDisplayCaches(context);
+            var cipher = Cipher.getInstance(AES);
+            cipher.init(Cipher.ENCRYPT_MODE, key(true));
+            cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+            byte[] credential = (identity + "\n" + token).getBytes(StandardCharsets.UTF_8);
+            String gen = nextPairingGen(context);
+            var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
+            if (!prefs.edit().putString("origin", origin).putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                    .putString("token", Base64.encodeToString(cipher.doFinal(credential), Base64.NO_WRAP))
+                    .putString("pairing_gen", gen).commit()) {
+                throw new IOException("Unable to save device credential");
+            }
+            UsageReportRequests.pairingSaved(context, this);
+            CompanionWidgetProvider.requestUpdate(context);
+        }
     }
 
     static ChatConnection load(Context context) throws Exception {
@@ -258,6 +321,7 @@ public record ChatConnection(String origin, String token, String identity) {
             cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
             cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
             String credential = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+            ensureLegacyPairingGen(context);
             int separator = credential.indexOf('\n');
             return separator < 0 ? new ChatConnection(origin, credential)
                     : new ChatConnection(origin, credential.substring(separator + 1), credential.substring(0, separator));
@@ -277,14 +341,17 @@ public record ChatConnection(String origin, String token, String identity) {
     }
 
     static void clear(Context context) {
-        MailAlertJob.disable(context);
-        UsageReportRequests.clear(context);
-        context.getSharedPreferences("chat_device", Context.MODE_PRIVATE).edit().clear().apply();
-        try {
-            var store = KeyStore.getInstance("AndroidKeyStore");
-            store.load(null);
-            if (store.containsAlias(KEY)) store.deleteEntry(KEY);
-        } catch (Exception ignored) {
+        synchronized (PAIRING_NOTIFY_LOCK) {
+            MailAlertJob.disable(context);
+            UsageReportRequests.clear(context);
+            context.getSharedPreferences("chat_device", Context.MODE_PRIVATE).edit().clear().commit();
+            clearPairingDisplayCaches(context);
+            try {
+                var store = KeyStore.getInstance("AndroidKeyStore");
+                store.load(null);
+                if (store.containsAlias(KEY)) store.deleteEntry(KEY);
+            } catch (Exception ignored) {
+            }
         }
     }
 }

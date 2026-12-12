@@ -126,7 +126,11 @@ def parse(args: str) -> Query:
     if action in {"plan", "payments", "unpaid", "meter-recharges"} and len(words) <= 1:
         return Query(action, page=_page(words[0]) if words else 1)
     if action in {"buildings", "classes", "classrooms"} and len(words) <= 2:
-        code = _code(words[0]) if words else ""
+        raw_code = words[0] if words else ""
+        if action == "buildings" and raw_code == "-":
+            code = ""
+        else:
+            code = _code(raw_code) if raw_code else ""
         if action == "classrooms" and not code:
             raise ValueError("expected teaching building code")
         if action == "classes" and code and not re.fullmatch(r"20[0-9]{2}", code):

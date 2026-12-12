@@ -52,16 +52,26 @@ async def _gather_inner_context(ctx, service) -> str:
             parts.append("你最近记下的几条阅读回应：\n" + "\n".join(ref_lines[:3]))
     except Exception:
         pass
-    try:
-        growth_rows = await ctx.db.query(
-            "SELECT content FROM growth_items WHERE status IN ('candidate', 'active')"
-            " ORDER BY updated_at DESC LIMIT 4"
-        )
-        g_lines = [f"- {' '.join((r['content'] or '').split())[:90]}" for r in growth_rows if (r.get("content") or "").strip()]
-        if g_lines:
-            parts.append("你近期在真实相处中留意到的思考线索：\n" + "\n".join(g_lines[:3]))
-    except Exception:
-        pass
+    if config.settings.growth_enabled:
+        try:
+            from botheart.memory.experience import valid_experience_sql
+
+            owner_row = await ctx.db.query_one("SELECT person_id FROM bindings WHERE is_owner=1 LIMIT 1")
+            if owner_row and owner_row.get("person_id"):
+                growth_rows = await ctx.db.query(
+                    "SELECT g.content FROM growth_items g "
+                    "WHERE g.person_id=? AND g.status='active' AND g.kind='trait' "
+                    "AND EXISTS (SELECT 1 FROM growth_evidence e "
+                    "  JOIN experiences x ON x.id=e.experience_id "
+                    f"  WHERE e.item_id=g.id AND e.role='support' AND x.channel_key=g.channel_key AND {valid_experience_sql('x')}) "
+                    "ORDER BY g.updated_at DESC LIMIT 4",
+                    (owner_row["person_id"],),
+                )
+                g_lines = [f"- {' '.join((r['content'] or '').split())[:90]}" for r in growth_rows if (r.get("content") or "").strip()]
+                if g_lines:
+                    parts.append("你近期在真实相处中留意到的思考线索：\n" + "\n".join(g_lines[:3]))
+        except Exception:
+            pass
     return "\n\n".join(parts)
 
 

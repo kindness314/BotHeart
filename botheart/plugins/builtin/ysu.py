@@ -147,6 +147,10 @@ async def command(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
         return
     if args.strip().lower() in ("patrol", "巡检"):
         report = await run_campus_patrol(ctx, msg.channel.key(), force=True, notify=False)
+        if not await _authorized(ctx, msg):
+            raise StopProcessing
+        if msg.platform != Platform.CONSOLE and ctx.db is not None and await ctx.db.kv_get(msg.channel.key()) != '0':
+            raise StopProcessing
         await ctx.reply(msg, report["summary"])
         return
     try:
@@ -219,8 +223,10 @@ async def campus_info_tool(ctx: PluginContext, kind: str, term: str = '', page: 
         parts = ['grades'] + ([term] if term else []) + ([str(page)] if page > 1 else [])
     elif kind == 'exams':
         parts = ['exams'] + ([term] if term else [])
-    elif kind in ('unpaid', 'buildings'):
-        parts = [kind] + ([str(page)] if page > 1 else [])
+    elif kind == 'unpaid':
+        parts = ['unpaid'] + ([str(page)] if page > 1 else [])
+    elif kind == 'buildings':
+        parts = ['buildings', '-', str(page)] if page > 1 else ['buildings']
     else:
         parts = [kind]
     args = ' '.join(parts)
@@ -291,22 +297,36 @@ def parse_grade_lines(output: str) -> list[str]:
     return lines
 
 
-async def _send_patrol_alert(ctx: PluginContext, channel_key: str, text: str) -> bool:
+async def _send_patrol_alert(
+    ctx: PluginContext,
+    channel_key: str,
+    text: str,
+    *,
+    fallback_items: list[str] | None = None,
+    max_fallback_items: int = 5,
+) -> tuple[str, set[str]]:
+    """投递校园巡检告警，返回 (mode='qq'|'fallback'|'failed', 降级模式下确认完整落条且处于 App 可见容量内的条目集合)（R4-07 / R5-04 / R5-05）。"""
+    if not await _source_allowed(ctx, channel_key, check_channel_switch=True):
+        return 'failed', set()
     parts = channel_key.split(':', 2)
     if len(parts) != 3 or parts[1] != 'private' or not parts[2]:
-        return False
+        return 'failed', set()
     channel = ChatChannel(platform=Platform(parts[0]), channel_type=ChannelType.PRIVATE, channel_id=parts[2])
-    sent = False
     try:
         await ctx.send_text(channel, text)
-        sent = True
+        return 'qq', set()
     except Exception:
-        log.warning('燕大主动巡检 QQ 提醒发送失败，将仅记录至伴侣通知条')
-    try:
-        await record_safe_plugin_event(ctx.db, channel_key, 'ysu', text)
-    except Exception:
-        pass
-    return sent
+        log.warning('燕大主动巡检 QQ 提醒发送失败，将按条目降级记录至伴侣通知条')
+    # 降级路径按伴侣同步窗口上限（5 条）分批单条落库，避免超出 5 条窗口导致早期成绩永久不可见（R5-04）
+    items = (fallback_items if fallback_items else [text])[:max(1, max_fallback_items)]
+    recorded: set[str] = set()
+    for item in items:
+        try:
+            await record_safe_plugin_event(ctx.db, channel_key, 'ysu', item)
+            recorded.add(item)
+        except Exception:
+            pass
+    return ('fallback' if recorded else 'failed'), recorded
 
 
 async def run_campus_patrol(
@@ -317,12 +337,14 @@ async def run_campus_patrol(
     force: bool = False,
     notify: bool = True,
 ) -> dict:
-    """主动巡检：低一卡通余额预警、低宿舍电费预警、新成绩自动播报（首轮建基线不刷屏）。"""
+    """主动巡检：低一卡通余额预警、低宿舍电费预警、新成绩自动播报（首轮建基线不刷屏；确认投递后再提交去重状态）。"""
     global _auth_paused
     ts = time.time() if now is None else now
     today_iso = datetime.fromtimestamp(ts, local_tz()).date().isoformat()
     if _auth_paused and not force:
         return {'status': 'auth_paused', 'alerts': [], 'summary': '燕大 CAS 登录已暂停，重新登录后恢复巡检。'}
+    if notify and not await _source_allowed(ctx, channel_key, check_channel_switch=True):
+        return {'status': 'disabled', 'alerts': [], 'summary': '当前会话已停用或无权限，跳过校园主动巡检。'}
 
     async with _patrol_lock:
         if not force:
@@ -335,6 +357,12 @@ async def run_campus_patrol(
 
         alerts: list[str] = []
         summary_parts: list[str] = []
+        pending_alert_kv: list[tuple[str, str, str]] = []  # (kv_key, kv_val, fallback_item_text)
+        fallback_items: list[str] = []
+        grade_fallback_map: dict[str, str] = {}  # fallback_text -> raw_grade_line
+        seen_grades_base: set[str] = set()
+        shown_grades: list[str] = []
+        silent_baseline_grades: list[str] | None = None
 
         # 1. 一卡通余额
         try:
@@ -348,9 +376,11 @@ async def run_campus_patrol(
                 if bal < _ECARD_LOW_YUAN:
                     last_date = (await ctx.db.kv_get(_KV_PATROL_ECARD_ALERT_DATE)) or ''
                     if force or last_date != today_iso:
-                        alerts.append(f'💳 一卡通低余额预警：当前仅剩 {bal:.2f} 元（低于 {_ECARD_LOW_YUAN:.0f} 元），记得及时充值。')
+                        msg = f'💳 一卡通低余额预警：当前仅剩 {bal:.2f} 元（低于 {_ECARD_LOW_YUAN:.0f} 元），记得及时充值。'
+                        alerts.append(msg)
+                        fallback_items.append(msg)
                         if notify:
-                            await ctx.db.kv_set(_KV_PATROL_ECARD_ALERT_DATE, today_iso)
+                            pending_alert_kv.append((_KV_PATROL_ECARD_ALERT_DATE, today_iso, msg))
         except (OSError, ValueError) as exc:
             summary_parts.append(f'一卡通查询失败（{exc}）')
 
@@ -365,13 +395,15 @@ async def run_campus_patrol(
                     last_date = (await ctx.db.kv_get(_KV_PATROL_METER_ALERT_DATE)) or ''
                     if force or last_date != today_iso:
                         detail = '、'.join(f'{name} 仅剩 {rem:.2f} kWh' for name, rem in low_meters)
-                        alerts.append(f'⚡ 宿舍低电量预警：{detail}（低于 {_METER_LOW_KWH:.0f} kWh），记得及时购电。')
+                        msg = f'⚡ 宿舍低电量预警：{detail}（低于 {_METER_LOW_KWH:.0f} kWh），记得及时购电。'
+                        alerts.append(msg)
+                        fallback_items.append(msg)
                         if notify:
-                            await ctx.db.kv_set(_KV_PATROL_METER_ALERT_DATE, today_iso)
+                            pending_alert_kv.append((_KV_PATROL_METER_ALERT_DATE, today_iso, msg))
         except (OSError, ValueError):
             pass
 
-        # 3. 新成绩检测（首次建基线静默保存，后续新增才播报）
+        # 3. 新成绩检测（首次建基线静默保存，后续新增才播报；投递确认后再提交新基线）
         try:
             grades_out = await _query_result(Query('grades', page=1), 'grades')
             if grades_out == CAS_LOGIN_REQUIRED:
@@ -381,32 +413,65 @@ async def run_campus_patrol(
             if current_grades:
                 raw_seen = await ctx.db.kv_get(_KV_PATROL_SEEN_GRADES)
                 if not raw_seen:
-                    await ctx.db.kv_set(_KV_PATROL_SEEN_GRADES, json.dumps(current_grades, ensure_ascii=False))
+                    silent_baseline_grades = current_grades
                     summary_parts.append(f'成绩基线已建立（{len(current_grades)} 条）')
                 else:
                     try:
-                        seen = set(json.loads(raw_seen))
+                        seen_grades_base = set(json.loads(raw_seen))
                     except Exception:
-                        seen = set()
-                    new_grades = [line for line in current_grades if line not in seen]
+                        seen_grades_base = set()
+                    new_grades = [line for line in current_grades if line not in seen_grades_base]
                     if new_grades:
-                        merged = list(dict.fromkeys([*new_grades, *seen]))[:64]
-                        await ctx.db.kv_set(_KV_PATROL_SEEN_GRADES, json.dumps(merged, ensure_ascii=False))
-                        alerts.append('🎓 燕大新成绩出炉：\n' + '\n'.join(f'· {line}' for line in new_grades[:8]))
+                        shown_grades = new_grades[:8]
+                        alerts.append('🎓 燕大新成绩出炉：\n' + '\n'.join(f'· {line}' for line in shown_grades))
+                        for g_line in shown_grades:
+                            item_text = f'🎓 燕大新成绩：{g_line}'
+                            if len(item_text) <= 120:
+                                fallback_items.append(item_text)
+                                grade_fallback_map[item_text] = g_line
                         summary_parts.append(f'发现 {len(new_grades)} 条新成绩')
                     else:
                         summary_parts.append('成绩无新增')
         except (OSError, ValueError) as exc:
             summary_parts.append(f'成绩检查失败（{exc}）')
 
-        await ctx.db.kv_set(_KV_PATROL_LAST_TS, str(ts))
+        if notify and silent_baseline_grades is not None:
+            await ctx.db.kv_set(_KV_PATROL_SEEN_GRADES, json.dumps(silent_baseline_grades, ensure_ascii=False))
+
+        delivery_mode = 'qq'
+        fallback_recorded: set[str] = set()
         if notify and alerts:
-            await _send_patrol_alert(ctx, channel_key, '\n\n'.join(alerts))
+            delivery_mode, fallback_recorded = await _send_patrol_alert(
+                ctx, channel_key, '\n\n'.join(alerts), fallback_items=fallback_items, max_fallback_items=5,
+            )
+        all_delivered = (delivery_mode == 'qq') or (
+            delivery_mode == 'fallback' and bool(fallback_items) and len(fallback_recorded) >= len(fallback_items)
+        )
+        if notify and delivery_mode in ('qq', 'fallback'):
+            for k, v, fb_text in pending_alert_kv:
+                # 降级模式下仅提交实际成功写入伴侣通知条的单项告警去重键（R5-05）
+                if delivery_mode == 'qq' or fb_text in fallback_recorded:
+                    await ctx.db.kv_set(k, v)
+            if shown_grades:
+                if delivery_mode == 'fallback':
+                    # 降级模式下仅把真正完整写入且处于 5 条可见容量内的成绩标为已读（R5-04）
+                    committed_grades = [
+                        grade_fallback_map[t] for t in fallback_items
+                        if t in fallback_recorded and t in grade_fallback_map
+                    ]
+                else:
+                    committed_grades = list(shown_grades)
+                if committed_grades:
+                    merged = list(dict.fromkeys([*committed_grades, *seen_grades_base]))[:64]
+                    await ctx.db.kv_set(_KV_PATROL_SEEN_GRADES, json.dumps(merged, ensure_ascii=False))
+            if all_delivered or not alerts:
+                await ctx.db.kv_set(_KV_PATROL_LAST_TS, str(ts))
+        delivered = all_delivered if (notify and alerts) else True
 
         summary = '【燕大校园巡检】\n' + ('\n'.join(summary_parts) if summary_parts else '暂无可读取数据。')
         if alerts:
             summary += '\n\n' + '\n\n'.join(alerts)
-        return {'status': 'ok', 'alerts': alerts, 'summary': summary}
+        return {'status': 'ok', 'alerts': alerts, 'delivered': delivered, 'summary': summary}
 
 
 async def _snapshot() -> dict:
@@ -417,16 +482,21 @@ async def _snapshot() -> dict:
     return reminders.decode_snapshot(raw)
 
 
-async def _source_allowed(ctx: PluginContext, channel_key: str) -> bool:
+async def _source_allowed(ctx: PluginContext, channel_key: str, *, check_channel_switch: bool = False) -> bool:
     if not channel_key or channel_key != settings.ysu_owner_channel:
         return False
     platform, kind, external = channel_key.split(':', 2)
     if kind != 'private' or not external:
         return False
+    if check_channel_switch and ctx.db is not None and await ctx.db.kv_get(channel_key) != '0':
+        return False
     channel = ChatChannel(platform=Platform(platform), channel_type=ChannelType.PRIVATE, channel_id=external)
     sender = 'console_user' if platform == 'console' and external == 'console' else external
     actor = ChatMessage(platform=channel.platform, channel=channel, sender_id=sender, sender_name='')
-    return bool((ctx.send_permission is None or ctx.send_permission(channel)) and await ctx.is_owner(actor))
+    is_owner_fn = getattr(ctx, 'is_owner', None)
+    if is_owner_fn is None:
+        return False
+    return bool((getattr(ctx, 'send_permission', None) is None or ctx.send_permission(channel)) and await is_owner_fn(actor))
 
 
 async def _sync_agenda(ctx: PluginContext, channel: str) -> dict:

@@ -25,7 +25,9 @@ def _can_coalesce(msg: ChatMessage) -> bool:
     if not raw or raw.startswith('/') or _FORWARD_MARKER.search(raw):
         return False
     return all(
-        seg.type == SegmentType.TEXT and not seg.data.get('attachment_context')
+        seg.type == SegmentType.TEXT
+        and not seg.data.get('attachment_context')
+        and not seg.data.get('forwarded_record')
         for seg in msg.segments
     )
 

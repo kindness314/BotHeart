@@ -38,6 +38,10 @@ async def test_coread_share_card_and_discuss_loop(tmp_path, monkeypatch):
             async def search_adopted_reflections(self, q, limit=5):
                 return [r for r in reflections if not q or q in r["topic"] or q in r["answer"]][:limit]
 
+        await db.execute("INSERT INTO persons(id,name) VALUES('owner-person','我')")
+        await db.execute(
+            "INSERT INTO bindings(platform,external_id,person_id,is_owner) VALUES('qqbot','owner','owner-person',1)"
+        )
         chan = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id="owner")
         msg = ChatMessage(platform=Platform.QQBOT, channel=chan, sender_id="owner", sender_name="我")
 

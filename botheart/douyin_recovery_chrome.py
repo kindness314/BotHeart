@@ -17,9 +17,10 @@ import asyncio
 import base64
 import ipaddress
 import json
+import time
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -304,12 +305,17 @@ class CDPClient(Protocol):
     async def reload(self, target: str | CDPTargetRef) -> None: ...
 
 
+class MidnightCrossedBeforePublish(RuntimeError):
+    """Raised when Asia/Shanghai calendar date rolls over before actual publish click."""
+
+
 class AiohttpCDPClient:
     """Minimal loopback-only Chrome DevTools Protocol client over aiohttp."""
 
-    def __init__(self, cdp_url: str, *, timeout: float = 10.0) -> None:
+    def __init__(self, cdp_url: str, *, timeout: float = 10.0, wall: Callable[[], float] | None = None) -> None:
         self._base_url = validate_loopback_cdp_url(cdp_url)
         self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self._wall = wall or time.time
 
     def _validate_ws_url(self, ws_url: str) -> str:
         parsed = urlsplit(ws_url)
@@ -513,42 +519,166 @@ class AiohttpCDPClient:
             ('Input.insertText', {'text': text}),
         ])
 
-    async def click_and_send_text(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
-        """Focus the input box, insert fixed text, and trigger Douyin's publish button (or Enter fallback)."""
-        focus_js = (
-            "(() => {"
-            " const ed = document.querySelector('.messageEditorinputArea');"
-            " if (ed) { ed.focus(); ed.click(); return true; }"
-            " return false;"
-            "})()"
+    async def click_and_send_text(
+        self,
+        target: str | CDPTargetRef,
+        x: float,
+        y: float,
+        text: str,
+        *,
+        expected_conv_id: str = '',
+        expected_date: str = '',
+    ) -> None:
+        """Focus the unique visible editor panel, insert text, and atomically verify panel convId + date + text + publish."""
+        from datetime import datetime, timezone, timedelta
+
+        sh_tz = timezone(timedelta(hours=8))
+
+        def _check_sh_date() -> None:
+            if expected_date:
+                cur = datetime.fromtimestamp(self._wall(), sh_tz).date().isoformat()
+                if cur != expected_date:
+                    raise MidnightCrossedBeforePublish(f'Shanghai date changed from {expected_date} to {cur} before publish')
+
+        _check_sh_date()
+        expected_conv_json = json.dumps(expected_conv_id)
+        # 以唯一可见的右侧消息编辑器所在面板为身份、正文与发布按钮的统一核验范围，统一 curConversation 提取规则（R4-03）
+        panel_guard_fn = (
+            "const findUniqueVisibleEditor = () => {"
+            " const all = Array.from(document.querySelectorAll('.messageEditorinputArea')).filter(el => {"
+            "   const r = el.getBoundingClientRect();"
+            "   return r && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';"
+            " });"
+            " if (all.length !== 1) return { err: all.length === 0 ? 'conv_missing' : 'panel_ambiguous' };"
+            " const ed = all[0];"
+            " const panel = ed.closest('.componentsRightPanelinputArea') || ed.parentElement || ed;"
+            " return { ed, panel };"
+            "};"
+            "const verifyEditorConv = (ed, exp) => {"
+            " if (!exp) return 'ok';"
+            " let cur = ed;"
+            " const found = new Set();"
+            " for (let d = 0; cur && d < 24; d++, cur = cur.parentElement) {"
+            "   const fk = Object.keys(cur).find(k => k.startsWith('__reactFiber'));"
+            "   if (!fk) continue;"
+            "   let f = cur[fk];"
+            "   for (let s = 0; f && s < 28; s++, f = f.return) {"
+            "     const p = f.memoizedProps || {};"
+            "     const c = p.curConversation || p.conversation || p.conv || p.currentConversation || p.data;"
+            "     const cid = c && (c.id || c.conversationId || c.convId);"
+            "     if (cid) found.add(String(cid));"
+            "     if (p.conversationId) found.add(String(p.conversationId));"
+            "   }"
+            " }"
+            " if (found.size === 0) return 'conv_missing';"
+            " if (found.size === 1 && found.has(exp)) return 'ok';"
+            " return 'conv_mismatch';"
+            "};"
         )
+        if expected_conv_id:
+            pre_check = await self.evaluate(
+                target,
+                f"(() => {{ {panel_guard_fn} const u = findUniqueVisibleEditor(); if (u.err) return u.err; return verifyEditorConv(u.ed, {expected_conv_json}); }})()",
+            )
+            if pre_check != 'ok':
+                raise RuntimeError(f'Active conversation guard failed before typing: {pre_check}')
+        _check_sh_date()
+        # 聚焦并实时校验编辑器身份、空白、无遮挡（对最终实际点击坐标做 elementFromPoint）与焦点归属；绝不提前 .click()，失败即零副作用中止（R5-02 / R6-01）
+        focus_and_locate_js = (
+            f"(() => {{"
+            f" {panel_guard_fn}"
+            f" const u = findUniqueVisibleEditor();"
+            f" if (u.err) return {{ ok: false, reason: u.err }};"
+            f" const guard = verifyEditorConv(u.ed, {expected_conv_json});"
+            f" if (guard !== 'ok') return {{ ok: false, reason: guard }};"
+            f" const curText = String(u.ed.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
+            f" if (curText.length > 0) return {{ ok: false, reason: 'draft_not_empty' }};"
+            f" const r0 = u.ed.getBoundingClientRect();"
+            f" if (!r0 || r0.width <= 0 || r0.height <= 0) return {{ ok: false, reason: 'editor_hidden' }};"
+            f" const checkPt = (r) => {{"
+            f"   const cx = Math.round(r.left + Math.min(40, r.width / 2));"
+            f"   const cy = Math.round(r.top + r.height / 2);"
+            f"   const hit = document.elementFromPoint(cx, cy);"
+            f"   const owned = !!(hit && (hit === u.ed || u.ed.contains(hit)));"
+            f"   return {{ cx, cy, owned }};"
+            f" }};"
+            f" const p0 = checkPt(r0);"
+            f" if (!p0.owned) return {{ ok: false, reason: 'editor_obscured' }};"
+            f" u.ed.focus();"
+            f" if (!u.ed.isConnected) return {{ ok: false, reason: 'editor_detached' }};"
+            f" const ae = document.activeElement;"
+            f" if (!ae || (ae !== u.ed && !u.ed.contains(ae))) return {{ ok: false, reason: 'focus_failed' }};"
+            f" const r1 = u.ed.getBoundingClientRect();"
+            f" if (!r1 || r1.width <= 0 || r1.height <= 0) return {{ ok: false, reason: 'editor_hidden' }};"
+            f" const p1 = checkPt(r1);"
+            f" if (!p1.owned) return {{ ok: false, reason: 'editor_obscured' }};"
+            f" return {{ ok: true, x: p1.cx, y: p1.cy }};"
+            f"}})()"
+        )
+        focus_res = await self.evaluate(target, focus_and_locate_js)
+        import math as _math
+        if (
+            not isinstance(focus_res, dict)
+            or focus_res.get('ok') is not True
+            or type(focus_res.get('x')) not in (int, float)
+            or type(focus_res.get('y')) not in (int, float)
+            or not _math.isfinite(float(focus_res['x']))
+            or not _math.isfinite(float(focus_res['y']))
+        ):
+            reason = focus_res.get('reason') if isinstance(focus_res, dict) else focus_res
+            raise RuntimeError(f'Editor focus/readiness check failed before typing: {reason}')
+        fx = float(focus_res['x'])
+        fy = float(focus_res['y'])
+        _check_sh_date()
         await self._send_cdp_commands(target, [
-            ('Runtime.evaluate', {'expression': focus_js, 'returnByValue': True}),
-            ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y}),
-            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'buttons': 1, 'clickCount': 1}),
-            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'buttons': 0, 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': fx, 'y': fy}),
+            ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': fx, 'y': fy, 'button': 'left', 'buttons': 1, 'clickCount': 1}),
+            ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': fx, 'y': fy, 'button': 'left', 'buttons': 0, 'clickCount': 1}),
             ('Input.insertText', {'text': text}),
         ])
+        _check_sh_date()
         expected_json = json.dumps(text)
+        expected_date_json = json.dumps(expected_date)
+        # 在同一次浏览器 JS 执行中对同一可见编辑器面板原子完成：面板身份核验 + 正文核验 + 按钮唯一性 + 最终 UTC+8 日期核验（失败关闭）+ 发布点击（R4-03 / R5-07）
         publish_js = (
             f"(() => {{"
-            f" const ed = document.querySelector('.messageEditorinputArea');"
-            f" const raw = String((ed && ed.textContent) || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
+            f" {panel_guard_fn}"
+            f" const u = findUniqueVisibleEditor();"
+            f" if (u.err) return u.err;"
+            f" const guard = verifyEditorConv(u.ed, {expected_conv_json});"
+            f" if (guard !== 'ok') return guard;"
+            f" const raw = String(u.ed.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
             f" if (raw !== {expected_json}) return 'text_mismatch';"
-            f" const area = document.querySelector('.componentsRightPanelinputArea') || document;"
-            f" const btn = area.querySelector('[class*=\"messageMsgInputpublishBtn\"]');"
-            f" if (btn) {{"
-            f"   btn.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));"
-            f"   return 'clicked_btn';"
+            f" const btns = Array.from(u.panel.querySelectorAll('[class*=\"messageMsgInputpublishBtn\"]'));"
+            f" if (btns.length !== 1) return 'no_btn';"
+            f" const expDate = {expected_date_json};"
+            f" if (expDate) {{"
+            f"   try {{"
+            f"     const nowMs = Date.now();"
+            f"     if (!Number.isFinite(nowMs)) return 'date_check_failed';"
+            f"     const d = new Date(nowMs + 8 * 3600 * 1000);"
+            f"     const shNow = d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');"
+            f"     if (shNow !== expDate) return 'midnight_crossed';"
+            f"   }} catch (_e) {{"
+            f"     return 'date_check_failed';"
+            f"   }}"
             f" }}"
-            f" return 'no_btn';"
+            f" btns[0].dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));"
+            f" return 'clicked_btn';"
             f"}})()"
         )
         res = await self.evaluate(target, publish_js)
         if res == 'clicked_btn':
             return
+        if res in ('midnight_crossed', 'date_check_failed'):
+            raise MidnightCrossedBeforePublish(f'Browser Shanghai date guard rejected publish: {res}')
         if res == 'text_mismatch':
             raise RuntimeError('Editor did not receive expected text before send')
+        if res in ('conv_mismatch', 'conv_missing', 'panel_ambiguous'):
+            raise RuntimeError(f'Active conversation guard failed before publish: {res}')
+        if expected_conv_id:
+            # 受白名单身份约束的自动发送禁止在缺少发布按钮时走无原子守卫的 Enter 降级
+            raise RuntimeError('Publish button unavailable; refusing unguarded Enter fallback')
         await self._send_cdp_commands(target, [
             ('Input.dispatchKeyEvent', {
                 'type': 'rawKeyDown', 'key': 'Enter', 'code': 'Enter',

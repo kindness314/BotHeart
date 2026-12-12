@@ -25,7 +25,7 @@ public final class BedtimeTileService extends TileService {
             boolean started = FocusService.enableBedtime(this);
             if (!started) {
                 var open = new Intent(this, ComposeActivity.class)
-                        .putExtra("companion_section", "bedtime")
+                        .putExtra(CompanionWidgetProvider.SECTION_EXTRA, "bedtime")
                         .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 var pending = PendingIntent.getActivity(
                         this, 821, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

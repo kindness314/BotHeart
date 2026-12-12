@@ -31,6 +31,15 @@ class FakeAdapters:
 async def _make_ctx(tmp_path, adapter: FakeAdapter):
     db = DB(tmp_path / "douyin_watch.db")
     await db.init()
+    await db.execute("INSERT OR IGNORE INTO persons(id,name) VALUES('p-owner','我')")
+    await db.execute(
+        "INSERT OR IGNORE INTO bindings(platform,external_id,person_id,is_owner) VALUES('qq','10001','p-owner',1)"
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO bindings(platform,external_id,person_id,is_owner) VALUES('qqbot','10001','p-owner',1)"
+    )
+    await db.kv_set("qq:private:10001", "0")
+    await db.kv_set("qqbot:private:10001", "0")
     ctx = PluginContext(None, db, None, FakeAdapters(adapter), None)
     return db, ctx
 
@@ -165,6 +174,11 @@ async def test_streak_empty_adapter_delivery_raises_and_does_not_mark_notified(t
     adapter = EmptyResponseAdapter()
     db = DB(tmp_path / "douyin_watch_empty.db")
     await db.init()
+    await db.execute("INSERT OR IGNORE INTO persons(id,name) VALUES('p-owner','我')")
+    await db.execute(
+        "INSERT OR IGNORE INTO bindings(platform,external_id,person_id,is_owner) VALUES('qqbot','10001','p-owner',1)"
+    )
+    await db.kv_set("qqbot:private:10001", "0")
     ctx = PluginContext(None, db, None, FakeAdapters(adapter), None)
     monkeypatch.setattr(settings, "douyin_recovery_owner_channel", "qqbot:private:10001")
     monkeypatch.setattr(settings, "douyin_recovery_socket", "/tmp/douyin.sock")

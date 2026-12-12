@@ -22,7 +22,8 @@ public final class MailAlertJob extends JobService {
     private static final int PERIODIC = 731, INITIAL = 732, NOTICE = 733;
     private static final String ENABLED = "enabled";
     private Thread worker;
-    private JobParameters running;
+    private int runningJobId = -1;
+    private int runGeneration;
 
     static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(CHANNEL, MODE_PRIVATE);
@@ -102,7 +103,8 @@ public final class MailAlertJob extends JobService {
 
     @Override public boolean onStartJob(JobParameters params) {
         if (worker != null || !enabled(this) || !notificationsAllowed(this)) return false;
-        running = params;
+        runningJobId = params.getJobId();
+        int activeRun = ++runGeneration;
         String cursor = prefs(this).getString("cursor", null);
         String generation = prefs(this).getString("generation", "");
         worker = new Thread(() -> {
@@ -111,7 +113,7 @@ public final class MailAlertJob extends JobService {
                 var connection = ChatConnection.load(this);
                 if (connection == null) {
                     getMainExecutor().execute(() -> {
-                        if (finish(caller, params, generation)) disable(this);
+                        if (finish(caller, activeRun, params, generation)) disable(this);
                     });
                     return;
                 }
@@ -120,7 +122,7 @@ public final class MailAlertJob extends JobService {
                 boolean newMail = response.getBoolean("new_mail");
                 if (next.isEmpty() || next.length() > 128) throw new IllegalArgumentException("Invalid mail cursor");
                 getMainExecutor().execute(() -> {
-                    if (!finish(caller, params, generation) || !notificationsAllowed(this)) return;
+                    if (!finish(caller, activeRun, params, generation) || !notificationsAllowed(this)) return;
                     try {
                         deliver(cursor, next, newMail, this::announce, position -> {
                             String result = cursor == null ? "已开始监测新邮件" : newMail ? "已提交通知" : "没有新的未读邮件";
@@ -133,17 +135,17 @@ public final class MailAlertJob extends JobService {
                 });
             } catch (ChatConnection.Corrupt denied) {
                 getMainExecutor().execute(() -> {
-                    if (finish(caller, params, generation)) disable(this);
+                    if (finish(caller, activeRun, params, generation)) disable(this);
                 });
             } catch (ChatConnection.Failure denied) {
                 getMainExecutor().execute(() -> {
-                    if (!finish(caller, params, generation)) return;
+                    if (!finish(caller, activeRun, params, generation)) return;
                     if (denied.code == 401 || denied.code == 403) disable(this);
                     else report("检查失败，服务返回 HTTP " + denied.code);
                 });
             } catch (Exception unavailable) {
                 getMainExecutor().execute(() -> {
-                    if (finish(caller, params, generation)) report("检查失败，未取得有效的服务响应");
+                    if (finish(caller, activeRun, params, generation)) report("检查失败，未取得有效的服务响应");
                 });
             }
         }, "mail-alerts");
@@ -151,19 +153,20 @@ public final class MailAlertJob extends JobService {
         return true;
     }
 
-    private boolean finish(Thread caller, JobParameters params, String generation) {
-        if (worker != caller) return false;
+    private boolean finish(Thread caller, int activeRun, JobParameters params, String generation) {
+        if (worker != caller || activeRun != runGeneration) return false;
         worker = null;
-        running = null;
+        runningJobId = -1;
         jobFinished(params, false);
         return enabled(this) && generation.equals(prefs(this).getString("generation", ""));
     }
 
     @Override public boolean onStopJob(JobParameters params) {
-        if (running == params && worker != null) {
+        if (params != null && runningJobId == params.getJobId() && worker != null) {
+            runGeneration++;
             worker.interrupt();
             worker = null;
-            running = null;
+            runningJobId = -1;
         }
         return false;
     }

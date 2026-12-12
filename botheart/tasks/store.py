@@ -406,6 +406,82 @@ class TaskStore:
             raise RuntimeError("任务创建后读取失败")
         return task
 
+    async def create_or_get_by_external_url(
+        self,
+        external_url: str,
+        *,
+        title: str,
+        description: str = "",
+        priority: str = PRIORITY_NORMAL,
+        created_by: str = "",
+        created_by_name: str = "",
+        source: str = "",
+        source_message_id: str = "",
+        source_channel: str = "",
+        tags: list[str] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """在同一数据库事务内按 external_url + OPEN_STATUSES 原子查重并创建任务，返回 (task, created)。"""
+        clean_url = (external_url or "").strip()
+        title = (title or "").strip()[:200]
+        if not title:
+            raise ValueError("任务标题不能为空")
+        priority_value = normalize_priority(priority, default=PRIORITY_NORMAL)
+        status_marks = ",".join("?" for _ in OPEN_STATUSES)
+        now = time.time()
+        created_id: str | None = None
+        existing_id: str | None = None
+        async with self.db.transaction():
+            if clean_url:
+                row = await self.db.query_one(
+                    f"SELECT id FROM tasks WHERE external_url=? AND source_channel=? "
+                    f"AND status IN ({status_marks}) LIMIT 1",
+                    (clean_url, source_channel or "", *OPEN_STATUSES),
+                )
+                if row is not None:
+                    existing_id = row["id"]
+            if existing_id is None:
+                seq = await self.db.execute(
+                    "INSERT INTO tasks(id, title, description, status, priority, assignee_person_id, "
+                    "assignee_name, created_by, created_by_name, source, source_message_id, source_channel, "
+                    "tags_json, due_at, external_url, created_at, updated_at, completed_at) "
+                    "VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        title,
+                        (description or "")[:4000],
+                        STATUS_TODO,
+                        priority_value,
+                        "",
+                        "",
+                        created_by,
+                        created_by_name,
+                        source,
+                        source_message_id,
+                        source_channel,
+                        dumps_json(tags or []),
+                        0.0,
+                        clean_url,
+                        now,
+                        now,
+                        0,
+                    ),
+                )
+                final_id = f"T-{seq:04d}"
+                while await self.get(final_id):
+                    final_id = f"T-{int(final_id[2:]) + 1:04d}"
+                await self.db.execute("UPDATE tasks SET id=? WHERE seq=?", (final_id, seq))
+                await self._log_event(final_id, "create", created_by, created_by_name, title)
+                created_id = final_id
+        if created_id is not None:
+            await self._refresh()
+            task = await self.get(created_id)
+            if task is None:
+                raise RuntimeError("任务创建后读取失败")
+            return task, True
+        existing = await self.get(existing_id or "")
+        if existing is None:
+            raise RuntimeError("已存在任务读取失败")
+        return existing, False
+
     async def claim(self, task_id: str, person_id: str, person_name: str) -> tuple[bool, str]:
         task = await self.get(task_id)
         if task is None:

@@ -86,7 +86,9 @@ class FakeStreakCDP:
     async def click_point(self, target, x: float, y: float):
         pass
 
-    async def click_and_send_text(self, target, x: float, y: float, text: str):
+    async def click_and_send_text(
+        self, target, x: float, y: float, text: str, *, expected_conv_id: str = '', expected_date: str = ''
+    ):
         self.sends.append(text)
         if self.bump_sort:
             self.probe['sortOrder'] = '501796864400000'
@@ -231,7 +233,9 @@ class FakeMultiStreakCDP:
         self.selected = self._pending_click
         self.clicks.append(self.selected)
 
-    async def click_and_send_text(self, target, x: float, y: float, text: str):
+    async def click_and_send_text(
+        self, target, x: float, y: float, text: str, *, expected_conv_id: str = '', expected_date: str = ''
+    ):
         self.sends.append((self.selected, text))
         cur = self.convs[self.selected]
         cur['sortOrder'] = str(int(cur['sortOrder']) + 100)

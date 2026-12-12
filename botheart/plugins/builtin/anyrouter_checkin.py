@@ -89,12 +89,41 @@ def format_checkin_notice(result: dict[str, Any]) -> str:
     return f"⚠️ AnyRouter 签到异常：{msg or status}"
 
 
+async def _bg_channel_allowed(ctx: PluginContext, channel: ChatChannel) -> bool:
+    """后台签到提醒前严格（fail-closed）复核最新拥有者绑定与会话总开关（R2-06）。"""
+    db = getattr(ctx, "db", None)
+    if db is None:
+        return False
+    if await db.kv_get(channel.key()) != "0":
+        return False
+    send_perm = getattr(ctx, "send_permission", None)
+    if callable(send_perm) and not send_perm(channel):
+        return False
+    actor = ChatMessage(
+        platform=channel.platform,
+        channel=channel,
+        sender_id=channel.channel_id,
+        sender_name="",
+    )
+    if getattr(ctx, "is_owner_fn", None) is not None:
+        return bool(await ctx.is_owner(actor))
+    if not isinstance(ctx, PluginContext) and callable(getattr(ctx, "is_owner", None)):
+        return bool(await ctx.is_owner(actor))
+    row = await db.query_one(
+        "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
+        (channel.platform.value, channel.channel_id),
+    )
+    return bool(row and row.get("is_owner"))
+
+
 async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str, Any]:
     """到点后经 Fedora 私有中继触发/核对当日签到，并按成功或异常发送去重 QQ 提醒。"""
     if not _is_configured():
         return {"status": "unconfigured"}
     channel = _owner_channel()
     assert channel is not None
+    if not await _bg_channel_allowed(ctx, channel):
+        return {"status": "unauthorized"}
     today, is_due = _due_for_today(now)
     if not is_due:
         return {"status": "waiting", "date": today}
@@ -111,6 +140,8 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
         result_date = str(result.get("date") or today)
         if result_date != today:
             return result
+        if not await _bg_channel_allowed(ctx, channel):
+            return {"status": "unauthorized"}
         try:
             await ctx.send_text(channel, format_checkin_notice(result))
         except GuardrailBlocked:
@@ -126,6 +157,8 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
         return result
     problem_key = f"{today}:{status}"
     if (await ctx.db.kv_get(_KV_NOTIFIED_PROBLEM)) != problem_key:
+        if not await _bg_channel_allowed(ctx, channel):
+            return {"status": "unauthorized"}
         try:
             await ctx.send_text(channel, format_checkin_notice(result))
         except GuardrailBlocked:

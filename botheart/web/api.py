@@ -2639,6 +2639,13 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
             async def _on_chunk(kind: str, content: str) -> None:
+                if kind == "preview":
+                    # 工具轮及审核前预览映射为 delta，保障 Web 测试台首字即时输出（R5-03）
+                    await queue.put({"type": "delta", "text": content})
+                    return
+                if kind in ("commit", "commit_tool"):
+                    # 内部断流持久化提交标记无需向 Web 客户端重复推送正文
+                    return
                 await queue.put({"type": kind, "text": content})
 
             async def _producer() -> None:

@@ -1,15 +1,19 @@
 package org.botheart.companion;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import org.json.JSONObject;
 
 /**
  * 睡前 QQ 联动状态上报器：仅在睡前时段上报亮屏在用 / 持续息屏时间戳，不传任何应用明细。
  */
 final class BedtimePresenceReporter {
+    enum SleepReportResult { SUCCESS, OUTSIDE_WINDOW, UNPAIRED, FAILED }
     static final int SUPPRESS_AFTER_SEC = 600; // 10 分钟
     private static final long HEARTBEAT_MS = 10 * 60_000L;
     private static final long PRE_WINDOW_GRACE_MS = 15 * 60_000L;
@@ -77,11 +81,58 @@ final class BedtimePresenceReporter {
         enqueueLatest(context.getApplicationContext(), false, true, 0L, startMin, endMin);
     }
 
-    /** 桌面微件 / 小爱捷径 / NFC 床头贴一键报入睡：立刻上报已息屏超过静默阈值，停掉今夜后续固定催睡。 */
-    static void reportSleepNow(Context context, int startMin, int endMin) {
-        long nowMs = System.currentTimeMillis();
-        long backdatedOffMs = nowMs - (SUPPRESS_AFTER_SEC + 15L) * 1000L;
-        enqueueLatest(context.getApplicationContext(), true, false, backdatedOffMs, startMin, endMin);
+    static SleepReportResult classifySleepResponse(JSONObject response) {
+        if (response == null) return SleepReportResult.FAILED;
+        var state = response.optJSONObject("state");
+        if (state == null) return SleepReportResult.FAILED;
+        if (!state.isNull("asleep_cycle") && !state.optString("asleep_cycle", "").trim().isEmpty()) {
+            return SleepReportResult.SUCCESS;
+        }
+        return SleepReportResult.OUTSIDE_WINDOW;
+    }
+
+    /** 桌面微件 / 小爱捷径 / NFC 床头贴一键报入睡：按服务端返回 state.asleep_cycle 如实反馈是否已抑制当晚催睡。 */
+    static void reportSleepNow(Context context, int startMin, int endMin, Consumer<SleepReportResult> onResult) {
+        Context app = context.getApplicationContext();
+        Handler main = new Handler(Looper.getMainLooper());
+        WORKER.execute(() -> {
+            SleepReportResult outcome;
+            try {
+                var connection = ChatConnection.load(app);
+                if (connection == null) {
+                    outcome = SleepReportResult.UNPAIRED;
+                } else {
+                    long nowMs = System.currentTimeMillis();
+                    long backdatedOffMs = nowMs - (SUPPRESS_AFTER_SEC + 15L) * 1000L;
+                    var body = new JSONObject()
+                            .put("enabled", true)
+                            .put("in_use", false)
+                            .put("bedtime_start_min", startMin)
+                            .put("bedtime_end_min", endMin)
+                            .put("suppress_after_sec", SUPPRESS_AFTER_SEC)
+                            .put("screen_off_since", backdatedOffMs / 1000.0);
+                    JSONObject resp = connection.call("POST", "bedtime-presence", body);
+                    outcome = classifySleepResponse(resp);
+                    if (outcome == SleepReportResult.SUCCESS || outcome == SleepReportResult.OUTSIDE_WINDOW) {
+                        long sentMs = System.currentTimeMillis();
+                        synchronized (BedtimePresenceReporter.class) {
+                            lastEnabled = true;
+                            lastInUse = false;
+                            lastSentAtMs = sentMs;
+                            confirmedOffSinceMs = backdatedOffMs;
+                        }
+                        new FocusStore(app).setBedtimePresenceLastSync(sentMs);
+                    }
+                }
+            } catch (Exception failure) {
+                Log.w("BedtimePresence", "Manual sleep report failed: " + failure.getClass().getSimpleName());
+                outcome = SleepReportResult.FAILED;
+            }
+            if (onResult != null) {
+                SleepReportResult finalOutcome = outcome;
+                main.post(() -> onResult.accept(finalOutcome));
+            }
+        });
     }
 
     private static void enqueueLatest(

@@ -937,9 +937,6 @@ async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, 
     except Exception:
         log.debug("GitHub CI 巡检失败 %s", repo, exc_info=True)
         return []
-    if new_etag:
-        await ctx.db.kv_set(f"github:ci_etag:{repo}", new_etag)
-
     runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
     if not isinstance(runs, list):
         return []
@@ -947,6 +944,7 @@ async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, 
     is_first = (await ctx.db.kv_get(baseline_key)) != "1"
     alerted: list[dict[str, Any]] = []
     channel = _target_channel()
+    all_sent = True
 
     for run in runs:
         if not isinstance(run, dict) or not run.get("id"):
@@ -964,10 +962,14 @@ async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, 
         commit_msg = ""
         head_commit = run.get("head_commit")
         if isinstance(head_commit, dict):
-            commit_msg = str(head_commit.get("message") or "").splitlines()[0][:80]
+            commit_msg = str(head_commit.get("message") or "").partition("\n")[0].strip()[:80]
         should_alert = (not is_first) and conclusion in ("failure", "timed_out")
         notified_at = 0.0
-        if should_alert and channel is not None:
+        if should_alert:
+            if channel is None:
+                # 基线建立后通知目标缺失：不提前标 seen 也不推进 ETag，待配置恢复后可补发（R3-12）
+                all_sent = False
+                continue
             msg_text = (
                 f"❌ GitHub CI 失败：{repo} · {workflow}"
                 + (f" ({branch})" if branch else "")
@@ -977,12 +979,11 @@ async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, 
             try:
                 await ctx.send_text(channel, msg_text)
                 notified_at = time.time()
-                with contextlib.suppress(Exception):
-                    await record_safe_plugin_event(ctx.db, channel.key(), "github_watch", msg_text)
                 alerted.append({"repo": repo, "run_id": run_id, "workflow": workflow, "conclusion": conclusion, "url": html_url})
             except GuardrailBlocked:
                 raise
             except Exception:
+                all_sent = False
                 log.exception("GitHub CI 失败提醒发送失败: %s#%s", repo, run_id)
                 continue
         await ctx.db.execute(
@@ -992,6 +993,8 @@ async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, 
         )
     if is_first:
         await ctx.db.kv_set(baseline_key, "1")
+    if new_etag and all_sent:
+        await ctx.db.kv_set(f"github:ci_etag:{repo}", new_etag)
     return alerted
 
 
@@ -1016,8 +1019,6 @@ async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, rep
     except Exception:
         log.debug("GitHub Release 巡检失败 %s", repo, exc_info=True)
         return []
-    if new_etag:
-        await ctx.db.kv_set(f"github:rel_etag:{repo}", new_etag)
 
     if not isinstance(payload, list):
         return []
@@ -1025,6 +1026,7 @@ async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, rep
     is_first = (await ctx.db.kv_get(baseline_key)) != "1"
     alerted: list[dict[str, Any]] = []
     channel = _target_channel()
+    all_sent = True
 
     for rel in payload:
         if not isinstance(rel, dict) or rel.get("draft"):
@@ -1042,7 +1044,11 @@ async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, rep
         published_at = str(rel.get("published_at") or "")
         notes = distill_release_notes(str(rel.get("body") or ""))
         notified_at = 0.0
-        if (not is_first) and channel is not None:
+        if not is_first:
+            if channel is None:
+                # 基线建立后通知目标缺失：不提前标 seen 也不推进 ETag，待配置恢复后可补发（R3-12）
+                all_sent = False
+                continue
             title_suffix = f" · {name}" if name and name != tag else ""
             msg_text = (
                 f"🚀 新版本发布：{repo} {tag}{title_suffix}"
@@ -1052,12 +1058,11 @@ async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, rep
             try:
                 await ctx.send_text(channel, msg_text)
                 notified_at = time.time()
-                with contextlib.suppress(Exception):
-                    await record_safe_plugin_event(ctx.db, channel.key(), "github_watch", msg_text)
                 alerted.append({"repo": repo, "tag": tag, "name": name, "notes": notes, "url": html_url})
             except GuardrailBlocked:
                 raise
             except Exception:
+                all_sent = False
                 log.exception("GitHub Release 提醒发送失败: %s %s", repo, tag)
                 continue
         await ctx.db.execute(
@@ -1067,6 +1072,8 @@ async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, rep
         )
     if is_first:
         await ctx.db.kv_set(baseline_key, "1")
+    if new_etag and all_sent:
+        await ctx.db.kv_set(f"github:rel_etag:{repo}", new_etag)
     return alerted
 
 
@@ -1119,31 +1126,32 @@ async def _create_task_from_github(
         store = TaskStore(ctx.db)
         await store.init()
 
-    existing = await ctx.db.query_one(
-        "SELECT id,title,status FROM tasks WHERE external_url=? AND status IN ('todo','in_progress','blocked') LIMIT 1",
-        (html_url,),
-    )
-    if existing is not None:
-        return {"deduplicated": True, "task_id": existing["id"], "title": existing["title"], "url": html_url}
-
-    prio = priority if priority in ("low", "normal", "high", "urgent") else "normal"
+    prio = "high" if priority == "urgent" else (priority if priority in ("low", "normal", "high") else "normal")
     actor_id = "owner"
     actor_name = "主人"
+    source_channel = ""
+    source_message_id = ""
     if ctx.msg is not None:
         actor_name = ctx.msg.sender_name or "主人"
+        source_channel = ctx.msg.channel.key()
+        source_message_id = ctx.msg.id
         if getattr(ctx, "person_id_of", None) is not None:
             actor_id = await ctx.person_id_of(ctx.msg)
-    created = await store.create(
+    task, created = await store.create_or_get_by_external_url(
+        html_url,
         title=f"[{clean_repo}#{number}] {title_raw}"[:120],
         description="\n".join(desc_parts),
         priority=prio,
         created_by=actor_id,
         created_by_name=actor_name,
         source="github",
+        source_message_id=source_message_id,
+        source_channel=source_channel,
         tags=["github", kind_tag, clean_repo.split("/")[-1][:24]],
-        external_url=html_url,
     )
-    return {"created": True, "task_id": created["id"], "title": created["title"], "url": html_url, "kind": kind_tag}
+    if not created:
+        return {"deduplicated": True, "task_id": task["id"], "title": task["title"], "url": html_url}
+    return {"created": True, "task_id": task["id"], "title": task["title"], "url": html_url, "kind": kind_tag}
 
 
 async def _poll_once(ctx: PluginContext, *, force_sync: bool = False) -> list[tuple[str, dict, str]]:
@@ -1287,7 +1295,7 @@ async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> 
         "properties": {
             "repo": {"type": "string", "description": "仓库名 owner/repo，例如 kindness314/BotHeart"},
             "number": {"type": "integer", "minimum": 1, "description": "Issue 或 PR 编号"},
-            "priority": {"type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal"},
+            "priority": {"type": "string", "enum": ["low", "normal", "high"], "default": "normal"},
             "note": {"type": "string", "description": "可选补充备注"},
         },
         "required": ["repo", "number"],

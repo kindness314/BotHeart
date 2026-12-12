@@ -91,6 +91,9 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
                     if data == {'action': 'start'}:
                         result = await login.start()
                         return web.json_response(result, headers={'Cache-Control': 'no-store'})
+                    if data == {'action': 'refresh'}:
+                        result = await login.refresh_captcha()
+                        return web.json_response(result, headers={'Cache-Control': 'no-store'})
                     challenge_id, code = data['id'], data['code']
                     if not (re.fullmatch(r'[a-f0-9]{32}', challenge_id) and re.fullmatch(r'[A-Za-z0-9]{1,12}', code)):
                         raise ValueError()

@@ -203,13 +203,13 @@ internal fun CompanionStudyPage(
     val scope = rememberCoroutineScope()
     var login by remember(connection) { mutableStateOf<YsuLogin?>(null) }
     var loginBusy by remember(connection) { mutableStateOf(false) }
-    fun updateLogin(id: String? = null, code: String? = null, start: Boolean = false) {
+    fun updateLogin(id: String? = null, code: String? = null, start: Boolean = false, refreshCaptcha: Boolean = false) {
         if (connection == null || loginBusy) return
         loginBusy = true
         scope.launch {
             try {
                 val wasReady = login?.state == "ready"
-                login = withContext(Dispatchers.IO) { YsuLogin.read(connection, id, code, start) }
+                login = withContext(Dispatchers.IO) { YsuLogin.read(connection, id, code, start, refreshCaptcha) }
                 if (!wasReady && login?.state == "ready") reload++
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -367,6 +367,7 @@ internal fun CompanionStudyPage(
             if (connection != null && selection.refreshFailed && login != null) {
                 YsuLoginPanel(login, loginBusy, onRefresh = { updateLogin() },
                     onRetry = { reload++ }, onStart = { updateLogin(start = true) },
+                    onRefreshCaptcha = { updateLogin(refreshCaptcha = true) },
                     onSubmit = { id, code -> updateLogin(id, code) })
             }
             when {

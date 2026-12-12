@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -311,11 +312,13 @@ async def review_candidates(
     if not batch:
         return {}
     indexes = [candidate.index for candidate in batch]
+    chat_kwargs = {"session_id": session_id}
+    if "thinking_disabled" in inspect.signature(llm.chat).parameters:
+        chat_kwargs["thinking_disabled"] = True
     try:
         raw = await llm.chat(
             build_review_messages(foundations=foundations, candidates=batch),
-            session_id=session_id,
-            thinking_disabled=True,
+            **chat_kwargs,
         )
     except Exception as exc:  # 网络/鉴权/超时都按「评审不可用」处理，候选全部待审
         log.warning("语义评审调用失败：%s", exc)

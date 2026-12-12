@@ -272,6 +272,7 @@ class ComposeActivity : ComponentActivity() {
             checking = session.canCheckPending(),
             busy = session.busy,
             sending = session.sending,
+            canStop = session.canStopStream,
             streamingText = session.streamingText,
             streamingStatus = session.streamingStatus,
             openingAttachment = session.openingAttachment,

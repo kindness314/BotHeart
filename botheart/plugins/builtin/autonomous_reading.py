@@ -21,6 +21,7 @@ plugin = BotPlugin(name="autonomous_reading", description="从书目选择材料
 _DISCUSSION_SCHEMA = """
 CREATE TABLE IF NOT EXISTS reading_discussions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id TEXT NOT NULL DEFAULT '',
     reflection_id TEXT NOT NULL DEFAULT '',
     topic TEXT NOT NULL,
     owner_view TEXT NOT NULL,
@@ -36,7 +37,33 @@ async def _ensure_discussion_table(db) -> None:
     if db is None:
         return
     await db.conn.executescript(_DISCUSSION_SCHEMA)
+    cols = {row["name"] for row in await db.query("PRAGMA table_info(reading_discussions)")}
+    if "person_id" not in cols:
+        await db.execute("ALTER TABLE reading_discussions ADD COLUMN person_id TEXT NOT NULL DEFAULT ''")
     await db.conn.commit()
+
+
+async def _discussion_owner_id(ctx: PluginContext) -> str:
+    """仅接受数据库中存在真实 bindings 记录的人物 ID，拒绝合成 platform:sender_id 兜底（R3-03 / R4-09）。"""
+    msg = getattr(ctx, "msg", None)
+    db = getattr(ctx, "db", None)
+    if msg is None or db is None:
+        return ""
+    row = await db.query_one(
+        "SELECT person_id FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
+        (msg.platform.value, msg.sender_id),
+    )
+    if row and row.get("person_id"):
+        return str(row["person_id"]).strip()
+    paired = getattr(msg, "paired_qq", None)
+    if paired is not None:
+        row = await db.query_one(
+            "SELECT person_id FROM bindings WHERE platform=? AND external_id=? AND is_owner=1 LIMIT 1",
+            (paired.platform.value, paired.channel_id),
+        )
+        if row and row.get("person_id"):
+            return str(row["person_id"]).strip()
+    return ""
 
 
 def _json(**values) -> str:
@@ -111,8 +138,12 @@ async def _run_reading_action(
             "answer": (r.get("answer") or "")[:360],
         } for r in rows])
     if action == "share_card":
-        if not trusted_internal and (ctx.msg is None or not await ctx.is_owner(ctx.msg)):
-            return _json(error="仅拥有者可发起共读思辨卡片")
+        if not trusted_internal and (
+            ctx.msg is None
+            or ctx.msg.channel.channel_type != ChannelType.PRIVATE
+            or not await ctx.is_owner(ctx.msg)
+        ):
+            return _json(error="仅拥有者私聊可发起共读思辨卡片")
         q = (question or "").strip()
         if q and hasattr(service, "search_adopted_reflections"):
             rows = await service.search_adopted_reflections(q, limit=3)
@@ -124,11 +155,14 @@ async def _run_reading_action(
         if picked is None:
             return _json(error="目前还没有已完成的阅读思考记录，可以先读一段材料。")
         await _ensure_discussion_table(ctx.db)
+        owner_pid = await _discussion_owner_id(ctx)
+        if not trusted_internal and not owner_pid:
+            return _json(error="无法确认当前拥有者身份，暂不读取共读讨论历史")
         prev = await ctx.db.query(
             "SELECT topic,owner_view,synthesis,created_at FROM reading_discussions "
-            "WHERE reflection_id=? OR topic=? ORDER BY created_at DESC LIMIT 3",
-            (picked.get("id", ""), picked.get("topic", "")),
-        ) if ctx.db is not None else []
+            "WHERE person_id=? AND (reflection_id=? OR topic=?) ORDER BY created_at DESC LIMIT 3",
+            (owner_pid, picked.get("id", ""), picked.get("topic", "")),
+        ) if (ctx.db is not None and owner_pid) else []
         return _json(
             card={
                 "reflection_id": picked.get("id", ""),
@@ -142,30 +176,44 @@ async def _run_reading_action(
             hint="请基于这段真实阅读思考，用自然口吻和对方分享你的看法并抛一个具体问题；不要编造没读过的内容。",
         )
     if action == "discuss":
-        if not trusted_internal and (ctx.msg is None or not await ctx.is_owner(ctx.msg)):
-            return _json(error="仅拥有者可记录共读思辨沉淀")
+        if not trusted_internal and (
+            ctx.msg is None
+            or ctx.msg.channel.channel_type != ChannelType.PRIVATE
+            or not await ctx.is_owner(ctx.msg)
+        ):
+            return _json(error="仅拥有者私聊可记录共读思辨沉淀")
         view = (owner_view or "").strip()
         topic_name = (question or "").strip() or (work_id or "").strip()
+        ref_id = (reflection_id or "").strip()[:64]
         if not view or len(view) > 800:
             return _json(error="owner_view 须为 1 至 800 字")
-        if reflection_id and not topic_name:
-            rows = await service.store.list_reflections(limit=30)
-            matched = next((r for r in rows if r.get("id") == reflection_id), None)
-            if matched:
+        if ref_id:
+            matched = None
+            if hasattr(service.store, "get_reflection"):
+                matched = await service.store.get_reflection(ref_id)
+            else:
+                rows = await service.store.list_reflections(limit=200)
+                matched = next((r for r in rows if r.get("id") == ref_id), None)
+            if matched is None:
+                return _json(error=f"未找到编号为 {ref_id} 的阅读回应记录")
+            if not topic_name:
                 topic_name = str(matched.get("topic") or "")
         if not topic_name:
             return _json(error="请提供共读主题（question/work_id）或有效的 reflection_id")
         await _ensure_discussion_table(ctx.db)
+        owner_pid = await _discussion_owner_id(ctx)
+        if not owner_pid:
+            return _json(error="无法确认当前拥有者身份，无法保存共读讨论记录")
         syn = (synthesis or "").strip()[:800]
         await ctx.db.execute(
-            "INSERT INTO reading_discussions(reflection_id,topic,owner_view,synthesis,open_question,created_at) "
-            "VALUES(?,?,?,?,?,?)",
-            (reflection_id.strip()[:64], topic_name[:120], view, syn, "", time.time()),
+            "INSERT INTO reading_discussions(person_id,reflection_id,topic,owner_view,synthesis,open_question,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (owner_pid, ref_id, topic_name[:120], view, syn, "", time.time()),
         )
         return _json(
             saved=True,
             topic=topic_name[:120],
-            reflection_id=reflection_id.strip()[:64],
+            reflection_id=ref_id,
             message="共读对话已沉淀到思辨记录中（不会自动改写核心人格）。",
         )
     if action not in {"read", "reflect"}:

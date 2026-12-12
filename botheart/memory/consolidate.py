@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import re
 import time
@@ -203,10 +204,14 @@ class MemoryConsolidator:
         channel_key: str,
         turns: list[dict],
         person_ids: set[str],
+        *,
+        verify_source_alive: bool = False,
     ) -> list[MemoryEntry]:
         """对每轮用户消息做启发式评分，达到阈值的落库。
 
         私聊中的明确记忆指令记为 CORE，其余高价值消息记 EPISODIC，均归属说话人。
+        当 `verify_source_alive=True` 时，在写事务内原子复核来源消息仍存在且未撤回，
+        防止撤回/永久遗忘与启发式摄取并发导致已删原文复活。
         返回本次新建的条目。
         """
         channel_parts = channel_key.split(":", 2)
@@ -229,11 +234,6 @@ class MemoryConsolidator:
                 speaker = next(iter(person_ids))
             person_id = speaker or "global"
             source_msg_id = str(turn.get("id") or "")
-            if source_msg_id and await self.db.query_one(
-                "SELECT id FROM memories WHERE source_channel=? AND source_message_id=? AND person_id=? LIMIT 1",
-                (channel_key, source_msg_id, person_id),
-            ):
-                continue
             is_core = is_instruction and is_private
             entry = MemoryEntry(
                 person_id=person_id,
@@ -244,8 +244,23 @@ class MemoryConsolidator:
                 source_message_id=source_msg_id,
                 source_type="ingest",
             )
-            await self.store.add(entry)
-            created.append(entry)
+            async with self.db.transaction():
+                if verify_source_alive and source_msg_id:
+                    alive = await self.db.query_one(
+                        "SELECT 1 FROM messages WHERE id=? AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 LIMIT 1",
+                        (source_msg_id,),
+                    )
+                    if alive is None:
+                        continue
+                if source_msg_id and await self.db.query_one(
+                    "SELECT id FROM memories WHERE source_channel=? AND source_message_id=? AND person_id=? LIMIT 1",
+                    (channel_key, source_msg_id, person_id),
+                ):
+                    continue
+                await self.store.add(entry)
+                created.append(entry)
+        for entry in created:
+            await self.store._embed_and_upsert(entry)
         if created:
             log.info("对话摄取 %s：新建 %d 条记忆", channel_key, len(created))
         return created
@@ -297,7 +312,8 @@ class MemoryConsolidator:
 
         rows = await self.db.query(
             "SELECT id, channel_key, role, sender_id, content, ts, plugin_derived FROM messages"
-            " WHERE consolidated_at=0 AND COALESCE(recalled_at,0)=0 AND channel_key NOT LIKE 'console:%'"
+            " WHERE consolidated_at=0 AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0"
+            " AND channel_key NOT LIKE 'console:%'"
             " ORDER BY ts, id LIMIT 500",
         )
 
@@ -329,7 +345,7 @@ class MemoryConsolidator:
                 # 启发式摄取：高价值用户消息直接落库为 CORE/EPISODIC（归属说话人）
                 for m in msgs:
                     m["sender_id"] = person_id
-                ingested = await self.ingest_conversation(channel_key, msgs, {person_id})
+                ingested = await self.ingest_conversation(channel_key, msgs, {person_id}, verify_source_alive=True)
                 stats["ingested"] += len(ingested)
                 # LLM 语义总结（SEMANTIC）：私聊带入只读 assistant 上下文帮助消解指代；mock 模式跳过
                 if not self.llm.mock:
@@ -337,10 +353,14 @@ class MemoryConsolidator:
                     if ":private:" in channel_key:
                         context_turns.extend(channel_assistant_turns.get(channel_key, []))
                         context_turns.sort(key=lambda r: (r.get("ts") or 0.0, str(r.get("id") or "")))
-                    created = await self._summarize_channel(channel_key, msgs, person_id, context_turns=context_turns)
+                    created, overflow_ids = await self._summarize_channel(
+                        channel_key, msgs, person_id, context_turns=context_turns
+                    )
                     if created is None:
                         failed_ids.update(str(m["id"]) for m in msgs if m.get("id"))
                     else:
+                        if overflow_ids:
+                            failed_ids.update(overflow_ids)
                         stats["summarized"] += len(created)
             completed_rows = [row for row in rows if str(row["id"]) not in failed_ids]
             if completed_rows:
@@ -503,20 +523,117 @@ class MemoryConsolidator:
         person_id: str,
         *,
         context_turns: list[dict] | None = None,
-    ) -> list[MemoryEntry] | None:
-        """用 LLM 把一段对话总结成 2-4 条 SEMANTIC 记忆并落库（瞬态失败返回 None 保留重试资格）。"""
+    ) -> tuple[list[MemoryEntry] | None, set[str]]:
+        """用 LLM 把一段对话总结成 2-4 条 SEMANTIC 记忆并落库。
+
+        - 按完整消息边界控制 8000 字符上限，超出部分留在下一轮固化（不提前打 consolidated_at，也不混入 source_ids）。
+        - 最终写入前复核来源消息仍存在且未撤回，防止撤回/永久遗忘与固化并发导致已删内容复活。
+        """
+        max_chars = 8000
         turns = context_turns if context_turns is not None else msgs
+        user_msg_ids = {str(m["id"]) for m in msgs if m.get("id")}
         lines: list[str] = []
+        included_user_ids: list[str] = []
+        included_context_ids: list[str] = []
+        partial_chunk_update: tuple[str, int, int, bool] | None = None  # (msg_id, start_off, next_offset, is_done)
+        total_len = 0
         for m in turns:
             ts_val = m.get("ts")
             prefix = f"[{clock.format_readable_ts(float(ts_val))}] " if ts_val else ""
-            lines.append(f"{prefix}{m['role']}: {m['content']}")
+            raw_content = str(m.get("content") or "")
+            line_head = f"{prefix}{m['role']}: "
+            mid = str(m.get("id") or "")
+            line = f"{line_head}{raw_content}"
+            projected = total_len + len(line) + (1 if lines else 0)
+            if lines and projected > max_chars:
+                break
+            if not lines and len(line) > max_chars:
+                # 单条超长消息按分段游标渐进固化，避免截断后整条标记完成导致后段永久丢失（R3-20 / R4-12）
+                body_budget = max(200, max_chars - len(line_head))
+                offset_key = f"consolidate:chunk_offset:{mid}" if mid else ""
+                saved_off = 0
+                if offset_key:
+                    raw_off = await self.db.kv_get(offset_key)
+                    try:
+                        saved_off = max(0, int(raw_off or "0"))
+                    except ValueError:
+                        saved_off = 0
+                if saved_off >= len(raw_content):
+                    saved_off = 0
+                end_off = min(len(raw_content), saved_off + body_budget)
+                chunk_text = raw_content[saved_off:end_off]
+                lines.append(f"{line_head}{chunk_text}")
+                total_len = len(lines[0])
+                if mid:
+                    included_context_ids.append(mid)
+                if mid and mid in user_msg_ids:
+                    included_user_ids.append(mid)
+                    partial_chunk_update = (mid, saved_off, end_off, end_off >= len(raw_content))
+                break
+            lines.append(line)
+            total_len += len(line) + (1 if len(lines) > 1 else 0)
+            if mid:
+                included_context_ids.append(mid)
+            if mid and mid in user_msg_ids:
+                included_user_ids.append(mid)
+        if not included_user_ids and msgs:
+            first = msgs[0]
+            ts_val = first.get("ts")
+            prefix = f"[{clock.format_readable_ts(float(ts_val))}] " if ts_val else ""
+            raw_content = str(first.get("content") or "")
+            line_head = f"{prefix}{first['role']}: "
+            mid = str(first.get("id") or "")
+            if len(line_head) + len(raw_content) > max_chars:
+                body_budget = max(200, max_chars - len(line_head))
+                saved_off = 0
+                if mid:
+                    raw_off = await self.db.kv_get(f"consolidate:chunk_offset:{mid}")
+                    try:
+                        saved_off = max(0, int(raw_off or "0"))
+                    except ValueError:
+                        saved_off = 0
+                if saved_off >= len(raw_content):
+                    saved_off = 0
+                end_off = min(len(raw_content), saved_off + body_budget)
+                lines = [f"{line_head}{raw_content[saved_off:end_off]}"]
+                if mid:
+                    included_user_ids = [mid]
+                    included_context_ids = [mid]
+                    partial_chunk_update = (mid, saved_off, end_off, end_off >= len(raw_content))
+            else:
+                lines = [f"{line_head}{raw_content}"]
+                if mid:
+                    included_user_ids = [mid]
+                    included_context_ids = [mid]
+        overflow_ids = user_msg_ids - set(included_user_ids)
+        if partial_chunk_update is not None and not partial_chunk_update[3]:
+            # 单条超长消息还有剩余分段未消化：保留未固化状态，下一轮继续下一段
+            overflow_ids.add(partial_chunk_update[0])
         transcript = "\n".join(lines)
-        source_ids = ",".join(str(m["id"]) for m in msgs if m.get("id"))
-        prompt = _CONSOLIDATION_PROMPT.format(transcript=transcript[:8000])
-        scope = channel_key + ":" + person_id
-        if not msgs or not await self._claim_generation("summary", scope, prompt):
-            return []
+        # 持久化全部参与总结的消息依赖（含 assistant 指代上下文），确保固化后永久遗忘上下文消息也能级联删除记忆（R5-01）
+        source_ids = ",".join(dict.fromkeys([*included_user_ids, *included_context_ids]))
+        prompt = _CONSOLIDATION_PROMPT.format(transcript=transcript)
+        if partial_chunk_update is not None:
+            # 分段固化将消息 ID 与分段偏移纳入去重 scope，避免连续相同内容分段被指纹误拦死锁（R4-12）
+            scope = f"{channel_key}:{person_id}:chunk:{partial_chunk_update[0]}:{partial_chunk_update[1]}"
+        else:
+            scope = channel_key + ":" + person_id
+
+        async def _advance_chunk_cursor() -> None:
+            if partial_chunk_update is None:
+                return
+            p_mid, _p_start, p_next_off, p_done = partial_chunk_update
+            if p_done:
+                await self.db.execute("DELETE FROM kv WHERE key=?", (f"consolidate:chunk_offset:{p_mid}",))
+            else:
+                await self.db.kv_set(f"consolidate:chunk_offset:{p_mid}", str(p_next_off))
+
+        if not included_user_ids:
+            return [], overflow_ids
+        if not await self._claim_generation("summary", scope, prompt):
+            # 该分段已尝试过且耗尽/终止：推进分段游标避免永久卡死剩余内容与 500 条候选窗（R4-12）
+            await _advance_chunk_cursor()
+            return [], overflow_ids
         fingerprint = self._generation_fingerprint(prompt)
         try:
             raw = await self.llm.chat(
@@ -531,43 +648,78 @@ class MemoryConsolidator:
             if self._is_transient_llm_error(exc):
                 await release_generation(self.db, "summary", scope, fingerprint)
                 log.warning("LLM 总结瞬态失败（通道 %s），保留待重试", channel_key, exc_info=True)
-                return None
+                return None, user_msg_ids
             log.warning("LLM 总结失败（通道 %s），本次跳过", channel_key, exc_info=True)
-            return []
+            # 不可重试错误：推进分段游标以免同一段永久阻塞后续分段
+            await _advance_chunk_cursor()
+            return [], overflow_ids
+
+        parsed_items = _parse_summary(raw)
         created: list[MemoryEntry] = []
-        superseded_subjects: dict[str, str] = {}
-        for item in _parse_summary(raw):
-            content = str(item.get("content") or "").strip()
-            if not content:
-                continue
-            try:
-                importance = float(item.get("importance", 0.5))
-            except (TypeError, ValueError):
-                importance = 0.5
-            importance = max(0.0, min(1.0, importance))
-            subject = str(item.get("subject") or "").strip()
-            # 同一批次若产出多条同 subject 记忆，仅取代批次前的旧记录，避免同批自覆写
-            if subject and subject not in superseded_subjects:
-                superseded_subjects[subject] = await self._supersede_same_subject(
-                    person_id, MemoryKind.SEMANTIC, subject
-                )
-            superseded_id = superseded_subjects.get(subject, "") if subject else ""
-            entry = MemoryEntry(
-                person_id=person_id,
-                kind=MemoryKind.SEMANTIC,
-                content=content,
-                importance=importance,
-                tags=["consolidated"],
-                source_channel=channel_key,
-                source_message_id=source_ids,
-                subject=subject,
-                source_type="summary",
-                confidence=importance,
-                supersedes_id=superseded_id,
+        aborted_recall = False
+        all_checked_ids = list(dict.fromkeys([*included_user_ids, *included_context_ids]))
+        alive_ids: set[str] = set()
+        # 在同一个数据库写事务内原子完成所有入模消息（含 assistant 上下文）的存活/未恢复复核、旧主题替代与整批写入（R3-01 / R4-01）
+        async with self.db.transaction():
+            placeholders = ",".join("?" for _ in all_checked_ids)
+            alive_rows = await self.db.query(
+                f"SELECT id FROM messages WHERE id IN ({placeholders}) "
+                f"AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
+                tuple(all_checked_ids),
             )
-            await self.store.add(entry)
-            created.append(entry)
-        return created
+            alive_ids = {str(r["id"]) for r in alive_rows}
+            if alive_ids != set(all_checked_ids):
+                aborted_recall = True
+            else:
+                superseded_subjects: dict[str, str] = {}
+                for item in parsed_items:
+                    content = str(item.get("content") or "").strip()
+                    if not content:
+                        continue
+                    try:
+                        importance = float(item.get("importance", 0.5))
+                    except (TypeError, ValueError):
+                        importance = 0.5
+                    importance = max(0.0, min(1.0, importance))
+                    subject = str(item.get("subject") or "").strip()
+                    # 同一批次若产出多条同 subject 记忆，仅取代批次前的旧记录，避免同批自覆写
+                    if subject and subject not in superseded_subjects:
+                        superseded_subjects[subject] = await self._supersede_same_subject(
+                            person_id, MemoryKind.SEMANTIC, subject
+                        )
+                    superseded_id = superseded_subjects.get(subject, "") if subject else ""
+                    entry = MemoryEntry(
+                        person_id=person_id,
+                        kind=MemoryKind.SEMANTIC,
+                        content=content,
+                        importance=importance,
+                        tags=["consolidated"],
+                        source_channel=channel_key,
+                        source_message_id=source_ids,
+                        subject=subject,
+                        source_type="summary",
+                        confidence=importance,
+                        supersedes_id=superseded_id,
+                    )
+                    await self.store.add(entry)
+                    created.append(entry)
+                await _advance_chunk_cursor()
+
+        if aborted_recall:
+            log.info(
+                "固化期间检测到来源或上下文消息被撤回/删除/恢复（通道 %s，原 %d 条，现存 %d 条），丢弃过期总结",
+                channel_key, len(all_checked_ids), len(alive_ids),
+            )
+            await release_generation(self.db, "summary", scope, fingerprint)
+            if partial_chunk_update is not None and partial_chunk_update[0] not in alive_ids:
+                await self.db.execute("DELETE FROM kv WHERE key=?", (f"consolidate:chunk_offset:{partial_chunk_update[0]}",))
+            alive_user_ids = alive_ids & set(included_user_ids)
+            return [], overflow_ids | alive_user_ids
+
+        # 事务外异步补齐向量（_embed_and_upsert 会复核条目仍有效且未删除）
+        for entry in created:
+            await self.store._embed_and_upsert(entry)
+        return created, overflow_ids
 
     # ---- 心本人按原始会话写下的认识；legacy 画像保持只读 ----
     async def update_profiles(self, person_ids: list[str], *, channel_key: str | None = None, strict: bool = False) -> int:
@@ -641,9 +793,16 @@ class MemoryConsolidator:
                         continue
                     if not await self._claim_generation("self_profile", f"{pid}|{channel}", _PROFILE_PROMPT + input_evidence):
                         continue
+                    profile_kwargs = {
+                        "model": settings.llm_think_model,
+                        "temperature": settings.llm_temperature,
+                    }
+                    if "thinking_disabled" in inspect.signature(self.llm.chat).parameters:
+                        profile_kwargs["thinking_disabled"] = True
                     raw = await self.llm.chat(
                         [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                        model=settings.llm_think_model, temperature=settings.llm_temperature, thinking_disabled=True)
+                        **profile_kwargs,
+                    )
                     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S).strip()
                     profile = json.loads(text)
                     offered = {record["source_id"] for record in records}

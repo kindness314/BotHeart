@@ -122,7 +122,7 @@ async def test_orchestrator_prompt_includes_weekday_memory_recorded_at_and_reada
         )
         await orch._generate_reply(msg, person)
         assert captured
-        sys_text = captured[-1][0]["content"]
+        sys_text = "\n".join(m["content"] for m in captured[-1] if m["role"] == "system")
         assert "日历锚点：昨天=" in sys_text
         assert "星期" in sys_text
         assert "recorded_at" in sys_text

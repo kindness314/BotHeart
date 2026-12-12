@@ -102,6 +102,7 @@ async def test_daily_plugins_record_history_by_default(tmp_path, monkeypatch):
         qq = _DummyAdapter(Platform.QQBOT)
         adapters.register(qq)
         channel = ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id="owner1")
+        await db.kv_set(channel.key(), "0")
         ctx = PluginContext(EventBus(), db, LLMClient("http://stub/v1", "sk-stub", mock=True), adapters, None)
         ctx.is_owner_fn = lambda _m: _async_true()
 

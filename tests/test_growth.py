@@ -346,6 +346,7 @@ async def test_consolidation_reviews_new_experiences_once(db, vector_offline):
     from botheart.memory import MemoryConsolidator, MemoryStore
 
     await bind(db)
+    await db.kv_set(PRIVATE, "0")
     await add_message(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
     ctx = {"db": db}
 
@@ -821,6 +822,7 @@ async def test_consolidation_reviews_and_promotes_eligible_candidate(db, vector_
     from botheart.memory import MemoryConsolidator, MemoryStore
 
     await bind(db)
+    await db.kv_set(PRIVATE, "0")
     await add_message(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
     await add_message(db, "m2", content="今天又聊了一整晚爵士乐", ts=1000.0 + DAY)
     ctx = {"db": db}
@@ -1487,6 +1489,7 @@ async def test_cross_batch_candidate_accumulates_and_promotes(db, vector_offline
     from botheart.memory import MemoryConsolidator, MemoryStore
 
     await bind(db)
+    await db.kv_set(PRIVATE, "0")
     # 私聊第一天；另有一条更晚的群消息把固化游标推到私聊消息之后
     await add_message(db, "m1", content="这周我们聊了很多爵士乐", ts=DAY)
     await add_message(db, "g1", channel_key=GROUP, content="群里闲聊", ts=3 * DAY)
@@ -1710,6 +1713,7 @@ async def test_growth_switch_off_stops_consolidation_then_resumes(db, vector_off
     from botheart.memory import MemoryConsolidator, MemoryStore
 
     await bind(db)
+    await db.kv_set(PRIVATE, "0")
     await add_message(db, "m1", content="这周我们聊了很多爵士乐", ts=1000.0)
     llm = CountingReflectionLLM(db)
     consolidator = MemoryConsolidator(

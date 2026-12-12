@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -553,11 +554,15 @@ class GrowthService:
             )
 
         try:
+            chat_kwargs = {
+                "model": settings.llm_think_model,
+                "temperature": min(settings.llm_temperature, 0.2),
+            }
+            if "thinking_disabled" in inspect.signature(self.llm.chat).parameters:
+                chat_kwargs["thinking_disabled"] = True
             raw = await self.llm.chat(
                 [{"role": "user", "content": prompt}],
-                model=settings.llm_think_model,
-                temperature=min(settings.llm_temperature, 0.2),
-                thinking_disabled=True,
+                **chat_kwargs,
             )
         except GuardrailBlocked as exc:
             # 请求已登记（指纹已占用）：不自动重试同一输入
@@ -1124,11 +1129,15 @@ class GrowthService:
             return []
 
         try:
+            chat_kwargs = {
+                "model": settings.llm_think_model,
+                "temperature": min(settings.llm_temperature, 0.2),
+            }
+            if "thinking_disabled" in inspect.signature(self.llm.chat).parameters:
+                chat_kwargs["thinking_disabled"] = True
             raw = await self.llm.chat(
                 [{"role": "user", "content": prompt}],
-                model=settings.llm_think_model,
-                temperature=min(settings.llm_temperature, 0.2),
-                thinking_disabled=True,
+                **chat_kwargs,
             )
         except GuardrailBlocked as exc:
             await self._record(context, fingerprint, "failed", f"review_guardrail: {exc}", len(targets), 0)

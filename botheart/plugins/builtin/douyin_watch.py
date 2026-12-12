@@ -36,6 +36,7 @@ _WATCH_DEVICE_SCOPE = hashlib.sha256(b"botheart:douyin-watch:status").hexdigest(
 _ALERT_STATES = frozenset({"login_required", "account_mismatch"})
 _STREAK_DONE_STATUSES = frozenset({"already_renewed", "renewed_confirmed", "sent_confirmed"})
 _KV_ALERT_STATE = "douyin:watch:alert_state"
+_KV_RECOVERY_NOTIFY_PENDING = "douyin:watch:recovery_notify_pending"
 _KV_LAST_STATE = "douyin:watch:last_state"
 _KV_LAST_CHECK = "douyin:watch:last_check"
 _KV_UNAVAILABLE_SINCE = "douyin:watch:unavailable_since"
@@ -135,6 +136,33 @@ def format_streak_notice(result: dict[str, Any]) -> str:
     return f"⚠️ 抖音续火花异常（{target}）：{msg or status}"
 
 
+async def _bg_channel_allowed(ctx: PluginContext, channel: ChatChannel) -> bool:
+    """后台投递前严格（fail-closed）复核最新拥有者绑定与会话总开关（R2-06）。"""
+    db = getattr(ctx, "db", None)
+    if db is None:
+        return False
+    if await db.kv_get(channel.key()) != "0":
+        return False
+    send_perm = getattr(ctx, "send_permission", None)
+    if callable(send_perm) and not send_perm(channel):
+        return False
+    actor = ChatMessage(
+        platform=channel.platform,
+        channel=channel,
+        sender_id=channel.channel_id,
+        sender_name="",
+    )
+    if getattr(ctx, "is_owner_fn", None) is not None:
+        return bool(await ctx.is_owner(actor))
+    if not isinstance(ctx, PluginContext) and callable(getattr(ctx, "is_owner", None)):
+        return bool(await ctx.is_owner(actor))
+    row = await db.query_one(
+        "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
+        (channel.platform.value, channel.channel_id),
+    )
+    return bool(row and row.get("is_owner"))
+
+
 async def _notify_owner(
     ctx: PluginContext,
     channel: ChatChannel,
@@ -142,12 +170,18 @@ async def _notify_owner(
     *,
     reason: str = "抖音通知",
 ) -> bool:
-    """向主人 QQ 发送通知；若 QQ 送达失败，自动同步到伴侣 App 跨端提醒条并返回 False 以便重试。"""
+    """向主人 QQ 发送通知；权限失效直接拒绝，QQ 送达失败时降级同步到伴侣 App 跨端提醒条。"""
+    if not await _bg_channel_allowed(ctx, channel):
+        log.warning("%s已跳过：目标会话 %s 已停用或不再具备拥有者授权", reason, channel.key())
+        return False
     try:
         await ctx.send_text(channel, text)
         return True
     except GuardrailBlocked:
         raise
+    except PermissionError:
+        log.warning("%s被会话插件策略拒绝：%s", reason, channel.key())
+        return False
     except Exception:
         log.exception("%s发送失败，已降级同步到伴侣 App 提醒条", reason)
         with contextlib.suppress(Exception):
@@ -318,15 +352,26 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> str:
 
     previous_alert = await ctx.db.kv_get(_KV_ALERT_STATE) or ""
     if previous_alert in _ALERT_STATES:
-        if await _notify_owner(
+        # 先分离登录态恢复与通知投递状态（R2-07）：本轮仍遵守不立即补发，但通知失败不再永久阻塞后续续火花
+        await ctx.db.kv_set(_KV_ALERT_STATE, "")
+        sent_ok = await _notify_owner(
             ctx,
             channel,
             "✅ 抖音登录已恢复（原账号与消息页正常；不会自动补发消息）。",
             reason="抖音恢复提醒",
-        ):
-            await ctx.db.kv_set(_KV_ALERT_STATE, "")
+        )
+        await ctx.db.kv_set(_KV_RECOVERY_NOTIFY_PENDING, "" if sent_ok else "1")
         # Recovery itself never triggers immediate catch-up send in the same tick.
         return state
+
+    if (await ctx.db.kv_get(_KV_RECOVERY_NOTIFY_PENDING)) == "1":
+        if await _notify_owner(
+            ctx,
+            channel,
+            "✅ 抖音登录已恢复（原账号与消息页正常；不会自动补发消息）。",
+            reason="抖音恢复提醒补发",
+        ):
+            await ctx.db.kv_set(_KV_RECOVERY_NOTIFY_PENDING, "")
 
     if settings.douyin_streak_enabled:
         await poll_streak_once(ctx, now=ts)

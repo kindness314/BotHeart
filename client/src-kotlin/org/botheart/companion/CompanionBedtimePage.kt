@@ -150,9 +150,18 @@ internal fun CompanionBedtimePage(
                 "立刻告诉心你已准备入睡，停掉当晚后续 QQ 固定早睡提醒。",
             ) {
                 RowActionButton(label = "报入睡", onClick = {
-                    BedtimePresenceReporter.reportSleepNow(activity, store.bedtimeStart(), store.bedtimeEnd())
-                    CompanionWidgetProvider.requestUpdate(activity)
-                    android.widget.Toast.makeText(activity, "已告诉心你准备睡了，今晚不再催睡", android.widget.Toast.LENGTH_SHORT).show()
+                    val app = activity.applicationContext
+                    android.widget.Toast.makeText(app, "正在同步入睡状态…", android.widget.Toast.LENGTH_SHORT).show()
+                    BedtimePresenceReporter.reportSleepNow(app, store.bedtimeStart(), store.bedtimeEnd()) { result ->
+                        CompanionWidgetProvider.requestUpdate(app)
+                        val msg = when (result) {
+                            BedtimePresenceReporter.SleepReportResult.SUCCESS -> "已告诉心你准备睡了，今晚不再催睡"
+                            BedtimePresenceReporter.SleepReportResult.OUTSIDE_WINDOW -> "已同步状态，但当前不在睡前守护时段，未抑制今晚后续催睡"
+                            BedtimePresenceReporter.SleepReportResult.UNPAIRED -> "本机尚未配对，无法同步入睡状态"
+                            BedtimePresenceReporter.SleepReportResult.FAILED -> "同步入睡状态失败，请检查网络后重试"
+                        }
+                        android.widget.Toast.makeText(app, msg, android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 })
             }
             MonitorDivider()

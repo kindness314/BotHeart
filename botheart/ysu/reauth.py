@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 CREDENTIAL_NAME = 'botheart-ysu-login'
 _TTL = 180
 _COOLDOWN = 1800
+_CAPTCHA_REFRESH_COOLDOWN = 5.0
 _MAX_COOLDOWN = 4 * 3600
 
 
@@ -44,6 +45,7 @@ class CASReauthentication:
         self.original = b''
         self.view = {'state': 'idle'}
         self.next_attempt = 0.0
+        self._next_captcha_refresh = 0.0
         self._fail_streak = 0
         self.expiry: asyncio.TimerHandle | None = None
         self.task: asyncio.Task | None = None
@@ -161,6 +163,25 @@ class CASReauthentication:
             self.view = {'state': 'unconfigured'}
             return self.view
         self.next_attempt = monotonic() + _COOLDOWN
+        self.view = {'state': 'processing'}
+        self.task = asyncio.create_task(self._begin())
+        return self.view
+
+    async def refresh_captcha(self) -> dict:
+        """显式换一张验证码：仅允许在有效 captcha 会话内使用独立短冷却换图，不借此发起新登录（R3-15）。"""
+        if self.lock.locked() or (self.task is not None and not self.task.done()):
+            return await self.status()
+        if (await self.status())['state'] == 'ip_frozen':
+            return {'state': 'ip_frozen'}
+        if self.view.get('state') != 'captcha':
+            return await self.status()
+        if monotonic() < self._next_captcha_refresh:
+            return await self.status()
+        if not self.encrypted_path.is_file():
+            self.view = {'state': 'unconfigured'}
+            return self.view
+        self._close()
+        self._next_captcha_refresh = monotonic() + _CAPTCHA_REFRESH_COOLDOWN
         self.view = {'state': 'processing'}
         self.task = asyncio.create_task(self._begin())
         return self.view

@@ -141,6 +141,11 @@ async def test_plugin_notifies_problem_once_then_notifies_success_and_dedups_day
     adapter = FakeAdapter()
     db = DB(tmp_path / "anyrouter.db")
     await db.init()
+    await db.execute("INSERT OR IGNORE INTO persons(id,name) VALUES('p-owner','我')")
+    await db.execute(
+        "INSERT OR IGNORE INTO bindings(platform,external_id,person_id,is_owner) VALUES('qq','10001','p-owner',1)"
+    )
+    await db.kv_set("qq:private:10001", "0")
     ctx = PluginContext(None, db, None, FakeAdapters(adapter), None)
 
     monkeypatch.setattr(settings, "anyrouter_owner_channel", "qq:private:10001")

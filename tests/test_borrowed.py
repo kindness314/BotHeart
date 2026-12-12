@@ -187,11 +187,16 @@ async def test_consolidation_memory_isolated_by_person(db, llm_mock, vector_offl
     con = MemoryConsolidator(db, store, SummaryStubLLM())
     person_id = await con._resolve_person("qq:private:10001", "10001")
     assert person_id == "p_A", "私聊对象应解析为绑定人物"
-    created = await con._summarize_channel(
+    await db.execute(
+        "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name, segments_json, ts)"
+        " VALUES('m1','qq:private:10001','user','我的银行卡密码是 123456','10001','A','[]',1.0)"
+    )
+    created, overflow_ids = await con._summarize_channel(
         "qq:private:10001",
         [{"id": "m1", "role": "user", "content": "我的银行卡密码是 123456", "ts": 1.0}],
         person_id,
     )
+    assert not overflow_ids
     assert created, "应生成记忆"
     assert all(e.person_id == "p_A" for e in created), "记忆必须归属说话人，而非 global"
     # 未绑定账号兜底为平台 id（也不写 global）

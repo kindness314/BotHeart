@@ -205,6 +205,15 @@ class SchedulerService:
                 end = (date.fromisoformat(until).isoformat() if until else "") if until is not None else end
                 consumed = "" if clock is not None and hhmm != row["time_of_day"] else row["last_fired_date"]
                 at = _next_at(hhmm, days, end, now, consumed)
+                # 排除已存在终态投递记录的候选时刻，防止「跳过→改时→改回」死锁在 (reminder_id, scheduled_at) 主键上
+                while at is not None:
+                    seen = await self.db.query_one(
+                        "SELECT 1 FROM reminder_deliveries WHERE reminder_id=? AND scheduled_at=? LIMIT 1",
+                        (task_id, at),
+                    )
+                    if seen is None:
+                        break
+                    at = _next_at(hhmm, days, end, now, from_ts(at).date().isoformat())
                 if at is None:
                     raise ValueError("截止日前没有下一次提醒")
             content = row["content"] if content is None else content
@@ -300,7 +309,11 @@ class SchedulerService:
     # ---- 后台循环 ----
 
     async def _recover_claimed(self) -> None:
-        """启动时恢复因进程崩溃/中断滞留在 status='claimed' 的提醒任务。"""
+        """启动时恢复因进程崩溃/中断滞留在 status='claimed' 的提醒任务。
+
+        已有 unknown 投递记录的任务说明崩溃前可能已尝试发出，绝不删除 unknown 盲目重发；
+        仅对尚无任何投递记录且仍在窗口内的任务恢复 active。
+        """
         now = time.time()
         async with self.db.transaction():
             stuck = await self.db.query("SELECT id, channel_key, run_at, valid_until, origin FROM scheduled_tasks WHERE status='claimed'")
@@ -309,13 +322,13 @@ class SchedulerService:
                 valid_until = float(row["valid_until"] or 0.0)
                 origin = row["origin"] or ""
                 stale = (now > valid_until or now - at > 900) if origin else (now - at >= _DELIVERY_RETRY_SECONDS)
-                if stale:
+                existing_delivery = await self.db.query_one(
+                    "SELECT state FROM reminder_deliveries WHERE reminder_id=? AND scheduled_at=? LIMIT 1",
+                    (row["id"], at),
+                )
+                if stale or existing_delivery is not None:
                     await self.db.execute("UPDATE scheduled_tasks SET status='done' WHERE id=? AND status='claimed'", (row["id"],))
                 else:
-                    await self.db.execute(
-                        "DELETE FROM reminder_deliveries WHERE reminder_id=? AND scheduled_at=? AND state='unknown'",
-                        (row["id"], at),
-                    )
                     await self.db.execute("UPDATE scheduled_tasks SET status='active' WHERE id=? AND status='claimed'", (row["id"],))
 
     async def start(self) -> None:
@@ -344,6 +357,16 @@ class SchedulerService:
             " VALUES(?,?,?,?,?,?)", (row["id"], row["channel_key"], at, now, row["content"], state),
         )
         if not claimed:
+            # 同一时刻已有历史投递记录（如跳过后改回原时刻）：安全推进循环规则到下一次，防止永久卡死
+            if not defer_finish and row["kind"] != "once":
+                day = from_ts(at).date().isoformat()
+                if following is not None:
+                    await self.db.execute(
+                        "UPDATE scheduled_tasks SET kind='recurring',run_at=?,weekdays=?,last_fired_date=? WHERE id=?",
+                        (following, row["weekdays"] or _EVERY_DAY, day, row["id"]),
+                    )
+                else:
+                    await self.db.execute("UPDATE scheduled_tasks SET status='done' WHERE id=?", (row["id"],))
             return False
         if defer_finish:
             await self.db.execute("UPDATE scheduled_tasks SET status='claimed' WHERE id=?", (row["id"],))

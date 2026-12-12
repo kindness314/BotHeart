@@ -151,7 +151,7 @@ async def _read_open_tasks_summary(db, limit: int = 5) -> list[dict]:
     try:
         rows = await db.query(
             "SELECT id,title,status,priority,due_at FROM tasks "
-            "WHERE status IN ('todo','in_progress','blocked') "
+            "WHERE status IN ('todo','claimed','in_progress','blocked') "
             "ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, "
             "CASE WHEN COALESCE(due_at,0)<=0 THEN 1 ELSE 0 END, due_at ASC, updated_at DESC LIMIT ?",
             (limit,),
@@ -199,7 +199,14 @@ async def build_rich_brief(db, channel: str, day, now: int, *, mode: str = 'morn
     sections: list[str] = []
     if early is not None:
         loc = f" · {early['location']}" if early['location'] else ''
-        sections.append(f"⏰ 早八预警：明天 {early['time']} 有「{early['title']}」{loc}，今晚记得早点休息。")
+        today_date = datetime.fromtimestamp(now, ZONE).date()
+        delta_days = (day - today_date).days
+        if delta_days == 1:
+            sections.append(f"⏰ 早八预警：明天 {early['time']} 有「{early['title']}」{loc}，今晚记得早点休息。")
+        elif delta_days == 2:
+            sections.append(f"⏰ 早八提醒：后天 {early['time']} 有「{early['title']}」{loc}。")
+        else:
+            sections.append(f"⏰ 早八提醒：{day:%m月%d日} {early['time']} 有「{early['title']}」{loc}。")
 
     if base:
         sections.append(base)
@@ -207,7 +214,7 @@ async def build_rich_brief(db, channel: str, day, now: int, *, mode: str = 'morn
         sections.append(f'{day:%m月%d日}安排（北京时间）\n暂无课程或定时日程。')
 
     if tasks:
-        status_map = {'todo': '待办', 'in_progress': '进行中', 'blocked': '阻塞'}
+        status_map = {'todo': '待办', 'claimed': '已认领', 'in_progress': '进行中', 'blocked': '阻塞'}
         prio_map = {'urgent': '紧急', 'high': '高', 'normal': '', 'low': ''}
         task_lines = []
         for t in tasks:

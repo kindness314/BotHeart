@@ -51,20 +51,56 @@ def _resolve_agenda_channel(msg: ChatMessage) -> tuple[str | None, str | None]:
     return msg.channel.key(), None
 
 
+_CN_DIGITS = '一二三四五六七八九十百两零〇'
+_ORDINAL_TOKENS = re.compile(rf'[0-9]+|[{_CN_DIGITS}]+')
+_FILLER_WORDS = re.compile(r'(?:一下|日程|提醒|[的了个])')
+_PUNCT_SPACE = re.compile(r'[\s，。！？、,.!?\-—()（）「」《》]+')
+
+
+def _boundary_contains(needle: str, haystack: str) -> bool:
+    """要求带数字/中文序号的标题在目标文本中的实际命中位置保持完整数字边界（R4-10 / R5-06）。"""
+    if not needle:
+        return False
+    prefix = ''
+    suffix = ''
+    if re.match(r'^[0-9]', needle):
+        prefix = r'(?<![0-9])'
+    elif re.match(rf'^[{_CN_DIGITS}]', needle):
+        prefix = rf'(?<![{_CN_DIGITS}])'
+    if re.search(r'[0-9]$', needle):
+        suffix = r'(?![0-9])'
+    elif re.search(rf'[{_CN_DIGITS}]$', needle):
+        suffix = rf'(?![{_CN_DIGITS}])'
+    return re.search(prefix + re.escape(needle) + suffix, haystack) is not None
+
+
 def _title_matches_text(title: str, text: str) -> bool:
-    clean = title.strip()
+    import unicodedata
+
+    clean = unicodedata.normalize('NFKC', title).strip()
+    norm_raw_text = unicodedata.normalize('NFKC', text)
     if not clean:
         return False
-    if clean in text:
+    if clean == norm_raw_text.strip():
         return True
-    # Strip filler words and check character/word overlap so natural phrasing
-    # like "开个组会" matches "开组会" and "取消明天开会的日程" matches "开会".
-    norm_title = re.sub(r'[\s，。！？、,.!?\-—()（）「」《》的了个一下日程提醒]', '', clean).lower()
-    norm_text = re.sub(r'[\s，。！？、,.!?\-—()（）「」《》的了个一下]', '', text).lower()
+    # 在任何子串/模糊匹配之前先做完整数字与序号边界校验（含全角数字 NFKC 归一及 零/〇）（R3-17 / R4-10 / R5-06）
+    title_nums = set(_ORDINAL_TOKENS.findall(clean))
+    text_nums = set(_ORDINAL_TOKENS.findall(norm_raw_text))
+    if title_nums and (not text_nums or not title_nums.issubset(text_nums)):
+        return False
+    if _boundary_contains(clean, norm_raw_text):
+        return True
+    norm_title = _FILLER_WORDS.sub('', _PUNCT_SPACE.sub('', clean)).lower()
+    norm_text = _FILLER_WORDS.sub('', _PUNCT_SPACE.sub('', norm_raw_text)).lower()
+    if not norm_title:
+        return False
+    if _boundary_contains(norm_title, norm_text):
+        return True
+    if title_nums:
+        # 含数字/序号的标题禁止走宽泛二元组模糊匹配，必须满足边界精确命中
+        return False
     if len(norm_title) < 2:
         return norm_title in norm_text
-    if norm_title in norm_text:
-        return True
     bigrams = {norm_title[i:i + 2] for i in range(len(norm_title) - 1)}
     matched = sum(1 for bg in bigrams if bg in norm_text)
     return matched >= max(1, (len(bigrams) + 1) // 2)
@@ -541,6 +577,8 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                         return {'event': event, 'changed': False}
                     if clear_rules:
                         event['reminder_rules'] = []
+                    elif event.get('reminder_rules') and new_start != event['starts_at']:
+                        validate_rule_times({**event, 'starts_at': new_start})
                     if event.get('ends_at') and new_start != event['starts_at']:
                         duration = _timestamp(event['ends_at']) - _timestamp(event['starts_at'])
                         event['ends_at'] = from_ts(_timestamp(new_start) + duration).isoformat()
@@ -614,9 +652,14 @@ async def personal_reminder_message(ctx: PluginContext, msg: ChatMessage) -> str
         return channel_err
     async with ctx.db.transaction():
         state = await read_personal_agenda(ctx.db, channel)
-        matches = [event for event in state['events'].values()
-                   if not event.get('cancelled') and not event.get('completed_at')
-                   and (target in (event['id'], event['title']) or _title_matches_text(event['title'], target))]
+        active = [
+            event for event in state['events'].values()
+            if not event.get('cancelled') and not event.get('completed_at')
+        ]
+        # 优先精确 ID / 完整标题匹配，避免模糊匹配误伤同类日程
+        matches = [event for event in active if target in (event['id'], event['title'])]
+        if not matches:
+            matches = [event for event in active if _title_matches_text(event['title'], target)]
         if not matches:
             return None if match[2] else '找不到待处理的个人日程。'
         if len(matches) != 1:

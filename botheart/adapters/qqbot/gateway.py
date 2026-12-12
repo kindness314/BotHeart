@@ -118,6 +118,8 @@ class QQBotGateway:
         self._run_task: asyncio.Task | None = None
         self._event_lanes: dict[tuple[str, str] | None, _EventLane] = {}
         self._send_lock = asyncio.Lock()
+        self._ready_event = asyncio.Event()
+        self._last_ack_at = 0.0
         self._attempt_established = False
         self._opened_at: float | None = None
 
@@ -230,6 +232,8 @@ class QQBotGateway:
                 interval_s = max(float(heartbeat_ms) / 1000.0, 0.05)
             except (TypeError, ValueError):
                 interval_s = 45.0
+            self._ready_event = asyncio.Event()
+            self._last_ack_at = time.monotonic()
             if self.session_id and self.last_seq is not None:
                 await self._send(ws, {"op": _OP_RESUME, "d": {
                     "token": f"QQBot {token}", "session_id": self.session_id, "seq": self.last_seq,
@@ -239,12 +243,24 @@ class QQBotGateway:
                     "token": f"QQBot {token}", "intents": self.intents, "shard": [0, 1],
                 }})
             heartbeat = asyncio.create_task(self._heartbeat_loop(ws, interval_s))
+            handshake_guard = asyncio.create_task(self._handshake_watchdog(ws))
             try:
                 return await self._read_loop(ws)
             finally:
+                handshake_guard.cancel()
                 heartbeat.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
+                    await handshake_guard
+                with contextlib.suppress(asyncio.CancelledError):
                     await heartbeat
+
+    async def _handshake_watchdog(self, ws: Any) -> None:
+        try:
+            await asyncio.wait_for(self._ready_event.wait(), timeout=_HANDSHAKE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            log.warning("QQ 网关 Identify/Resume 后 %ss 内未收到 READY/RESUMED，主动断开重连", _HANDSHAKE_TIMEOUT_S)
+            with contextlib.suppress(Exception):
+                await ws.close(code=4000, reason="handshake timeout")
 
     async def _read_loop(self, ws: Any) -> int:
         async for raw in ws:
@@ -265,6 +281,7 @@ class QQBotGateway:
                 await self._send(ws, {"op": _OP_HEARTBEAT, "d": self.last_seq})
                 continue
             if op == _OP_HEARTBEAT_ACK:
+                self._last_ack_at = time.monotonic()
                 continue
             if op == _OP_RECONNECT:
                 log.info("QQ 网关要求重连（op7）")
@@ -288,21 +305,35 @@ class QQBotGateway:
                 continue
             if event_type == "READY":
                 self.session_id = str(data.get("session_id") or "")
+                self._ready_event.set()
                 self._mark_established()
             elif event_type == "RESUMED":
+                self._ready_event.set()
                 self._mark_established()
             self._queue_event(event_type, data)
         # 迭代正常结束（对端 1000/1001 优雅关闭）
         return int(ws.close_code or 0)
 
     async def _heartbeat_loop(self, ws: Any, interval_s: float) -> None:
+        sent_since_ack = 0
+        ack_timeout_s = max(interval_s * 2.5, 10.0)
         while True:
             await asyncio.sleep(interval_s)
+            if sent_since_ack >= 2 and (time.monotonic() - self._last_ack_at) > ack_timeout_s:
+                log.warning("QQ 网关业务心跳连续未收到 ACK（>%.1fs），主动断开重连", ack_timeout_s)
+                with contextlib.suppress(Exception):
+                    await ws.close(code=4000, reason="heartbeat ack timeout")
+                return
             try:
                 await self._send(ws, {"op": _OP_HEARTBEAT, "d": self.last_seq})
+                sent_since_ack += 1
+                if self._last_ack_at >= (time.monotonic() - interval_s):
+                    sent_since_ack = 1
             except Exception:
-                # 断开（ConnectionClosed）由读循环统一处理；其余发送异常同样交给它
+                # 断开（ConnectionClosed）或写失败时主动关闭 ws，确保读循环立即进入重连
                 log.debug("QQ 网关心跳发送失败", exc_info=True)
+                with contextlib.suppress(Exception):
+                    await ws.close(code=4000, reason="heartbeat send failed")
                 return
 
     def _queue_event(self, event_type: str, data: dict) -> None:

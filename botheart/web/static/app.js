@@ -828,6 +828,9 @@ function switchTab(name) {
   if (i < 0) return;
   if (i === activeIdx) {
     activatePage(name);
+    try {
+      document.dispatchEvent(new CustomEvent("bh:tabactivate", { detail: { key: name, index: i, source: "same-tab" } }));
+    } catch (_) {}
     return;
   }
   bhNav.goTo(i, "program");
@@ -5310,6 +5313,9 @@ $("#btnLoginOk").addEventListener("click", () => {
   else localStorage.removeItem(TOKEN_KEY);
   hideLogin();
   toast(token ? "已保存令牌" : "已清除令牌（免鉴权模式）");
+  try {
+    document.dispatchEvent(new CustomEvent("bh:authchanged", { detail: { hasToken: Boolean(token) } }));
+  } catch (_) {}
   switchTab(currentTab);
 });
 

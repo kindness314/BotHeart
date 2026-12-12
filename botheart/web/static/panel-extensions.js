@@ -27,21 +27,30 @@
       const growth = data.growth || {};
       const milestones = Array.isArray(data.recent_milestones) ? data.recent_milestones : [];
       const felt = String(data.felt || "").trim();
+      const rateText = fluency.rate_24h != null && Number.isFinite(Number(fluency.rate_24h))
+        ? (Number(fluency.rate_24h) * 100).toFixed(1) + "%"
+        : "—";
+      const ok24 = fluency.ok_24h != null ? Number(fluency.ok_24h) : null;
+      const fail24 = fluency.fail_24h != null ? Number(fluency.fail_24h) : null;
+      const sampleText = ok24 != null && fail24 != null ? `${ok24} 成功 / ${fail24} 失败` : "—";
       const statsHtml =
         "<div class='row' style='gap:16px;flex-wrap:wrap;margin-bottom:8px;'>" +
-        "<span>自然度均分：<b>" + P().esc(fluency.avg_score != null ? Number(fluency.avg_score).toFixed(2) : "—") + "</b></span>" +
-        "<span>近期评估样本：<b>" + P().esc(fluency.samples != null ? fluency.samples : "—") + "</b></span>" +
-        "<span>生效成长认识：<b>" + P().esc(growth.active != null ? growth.active : "—") + "</b></span>" +
-        "<span>待审候选：<b>" + P().esc(growth.candidate != null ? growth.candidate : "—") + "</b></span>" +
+        "<span>24h 顺畅率：<b>" + P().esc(rateText) + "</b></span>" +
+        "<span>24h 样本：<b>" + P().esc(sampleText) + "</b></span>" +
+        "<span>生效成长认识：<b>" + P().esc(growth.active_growth_traits != null ? growth.active_growth_traits : "—") + "</b></span>" +
+        "<span>已采纳阅读回应：<b>" + P().esc(growth.adopted_reflections != null ? growth.adopted_reflections : "—") + "</b></span>" +
         "</div>";
       const feltHtml = felt ? "<p class='hint' style='white-space:pre-line;margin-bottom:8px;'>" + P().esc(felt) + "</p>" : "";
       const listHtml = milestones.length
         ? "<ul style='margin:0;padding-left:18px;display:grid;gap:6px;'>" +
-          milestones.slice(0, 8).map((m) =>
-            "<li><span class='badge'>" + P().esc(m.category || "成长") + "</span> " +
-            P().esc(m.summary || "") +
-            " <span class='hint'>(" + P().esc(P().fmtTime(m.created_at)) + ")</span></li>"
-          ).join("") + "</ul>"
+          milestones.slice(0, 8).map((m) => {
+            if (typeof m === "string") {
+              return "<li>" + P().esc(m) + "</li>";
+            }
+            return "<li><span class='badge'>" + P().esc(m.category || "upgrade") + "</span> " +
+              P().esc(m.summary || "") +
+              (m.created_at ? " <span class='hint'>(" + P().esc(P().fmtTime(m.created_at)) + ")</span>" : "") + "</li>";
+          }).join("") + "</ul>"
         : "<p class='hint'>还没有登记过成长里程碑。</p>";
       box.innerHTML = statsHtml + feltHtml + listHtml;
     } catch (e) {
@@ -64,7 +73,7 @@
     try {
       await P().api("/api/evolution/milestones", {
         method: "POST",
-        body: { summary, category: cat?.value || "capability" },
+        body: { summary, category: cat?.value || "upgrade" },
       });
       input.value = "";
       P().toast("成长里程碑已登记");
@@ -227,16 +236,19 @@
       const statusText = { pending: "待审", approved: "已生效", rejected: "已驳回", archived: "已归档" };
       box.innerHTML = items.map((item) => {
         const pending = item.status === "pending";
+        const revNum = item.revision;
+        const hasRev = revNum !== undefined && revNum !== null && Number.isFinite(Number(revNum));
         const actions = pending
           ? "<div class='row' style='gap:8px;'>" +
-            "<button type='button' class='btn btn-primary btn-sm' data-rev-act='approved' data-rev-id='" + P().esc(item.id) + "' data-rev-exp='" + P().esc(item.expected_revision ?? "") + "'>批准生效</button>" +
-            "<button type='button' class='btn btn-sm' data-rev-act='rejected' data-rev-id='" + P().esc(item.id) + "' data-rev-exp='" + P().esc(item.expected_revision ?? "") + "'>驳回</button>" +
+            "<button type='button' class='btn btn-primary btn-sm' data-rev-act='approved' data-rev-id='" + P().esc(item.id) + "' data-rev-exp='" + (hasRev ? P().esc(revNum) : "") + "'" + (hasRev ? "" : " disabled") + ">批准生效</button>" +
+            "<button type='button' class='btn btn-sm' data-rev-act='rejected' data-rev-id='" + P().esc(item.id) + "' data-rev-exp='" + (hasRev ? P().esc(revNum) : "") + "'" + (hasRev ? "" : " disabled") + ">驳回</button>" +
             "</div>"
           : "";
         return "<div style='padding:10px 0;border-bottom:1px solid var(--line);'>" +
           "<div class='row' style='justify-content:space-between;gap:8px;flex-wrap:wrap;'>" +
           "<div><span class='badge'>" + P().esc(statusText[item.status] || item.status) + "</span> " +
           "<b>" + P().esc(item.author || "unknown") + "</b>" +
+          (hasRev ? " <span class='hint'>v" + P().esc(revNum) + "</span>" : "") +
           " <span class='hint'>" + P().esc(P().fmtTime(item.created_at)) + "</span></div>" +
           actions + "</div>" +
           (item.note ? "<p class='hint' style='margin:6px 0 0;'>" + P().esc(item.note) + "</p>" : "") +
@@ -249,6 +261,11 @@
           const act = btn.getAttribute("data-rev-act");
           const id = btn.getAttribute("data-rev-id");
           const expRaw = btn.getAttribute("data-rev-exp");
+          if (expRaw === null || expRaw === "" || !Number.isFinite(Number(expRaw))) {
+            P().toast("缺少版本号，已刷新列表，请核对后再试", true);
+            await loadPersonaRevisions();
+            return;
+          }
           const ok = await P().uiConfirm(
             act === "approved" ? "确认批准此版人设修订并立即生效？" : "确认驳回此版人设修订？",
             { title: act === "approved" ? "批准人设修订" : "驳回人设修订", okText: act === "approved" ? "批准生效" : "确认驳回" }
@@ -256,8 +273,7 @@
           if (!ok) return;
           btn.disabled = true;
           try {
-            const body = { status: act, note: "" };
-            if (expRaw !== "" && Number.isFinite(Number(expRaw))) body.expected_revision = Number(expRaw);
+            const body = { status: act, note: "", expected_revision: Number(expRaw) };
             await P().api("/api/persona/revisions/" + encodeURIComponent(id) + "/decide", { method: "POST", body });
             P().toast(act === "approved" ? "人设修订已生效" : "已驳回人设修订");
             await loadPersonaRevisions();
@@ -288,6 +304,22 @@
     $("#btnExtSqliteDownload")?.addEventListener("click", downloadSqliteSnapshot);
     $("#btnExtQqbotReload")?.addEventListener("click", reloadQqbot);
     $("#btnExtRevRefresh")?.addEventListener("click", loadPersonaRevisions);
+
+    document.addEventListener("bh:authchanged", () => {
+      // 使旧身份尚未返回的异步请求全部失效，并立刻清空敏感视图 DOM
+      evoSeq++;
+      devSeq++;
+      opsSeq++;
+      revSeq++;
+      const devBox = $("#extDevBody");
+      const revBox = $("#extRevBody");
+      const evoBox = $("#extEvoBody");
+      const opsBox = $("#extOpsBody");
+      if (devBox) devBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
+      if (revBox) revBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
+      if (evoBox) evoBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
+      if (opsBox) opsBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
+    });
 
     document.addEventListener("bh:tabactivate", (ev) => {
       const key = ev?.detail?.key;

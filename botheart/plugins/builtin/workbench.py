@@ -13,6 +13,21 @@ CARE_PREFIX = "[轻回访] "
 _MAX_ACTIVE_CARE_THREADS = 3
 
 
+async def _list_open_care_threads(bench, person_id: str, channel_key: str) -> list[dict]:
+    """直接按轻回访前缀全量查询开放中的轻回访，避免被普通工作事项的 limit=30 截断。"""
+    rows = await bench._rows("thread", person_id, channel_key)
+    results: list[dict] = []
+    for row in rows:
+        if row.get("deleted") or row.get("status") != "open":
+            continue
+        if not str(row.get("title") or "").startswith(CARE_PREFIX):
+            continue
+        if not await bench._visible(row, person_id, channel_key):
+            continue
+        results.append(row)
+    return results
+
+
 async def _context(ctx: PluginContext):
     msg = getattr(ctx, "msg", None)
     orchestrator = getattr(ctx, "orchestrator", None)
@@ -173,8 +188,7 @@ async def care_thread(
             channel_key = ctx.msg.paired_qq.key()
 
         if action == "list":
-            all_open = await bench.list_threads(person_id, channel_key, status="open")
-            care_items = [t for t in all_open if str(t.get("title") or "").startswith(CARE_PREFIX)]
+            care_items = await _list_open_care_threads(bench, person_id, channel_key)
             return _json({"care_threads": care_items})
 
         if action == "create":
@@ -183,36 +197,41 @@ async def care_thread(
             if not clean_topic:
                 raise ValueError("请提供具体的回访主题")
             hours = max(1.0, min(168.0, float(follow_up_hours)))
-            all_open = await bench.list_threads(person_id, channel_key, status="open")
-            care_items = [t for t in all_open if str(t.get("title") or "").startswith(CARE_PREFIX)]
-            full_title = CARE_PREFIX + clean_topic
-            for existing in care_items:
-                if existing.get("title") == full_title:
-                    updated = await bench.update_thread(
-                        person_id, channel_key, existing["id"], existing["revision"],
-                        progress=clean_ctx or existing.get("progress", ""),
-                        reason=f"轻承诺回访：{clean_topic}" + (f"（{clean_ctx}）" if clean_ctx else ""),
-                        due_at=time.time() + hours * 3600.0,
-                        contact_requested=True,
-                    )
-                    return _json({"deduplicated": True, "thread": updated})
-            if len(care_items) >= _MAX_ACTIVE_CARE_THREADS:
-                raise ValueError(f"当前已有 {_MAX_ACTIVE_CARE_THREADS} 条进行中的轻回访，请先关闭已结束的再新增")
-            created = await bench.create_thread(
-                person_id,
-                channel_key,
-                title=full_title,
-                progress=clean_ctx,
-                reason=f"轻承诺回访：{clean_topic}" + (f"（{clean_ctx}）" if clean_ctx else ""),
-                due_at=time.time() + hours * 3600.0,
-                contact_requested=True,
-            )
-            return _json({"created": True, "thread": created})
+            # 在同一个数据库写事务中完成共享可见范围查询、主题去重、上限校验与写入，消除跨绑定通道并发绕过（R3-11）
+            async with bench.db.transaction():
+                care_items = await _list_open_care_threads(bench, person_id, channel_key)
+                full_title = CARE_PREFIX + clean_topic
+                for existing in care_items:
+                    if existing.get("title") == full_title:
+                        updated = await bench.update_thread(
+                            person_id, channel_key, existing["id"], existing["revision"],
+                            progress=clean_ctx or existing.get("progress", ""),
+                            reason=f"轻承诺回访：{clean_topic}" + (f"（{clean_ctx}）" if clean_ctx else ""),
+                            due_at=time.time() + hours * 3600.0,
+                            contact_requested=True,
+                        )
+                        return _json({"deduplicated": True, "thread": updated})
+                if len(care_items) >= _MAX_ACTIVE_CARE_THREADS:
+                    raise ValueError(f"当前已有 {_MAX_ACTIVE_CARE_THREADS} 条进行中的轻回访，请先关闭已结束的再新增")
+                created = await bench.create_thread(
+                    person_id,
+                    channel_key,
+                    title=full_title,
+                    progress=clean_ctx,
+                    reason=f"轻承诺回访：{clean_topic}" + (f"（{clean_ctx}）" if clean_ctx else ""),
+                    due_at=time.time() + hours * 3600.0,
+                    contact_requested=True,
+                )
+                return _json({"created": True, "thread": created})
 
         if action == "close":
             if not thread_id.strip():
                 raise ValueError("关闭轻回访需要提供 thread_id")
             current = await bench.read_thread(person_id, channel_key, thread_id.strip())
+            if not str(current.get("title") or "").startswith(CARE_PREFIX):
+                raise ValueError("该编号属于普通工作事项，请改用 workbench 工具管理，不可通过 care_thread 关闭")
+            if current.get("status") != "open":
+                raise ValueError("该轻回访已经结束，无需重复关闭")
             updated = await bench.update_thread(
                 person_id,
                 channel_key,

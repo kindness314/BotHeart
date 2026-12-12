@@ -90,6 +90,7 @@ internal data class CompanionChatState(
     val checking: Boolean = false,
     val busy: Boolean = false,
     val sending: Boolean = false,
+    val canStop: Boolean = false,
     val streamingText: String = "",
     val streamingStatus: String = "",
     val openingAttachment: Boolean = false,
@@ -458,7 +459,7 @@ private fun CompanionConversation(
             }
         }
         ChatComposer(
-            draft, onDraftChange, state.maxTextChars, editing, state.sending, state.staged.isNotEmpty(), state.supportsAttachments, canAdd,
+            draft, onDraftChange, state.maxTextChars, editing, state.canStop, state.staged.isNotEmpty(), state.supportsAttachments, canAdd,
             attachmentsExpanded = showAttachments && canAdd,
             toggleAttachments = {
                 focus.clearFocus()

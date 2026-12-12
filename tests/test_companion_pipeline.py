@@ -179,11 +179,15 @@ async def test_companion_resume_after_midnight_sends_distinct_current_and_histor
                       sender_name='本人', raw_text='明天下午有课', timestamp=overnight.timestamp())
     await orch._save_history(msg, 'user')
     assert await orch.handle_companion(channel, owner.id, '是今天还是明天？') == '自然回复'
-    system, history, current = llm.requests[-1]
-    assert '2026-11-21T00:52' in system['content']
-    assert '2026-11-20T23:52' in system['content']
-    assert history == {'role': 'user', 'content': '明天下午有课'}
-    assert current == {'role': 'user', 'content': '是今天还是明天？'}
+    req = llm.requests[-1]
+    sys_text = "\n".join(m["content"] for m in req if m["role"] == "system")
+    non_sys = [m for m in req if m["role"] != "system"]
+    assert '2026-11-21T00:52' in sys_text
+    assert '2026-11-20T23:52' in sys_text
+    assert non_sys == [
+        {'role': 'user', 'content': '明天下午有课'},
+        {'role': 'user', 'content': '是今天还是明天？'},
+    ]
 
 
 async def test_proactive_contact_carries_the_time_of_past_dialogue(pipeline, monkeypatch):

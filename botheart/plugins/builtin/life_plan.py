@@ -241,24 +241,33 @@ async def daily_brief_tool(ctx: PluginContext, day: str = 'today') -> str:
 async def _prepare_briefs(ctx, now):
     local = datetime.fromtimestamp(now, ZONE)
     schedules = (
-        (KEY, ORIGIN, local.date() + timedelta(days=1), 'evening'),
-        (MORNING_KEY, ORIGIN_MORNING, local.date(), 'morning'),
+        (KEY, ORIGIN, 1, 'evening'),
+        (MORNING_KEY, ORIGIN_MORNING, 0, 'morning'),
     )
-    for prefix, origin, target_day, mode in schedules:
+    for prefix, origin, day_offset, mode in schedules:
         rows = await ctx.db.query("SELECT key,value FROM kv WHERE key LIKE ?", (f'{prefix}%',))
         for row in rows:
             channel = row['key'][len(prefix):]
             if not await _allowed(ctx, channel):
                 continue
-            scheduled = _clock(local.date(), row['value'])
-            at = int(scheduled.timestamp())
-            if not now < at <= now + 300:
+            # 检查今天与次日，确保 00:00 这类跨午夜计划时间也能在 23:55–23:59 被准备并触发
+            matched_scheduled = None
+            for shift in (0, 1):
+                candidate = _clock(local.date() + timedelta(days=shift), row['value'])
+                at_candidate = int(candidate.timestamp())
+                if now < at_candidate <= now + 300:
+                    matched_scheduled = (candidate, at_candidate)
+                    break
+            if matched_scheduled is None:
                 continue
+            scheduled, at = matched_scheduled
+            run_date = scheduled.date()
+            target_day = run_date + timedelta(days=day_offset)
             async with ctx.db.transaction():
                 if await ctx.db.kv_get(row['key']) != row['value']:
                     continue
                 text = await build_rich_brief(ctx.db, channel, target_day, now, mode=mode)
-                reminders = {local.date().isoformat(): (at, text)} if text else {}
+                reminders = {run_date.isoformat(): (at, text)} if text else {}
                 await ctx.scheduler.replace_source(channel, origin, reminders, at + 120, now=now)
 
 

@@ -509,7 +509,10 @@ class StreakCDPClient(Protocol):
     async def list_targets(self) -> list[dict[str, Any]]: ...
     async def evaluate(self, target: str | CDPTargetRef, expression: str) -> Any: ...
     async def click_point(self, target: str | CDPTargetRef, x: float, y: float) -> None: ...
-    async def click_and_send_text(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None: ...
+    async def click_and_send_text(
+        self, target: str | CDPTargetRef, x: float, y: float, text: str,
+        *, expected_conv_id: str = '', expected_date: str = '',
+    ) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -696,11 +699,17 @@ class DouyinStreakService:
                 message_confirmed=msg_ok, streak_confirmed=streak_ok, now=now,
             )
 
-    async def renew_once(self, *, manual: bool = False) -> dict[str, Any]:
+    async def renew_once(self, *, manual: bool = False, expected_date: str | None = None) -> dict[str, Any]:
         """Run one strictly gated streak renewal attempt for today."""
         async with self._lock:
             now = self._wall()
             today = _today_str(now)
+            if expected_date and today != expected_date:
+                return self._base_view(
+                    status='unavailable',
+                    message='批次执行期间已跨北京时间自然日，已中止旧日目标',
+                    now=now,
+                )
             if not self._cfg.auto_send_enabled and not manual:
                 return self._base_view(status='disabled', message='抖音自动续火花未启用', now=now)
             if self._cfg.not_before_date and today < self._cfg.not_before_date:
@@ -771,8 +780,66 @@ class DouyinStreakService:
             before_sort = str(probe.get('sortOrder') or '')
             before_update = streak['update_time_ms']
 
+            # 发送前复核会话身份与北京时间自然日（在写 attempting 账本之前完成异步探针，彻底消除 R3-19 竞态）
+            try:
+                pre_send_probe = await self._probe_selected(target)
+                pre_mismatch = (
+                    self._check_identity(pre_send_probe, self._wall())
+                    if isinstance(pre_send_probe, dict)
+                    else {'status': 'target_mismatch', 'message': '发送前会话探针异常'}
+                )
+            except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+                return self._base_view(
+                    status='unavailable',
+                    message='发送前复核会话状态失败，已中止发送',
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
+                )
+            if pre_mismatch is not None:
+                return self._base_view(
+                    status=str(pre_mismatch.get('status') or 'target_mismatch'),
+                    message=str(pre_mismatch.get('message') or '发送前会话切换，已中止发送'),
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
+                )
+            # 复核最新探针中的编辑器可见性、未遮挡、空白与最新坐标（R5-02）
+            pre_editor = pre_send_probe.get('editor') if isinstance(pre_send_probe, dict) else None
+            if not isinstance(pre_editor, dict) or not isinstance(pre_editor.get('x'), (int, float)) or not isinstance(pre_editor.get('y'), (int, float)):
+                return self._base_view(
+                    status='unavailable', message='发送前未找到可见消息输入框，已停止发送',
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
+                )
+            if pre_editor.get('obscured') is True:
+                return self._base_view(
+                    status='editor_obscured', message='发送前检测到输入框被遮挡，已停止发送',
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
+                )
+            if pre_editor.get('isEmpty') is not True:
+                return self._base_view(
+                    status='draft_not_empty', message='发送前检测到输入框内已有草稿，已停止发送',
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
+                )
+            editor = pre_editor
+            if _today_str(self._wall()) != today:
+                return self._base_view(
+                    status='unavailable',
+                    message='执行期间已跨北京时间自然日，已中止旧日发送尝试',
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
+                )
+
             # Atomic cross-process claim-before-send gate.
             with _state_file_lock(self._cfg.state_file):
+                if _today_str(self._wall()) != today:
+                    return self._base_view(
+                        status='unavailable',
+                        message='落账前已跨北京时间自然日，已中止旧日发送尝试',
+                        days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                        now=self._wall(),
+                    )
                 recheck = _get_conv_record(load_streak_state(self._cfg.state_file), self._cfg.conv_id, today)
                 if recheck and recheck.get('status') in TERMINAL_ATTEMPT_STATUSES:
                     return self._base_view(
@@ -809,12 +876,24 @@ class DouyinStreakService:
                     by_conv[self._cfg.conv_id] = attempt_record
                     save_streak_state(self._cfg.state_file, {'date': today, 'by_conv': by_conv})
 
+            from botheart.douyin_recovery_chrome import MidnightCrossedBeforePublish
             try:
+                # 强制要求传入 expected_conv_id 与 expected_date，将身份与跨午夜守卫贯通至最终原子发布（R3-02 / R4-11）
                 await self._cdp.click_and_send_text(
-                    target, float(editor['x']), float(editor['y']), FIXED_RENEW_TEXT
+                    target, float(editor['x']), float(editor['y']), FIXED_RENEW_TEXT,
+                    expected_conv_id=self._cfg.conv_id,
+                    expected_date=today,
+                )
+            except MidnightCrossedBeforePublish:
+                attempt_record.update(status='unavailable', message='发布前已跨北京时间自然日，已确认未发送并中止旧日任务')
+                _save_conv_record(self._cfg.state_file, attempt_record, multi=self._multi_state)
+                return self._base_view(
+                    status='unavailable', message=attempt_record['message'],
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
                 )
             except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
-                attempt_record.update(status='uncertain', message='发送指令执行中断，结果未知，不自动补发')
+                attempt_record.update(status='uncertain', message='发送指令执行中断或会话发生切换，结果未知，不自动补发')
                 _save_conv_record(self._cfg.state_file, attempt_record, multi=self._multi_state)
                 return self._base_view(
                     status='uncertain', message=attempt_record['message'],
@@ -834,7 +913,7 @@ class DouyinStreakService:
                     after = await self._probe_selected(target)
                 except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
                     after = {}
-                if isinstance(after, dict) and after.get('pageState') == 'authenticated':
+                if isinstance(after, dict) and after.get('pageState') == 'authenticated' and self._check_identity(after, self._wall()) is None:
                     after_ed = after.get('editor')
                     after_sort = str(after.get('sortOrder') or '')
                     latest_streak = evaluate_streak_data(str(after.get('consecutiveChatData') or ''), now=self._wall())
@@ -1020,6 +1099,8 @@ class MultiDouyinStreakService:
             other_names: list[str] = []
             max_days = 0
             for cfg in self._targets:
+                if _today_str(self._wall()) != today:
+                    break
                 entry = scanned.get(cfg.conv_id)
                 st = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now) if isinstance(entry, dict) else {'status': 'unknown', 'days': 0}
                 max_days = max(max_days, int(st.get('days') or 0))
@@ -1145,11 +1226,13 @@ class MultiDouyinStreakService:
                 nonlocal already_n, max_days, did_send, verified_owner_sec, account_mismatch
                 if did_send and self._between_targets_s > 0:
                     await asyncio.sleep(self._between_targets_s)
+                if _today_str(self._wall()) != today:
+                    return
                 single = DouyinStreakService(
                     self._cdp, cfg, wall=self._wall, multi_state=True,
                     verified_owner_sec_uid=verified_owner_sec,
                 )
-                res = await single.renew_once(manual=manual)
+                res = await single.renew_once(manual=manual, expected_date=today)
                 if single.renamed_to:
                     renamed_notes.append(f"{cfg.display_title}→{single.renamed_to}")
                 if single.last_owner_sec_uid:
@@ -1185,6 +1268,8 @@ class MultiDouyinStreakService:
                     problem_notes.append(f"{cfg.display_title}:{st}")
 
             for cfg in self._targets:
+                if _today_str(self._wall()) != today:
+                    break
                 entry = scanned.get(cfg.conv_id)
                 if isinstance(entry, dict):
                     pre = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now)
@@ -1207,6 +1292,8 @@ class MultiDouyinStreakService:
 
             if deferred_retry and not account_mismatch:
                 for cfg in deferred_retry:
+                    if _today_str(self._wall()) != today:
+                        break
                     await _run_target(cfg, allow_defer=False)
                     if account_mismatch:
                         break

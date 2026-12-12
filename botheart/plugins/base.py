@@ -65,10 +65,10 @@ class PluginContext:
         if self.send_permission is not None and not self.send_permission(channel):
             raise PermissionError(f"插件在当前会话不可用：{channel.key()}")
         if self.adapters is None:
-            return
+            raise PluginSendError(f"平台适配器管理器未就绪：{channel.platform.value}")
         adapter = self.adapters.get(channel.platform)
         if adapter is None:
-            return
+            raise PluginSendError(f"目标平台适配器未注册或已停用：{channel.platform.value}")
         segments = []
         if (channel.channel_type == ChannelType.GROUP and self.msg is not None
                 and not self._reply_sent and self.msg.channel.key() == channel.key() and self.msg.msg_id):

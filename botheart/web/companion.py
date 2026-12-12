@@ -373,25 +373,46 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         origin_labels = {'plugin': '插件', 'reminder': '提醒', 'proactive': '主动联系'}
         notices: list[dict] = []
         for r in notice_rows:
-            preview = ' '.join(redact_secrets((r.get('content') or '').strip()).split())[:120]
-            if not preview:
+            full_msg = ' '.join(redact_secrets((r.get('content') or '').strip()).split())
+            if not full_msg:
                 continue
             notices.append({
                 'ts': int(float(r.get('ts') or 0) * 1000),
                 'source': origin_labels.get(str(r.get('origin') or ''), '插件'),
-                'text': preview,
+                'text': full_msg[:120],
+                '_stream': 'message',
+                '_full': full_msg,
+                '_truncated': False,
             })
         safe_events = await list_recent_safe_plugin_events(db, channels, since_ts=now - 24 * 3600, limit=5)
         for ev in safe_events:
-            summary = str(ev.get('summary') or '').strip()
-            if summary:
+            full_ev = ' '.join(str(ev.get('summary') or '').strip().split())
+            if full_ev:
                 notices.append({
                     'ts': int(float(ev.get('ts') or 0) * 1000),
                     'source': str(ev.get('plugin') or '插件'),
-                    'text': summary[:120],
+                    'text': full_ev[:120],
+                    '_stream': 'event',
+                    '_full': full_ev,
+                    # safe_plugin_events 上游已按 160 字截断，达到截断边界时无法证明与长消息为同一事件（R4-08）
+                    '_truncated': len(full_ev) >= 158,
                 })
         notices.sort(key=lambda item: item['ts'], reverse=True)
-        notices = notices[:5]
+        # 仅在双方均为未截断的完整归一化文本且跨通路完全相等时去重（R4-08）
+        deduped: list[dict] = []
+        for item in notices:
+            if not item['_truncated'] and any(
+                not prev['_truncated']
+                and prev['_stream'] != item['_stream']
+                and prev['_full'] == item['_full']
+                and abs(prev['ts'] - item['ts']) <= 300_000
+                for prev in deduped
+            ):
+                continue
+            deduped.append(item)
+            if len(deduped) >= 5:
+                break
+        notices = [{k: v for k, v in item.items() if not k.startswith('_')} for item in deduped]
         paired_last_ts = int(float(qq_row['last_ts']) * 1000) if qq_row and qq_row.get('last_ts') else 0
         last_notice_ts = notices[0]['ts'] if notices else 0
         return {
@@ -511,7 +532,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 body.extend(chunk)
             try:
                 data = json.loads(body)
-                if data == {'action': 'start'}:
+                if data in ({'action': 'start'}, {'action': 'refresh'}):
                     submission = data
                 else:
                     challenge_id, code = data['id'], data['code']
@@ -983,7 +1004,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
         return list(await asyncio.gather(*(_prepare_one(aid) for aid in ids)))
 
-    async def _settle_failed_receipt(receipt: CompanionReceipt) -> str:
+    async def _settle_failed_receipt(receipt: CompanionReceipt, *, finalize_accepted: bool = False) -> str:
         async with db.transaction():
             saved = await receipt.read()
             status = saved['status'] if saved else 'rejected'
@@ -996,10 +1017,13 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 )
                 await receipt.record('rejected')
                 status = 'rejected'
+            elif finalize_accepted and status == 'accepted':
+                await receipt.record('completed')
+                status = 'completed'
         return status
 
     async def _settle_cancelled_stream(
-        channel: ChatChannel, receipt: CompanionReceipt | None, partial_text: str,
+        channel: ChatChannel, receipt: CompanionReceipt | None, partial_text: str, *, plugin_derived: bool = False,
     ) -> None:
         if receipt is None:
             return
@@ -1017,10 +1041,21 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 )
                 await receipt.record('rejected')
             elif status == 'accepted':
-                if text_clean:
+                # 同一事务内确认对应用户原文未被撤回或永久遗忘，防止已遗忘会话被取消结算复活（R3-05）
+                user_alive = await db.query_one(
+                    "SELECT 1 FROM messages WHERE channel_key=? AND role='user' "
+                    "AND (platform_msg_id=? OR id=?) "
+                    "AND COALESCE(recalled_at,0)=0 AND restored_at=0 LIMIT 1",
+                    (channel.key(), receipt.request_id, receipt.request_id),
+                )
+                existing_reply = await db.query_one(
+                    "SELECT 1 FROM messages WHERE channel_key=? AND role='assistant' AND platform_msg_id=? LIMIT 1",
+                    (channel.key(), f'reply:{receipt.request_id}'),
+                )
+                if text_clean and user_alive is not None and existing_reply is None:
                     await db.execute(
-                        'INSERT INTO messages(id,channel_key,role,content,sender_id,sender_name,segments_json,ts) '
-                        'VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING',
+                        'INSERT INTO messages(id,channel_key,role,content,sender_id,sender_name,segments_json,ts,platform_msg_id,plugin_derived) '
+                        'VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING',
                         (
                             f'partial-{receipt.request_id}',
                             channel.key(),
@@ -1030,6 +1065,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                             'BotHeart',
                             '[]',
                             time.time(),
+                            f'reply:{receipt.request_id}',
+                            1 if plugin_derived else 0,
                         ),
                     )
                 await receipt.record('completed')
@@ -1111,9 +1148,21 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 return
 
             queue: asyncio.Queue[dict | None] = asyncio.Queue()
-            partial = {'text': ''}
+            partial = {'text': '', 'plugin_derived': False}
 
             async def _on_chunk(kind: str, content: str) -> None:
+                if kind == 'preview':
+                    # 工具轮及待审核正文仅推给前端展示，不进入断流持久化缓冲（R3-07 / R4-05）
+                    await queue.put({'type': 'delta', 'text': content})
+                    return
+                if kind == 'commit':
+                    partial['text'] = content
+                    partial['plugin_derived'] = False
+                    return
+                if kind == 'commit_tool':
+                    partial['text'] = content
+                    partial['plugin_derived'] = True
+                    return
                 if kind == 'delta':
                     partial['text'] += content
                 elif kind == 'replace':
@@ -1161,18 +1210,27 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     log.exception('Companion stream chat failed: request_id=%s',
                                   receipt.request_id if receipt is not None else 'none')
                     if receipt is not None:
-                        status = await _settle_failed_receipt(receipt)
-                        await queue.put({'type': 'done', **receipt.payload(status)})
+                        status = await _settle_failed_receipt(receipt, finalize_accepted=True)
+                        payload = {'type': 'done', **receipt.payload(status)}
+                        if status == 'completed':
+                            payload['error_detail'] = '消息已保存，但回复生成异常中断，请刷新或重试。'
+                        await queue.put(payload)
                     else:
                         await queue.put({'type': 'error', 'code': 500, 'detail': '回复生成失败，请稍后重试。'})
                 finally:
                     await queue.put(None)
 
             task = asyncio.create_task(_producer())
+            revoked_midstream = False
             try:
                 while True:
                     item = await queue.get()
                     if item is None:
+                        break
+                    # 每次吐块前复核设备授权：撤销设备后立刻中断流，防止泄出撤销后的新正文
+                    if await devices.authenticate(token) != device:
+                        revoked_midstream = True
+                        yield _ndjson({'type': 'error', 'code': 401, 'detail': '设备授权已撤销。'})
                         break
                     yield _ndjson(item)
             finally:
@@ -1183,8 +1241,15 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     with anyio.CancelScope(shield=True):
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await task
-                        with contextlib.suppress(Exception):
-                            await _settle_cancelled_stream(channel, receipt, partial['text'])
+                        if not revoked_midstream:
+                            with contextlib.suppress(Exception):
+                                await _settle_cancelled_stream(
+                                    channel, receipt, partial['text'],
+                                    plugin_derived=bool(partial['plugin_derived']),
+                                )
+                        elif receipt is not None:
+                            with contextlib.suppress(Exception):
+                                await _settle_failed_receipt(receipt, finalize_accepted=True)
 
         return StreamingResponse(
             event_stream(),

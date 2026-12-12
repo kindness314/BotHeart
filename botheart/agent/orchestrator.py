@@ -470,14 +470,24 @@ class AgentOrchestrator:
             if on_chunk is not None
             else await self._generate_reply(msg, person)
         )
-            if not await self._reply_current(msg):
-                return ''
             if result.text and not isinstance(result, _SystemNotice):
-                await self._save_history(
-                    ChatMessage(platform=Platform.COMPANION, channel=channel, sender_id="self",
-                                sender_name=self.persona.get().name, raw_text=result.text, is_self=True),
-                    "assistant", plugin_derived=bool(result.tool_calls),
+                reply_msg = ChatMessage(
+                    platform=Platform.COMPANION, channel=channel, sender_id="self",
+                    sender_name=self.persona.get().name, raw_text=result.text, is_self=True,
+                    msg_id=f"reply:{receipt.request_id}" if receipt is not None else "",
                 )
+                async with self.db.transaction():
+                    if not await self._reply_current(msg):
+                        if receipt is not None:
+                            await receipt.record('completed')
+                        return ''
+                    await self._save_history(reply_msg, "assistant", plugin_derived=bool(result.tool_calls))
+                    if receipt is not None:
+                        await receipt.record('completed')
+            elif not await self._reply_current(msg):
+                if receipt is not None:
+                    await receipt.record('completed')
+                return ''
             return result.text
 
     async def proactive_message(self, person, channel: ChatChannel) -> bool:
@@ -1260,10 +1270,14 @@ class AgentOrchestrator:
                             if event == 'content':
                                 round_content.append(payload)
                                 if on_chunk is not None and not round_tools and payload:
-                                    await on_chunk('delta', payload)
+                                    # 工具轮尚未确认结束前只做预览吐流，不进取消持久化缓冲（R3-07）
+                                    await on_chunk('preview', payload)
                             elif event == 'tool_calls':
                                 round_tools = payload
                                 if on_chunk is not None and round_tools:
+                                    # 清除本轮工具调用前已吐出的未核验试探文本，避免混入最终回复或断流历史
+                                    if round_content:
+                                        await on_chunk('replace', '')
                                     await on_chunk('status', '正在调用工具…')
                     else:
                         async for chunk in _stream_with_initial_retry(
@@ -1278,9 +1292,13 @@ class AgentOrchestrator:
                                 await on_chunk('delta', chunk)
             except ToolCallStreamError as exc:
                 log.warning('跳过不完整的模型工具调用：%s', exc)
+                if on_chunk is not None and round_content:
+                    await on_chunk('replace', '')
                 stop_reason = '模型工具调用不完整'
                 break
             except TimeoutError:
+                if on_chunk is not None and round_content:
+                    await on_chunk('replace', '')
                 stop_reason = '已达到工具处理时限'
                 break
             if round_tools:
@@ -1468,14 +1486,21 @@ class AgentOrchestrator:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
                     reply = await self._finish_work_reply(msg, person, system, raw_round, evidence, confirmed_writes)
             except TimeoutError:
+                if on_chunk is not None and round_content:
+                    await on_chunk('replace', '')
                 stop_reason = '已达到工具处理时限'
                 break
-            if on_chunk is not None and reply != raw_round:
-                await on_chunk('replace', reply)
+            if on_chunk is not None:
+                if reply != raw_round:
+                    await on_chunk('replace', reply)
+                # 仅在 _finish_work_reply 交叉审核完成后才提交允许断流持久化的正文，并保留工具来源标记（R4-05）
+                await on_chunk('commit_tool' if tool_calls_total else 'commit', reply)
             await feed(reply)
             needs_final_answer = False
             break  # 无工具调用：完成
         if needs_final_answer:
+            if on_chunk is not None:
+                await on_chunk('replace', '')
             # 工具预算耗尽后，仍要让模型看到最后一轮结果并完成答复；不再提供工具。
             if not stop_reason and max_rounds and tool_calls_total:
                 stop_reason = '已达到本次工具处理上限'
@@ -1494,11 +1519,14 @@ class AgentOrchestrator:
                     ):
                         final_content.append(chunk)
                         if on_chunk is not None and chunk:
-                            await on_chunk('delta', chunk)
+                            # 最终总结轮同样先走 preview，待 _finish_work_reply 审核通过后才 commit（R4-05）
+                            await on_chunk('preview', chunk)
                     raw_final = ''.join(final_content)
                     final_reply = await self._finish_work_reply(msg, person, system, raw_final, evidence, confirmed_writes)
-                    if on_chunk is not None and final_reply != raw_final:
-                        await on_chunk('replace', final_reply)
+                    if on_chunk is not None:
+                        if final_reply != raw_final:
+                            await on_chunk('replace', final_reply)
+                        await on_chunk('commit_tool' if tool_calls_total else 'commit', final_reply)
             except GuardrailBlocked:
                 raise
             except TimeoutError:

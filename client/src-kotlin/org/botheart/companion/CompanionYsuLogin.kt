@@ -39,8 +39,15 @@ internal data class YsuLogin(
     val method: String,
 ) {
     companion object {
-        fun read(connection: ChatConnection, id: String? = null, code: String? = null, start: Boolean = false): YsuLogin {
+        fun read(
+            connection: ChatConnection,
+            id: String? = null,
+            code: String? = null,
+            start: Boolean = false,
+            refreshCaptcha: Boolean = false,
+        ): YsuLogin {
             val data = when {
+                refreshCaptcha -> connection.call("POST", "ysu/login", JSONObject().put("action", "refresh"))
                 start -> connection.call("POST", "ysu/login", JSONObject().put("action", "start"))
                 id != null -> connection.call("POST", "ysu/login", JSONObject().put("id", id).put("code", code))
                 else -> connection.call("GET", "ysu/login", null)
@@ -57,6 +64,7 @@ internal fun YsuLoginPanel(
     onRefresh: () -> Unit,
     onRetry: () -> Unit,
     onStart: () -> Unit,
+    onRefreshCaptcha: () -> Unit = onStart,
     onSubmit: (String, String) -> Unit,
 ) {
     val state = login?.state
@@ -148,7 +156,7 @@ internal fun YsuLoginPanel(
                 if (state == "captcha") {
                     FormActionButton(
                         label = "换一张",
-                        onClick = onStart,
+                        onClick = onRefreshCaptcha,
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                     )
