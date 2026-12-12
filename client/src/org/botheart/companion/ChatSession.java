@@ -18,7 +18,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Keeps a single chat operation alive while Android recreates the UI. */
-final class ChatSession {
+public final class ChatSession {
     private static final String DEFAULT_ORIGIN = "";
     static final int DEFAULT_TEXT_LIMIT = 3000;
     private static final String PAIRED = "已配对 · BotHeart 私聊";
@@ -27,12 +27,12 @@ final class ChatSession {
     private static final int MAX_CACHED_LINES = 40;
     private static ChatSession instance;
 
-    record Line(String id, boolean mine, String text, List<ChatAttachment> attachments, boolean attachmentRemoved) {}
-    record SyncNotice(long ts, String source, String text) {}
-    record Pending(String id, String draft, List<ChatAttachment> attachments) {
+    public record Line(String id, boolean mine, String text, List<ChatAttachment> attachments, boolean attachmentRemoved) {}
+    public record SyncNotice(long ts, String source, String text) {}
+    public record Pending(String id, String draft, List<ChatAttachment> attachments) {
         String text() { return textOf(draft); }
     }
-    record AttachmentStorage(long usedBytes, long sentBytes, long limitBytes) {}
+    public record AttachmentStorage(long usedBytes, long sentBytes, long limitBytes) {}
     private record SavedChat(String scope, SharedPreferences preferences, Pending pending, List<ChatAttachment> staged,
                              String draft, boolean postStarted) {}
     private record Restored(String origin, ChatConnection connection, SavedChat saved, boolean corrupt, boolean unreadable) {}
@@ -296,10 +296,14 @@ final class ChatSession {
                                 "user".equals(row.optString("role")), row.optString("content"),
                                 ChatAttachment.read(row.optJSONArray("attachments"), false), row.optBoolean("attachment_removed")));
                     }
-                    boolean rowsChanged = !page.equals(rows);
+                    var merged = mergeLatestPage(rows, page);
+                    boolean hadOlderHistory = merged.size() > page.size();
+                    boolean rowsChanged = !merged.equals(rows);
                     if (rowsChanged) {
-                        rows = page;
-                        nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
+                        rows = merged;
+                        if (!hadOlderHistory) {
+                            nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
+                        }
                         saveCachedHistory();
                     }
                     supportsAttachments = response.optBoolean("supports_attachments");
@@ -818,6 +822,26 @@ final class ChatSession {
         target.delete();
     }
 
+    static List<Line> mergeLatestPage(List<Line> existing, List<Line> latestPage) {
+        if (existing == null || existing.isEmpty()) return new ArrayList<>(latestPage);
+        if (latestPage == null || latestPage.isEmpty()) return new ArrayList<>(latestPage);
+        var pageIds = new HashSet<String>(latestPage.size());
+        for (var line : latestPage) pageIds.add(line.id());
+        // Preserve already-loaded older prefix before the earliest overlapping message in latestPage.
+        int firstOverlap = -1;
+        for (int i = 0; i < existing.size(); i++) {
+            if (pageIds.contains(existing.get(i).id())) {
+                firstOverlap = i;
+                break;
+            }
+        }
+        if (firstOverlap <= 0) return new ArrayList<>(latestPage);
+        var merged = new ArrayList<Line>(firstOverlap + latestPage.size());
+        for (int i = 0; i < firstOverlap; i++) merged.add(existing.get(i));
+        merged.addAll(latestPage);
+        return merged;
+    }
+
     private void unpair() {
         String previousScope = scope;
         if (conversation != null) {
@@ -825,6 +849,11 @@ final class ChatSession {
         } else if (previousScope != null && !previousScope.isEmpty()) {
             context.getSharedPreferences("chat_conversation_" + previousScope, Context.MODE_PRIVATE).edit().clear().apply();
         }
+        context.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE).edit().clear().apply();
+        UsageReportJob.prefs(context).edit().clear().apply();
+        context.getSharedPreferences("study_panel", Context.MODE_PRIVATE).edit().clear().apply();
+        StudyInboxJob.enable(context, false);
+        BedtimePresenceReporter.clear();
         deleteTree(new java.io.File(context.getCacheDir(), "chat-viewers"));
         deleteTree(new java.io.File(context.getFilesDir(), "chat-drafts"));
         ChatConnection.clear(context);
@@ -844,6 +873,10 @@ final class ChatSession {
         openingAttachment = false;
         loadingOlder = false;
         cachedAt = 0L;
+        lastSyncedAt = 0L;
+        lastPluginNoticeAt = 0L;
+        syncedEmotionLabel = "";
+        recentNotices = List.of();
         rows.clear();
     }
 

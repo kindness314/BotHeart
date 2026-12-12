@@ -390,6 +390,20 @@ async def _build(ctx: AppContext) -> None:
         growth=ctx.growth,
         reading=ctx.reading,
     )
+    # 适配器（先于插件加载注册，确保插件 setup 与冷启动任务不会遇到 adapter is None）
+    ctx.adapters.register(ConsoleAdapter(ctx.bus))
+    if settings.napcat_enabled:
+        try:
+            ctx.adapters.register(OneBot11Adapter(ctx.bus))
+            log.info("OneBot v11 适配器已注册: %s", settings.napcat_ws_url)
+        except Exception:
+            log.exception("OneBot v11 适配器注册失败")
+    try:
+        ctx.adapters.register(QQBotAdapter(ctx.bus, db=ctx.db))
+        log.info("QQ 官方 bot 适配器已注册（enabled=%s）", settings.qqbot_enabled)
+    except Exception:
+        log.exception("QQ 官方 bot 适配器注册失败")
+
     await ctx.orchestrator.start()
     await ctx.plugins.load_all()
 
@@ -415,19 +429,6 @@ async def _build(ctx: AppContext) -> None:
         runtime_settings=settings,
     )
 
-    # 适配器
-    ctx.adapters.register(ConsoleAdapter(ctx.bus))
-    if settings.napcat_enabled:
-        try:
-            ctx.adapters.register(OneBot11Adapter(ctx.bus))
-            log.info("OneBot v11 适配器已注册: %s", settings.napcat_ws_url)
-        except Exception:
-            log.exception("OneBot v11 适配器注册失败")
-    try:
-        ctx.adapters.register(QQBotAdapter(ctx.bus, db=ctx.db))
-        log.info("QQ 官方 bot 适配器已注册（enabled=%s）", settings.qqbot_enabled)
-    except Exception:
-        log.exception("QQ 官方 bot 适配器注册失败")
     for adapter in ctx.adapters.all():
         ctx._tasks.append(asyncio.create_task(_adapter_runner(adapter)))
 

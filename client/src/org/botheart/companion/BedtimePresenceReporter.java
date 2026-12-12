@@ -19,10 +19,21 @@ final class BedtimePresenceReporter {
         return t;
     });
 
+    private record PendingReport(
+            Context app,
+            boolean enabled,
+            boolean inUse,
+            long screenOffSinceMs,
+            int startMin,
+            int endMin
+    ) {}
+
     private static Boolean lastEnabled;
     private static Boolean lastInUse;
     private static long lastSentAtMs;
     private static long confirmedOffSinceMs;
+    private static PendingReport pendingReport;
+    private static boolean draining;
 
     private BedtimePresenceReporter() {}
 
@@ -59,14 +70,47 @@ final class BedtimePresenceReporter {
     ) {
         long nowMs = System.currentTimeMillis();
         if (!shouldSend(enabled, inUse, screenOffSinceMs, nowMs, force)) return;
-        Context app = context.getApplicationContext();
-        long capturedOffSince = inUse ? 0L : screenOffSinceMs;
-        WORKER.execute(() -> sendNow(app, enabled, inUse, capturedOffSince, startMin, endMin));
+        enqueueLatest(context.getApplicationContext(), enabled, inUse, inUse ? 0L : screenOffSinceMs, startMin, endMin);
     }
 
     static void reportDisabled(Context context, int startMin, int endMin) {
-        Context app = context.getApplicationContext();
-        WORKER.execute(() -> sendNow(app, false, true, 0L, startMin, endMin));
+        enqueueLatest(context.getApplicationContext(), false, true, 0L, startMin, endMin);
+    }
+
+    private static void enqueueLatest(
+            Context app,
+            boolean enabled,
+            boolean inUse,
+            long screenOffSinceMs,
+            int startMin,
+            int endMin
+    ) {
+        boolean startDrain = false;
+        synchronized (BedtimePresenceReporter.class) {
+            pendingReport = new PendingReport(app, enabled, inUse, screenOffSinceMs, startMin, endMin);
+            if (!draining) {
+                draining = true;
+                startDrain = true;
+            }
+        }
+        if (startDrain) {
+            WORKER.execute(BedtimePresenceReporter::drainLatest);
+        }
+    }
+
+    private static void drainLatest() {
+        while (true) {
+            PendingReport next;
+            synchronized (BedtimePresenceReporter.class) {
+                next = pendingReport;
+                pendingReport = null;
+                if (next == null) {
+                    draining = false;
+                    return;
+                }
+            }
+            sendNow(next.app, next.enabled, next.inUse, next.screenOffSinceMs, next.startMin, next.endMin);
+        }
     }
 
     private static void sendNow(
@@ -109,10 +153,15 @@ final class BedtimePresenceReporter {
         }
     }
 
-    static synchronized void resetForTest() {
+    static synchronized void clear() {
         lastEnabled = null;
         lastInUse = null;
         lastSentAtMs = 0L;
         confirmedOffSinceMs = 0L;
+        pendingReport = null;
+    }
+
+    static synchronized void resetForTest() {
+        clear();
     }
 }

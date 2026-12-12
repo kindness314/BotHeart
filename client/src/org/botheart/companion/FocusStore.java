@@ -11,7 +11,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
-final class FocusStore {
+public final class FocusStore {
     static final String IDLE = "idle", PENDING = "pending", ACTIVE = "active", FIRED = "fired",
             WAITING = "waiting", ENDED = "ended", STOPPED = "stopped", PERMISSION = "permission", INTERRUPTED = "interrupted";
     static final String MANUAL_STATUS_KEY = "status";

@@ -17,7 +17,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-record ChatAttachment(String id, String name, String mime, String localName, String thumbnail) {
+public record ChatAttachment(String id, String name, String mime, String localName, String thumbnail) {
     ChatAttachment(String id, String name, String mime, String localName) {
         this(id, name, mime, localName, "");
     }

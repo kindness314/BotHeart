@@ -1,7 +1,10 @@
 package org.botheart.companion
 
+import android.app.Activity
+import android.content.ContextWrapper
 import android.graphics.BitmapFactory
 import android.util.Base64
+import android.view.WindowManager
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -14,6 +17,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -57,18 +62,39 @@ internal fun YsuLoginPanel(
     val state = login?.state
     val challenge = login?.takeIf { it.state == "captcha" || it.state == "mfa" }
     val canStart = state in setOf(null, "idle", "expired", "stale", "failed", "ip_frozen")
+    var processingTimedOut by remember(state) { mutableStateOf(false) }
+
+    // 验证码/MFA 展示期间对当前窗口施加防截屏保护
+    val hostContext = LocalContext.current
+    DisposableEffect(challenge != null, hostContext) {
+        val window = generateSequence(hostContext) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+            ?.window
+        if (challenge != null && window != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            if (challenge != null && window != null) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+
     LaunchedEffect(state) {
         if (state == "processing") {
+            processingTimedOut = false
             repeat(15) {
                 delay(2_000)
                 onRefresh()
             }
+            processingTimedOut = true
         }
     }
     val detail = when (state) {
-        "captcha" -> "请输入教务系统显示的图形验证码。"
-        "mfa" -> if (login?.method == "sms") "请输入学校发送到手机的短信验证码。" else "请输入今日校园提供的验证码。"
-        "processing" -> "教务系统正在拉取验证信息，稍候将自动刷新…"
+        "captcha" -> "请输入教务系统显示的图形验证码（已开启防截屏保护）。"
+        "mfa" -> if (login?.method == "sms") "请输入学校发送到手机的短信验证码（已开启防截屏保护）。" else "请输入今日校园提供的验证码（已开启防截屏保护）。"
+        "processing" -> if (processingTimedOut) "教务系统响应超过 30 秒，可点击「刷新状态」或「重新认证」重试。" else "教务系统正在拉取验证信息，稍候将自动刷新…"
         "ready" -> "认证已完成，可以重新读取考试安排。"
         "idle" -> "燕大授权已失效或尚未开始验证，点击下方「重新认证」发起登录。"
         "expired", "stale" -> "这次验证已失效，点击「重新认证」发起新一轮。"
@@ -107,18 +133,29 @@ internal fun YsuLoginPanel(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                 modifier = Modifier.fillMaxWidth(),
             )
-            FormActionButton(
-                label = "提交验证码",
-                onClick = {
-                    val entered = code
-                    code = ""
-                    onSubmit(challenge.challengeId, entered)
-                },
-                enabled = !busy && code.isNotEmpty(),
-                primary = true,
-            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FormActionButton(
+                    label = "提交验证码",
+                    onClick = {
+                        val entered = code
+                        code = ""
+                        onSubmit(challenge.challengeId, entered)
+                    },
+                    enabled = !busy && code.isNotEmpty(),
+                    primary = true,
+                    modifier = Modifier.weight(1f),
+                )
+                if (state == "captcha") {
+                    FormActionButton(
+                        label = "换一张",
+                        onClick = onStart,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         } else {
-            if (canStart) {
+            if (canStart || (state == "processing" && processingTimedOut)) {
                 FormActionButton(
                     label = if (state == "ip_frozen") "解封后重新认证" else "重新认证",
                     onClick = onStart,

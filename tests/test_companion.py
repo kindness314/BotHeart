@@ -108,11 +108,13 @@ async def test_legacy_companion_pairing_survives_device_metadata_migration(tmp_p
         await db.execute("INSERT INTO bindings(platform,external_id,person_id,is_owner) VALUES('qqbot','owner','owner',1)")
         await db.execute("INSERT INTO bindings(platform,external_id,person_id) VALUES('companion','legacy-channel','owner')")
         devices = CompanionDevices(db)
-        assert await devices.authenticate(token) == {
+        authed = await devices.authenticate(token)
+        assert authed is not None and len(authed['id']) == 32
+        assert {k: v for k, v in authed.items() if k != 'id'} == {
             'person_id': 'owner', 'channel_id': 'legacy-channel', 'platform': 'qqbot', 'account': 'owner',
         }
         device, = await devices.list_devices()
-        assert len(device['id']) == 32 and device['last_seen_at'] >= device['created_at'] > 0
+        assert device['id'] == authed['id'] and device['last_seen_at'] >= device['created_at'] > 0
     finally:
         await db.close()
 
@@ -995,4 +997,33 @@ async def test_exam_endpoints_report_school_lookup_failure(tmp_path, exam_snapsh
             assert (await client.post(path, headers=owner, json={'id': '0' * 64})).status_code == 503
             assert (await client.get('/companion/v1/study', headers=owner)).json() == {'study': None}
     finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_usage_report_requests_succeeds_with_device_id_and_ysu_login_resumes_auth(tmp_path, monkeypatch):
+    from botheart.config import settings
+    from botheart.plugins.builtin import ysu as ysu_plugin
+    from botheart.web import companion as companion_mod
+
+    db = DB(tmp_path / 'batch-a-regression.db')
+    await db.init()
+    try:
+        headers = await owner_headers(db, 'owner')
+        monkeypatch.setattr(settings, 'ysu_owner_channel', 'qqbot:private:owner')
+        ysu_plugin._auth_paused = True
+
+        async def fake_login_remote(_sock, _tok, _sub):
+            return {'state': 'ready'}
+
+        monkeypatch.setattr(companion_mod, 'login_remote', fake_login_remote)
+        async with companion_client(db, None) as client:
+            req = await client.get('/companion/v1/usage-report-requests', headers=headers)
+            assert req.status_code == 200
+            login_resp = await client.get('/companion/v1/ysu/login', headers=headers)
+            assert login_resp.status_code == 200
+            assert login_resp.json()['state'] == 'ready'
+            assert ysu_plugin._auth_paused is False
+    finally:
+        ysu_plugin._auth_paused = False
         await db.close()

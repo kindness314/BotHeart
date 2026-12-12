@@ -2,7 +2,7 @@ package org.botheart.companion;
 
 import org.json.JSONObject;
 
-record StudyTask(String id, String subject, long endsAt, String status, String source) {
+public record StudyTask(String id, String subject, long endsAt, String status, String source) {
     static StudyTask parse(JSONObject value) {
         if (value == null) return null;
         var task = new StudyTask(value.optString("id"), value.optString("subject"), value.optLong("ends_at"),

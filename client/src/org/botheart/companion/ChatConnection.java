@@ -23,13 +23,13 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
-record ChatConnection(String origin, String token, String identity) {
+public record ChatConnection(String origin, String token, String identity) {
     private static final String KEY = "botheart-device-key";
     private static final String AES = "AES/GCM/NoPadding";
 
     ChatConnection(String origin, String token) { this(origin, token, ""); }
 
-    ChatConnection {
+    public ChatConnection {
         if (identity.length() > 128 || identity.contains("\n")) throw new IllegalArgumentException("Invalid chat identity");
     }
 

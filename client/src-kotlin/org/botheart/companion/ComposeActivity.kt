@@ -395,7 +395,14 @@ class ComposeActivity : ComponentActivity() {
             if (isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || destination != Destination.Chat) {
                 return@openAttachment
             }
-            if (attachment.mime().startsWith("image/")) {
+            val normalizedMime = attachment.mime().lowercase()
+            if (normalizedMime == "application/vnd.android.package-archive"
+                || attachment.name().lowercase().endsWith(".apk")
+            ) {
+                attachmentNotice("出于安全限制，暂不支持直接打开安装包附件。")
+                return@openAttachment
+            }
+            if (normalizedMime.startsWith("image/")) {
                 attachmentPreview = attachment to file
                 return@openAttachment
             }

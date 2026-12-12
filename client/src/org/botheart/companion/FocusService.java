@@ -1,6 +1,7 @@
 package org.botheart.companion;
 
 import android.Manifest;
+import android.app.AlarmManager;
 import android.app.AlertDialog;
 import android.app.KeyguardManager;
 import android.app.Notification;
@@ -18,6 +19,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.os.UserManager;
 import android.provider.Settings;
 import android.view.WindowManager;
@@ -37,6 +39,8 @@ public final class FocusService extends Service {
     private static final String START = "start_focus";
     private static final String STOP_MANUAL = "stop_focus", STOP_STUDY = "stop_study", STOP_BEDTIME = "stop_bedtime";
     private static final String ACK_BEDTIME = "ack_bedtime";
+    private static final String CONFIRM_BEDTIME_IDLE = "confirm_bedtime_idle";
+    private static final int IDLE_CONFIRM_REQ = 741;
     private static final String BEDTIME_TITLE = "该休息了";
     private static final long BEDTIME_REPEAT_MILLIS = 60_000L;
     private static final int RUNNING_ID = 1, ALERT_ID = 2, STUDY_ALERT_ID = 3, BEDTIME_ALERT_ID = 4;
@@ -58,7 +62,7 @@ public final class FocusService extends Service {
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 clearBedtimeAlert();
                 bedtimeResetAt = now;
-                screenOffSinceMs = now;
+                if (screenOffSinceMs == 0L) screenOffSinceMs = now;
                 bedtime = null;
                 dismissPopup();
                 reportBedtimePresence(now, true);
@@ -66,7 +70,7 @@ public final class FocusService extends Service {
             } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 if (isPhoneActivelyUsed()) {
                     screenOffSinceMs = 0L;
-                    main.removeCallbacks(confirmBedtimeIdle);
+                    cancelIdleConfirmation();
                     reportBedtimePresence(now, true);
                 }
             } else if (Intent.ACTION_TIME_CHANGED.equals(action)) {
@@ -232,8 +236,13 @@ public final class FocusService extends Service {
 
     static void disableBedtime(Context context) {
         bedtimeQueued = false;
-        new FocusStore(context).disableBedtime();
-        if (live != null) live.poll();
+        var store = new FocusStore(context);
+        store.disableBedtime();
+        BedtimePresenceReporter.reportDisabled(context, store.bedtimeStart(), store.bedtimeEnd());
+        if (live != null) {
+            live.cancelIdleConfirmation();
+            live.poll();
+        }
         MonitorWatchdogJob.update(context);
     }
 
@@ -295,7 +304,11 @@ public final class FocusService extends Service {
             } else if (STOP_BEDTIME.equals(action)) {
                 bedtimeQueued = false;
                 store.disableBedtime();
+                cancelIdleConfirmation();
+                BedtimePresenceReporter.reportDisabled(this, store.bedtimeStart(), store.bedtimeEnd());
                 MonitorWatchdogJob.update(this);
+            } else if (CONFIRM_BEDTIME_IDLE.equals(action)) {
+                reportBedtimePresence(System.currentTimeMillis(), true);
             } else if (ACK_BEDTIME.equals(action) && pendingBedtimeId != null
                     && pendingBedtimeId.equals(intent.getIdentifier())) {
                 acknowledgeBedtimeAlert();
@@ -547,12 +560,33 @@ public final class FocusService extends Service {
         return power != null && power.isInteractive() && (keyguard == null || !keyguard.isKeyguardLocked());
     }
 
-    private void scheduleIdleConfirmation(long now) {
+    private PendingIntent idleConfirmIntent() {
+        var intent = new Intent(this, FocusService.class).setAction(CONFIRM_BEDTIME_IDLE);
+        return PendingIntent.getService(this, IDLE_CONFIRM_REQ, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private void cancelIdleConfirmation() {
         main.removeCallbacks(confirmBedtimeIdle);
+        var alarms = getSystemService(AlarmManager.class);
+        if (alarms != null) alarms.cancel(idleConfirmIntent());
+    }
+
+    private void scheduleIdleConfirmation(long now) {
+        cancelIdleConfirmation();
         if (store == null || !hasMode(BEDTIME) || !store.bedtimeQqLinkage()) return;
         BedtimeWindow window = bedtimeWindow != null ? bedtimeWindow : store.bedtimeWindow(now);
-        if (BedtimePresenceReporter.inReportingWindow(window, now)) {
-            main.postDelayed(confirmBedtimeIdle, BedtimePresenceReporter.SUPPRESS_AFTER_SEC * 1000L + 5_000L);
+        if (!BedtimePresenceReporter.inReportingWindow(window, now)) return;
+        long targetMs = (screenOffSinceMs > 0L ? screenOffSinceMs : now)
+                + BedtimePresenceReporter.SUPPRESS_AFTER_SEC * 1000L + 5_000L;
+        long delayMs = Math.max(5_000L, targetMs - now);
+        main.postDelayed(confirmBedtimeIdle, delayMs);
+        var alarms = getSystemService(AlarmManager.class);
+        if (alarms != null) {
+            alarms.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + delayMs,
+                    idleConfirmIntent()
+            );
         }
     }
 
@@ -718,7 +752,7 @@ public final class FocusService extends Service {
 
     @Override public void onDestroy() {
         destroyed = true;
-        main.removeCallbacks(confirmBedtimeIdle);
+        cancelIdleConfirmation();
         clearBedtimeAlert();
         dismissPopup();
         if (live == this) {

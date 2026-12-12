@@ -22,6 +22,16 @@ _reminder_lock = asyncio.Lock()
 _refresh_task: asyncio.Task | None = None
 _auth_paused: bool = False
 
+
+def resume_auth() -> bool:
+    """伴侣端或交互重新认证成功后解除后台自动同步暂停标记，返回此前是否处于暂停态。"""
+    global _auth_paused
+    was_paused = _auth_paused
+    if _auth_paused:
+        _auth_paused = False
+        log.info("燕大 CAS 重新认证成功，已恢复后台自动刷新")
+    return was_paused
+
 _REPLY_LIMIT = 4500
 _SCHEDULE_PERIODS = {"今天": "today", "明天": "tomorrow", "这周": "week", "本周": "week", "下周": "next"}
 _PHRASE_PATTERN = (

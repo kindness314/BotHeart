@@ -505,6 +505,9 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         await require_authorized(token)
         if await require_exam_owner(person_id) != owner_channel:
             raise HTTPException(403, '燕大查询拥有者授权已变更。')
+        if result.get('state') == 'ready':
+            from botheart.plugins.builtin import ysu as ysu_plugin
+            ysu_plugin.resume_auth()
         response.headers['Cache-Control'] = 'no-store'
         return result
 

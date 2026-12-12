@@ -17,7 +17,7 @@ class CompanionDevices:
         self.db = db
 
     _authorized_devices = (
-        'SELECT d.person_id,d.channel_id,d.last_seen_at,d.platform,d.account FROM companion_devices d JOIN bindings b '
+        'SELECT d.id,d.person_id,d.channel_id,d.last_seen_at,d.platform,d.account FROM companion_devices d JOIN bindings b '
         'ON b.platform=d.platform AND b.external_id=d.account AND b.person_id=d.person_id AND b.is_owner=1 '
         "JOIN bindings c ON c.platform='companion' AND c.external_id=d.channel_id AND c.person_id=d.person_id "
     )
