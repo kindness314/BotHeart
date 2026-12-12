@@ -54,7 +54,7 @@ async def _gather_inner_context(ctx, service) -> str:
         pass
     try:
         growth_rows = await ctx.db.query(
-            "SELECT content FROM growth_items WHERE status IN ('observing', 'adopted')"
+            "SELECT content FROM growth_items WHERE status IN ('candidate', 'active')"
             " ORDER BY updated_at DESC LIMIT 4"
         )
         g_lines = [f"- {' '.join((r['content'] or '').split())[:90]}" for r in growth_rows if (r.get("content") or "").strip()]
@@ -123,6 +123,25 @@ async def run_autonomous_reading(ctx) -> None:
     now = time.time()
     if last and now - float(last) < _DAY_SECONDS:
         return
+    fail_raw = await ctx.db.kv_get("reading:autonomous:fail_state")
+    fail_count = 0
+    if fail_raw:
+        try:
+            finfo = json.loads(fail_raw)
+            fail_count = int(finfo.get("count") or 0)
+            fail_ts = float(finfo.get("ts") or 0.0)
+            # 允许首次失败即时重试一次；连续失败 >=2 次则退避 1 小时，杜绝每 60s 死循环烧额度
+            if fail_count >= 2 and now - fail_ts < 3600:
+                return
+        except (ValueError, TypeError):
+            fail_count = 0
+
+    async def _record_fail(detail: str) -> None:
+        await ctx.db.kv_set(
+            "reading:autonomous:fail_state",
+            json.dumps({"count": fail_count + 1, "ts": now}),
+        )
+        await service.store.add_event(kind="autonomous_failed", detail=detail)
     available = archive_work_ids(config.settings.data_dir / "reading-full-round1")
     viewpoints = await service.store.works_with_viewpoints()
     progress = await ctx.db.query("SELECT key, value FROM kv WHERE key LIKE ?", ("reading:autonomous:progress:%",))
@@ -154,22 +173,27 @@ async def run_autonomous_reading(ctx) -> None:
         f"{context_block}\n\n今天摆在案头的候选书目（共 {len(shortlist)} 本，书库另有 {len(works) - len(shortlist)} 本可按 ID 指定）：\n"
         + listing
     )
-    raw = await ctx.llm.chat(
-        [{"role": "system", "content": prompt}, {"role": "user", "content": "你今天想翻哪一本，还是想先歇一歇？"}],
-        session_id="reading:autonomous:choose",
-        thinking_disabled=True,
-    )
+    try:
+        raw = await ctx.llm.chat(
+            [{"role": "system", "content": prompt}, {"role": "user", "content": "你今天想翻哪一本，还是想先歇一歇？"}],
+            session_id="reading:autonomous:choose",
+            thinking_disabled=True,
+        )
+    except Exception as exc:
+        await _record_fail(f"选书调用异常：{type(exc).__name__}")
+        return
     try:
         choice = parse_json_object(raw)
     except (TypeError, ValueError) as exc:
-        await service.store.add_event(kind="autonomous_failed", detail=f"选书结果不是有效 JSON：{type(exc).__name__}")
+        await _record_fail(f"选书结果不是有效 JSON：{type(exc).__name__}")
         return
     if not isinstance(choice, dict) or not isinstance(choice.get("read"), bool):
-        await service.store.add_event(kind="autonomous_failed", detail="选书结果缺少明确的阅读决定")
+        await _record_fail("选书结果缺少明确的阅读决定")
         return
     reason = " ".join(str(choice.get("reason") or "").split())[:160]
     if not choice["read"]:
         await ctx.db.kv_set(_LAST_RUN_KEY, str(now))
+        await ctx.db.kv_set("reading:autonomous:fail_state", "")
         detail = f"心选择本轮不阅读：{reason}" if reason else "心选择本轮不阅读"
         await service.store.add_event(kind="autonomous_skipped", detail=detail)
         return
@@ -177,9 +201,10 @@ async def run_autonomous_reading(ctx) -> None:
     question = choice.get("question")
     if (not isinstance(work_id, str) or work_id not in all_work_ids
             or not isinstance(question, str) or len(question) > 600):
-        await service.store.add_event(kind="autonomous_failed", detail="选书结果包含无效的作品或材料位置")
+        await _record_fail("选书结果包含无效的作品或材料位置")
         return
     await ctx.db.kv_set(_LAST_RUN_KEY, str(now))
+    await ctx.db.kv_set("reading:autonomous:fail_state", "")
     position = int(positions.get(work_id, "0")) if positions.get(work_id, "0").isdigit() else 0
     source = "archive" if work_id in available else "viewpoints"
     result = json.loads(await _run_reading_action(ctx, action="reflect", work_id=work_id,

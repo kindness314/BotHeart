@@ -19,12 +19,30 @@ _CHAT_FMT = logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M
 _LOG_KEEP_DAYS = 14
 
 
+class _SecretRedactFilter(logging.Filter):
+    """在运行日志落盘与控制台输出前统一脱敏凭据字面量。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            from botheart.memory.experience import redact_secrets
+
+            rendered = record.getMessage()
+            redacted = redact_secrets(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = None
+        except Exception:
+            pass
+        return True
+
+
 def _rotating_handler(path: Path, formatter: logging.Formatter) -> TimedRotatingFileHandler:
     path.parent.mkdir(parents=True, exist_ok=True)
     fh = TimedRotatingFileHandler(
         path, when="midnight", backupCount=_LOG_KEEP_DAYS, encoding="utf-8"
     )
     fh.setFormatter(formatter)
+    fh.addFilter(_SecretRedactFilter())
     return fh
 
 
@@ -40,6 +58,7 @@ def setup_logging(data_dir: Path, level: int = logging.INFO) -> None:
 
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(_FMT)
+    sh.addFilter(_SecretRedactFilter())
     root.addHandler(sh)
     root.addHandler(_rotating_handler(data_dir / "logs" / "botheart.log", _FMT))
 

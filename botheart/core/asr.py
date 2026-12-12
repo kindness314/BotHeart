@@ -116,8 +116,14 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
                 return None
             source = urlsplit(remote_url)
             provider = f"{source.scheme}://{source.netloc}"
+            from botheart.media.images import _PublicResolver
+            connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False)
             async with get_guardrails().request(provider, operation="audio_download", billable=False):
-                async with aiohttp.ClientSession() as s:
+                async with aiohttp.ClientSession(
+                    connector=connector,
+                    trust_env=False,
+                    auto_decompress=False,
+                ) as s:
                     async with s.get(
                         remote_url,
                         allow_redirects=False,

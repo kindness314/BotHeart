@@ -1,27 +1,33 @@
 """Queue inbound messages in channel order without blocking other channels."""
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
+from botheart.config import settings
 from botheart.schemas.message import ChannelType, ChatMessage, Platform, SegmentType, text_segment
 
 log = logging.getLogger(__name__)
 
 _COALESCE_PLATFORMS = frozenset({Platform.QQ, Platform.QQBOT, Platform.WEIXIN})
+_FORWARD_MARKER = re.compile(r'\A\[[^\n\]]{1,200}的聊天记录\]\r?\n=== 消息 1 ===')
 
 
 def _can_coalesce(msg: ChatMessage) -> bool:
-    """仅对私聊纯文本非命令消息启用短窗口连发聚合，避免延迟命令、图片或群聊。"""
+    """仅对私聊纯文本非命令、非转发、无附件上下文的消息启用短窗口连发聚合。"""
     if msg.is_self or msg.trigger != 'message':
         return False
     if msg.channel.channel_type != ChannelType.PRIVATE or msg.platform not in _COALESCE_PLATFORMS:
         return False
     raw = (msg.raw_text or '').strip()
-    if not raw or raw.startswith('/'):
+    if not raw or raw.startswith('/') or _FORWARD_MARKER.search(raw):
         return False
-    return all(seg.type == SegmentType.TEXT for seg in msg.segments)
+    return all(
+        seg.type == SegmentType.TEXT and not seg.data.get('attachment_context')
+        for seg in msg.segments
+    )
 
 
 def _merge_burst(batch: list[ChatMessage]) -> ChatMessage:
@@ -29,6 +35,9 @@ def _merge_burst(batch: list[ChatMessage]) -> ChatMessage:
         return batch[0]
     latest = batch[-1]
     merged_text = '\n'.join((m.raw_text or '').strip() for m in batch if (m.raw_text or '').strip())
+    limit = max(256, int(getattr(settings, 'max_message_chars', 4000) or 4000))
+    if len(merged_text) > limit:
+        merged_text = merged_text[:limit]
     return latest.model_copy(update={
         'raw_text': merged_text,
         'segments': [text_segment(merged_text)],
@@ -100,17 +109,33 @@ class ChannelDispatcher:
                 window = self._window_s()
                 if window > 0 and _can_coalesce(msg):
                     batch = [msg]
+                    merged_len = len((msg.raw_text or '').strip())
+                    max_chars = max(256, int(getattr(settings, 'max_message_chars', 4000) or 4000))
                     hard_deadline = time.monotonic() + min(window * 2.5, 4.0)
                     while len(batch) < 5:
                         remaining = hard_deadline - time.monotonic()
                         if remaining <= 0:
                             break
-                        try:
-                            nxt = await asyncio.wait_for(channel.messages.get(), timeout=min(window, remaining))
-                        except asyncio.TimeoutError:
-                            break
-                        if _can_coalesce(nxt) and nxt.sender_id == msg.sender_id:
+                        get_task = asyncio.create_task(channel.messages.get())
+                        done, pending = await asyncio.wait({get_task}, timeout=min(window, remaining))
+                        if get_task in done:
+                            nxt = get_task.result()
+                        else:
+                            get_task.cancel()
+                            await asyncio.gather(get_task, return_exceptions=True)
+                            if not get_task.cancelled() and get_task.exception() is None:
+                                # 恰好在取消瞬间取出了一帧：绝不丢弃，留待本轮或下一轮处理
+                                nxt = get_task.result()
+                            else:
+                                break
+                        nxt_len = len((nxt.raw_text or '').strip())
+                        if (
+                            _can_coalesce(nxt)
+                            and nxt.sender_id == msg.sender_id
+                            and merged_len + 1 + nxt_len <= max_chars
+                        ):
                             batch.append(nxt)
+                            merged_len += 1 + nxt_len
                         else:
                             deferred = nxt
                             break

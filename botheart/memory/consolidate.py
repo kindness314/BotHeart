@@ -321,6 +321,7 @@ class MemoryConsolidator:
                 if not sender:
                     continue
                 by_group.setdefault((row["channel_key"], sender), []).append(row)
+            failed_ids: set[str] = set()
             for (channel_key, sender), msgs in by_group.items():
                 if not await self._channel_enabled(channel_key):
                     continue
@@ -337,14 +338,26 @@ class MemoryConsolidator:
                         context_turns.extend(channel_assistant_turns.get(channel_key, []))
                         context_turns.sort(key=lambda r: (r.get("ts") or 0.0, str(r.get("id") or "")))
                     created = await self._summarize_channel(channel_key, msgs, person_id, context_turns=context_turns)
-                    stats["summarized"] += len(created)
-            async with self.db.transaction():
-                placeholders = ','.join('?' for _ in rows)
-                await self.db.execute(
-                    f'UPDATE messages SET consolidated_at=? WHERE id IN ({placeholders})',
-                    (time.time(), *(row['id'] for row in rows)),
+                    if created is None:
+                        failed_ids.update(str(m["id"]) for m in msgs if m.get("id"))
+                    else:
+                        stats["summarized"] += len(created)
+            completed_rows = [row for row in rows if str(row["id"]) not in failed_ids]
+            if completed_rows:
+                completed_max_ts = max(
+                    (row["ts"] for row in completed_rows if row.get("ts") is not None),
+                    default=last_ts,
                 )
-                await self.db.kv_set('last_consolidated_ts', str(max_ts))
+                async with self.db.transaction():
+                    placeholders = ','.join('?' for _ in completed_rows)
+                    await self.db.execute(
+                        f'UPDATE messages SET consolidated_at=? WHERE id IN ({placeholders})',
+                        (time.time(), *(row['id'] for row in completed_rows)),
+                    )
+                    if not failed_ids:
+                        await self.db.kv_set('last_consolidated_ts', str(max_ts))
+                    else:
+                        await self.db.kv_set('last_consolidated_ts', str(completed_max_ts))
 
         # 反思 + 审查：只针对「有未处理经历」的一对一关系（进度由经历身份登记）。
         # 不看消息水位、也不看本轮是否有新的 role=user 消息，因此迟到、积压、重启后
@@ -469,6 +482,20 @@ class MemoryConsolidator:
         # 请求前原子登记：崩溃、无效输出和供应商异常都不能无限重付同一输入。
         return await claim_generation(self.db, self.llm, kind, scope, prompt)
 
+    @staticmethod
+    def _is_transient_llm_error(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+            return True
+        name = type(exc).__name__
+        mod = type(exc).__module__ or ""
+        if mod.startswith(("httpx", "httpcore", "aiohttp")):
+            return True
+        if mod.startswith("openai") and name in {
+            "APITimeoutError", "APIConnectionError", "RateLimitError", "InternalServerError",
+        }:
+            return True
+        return getattr(exc, "status_code", None) in {408, 429, 500, 502, 503, 504}
+
     async def _summarize_channel(
         self,
         channel_key: str,
@@ -476,8 +503,8 @@ class MemoryConsolidator:
         person_id: str,
         *,
         context_turns: list[dict] | None = None,
-    ) -> list[MemoryEntry]:
-        """用 LLM 把一段对话总结成 2-4 条 SEMANTIC 记忆并落库（归属说话人，带主题与来源证据）。"""
+    ) -> list[MemoryEntry] | None:
+        """用 LLM 把一段对话总结成 2-4 条 SEMANTIC 记忆并落库（瞬态失败返回 None 保留重试资格）。"""
         turns = context_turns if context_turns is not None else msgs
         lines: list[str] = []
         for m in turns:
@@ -500,9 +527,11 @@ class MemoryConsolidator:
         except GuardrailBlocked:
             raise
         except Exception as exc:
-            # 瞬态超时/网络故障允许至多 3 次重试，避免永久锁死该批对话的语义总结
-            if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+            # 瞬态超时/网络/429/5xx 故障释放指纹并保留未固化状态，允许下一轮重试
+            if self._is_transient_llm_error(exc):
                 await release_generation(self.db, "summary", scope, fingerprint)
+                log.warning("LLM 总结瞬态失败（通道 %s），保留待重试", channel_key, exc_info=True)
+                return None
             log.warning("LLM 总结失败（通道 %s），本次跳过", channel_key, exc_info=True)
             return []
         created: list[MemoryEntry] = []

@@ -306,7 +306,21 @@ def _ensure_admin_token() -> None:
     token = secrets.token_hex(16)
     settings.admin_token = token
     try:
-        token_file.write_text(token + "\n", encoding="utf-8")
+        tmp = token_file.with_suffix(".txt.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(token + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, token_file)
     except OSError:
         pass
     log.warning(
@@ -367,6 +381,13 @@ async def _build(ctx: AppContext) -> None:
     except OSError:
         pass
     await ctx.db.init()
+    try:
+        from botheart.web.companion import sweep_orphan_attachment_blobs
+        swept = await sweep_orphan_attachment_blobs(ctx.db)
+        if swept:
+            log.info("启动回收孤儿伴侣附件文件 %d 个", swept)
+    except Exception:
+        log.debug("启动回收孤儿伴侣附件失败", exc_info=True)
     await ctx.tasks.init()
     await ctx._restore_usage()
     _ensure_admin_token()

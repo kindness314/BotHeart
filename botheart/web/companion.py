@@ -111,6 +111,24 @@ def _unlink_attachment_blobs(db, attachment_ids: list[str]) -> None:
             pass
 
 
+async def sweep_orphan_attachment_blobs(db) -> int:
+    """回收数据库已被触发器/撤回/遗忘清理、但磁盘仍残留的 companion_attachments/*.bin 文件。"""
+    blob_dir = _attachment_blob_dir(db)
+    if not blob_dir.is_dir():
+        return 0
+    disk_files = await asyncio.to_thread(
+        lambda: [p for p in blob_dir.iterdir() if p.is_file() and p.suffix == '.bin' and re.fullmatch(r'[0-9a-f]{32}', p.stem)]
+    )
+    if not disk_files:
+        return 0
+    rows = await db.query('SELECT id FROM companion_attachments')
+    live_ids = {str(r['id']) for r in rows}
+    orphans = [p.stem for p in disk_files if p.stem not in live_ids]
+    if orphans:
+        await asyncio.to_thread(_unlink_attachment_blobs, db, orphans)
+    return len(orphans)
+
+
 def _attachment_metadata(data: dict[str, str]) -> dict[str, str]:
     item = dict(id=data['companion_attachment_id'], name=data['name'], mime=data['mime'])
     if data.get('thumbnail'):

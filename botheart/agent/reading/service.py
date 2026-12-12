@@ -1052,13 +1052,9 @@ class ReadingService:
                 f"关于「{topic}」：在这些互相冲突的说法里，你更认同哪一种，"
                 "还是在什么条件下会分别成立？"
             )
-            existing = [
-                row
-                for row in await self.store.list_reflections(limit=200)
-                if row["question"] == question
-            ]
-            if existing:
-                created.append(existing[0])
+            existing = await self.store.find_reflection_by_question(question)
+            if existing is not None:
+                created.append(existing)
                 continue
             row = await self.store.create_reflection(topic=topic, question=question, context=context)
             answered = await self.answer_reflection(row["id"])
@@ -1080,10 +1076,16 @@ class ReadingService:
             session_id="reading:screen",
             thinking_disabled=True,
         )
-        match = re.search(r"firm|conditional|open", (raw or "").lower())
-        if not match:
+        cleaned = (raw or "").strip().lower()
+        exact = re.fullmatch(r"(firm|conditional|open)[.。!！]?", cleaned)
+        if exact:
+            return exact.group(1)
+        # 避免把 "not firm, it is open" 误匹配成 firm：剔除否定前缀后取最后一个明确立场词
+        stripped = re.sub(r"\b(?:not|neither|no|never)\s+(?:a\s+)?(?:firm|conditional|open)\b", "", cleaned)
+        matches = re.findall(r"\b(firm|conditional|open)\b", stripped)
+        if not matches:
             raise ValueError(f"模型没有给出可解析的立场：{(raw or '')[:80]}")
-        return match.group(0)
+        return matches[-1]
 
     async def screen_reflections(
         self, *, limit: int = 200, offset: int = 0, apply: bool = True
@@ -1152,12 +1154,9 @@ class ReadingService:
                 + (f"书里还有这些冲突：{tension_text}。" if tension_text else "")
                 + "你怎么看：哪些你认同，哪些要看条件？"
             )
-            existing = [
-                row for row in await self.store.list_reflections(limit=500)
-                if row["question"] == question
-            ]
-            if existing:
-                created.append(existing[0])
+            existing = await self.store.find_reflection_by_question(question)
+            if existing is not None:
+                created.append(existing)
                 continue
             context = f"作品：{work.title}／{work.author}；标签：{'、'.join(work.tags) if work.tags else '无'}"
             row = await self.store.create_reflection(topic=topic, question=question, context=context)

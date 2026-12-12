@@ -1167,7 +1167,7 @@ class AgentOrchestrator:
             action = args.get('action')
             if name in {'agenda', 'ysu_course_reminder'} and action == 'list':
                 return 'read'
-            if name == 'self_memory' and action in {'list', 'read', 'search', 'history'}:
+            if name == 'self_memory' and action in {'list', 'read', 'search', 'history', 'recent'}:
                 return 'read'
             if name == 'person_profile' and action in {'get', 'read', 'list', 'raw_records'}:
                 return 'read'
@@ -1414,7 +1414,7 @@ class AgentOrchestrator:
                                     confirmed_writes.append(f"已同步 {outcome['events']} 项燕大日程")
                                 elif tool_result.startswith(('已登记', '已取消', '已修改', '已跳过', '已移除')):
                                     confirmed_writes.append(tool_result.split('\n', 1)[0][:240])
-                                else:
+                                elif isinstance(outcome, dict) and outcome.get('error'):
                                     progressed = False
                         else:
                             progressed = False
@@ -2653,9 +2653,9 @@ class AgentOrchestrator:
                             f"DELETE FROM profile_generation_cache WHERE person_id IN ({p_ph})",
                             tuple(pids),
                         )
-            if mem_ids and self.memory is not None:
+            if mem_ids and self.memory_store is not None:
                 try:
-                    await self.memory.drain_vector_deletions(ids=mem_ids)
+                    await self.memory_store.drain_vector_deletions(ids=mem_ids)
                 except Exception:
                     log.warning("撤回消息清理向量失败: %s", platform_id, exc_info=True)
             for channel_key in recalled_channels:
@@ -2667,6 +2667,12 @@ class AgentOrchestrator:
                         await self.growth.retire_withdrawn(channel_key)
                     except Exception:
                         log.warning("成长证据失效联动失败: %s", platform_id, exc_info=True)
+            if any(ck.startswith("companion:") for ck in recalled_channels):
+                try:
+                    from botheart.web.companion import sweep_orphan_attachment_blobs
+                    await sweep_orphan_attachment_blobs(self.db)
+                except Exception:
+                    log.debug("撤回后清理伴侣附件原件失败", exc_info=True)
             log.info("消息已撤回并作废其记忆与经历来源: %s (memories=%d)", platform_id, len(mem_ids))
         except Exception:
             log.warning("撤回处理失败: %s", msg_id, exc_info=True)

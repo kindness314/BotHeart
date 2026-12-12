@@ -12,6 +12,7 @@ import httpx
 from botheart.config import settings
 from botheart.guardrails import GuardrailBlocked
 from botheart.plugins.base import BotPlugin, PluginContext
+from botheart.schemas.message import ChannelType
 
 plugin = BotPlugin(name="github_read", description="查询公开 GitHub 仓库和最新 release")
 
@@ -68,14 +69,26 @@ async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, rece
         return _result(error="无效的 GitHub owner 或 repo；只接受仓库名称，不接受 URL。")
 
     url = f"{_API}/repos/{owner}/{repo}" + ("/releases?per_page=3" if recent else "/releases/latest" if release else "")
+    is_owner_private = False
+    if (
+        ctx is not None
+        and ctx.msg is not None
+        and ctx.msg.channel.channel_type == ChannelType.PRIVATE
+        and not ctx.msg.is_self
+    ):
+        try:
+            is_owner_private = bool(await ctx.is_owner(ctx.msg))
+        except Exception:
+            is_owner_private = False
+    token = _resolve_github_token() if is_owner_private else ""
+    cache_key = ("auth" if token else "anon", url)
     now = time.monotonic()
-    cached = _GITHUB_CACHE.get(url)
+    cached = _GITHUB_CACHE.get(cache_key)
     if cached is not None and now - cached[0] < _CACHE_TTL_S:
-        _GITHUB_CACHE.move_to_end(url)
+        _GITHUB_CACHE.move_to_end(cache_key)
         return cached[1]
     try:
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "BotHeart", "X-GitHub-Api-Version": "2022-11-28"}
-        token = _resolve_github_token()
         if token:
             headers["Authorization"] = f"Bearer {token}"
         async with ctx.guardrails.request(_API, operation="github_read", billable=False):
@@ -106,7 +119,7 @@ async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, rece
                 return _result(source=url, error="GitHub API 返回的 JSON 不是对象")
             fields = _RELEASE_FIELDS if release else _REPOSITORY_FIELDS
             res = _result(source=url, data={key: payload[key] for key in fields if key in payload})
-        _GITHUB_CACHE[url] = (time.monotonic(), res)
+        _GITHUB_CACHE[cache_key] = (time.monotonic(), res)
         if len(_GITHUB_CACHE) > _CACHE_MAX:
             _GITHUB_CACHE.popitem(last=False)
         return res

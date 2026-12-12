@@ -2190,10 +2190,20 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         api_key 仅接受 X-Api-Key 请求头（禁止进 URL Query，避免落访问日志/代理缓存）。
         返回 {ok, models, message}，供设置页自动更新模型候选。
         """
-        url = (base_url or deps.settings.llm_base_url or "").strip()
-        key = (x_api_key or deps.settings.llm_api_key or "").strip()
+        saved_url = (deps.settings.llm_base_url or "").strip()
+        custom_url = (base_url or "").strip()
+        url = custom_url or saved_url
         if not url:
             return {"ok": False, "models": [], "message": "未填写接口地址"}
+        # 安全：自定义外部探测地址时禁止附带已保存的 llm_api_key，并禁止探测本机/内网回环地址
+        same_origin = bool(saved_url and url.rstrip("/").lower() == saved_url.rstrip("/").lower())
+        if custom_url and not same_origin:
+            from botheart.core.asr import _is_public_http_url
+            if not await asyncio.to_thread(_is_public_http_url, url):
+                return {"ok": False, "models": [], "message": "自定义探测地址仅允许公网 HTTP/HTTPS 接口"}
+            key = (x_api_key or "").strip()
+        else:
+            key = (x_api_key or deps.settings.llm_api_key or "").strip()
         ok, models, message = await _fetch_llm_models(url, key)
         return {"ok": ok, "models": models, "message": message}
 

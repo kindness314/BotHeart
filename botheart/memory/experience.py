@@ -42,8 +42,8 @@ PLATFORM_ID_MATCH = "instr(',' || {column} || ',', ',' || ? || ',') > 0"
 
 # 凭据边界：行动记录会带工具参数与返回内容，落库前抹掉认证头与密钥字面量。
 _SECRET_PATTERNS = (
-    (re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"), r"\1***"),
-    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|qqbot)\s+)\S+"), r"\1***"),
+    (re.compile(r"(?i)((?:bearer|qqbot)\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
     (
         re.compile(
             r"(?i)((?:api[_-]?key|access[_-]?token|token|secret|password|passwd|cookie)"
@@ -52,6 +52,10 @@ _SECRET_PATTERNS = (
         r"\1***",
     ),
     (re.compile(r"\bsk-[A-Za-z0-9._-]{12,}"), "sk-***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "github_pat_***"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "gh_***"),
+    (re.compile(r"\bbh[dp]_[A-Za-z0-9_-]{20,}"), "bh_***"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "jwt.***"),
     (re.compile(r"(/确认关联\s+)[A-Za-z0-9_-]{20,}"), r"\1[关联码已隐藏]"),
 )
 

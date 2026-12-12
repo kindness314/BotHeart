@@ -1091,6 +1091,13 @@ class ReadingStore:
             "SELECT * FROM reading_reflections WHERE id = ?", (reflection_id,)
         )
 
+    async def find_reflection_by_question(self, question: str) -> dict | None:
+        """全表精确查重，不受分页 MAX_PAGE_ITEMS=100 截断限制。"""
+        return await self.db.query_one(
+            "SELECT * FROM reading_reflections WHERE question = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (question,),
+        )
+
     async def list_reflections(
         self, *, limit: int = 50, status: str = "", offset: int = 0, decision: str = ""
     ) -> list[dict]:
