@@ -35,7 +35,12 @@ except ImportError:  # pragma: no cover - Windows local tests
 
 import aiohttp
 
-from botheart.douyin_recovery_chrome import CDPTargetRef, resolve_douyin_chat_target
+from botheart.douyin_recovery_chrome import (
+    CDPTargetRef,
+    heal_douyin_chat_targets,
+    list_douyin_chat_targets,
+    resolve_douyin_chat_target,
+)
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 FIXED_RENEW_TEXT = '1'
@@ -147,6 +152,7 @@ _STREAK_PROBE_SCRIPT = r"""
     const obscured = Boolean(hit && hit !== editor && !editor.contains(hit));
     editorInfo = {
       isEmpty: stripped.length === 0,
+      isSingleOne: stripped === '1',
       obscured,
       x: cx,
       y: cy,
@@ -215,8 +221,9 @@ _LIST_STREAKS_SCRIPT = r"""
     };
   };
 
+  let ownerSecUid = '';
   const grabVisible = () => {
-    const nodes = Array.from(document.querySelectorAll('[data-e2e="conversation-item"], [class*="conversationItem"], [class*="ConversationItem"], .commonStreakstreakContainer'));
+    const nodes = Array.from(document.querySelectorAll('[data-e2e="conversation-item"], [class*="conversationItem"], [class*="ConversationItem"], .commonStreakstreakContainer, .RightPanelHeadertitle'));
     for (const el of nodes) {
       const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
       let cur = fk ? el[fk] : null;
@@ -225,6 +232,9 @@ _LIST_STREAKS_SCRIPT = r"""
         if (p && typeof p === 'object') {
           if (p.conversation) addConv(p.conversation);
           if (p.curConversation) addConv(p.curConversation);
+          if (!ownerSecUid && p.opponentUserProfile && p.opponentUserProfile.owner_sec_uid) {
+            ownerSecUid = String(p.opponentUserProfile.owner_sec_uid);
+          }
           for (const listKey of ['conversationList', 'conversations', 'list', 'dataSource', 'items']) {
             const arr = p[listKey];
             if (Array.isArray(arr) && arr.length > 0 && arr.length < 500) {
@@ -244,13 +254,13 @@ _LIST_STREAKS_SCRIPT = r"""
     const step = Math.max(200, Math.floor(scroller.clientHeight * 0.65));
     let y = 0;
     let lazyLoads = 0;
-    for (let guard = 0; guard < 24; guard++) {
+    for (let guard = 0; guard < 48; guard++) {
       scroller.scrollTop = y;
       await wait(80);
       grabVisible();
       const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
       if (atBottom) {
-        if (lazyLoads < 2) {
+        if (lazyLoads < 6) {
           const prevH = scroller.scrollHeight;
           await wait(240);
           grabVisible();
@@ -266,7 +276,7 @@ _LIST_STREAKS_SCRIPT = r"""
     }
     scroller.scrollTop = origTop;
   }
-  return { pageState: 'authenticated', items };
+  return { pageState: 'authenticated', items, ownerSecUid };
 })()
 """
 
@@ -306,14 +316,14 @@ def _build_find_conv_item_script(expected_conv_id: str) -> str:
       const step = Math.max(200, Math.floor(scroller.clientHeight * 0.65));
       let y = 0;
       let lazyLoads = 0;
-      for (let guard = 0; guard < 24; guard++) {{
+      for (let guard = 0; guard < 48; guard++) {{
         scroller.scrollTop = y;
         await wait(80);
         matched = findRendered();
         if (matched) break;
         const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
         if (atBottom) {{
-          if (lazyLoads < 3) {{
+          if (lazyLoads < 6) {{
             const prevH = scroller.scrollHeight;
             await wait(260);
             matched = findRendered();
@@ -333,7 +343,15 @@ def _build_find_conv_item_script(expected_conv_id: str) -> str:
   if (!matched) return {{ found: false }};
   matched.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'nearest' }});
   await wait(80);
-  const r = matched.getBoundingClientRect();
+  let r = matched.getBoundingClientRect();
+  if (r.height > 0 && (r.y < 0 || r.bottom > window.innerHeight)) {{
+    const scroller = document.querySelector('.conversationConversationListwrapper');
+    if (scroller) {{
+      scroller.scrollTop = Math.max(0, scroller.scrollTop + r.y - 80);
+      await wait(80);
+      r = matched.getBoundingClientRect();
+    }}
+  }}
   if (r.height <= 0 || r.y < 0 || r.bottom > window.innerHeight) return {{ found: false }};
   // Douyin's left list binds React onMouseDown (not onClick), which works reliably even in hidden Xvfb windows.
   matched.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true, button: 0, buttons: 1, view: window }}));
@@ -515,12 +533,23 @@ class StreakTargetConfig:
 class DouyinStreakService:
     """Read-only inspection and strictly gated daily streak renewal for one approved target."""
 
-    def __init__(self, cdp: StreakCDPClient, config: StreakTargetConfig, *, wall=time.time, multi_state: bool = False) -> None:
+    def __init__(
+        self,
+        cdp: StreakCDPClient,
+        config: StreakTargetConfig,
+        *,
+        wall=time.time,
+        multi_state: bool = False,
+        verified_owner_sec_uid: str = '',
+    ) -> None:
         config.validate()
         self._cdp = cdp
         self._cfg = config
         self._wall = wall
         self._multi_state = multi_state
+        self._verified_owner_sec_uid = verified_owner_sec_uid.strip()
+        self.last_owner_sec_uid = ''
+        self.renamed_to = ''
         self._lock = asyncio.Lock()
 
     def _base_view(self, *, status: str, message: str, days: int = 0, state_code: int = 0,
@@ -552,19 +581,29 @@ class DouyinStreakService:
         if (probe.get('convId') == self._cfg.conv_id
                 and probe.get('peerSecUid') == self._cfg.peer_sec_uid
                 and probe.get('headerCount') == 1
-                and probe.get('headerTitle') == self._cfg.display_title):
+                and bool(str(probe.get('headerTitle') or '').strip())
+                and isinstance(probe.get('editor'), dict)
+                and (not self._cfg.owner_sec_uid
+                     or probe.get('ownerSecUid')
+                     or self._verified_owner_sec_uid == self._cfg.owner_sec_uid)):
             return probe
         located = await self._cdp.evaluate(target, _build_find_conv_item_script(self._cfg.conv_id))
         if isinstance(located, dict) and located.get('found') and isinstance(located.get('x'), (int, float)):
             if not located.get('selectedByDom'):
                 await self._cdp.click_point(target, float(located['x']), float(located['y']))
             probed: dict[str, Any] = {'pageState': 'unavailable'}
-            for delay in (0.6, 0.5, 0.5):
+            owner_sec_satisfied = (
+                not self._cfg.owner_sec_uid
+                or self._verified_owner_sec_uid == self._cfg.owner_sec_uid
+            )
+            for delay in (0.5, 0.5, 0.7, 0.9, 1.2):
                 await asyncio.sleep(delay)
                 probed = await self._probe_selected(target)
                 if (probed.get('convId') == self._cfg.conv_id
+                        and probed.get('peerSecUid') == self._cfg.peer_sec_uid
                         and probed.get('headerCount') == 1
-                        and (not self._cfg.owner_sec_uid or probed.get('ownerSecUid'))
+                        and bool(str(probed.get('headerTitle') or '').strip())
+                        and (owner_sec_satisfied or probed.get('ownerSecUid'))
                         and isinstance(probed.get('editor'), dict)):
                     return probed
             if located.get('selectedByDom') and probed.get('convId') != self._cfg.conv_id:
@@ -583,24 +622,30 @@ class DouyinStreakService:
         conv_id = str(probe.get('convId') or '')
         owner_uid = str(probe.get('ownerUid') or '')
         owner_sec_uid = str(probe.get('ownerSecUid') or '')
+        if owner_sec_uid:
+            self.last_owner_sec_uid = owner_sec_uid
         owner_matches = (
             owner_uid == self._cfg.owner_uid
             or _conv_contains_uid(conv_id, self._cfg.owner_uid)
         )
         if self._cfg.owner_sec_uid:
-            if not owner_sec_uid:
+            if owner_sec_uid:
+                if owner_sec_uid != self._cfg.owner_sec_uid:
+                    return self._base_view(status='account_mismatch', message='当前登录的抖音账号与预期不符', now=now)
+            elif self._verified_owner_sec_uid != self._cfg.owner_sec_uid:
                 return self._base_view(status='unavailable', message='无法确认当前抖音账号安全标识，已停止', now=now)
-            if owner_sec_uid != self._cfg.owner_sec_uid:
-                return self._base_view(status='account_mismatch', message='当前登录的抖音账号与预期不符', now=now)
         if not owner_uid and not conv_id:
             return self._base_view(status='unavailable', message='无法确认当前抖音登录账号', now=now)
         if not owner_matches:
             return self._base_view(status='account_mismatch', message='当前登录的抖音账号与预期不符', now=now)
+        actual_title = str(probe.get('headerTitle') or '').strip()
         if (conv_id != self._cfg.conv_id
                 or str(probe.get('peerSecUid') or '') != self._cfg.peer_sec_uid
                 or probe.get('headerCount') != 1
-                or str(probe.get('headerTitle') or '') != self._cfg.display_title):
+                or not actual_title):
             return self._base_view(status='target_mismatch', message='未能唯一确认目标会话，已停止', now=now)
+        if actual_title != self._cfg.display_title:
+            self.renamed_to = actual_title
         return None
 
     async def inspect_status(self) -> dict[str, Any]:
@@ -780,6 +825,7 @@ class DouyinStreakService:
             deadline = time.monotonic() + self._cfg.verify_timeout_s
             msg_confirmed = False
             streak_confirmed = False
+            leftover_single_one = False
             latest_streak = streak
 
             while True:
@@ -792,6 +838,7 @@ class DouyinStreakService:
                     after_ed = after.get('editor')
                     after_sort = str(after.get('sortOrder') or '')
                     latest_streak = evaluate_streak_data(str(after.get('consecutiveChatData') or ''), now=self._wall())
+                    leftover_single_one = isinstance(after_ed, dict) and after_ed.get('isSingleOne') is True
                     if (isinstance(after_ed, dict) and after_ed.get('isEmpty') is True
                             and (after_sort and after_sort != before_sort
                                  or latest_streak['update_time_ms'] > before_update)):
@@ -811,7 +858,10 @@ class DouyinStreakService:
                 final_msg = f"已发送「1」且页面已确认发出，当日火花尚未翻亮（可能需对方回复，当前 {latest_streak['days']} 天；同日不再重发）"
             else:
                 final_status = 'uncertain'
-                final_msg = '已触发发送但页面确认超时，结果不明，同日不自动补发'
+                if leftover_single_one:
+                    final_msg = '已触发发送但页面未确认发出且输入框残留「1」，同日不自动补发，请人工核对'
+                else:
+                    final_msg = '已触发发送但页面确认超时，结果不明，同日不自动补发'
 
             attempt_record.update(
                 status=final_status,
@@ -828,6 +878,29 @@ class DouyinStreakService:
                 days=latest_streak['days'], state_code=latest_streak['state_code'], level=latest_streak['level'],
                 message_confirmed=msg_confirmed, streak_confirmed=streak_confirmed, now=self._wall(),
             )
+
+
+    async def heal_browser(self, *, force_reload: bool = False) -> dict[str, Any]:
+        """Safely heal duplicate/missing/stale Douyin /chat tabs (never signs out or sends)."""
+        async with self._lock:
+            now = self._wall()
+            try:
+                info = await heal_douyin_chat_targets(self._cdp, force_reload=force_reload)
+                if info.get('created_tab') or info.get('reloaded'):
+                    await asyncio.sleep(2.0)
+            except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+                return self._base_view(status='unavailable', message='浏览器自愈失败：无法连接 Fedora Chrome', now=now)
+            return self._base_view(
+                status='already_renewed' if info.get('healed') else 'due',
+                message=(
+                    f"浏览器自愈完成（原标签 {info['chat_tabs_before']}，关重 {info['closed_duplicates']}，"
+                    f"新建={info['created_tab']}，刷新={info['reloaded']}）"
+                ),
+                now=now,
+            )
+
+    async def health_check(self) -> dict[str, Any]:
+        return await self.inspect_status()
 
 
 class MultiDouyinStreakService:
@@ -857,47 +930,93 @@ class MultiDouyinStreakService:
         self._wall = wall
         self._lock = asyncio.Lock()
 
-    async def _scan_list(self) -> tuple[str, dict[str, Any]]:
+    async def _scan_list(self) -> tuple[str, dict[str, Any], str, int]:
         try:
-            target = resolve_douyin_chat_target(await self._cdp.list_targets())
+            targets = await self._cdp.list_targets()
+            chat_tabs = len(list_douyin_chat_targets(targets))
+            target = resolve_douyin_chat_target(targets)
             if not target:
-                return 'unavailable', {}
+                return 'unavailable', {}, '', chat_tabs
             raw = await self._cdp.evaluate(target, _LIST_STREAKS_SCRIPT)
         except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
-            return 'unavailable', {}
+            return 'unavailable', {}, '', -1
         if not isinstance(raw, dict):
-            return 'unavailable', {}
+            return 'unavailable', {}, '', chat_tabs
         state = str(raw.get('pageState') or 'unavailable')
         items = raw.get('items') if isinstance(raw.get('items'), dict) else {}
-        return state, items
+        owner_sec_uid = str(raw.get('ownerSecUid') or '').strip()
+        return state, items, owner_sec_uid, chat_tabs
+
+    async def heal_browser(self, *, force_reload: bool = False) -> dict[str, Any]:
+        """Safely heal duplicate/missing/stale Douyin /chat tabs without ever signing out or sending."""
+        async with self._lock:
+            now = self._wall()
+            today = _today_str(now)
+            try:
+                info = await heal_douyin_chat_targets(self._cdp, force_reload=force_reload)
+                if info.get('created_tab') or info.get('reloaded'):
+                    await asyncio.sleep(2.0)
+                targets_after = await self._cdp.list_targets()
+                chat_tabs_after = len(list_douyin_chat_targets(targets_after))
+            except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+                return {
+                    'date': today, 'target': f'{len(self._targets)} 个火花会话',
+                    'status': 'unavailable', 'days': 0, 'state_code': 0, 'level': '',
+                    'message_confirmed': False, 'streak_confirmed': False,
+                    'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                    'chat_tabs': 0, 'healed': False,
+                    'message': '浏览器自愈失败：无法连接 Fedora Chrome',
+                }
+            detail = (
+                f"浏览器自愈完成：原 /chat 标签 {info['chat_tabs_before']} 个 → 现 {chat_tabs_after} 个"
+                f"（关闭重复 {info['closed_duplicates']}，新建={info['created_tab']}，刷新={info['reloaded']}）"
+            )
+            return {
+                'date': today, 'target': f'{len(self._targets)} 个火花会话',
+                'status': 'already_renewed' if chat_tabs_after == 1 else 'unavailable',
+                'days': 0, 'state_code': 0, 'level': '',
+                'message_confirmed': False, 'streak_confirmed': False,
+                'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(self._wall()),
+                'chat_tabs': chat_tabs_after, 'healed': bool(info.get('healed')),
+                'message': detail[:360],
+            }
 
     async def inspect_status(self) -> dict[str, Any]:
         """Purely read-only summary across all allowlisted streak targets (zero clicks)."""
         async with self._lock:
             now = self._wall()
             today = _today_str(now)
-            page_state, scanned = await self._scan_list()
+            page_state, scanned, _, chat_tabs = await self._scan_list()
             if page_state == 'login_required':
                 return {
                     'date': today, 'target': f'{len(self._targets)} 个火花会话',
                     'status': 'login_required', 'days': 0, 'state_code': 0, 'level': '',
                     'message_confirmed': False, 'streak_confirmed': False,
                     'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                    'chat_tabs': max(0, chat_tabs), 'due_targets': [], 'unreplied_targets': [],
                     'message': '抖音已掉线，请先恢复登录',
                 }
             if page_state != 'authenticated':
+                tab_hint = (
+                    f'（检测到 {chat_tabs} 个 /chat 标签页，需唯一标签）'
+                    if chat_tabs > 1 else
+                    '（未找到 /chat 标签页）'
+                    if chat_tabs == 0 else ''
+                )
                 return {
                     'date': today, 'target': f'{len(self._targets)} 个火花会话',
                     'status': 'unavailable', 'days': 0, 'state_code': 0, 'level': '',
                     'message_confirmed': False, 'streak_confirmed': False,
                     'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
-                    'message': '无法读取 Fedora 抖音消息列表',
+                    'chat_tabs': max(0, chat_tabs), 'due_targets': [], 'unreplied_targets': [],
+                    'message': f'无法读取 Fedora 抖音消息列表{tab_hint}',
                 }
 
             state_store = load_streak_state(self._state_file)
             renewed_n = 0
             due_names: list[str] = []
             sent_names: list[str] = []
+            problem_names: list[str] = []
             other_names: list[str] = []
             max_days = 0
             for cfg in self._targets:
@@ -907,8 +1026,10 @@ class MultiDouyinStreakService:
                 saved = _get_conv_record(state_store, cfg.conv_id, today)
                 if st['status'] == 'already_renewed':
                     renewed_n += 1
-                elif saved and saved.get('status') in TERMINAL_ATTEMPT_STATUSES:
+                elif saved and saved.get('status') in ('sent_confirmed', 'renewed_confirmed'):
                     sent_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
+                elif saved and saved.get('status') in TERMINAL_ATTEMPT_STATUSES:
+                    problem_names.append(f"{cfg.display_title}({saved.get('status')})")
                 elif st['status'] == 'due':
                     due_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
                 else:
@@ -920,6 +1041,11 @@ class MultiDouyinStreakService:
                 if due_names:
                     detail += f"，待续 {len(due_names)} 个（{'、'.join(due_names[:4])}）"
                 detail += f"；将于 {self._not_before_date} 起自动发送，今日不发"
+            elif problem_names:
+                status = 'uncertain'
+                detail = f"{len(self._targets)} 个会话：已续 {renewed_n}，异常 {len(problem_names)}（{'、'.join(problem_names[:4])}）"
+                if due_names:
+                    detail += f"，待续 {len(due_names)}（{'、'.join(due_names[:4])}）"
             elif due_names:
                 status = 'due'
                 detail = f"{len(self._targets)} 个会话：已续 {renewed_n}，待续 {len(due_names)}（{'、'.join(due_names[:5])}）"
@@ -941,8 +1067,15 @@ class MultiDouyinStreakService:
                 'streak_confirmed': renewed_n == len(self._targets),
                 'auto_send_enabled': self._auto_send_enabled,
                 'checked_at': int(now),
-                'message': detail[:200],
+                'chat_tabs': max(0, chat_tabs),
+                'due_targets': due_names[:12],
+                'unreplied_targets': sent_names[:12],
+                'message': detail[:360],
             }
+
+    async def health_check(self) -> dict[str, Any]:
+        """Detailed read-only diagnostics for /douyin check."""
+        return await self.inspect_status()
 
     async def renew_once(self, *, manual: bool = False) -> dict[str, Any]:
         """Check all allowlisted targets and send at most once per due target per day."""
@@ -966,7 +1099,7 @@ class MultiDouyinStreakService:
                     'message': f'已纳管 {len(self._targets)} 个火花会话，将于 {self._not_before_date} 起自动续火花（今日不发）',
                 }
 
-            page_state, scanned = await self._scan_list()
+            page_state, scanned, page_owner_sec_uid, chat_tabs = await self._scan_list()
             if page_state == 'login_required':
                 return {
                     'date': today, 'target': f'{len(self._targets)} 个火花会话',
@@ -984,12 +1117,72 @@ class MultiDouyinStreakService:
                     'message': '无法连接 Fedora 抖音消息页',
                 }
 
+            expected_owner_sec = self._targets[0].owner_sec_uid
+            verified_owner_sec = ''
+            if expected_owner_sec and page_owner_sec_uid:
+                if page_owner_sec_uid != expected_owner_sec:
+                    return {
+                        'date': today, 'target': f'{len(self._targets)} 个火花会话',
+                        'status': 'account_mismatch', 'days': 0, 'state_code': 0, 'level': '',
+                        'message_confirmed': False, 'streak_confirmed': False,
+                        'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                        'message': '当前登录的抖音账号与预期不符',
+                    }
+                verified_owner_sec = page_owner_sec_uid
+
             already_n = 0
             renewed_names: list[str] = []
             sent_names: list[str] = []
             problem_notes: list[str] = []
+            retryable_notes: list[str] = []
+            renamed_notes: list[str] = []
+            deferred_retry: list[StreakTargetConfig] = []
+            account_mismatch = False
             max_days = 0
             did_send = False
+
+            async def _run_target(cfg: StreakTargetConfig, *, allow_defer: bool) -> None:
+                nonlocal already_n, max_days, did_send, verified_owner_sec, account_mismatch
+                if did_send and self._between_targets_s > 0:
+                    await asyncio.sleep(self._between_targets_s)
+                single = DouyinStreakService(
+                    self._cdp, cfg, wall=self._wall, multi_state=True,
+                    verified_owner_sec_uid=verified_owner_sec,
+                )
+                res = await single.renew_once(manual=manual)
+                if single.renamed_to:
+                    renamed_notes.append(f"{cfg.display_title}→{single.renamed_to}")
+                if single.last_owner_sec_uid:
+                    if cfg.owner_sec_uid and single.last_owner_sec_uid != cfg.owner_sec_uid:
+                        account_mismatch = True
+                    elif cfg.owner_sec_uid and single.last_owner_sec_uid == cfg.owner_sec_uid:
+                        verified_owner_sec = single.last_owner_sec_uid
+                max_days = max(max_days, int(res.get('days') or 0))
+                st = str(res.get('status') or 'unavailable')
+                if st == 'account_mismatch':
+                    account_mismatch = True
+                    problem_notes.append(f"{cfg.display_title}:账号不符")
+                elif st == 'already_renewed':
+                    already_n += 1
+                elif st == 'renewed_confirmed':
+                    renewed_names.append(cfg.display_title)
+                    did_send = True
+                elif st == 'sent_confirmed':
+                    sent_names.append(cfg.display_title)
+                    did_send = True
+                elif st == 'draft_not_empty':
+                    problem_notes.append(f"{cfg.display_title}:有草稿")
+                elif st == 'broken_to_recover':
+                    problem_notes.append(f"{cfg.display_title}:已断不补发")
+                elif st in ('unavailable', 'target_mismatch'):
+                    if allow_defer:
+                        deferred_retry.append(cfg)
+                    else:
+                        note = f"{cfg.display_title}:{st}"
+                        problem_notes.append(note)
+                        retryable_notes.append(note)
+                else:
+                    problem_notes.append(f"{cfg.display_title}:{st}")
 
             for cfg in self._targets:
                 entry = scanned.get(cfg.conv_id)
@@ -1008,28 +1201,15 @@ class MultiDouyinStreakService:
                     else:
                         problem_notes.append(f"{cfg.display_title}:结果不明")
                     continue
+                await _run_target(cfg, allow_defer=True)
+                if account_mismatch:
+                    break
 
-                if did_send and self._between_targets_s > 0:
-                    await asyncio.sleep(self._between_targets_s)
-
-                single = DouyinStreakService(self._cdp, cfg, wall=self._wall, multi_state=True)
-                res = await single.renew_once(manual=manual)
-                max_days = max(max_days, int(res.get('days') or 0))
-                st = res.get('status')
-                if st == 'already_renewed':
-                    already_n += 1
-                elif st == 'renewed_confirmed':
-                    renewed_names.append(cfg.display_title)
-                    did_send = True
-                elif st == 'sent_confirmed':
-                    sent_names.append(cfg.display_title)
-                    did_send = True
-                elif st == 'draft_not_empty':
-                    problem_notes.append(f"{cfg.display_title}:有草稿")
-                elif st == 'broken_to_recover':
-                    problem_notes.append(f"{cfg.display_title}:已断不补发")
-                else:
-                    problem_notes.append(f"{cfg.display_title}:{st}")
+            if deferred_retry and not account_mismatch:
+                for cfg in deferred_retry:
+                    await _run_target(cfg, allow_defer=False)
+                    if account_mismatch:
+                        break
 
             parts = []
             if renewed_names:
@@ -1039,12 +1219,18 @@ class MultiDouyinStreakService:
             if already_n:
                 parts.append(f"原已续 {already_n}")
             if problem_notes:
-                parts.append(f"未发 {len(problem_notes)}（{'、'.join(problem_notes[:3])}）")
+                parts.append(f"未发 {len(problem_notes)}（{'、'.join(problem_notes[:4])}）")
+            if renamed_notes:
+                parts.append(f"改名 {len(renamed_notes)}（{'、'.join(renamed_notes[:3])}）")
             summary = f"共 {len(self._targets)} 个会话：" + "；".join(parts)
 
-            if problem_notes and not (renewed_names or sent_names or already_n):
+            if account_mismatch:
+                overall = 'account_mismatch'
+            elif retryable_notes:
+                overall = 'due'
+            elif problem_notes:
                 overall = 'uncertain'
-            elif renewed_names and not sent_names and not problem_notes:
+            elif renewed_names and not sent_names:
                 overall = 'renewed_confirmed'
             elif sent_names or renewed_names:
                 overall = 'sent_confirmed'
@@ -1060,7 +1246,7 @@ class MultiDouyinStreakService:
                 'days': max_days,
                 'state_code': 1 if overall in ('already_renewed', 'renewed_confirmed') else 2,
                 'level': '',
-                'message_confirmed': bool(renewed_names or sent_names or already_n == len(self._targets)),
+                'message_confirmed': bool((renewed_names or sent_names or already_n == len(self._targets)) and not problem_notes),
                 'streak_confirmed': overall in ('already_renewed', 'renewed_confirmed'),
                 'auto_send_enabled': self._auto_send_enabled,
                 'checked_at': int(self._wall()),

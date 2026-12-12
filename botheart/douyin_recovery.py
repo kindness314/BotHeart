@@ -74,6 +74,18 @@ _STREAK_STATES = frozenset({
 })
 
 
+def _clean_short_list(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw[:12]:
+        if isinstance(item, str):
+            s = item.strip()[:40]
+            if s:
+                out.append(s)
+    return out
+
+
 def streak_view(data) -> dict:
     """Allow only bounded non-sensitive streak status fields."""
     if not isinstance(data, dict):
@@ -84,7 +96,8 @@ def streak_view(data) -> dict:
     days = data.get('days')
     state_code = data.get('state_code')
     checked_at = data.get('checked_at')
-    return {
+    chat_tabs = data.get('chat_tabs')
+    view = {
         'date': str(data.get('date') or '')[:16],
         'target': str(data.get('target') or '')[:64],
         'status': status,
@@ -97,10 +110,19 @@ def streak_view(data) -> dict:
         'checked_at': checked_at if type(checked_at) is int and checked_at >= 0 else 0,
         'message': str(data.get('message') or '')[:360],
     }
+    if type(chat_tabs) is int and 0 <= chat_tabs <= 20:
+        view['chat_tabs'] = chat_tabs
+    if 'healed' in data:
+        view['healed'] = bool(data.get('healed'))
+    if 'due_targets' in data:
+        view['due_targets'] = _clean_short_list(data.get('due_targets'))
+    if 'unreplied_targets' in data:
+        view['unreplied_targets'] = _clean_short_list(data.get('unreplied_targets'))
+    return view
 
 
 async def request_streak(socket_path: str, token: str, op: str = 'status') -> dict:
-    if op not in ('status', 'renew', 'manual_renew'):
+    if op not in ('status', 'renew', 'manual_renew', 'health', 'heal', 'heal_reload'):
         raise ValueError(f'Unsupported streak op: {op}')
     if not socket_path or not Path(socket_path).is_absolute() or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', token):
         return {'status': 'unconfigured', 'message': '抖音火花服务未配置'}

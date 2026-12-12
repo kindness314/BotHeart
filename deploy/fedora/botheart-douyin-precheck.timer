@@ -1,0 +1,10 @@
+[Unit]
+Description=Run BotHeart Douyin Tab Pre-Check at 08:50 (10m before 09:00 streak)
+
+[Timer]
+OnCalendar=*-*-* 08:50:00
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target

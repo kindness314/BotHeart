@@ -281,7 +281,7 @@ class QQBotGateway:
             if not event_type:
                 continue
             data = msg.get("d")
-            if data is None:
+            if data is None or (event_type == "RESUMED" and not isinstance(data, dict)):
                 data = {}
             if not isinstance(data, dict):
                 log.warning("QQ 网关事件数据不是对象，已忽略: %s", event_type)

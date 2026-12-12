@@ -391,3 +391,34 @@ async def test_hot_reload_drains_accepted_events_in_order_without_blocking_other
         if reload_task is not None:
             await asyncio.gather(reload_task, return_exceptions=True)
         await adapter.stop()
+
+
+async def test_gateway_resumed_with_empty_string_payload_marks_connected(monkeypatch):
+    frames = GatewayFrames()
+    frames.frames.put_nowait({'op': 10, 'd': {'heartbeat_interval': 45_000}})
+    frames.event('RESUMED', '', 12)
+    await frames.close()
+    monkeypatch.setattr(qq_gateway.websockets, 'connect', lambda *_args, **_kw: frames)
+    seen_events: list[tuple[str, dict]] = []
+    states: list[str] = []
+
+    async def on_event(kind: str, data: dict) -> None:
+        seen_events.append((kind, data))
+
+    gateway = QQBotGateway(
+        token_fn=AsyncMock(return_value='token'),
+        gateway_url_fn=AsyncMock(),
+        on_event=on_event,
+        on_state=states.append,
+    )
+    gateway.session_id = 'sess-1'
+    gateway.last_seq = 11
+    try:
+        await gateway._connect_and_read()
+        assert gateway._attempt_established is True
+        assert 'online' in states
+        assert gateway.connected is True
+        await gateway.stop(drain_events=True)
+        assert seen_events == [('RESUMED', {})]
+    finally:
+        await gateway.stop(drain_events=True)

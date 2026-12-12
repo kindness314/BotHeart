@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
+import logging
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 
 from botheart.douyin_recovery import streak_view
@@ -22,8 +26,9 @@ from botheart.douyin_streak import (
 
 
 _OPS = ('status', 'start', 'poll', 'cancel')
-_STREAK_OPS = ('status', 'renew', 'manual_renew')
+_STREAK_OPS = ('status', 'renew', 'manual_renew', 'health', 'heal', 'heal_reload')
 _NO_STORE = {'Cache-Control': 'no-store'}
+_log = logging.getLogger('botheart.douyin_recovery_relay')
 
 
 def create_app(token, session, *, streak_service=None) -> web.Application:
@@ -65,11 +70,20 @@ def create_app(token, session, *, streak_service=None) -> web.Application:
         op = payload['op']
         if op == 'status':
             result = await streak_service.inspect_status()
+        elif op == 'health':
+            result = await streak_service.health_check()
+        elif op == 'heal':
+            result = await streak_service.heal_browser(force_reload=False)
+        elif op == 'heal_reload':
+            result = await streak_service.heal_browser(force_reload=True)
         elif op == 'manual_renew':
             result = await streak_service.renew_once(manual=True)
         else:
             result = await streak_service.renew_once(manual=False)
-        return web.json_response(streak_view(result), headers=_NO_STORE)
+        view = streak_view(result)
+        if op in ('renew', 'manual_renew', 'heal', 'heal_reload'):
+            _log.warning('douyin streak op=%s status=%s message=%s', op, view.get('status'), view.get('message'))
+        return web.json_response(view, headers=_NO_STORE)
 
     async def cleanup(_):
         await session.shutdown()
@@ -173,7 +187,40 @@ def build_configured_app(environ: dict[str, str] | None = None) -> web.Applicati
     return create_app(token, session, streak_service=streak_service)
 
 
+async def _run_local_precheck(op: str = 'heal_reload') -> int:
+    """Trigger safe local browser heal/reload via the running relay (shares service lock)."""
+    token = os.environ.get('BOTHEART_DOUYIN_RECOVERY_TOKEN', '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', token):
+        raise ValueError('Configure BOTHEART_DOUYIN_RECOVERY_TOKEN for precheck')
+    headers = {'Authorization': f'Bearer {token}', 'Accept-Encoding': 'identity'}
+    loopback_port = os.environ.get('BOTHEART_DOUYIN_RECOVERY_LOOPBACK_PORT', '').strip()
+    timeout = aiohttp.ClientTimeout(total=30)
+    if loopback_port:
+        port = int(loopback_port)
+        url = f'http://127.0.0.1:{port}/douyin/streak'
+        connector = None
+    else:
+        socket_path = os.environ.get('BOTHEART_DOUYIN_RECOVERY_SOCKET', '').strip() or _default_socket_path()
+        url = 'http://localhost/douyin/streak'
+        connector = aiohttp.UnixConnector(path=socket_path)
+    async with aiohttp.ClientSession(
+        connector=connector, timeout=timeout, trust_env=False,
+        auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(),
+    ) as session:
+        async with session.post(url, json={'op': op}, allow_redirects=False, headers=headers) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                _log.error('douyin precheck HTTP %s: %s', resp.status, body[:200])
+                return 1
+            data = json.loads(body)
+            _log.warning('douyin precheck op=%s status=%s message=%s', op, data.get('status'), data.get('message'))
+            return 0
+
+
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] in ('--precheck', '--heal-reload', '--health'):
+        op = 'health' if sys.argv[1] == '--health' else 'heal_reload'
+        raise SystemExit(asyncio.run(_run_local_precheck(op)))
     app = build_configured_app()
     loopback_port = os.environ.get('BOTHEART_DOUYIN_RECOVERY_LOOPBACK_PORT', '').strip()
     if loopback_port:

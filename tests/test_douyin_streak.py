@@ -306,3 +306,142 @@ async def test_multi_target_respects_not_before_date_and_handles_mixed_states(tm
 
     await svc_tomorrow.renew_once()
     assert cdp.sends == [(_CONV_2, '1')]
+
+
+async def test_multi_target_recovers_missing_owner_sec_uid_via_page_verified_identity_and_partial_retry(tmp_path):
+    due_dec11 = json.dumps({
+        'flame_infos': [{'days': 416, 'start': 1796918400, 'end': 1797004800, 'level': 'gray|normal', 'state': 2}],
+        'update_time_ms': 1796831835991,
+    })
+
+    class SlowOwnerSecCDP(FakeMultiStreakCDP):
+        def __init__(self, convs):
+            super().__init__(convs)
+            self.fail_conv3 = True
+
+        async def evaluate(self, target, expression: str):
+            res = await super().evaluate(target, expression)
+            if isinstance(res, dict) and 'convId' in res:
+                # Target 1 never hydrates opponentUserProfile.owner_sec_uid on first switch.
+                if self.selected == _CONV_1:
+                    res['ownerSecUid'] = ''
+                if self.selected == _CONV_3 and self.fail_conv3:
+                    res['editor'] = None
+            return res
+
+    convs = {
+        _CONV_1: {
+            'title': '示例好友A', 'creatorUid': _OWNER_UID,
+            'peerSecUid': 'peer_1', 'sortOrder': '100', 'consecutiveChatData': due_dec11, 'editorEmpty': True,
+        },
+        _CONV_2: {
+            'title': '示例好友B', 'creatorUid': _PEER_2_UID,
+            'peerSecUid': 'peer_2', 'sortOrder': '200', 'consecutiveChatData': due_dec11, 'editorEmpty': True,
+        },
+        _CONV_3: {
+            'title': '示例好友C', 'creatorUid': _OWNER_UID,
+            'peerSecUid': 'peer_3', 'sortOrder': '300', 'consecutiveChatData': due_dec11, 'editorEmpty': True,
+        },
+    }
+    state_file = tmp_path / 'multi_partial_state.json'
+    targets = [
+        StreakTargetConfig(
+            conv_id=_CONV_1, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_1', display_title='示例好友A', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+        StreakTargetConfig(
+            conv_id=_CONV_2, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_2', display_title='示例好友B', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+        StreakTargetConfig(
+            conv_id=_CONV_3, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_3', display_title='示例好友C', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+    ]
+    cdp = SlowOwnerSecCDP(convs)
+    svc = MultiDouyinStreakService(
+        cdp, targets, state_file=state_file, auto_send_enabled=True,
+        between_targets_s=0, wall=lambda: _TS_DEC11,
+    )
+
+    # First run: _CONV_1 defers (ownerSec empty) -> _CONV_2 verifies owner_sec_me & sends
+    # -> _CONV_3 transiently unavailable -> retry pass sends _CONV_1 using verified owner_sec_me,
+    # while _CONV_3 stays unavailable so overall MUST be 'due' (not 'sent_confirmed').
+    res1 = await svc.renew_once()
+    assert res1['status'] == 'due'
+    assert set(cdp.sends) == {(_CONV_2, '1'), (_CONV_1, '1')}
+
+    # Second run after _CONV_3 recovers: only _CONV_3 is sent (zero duplicates for 1 & 2) and overall completes.
+    cdp.fail_conv3 = False
+    res2 = await svc.renew_once()
+    assert res2['status'] in ('sent_confirmed', 'renewed_confirmed')
+    assert cdp.sends == [(_CONV_2, '1'), (_CONV_1, '1'), (_CONV_3, '1')]
+
+
+async def test_renamed_friend_still_renews_when_unforgeable_ids_match_and_heal_closes_duplicate_tabs(tmp_path):
+    due_dec11 = json.dumps({
+        'flame_infos': [{'days': 416, 'start': 1796918400, 'end': 1797004800, 'level': 'gray|normal', 'state': 2}],
+        'update_time_ms': 1796831835991,
+    })
+
+    class HealableCDP(FakeMultiStreakCDP):
+        def __init__(self, convs):
+            super().__init__(convs)
+            self.targets = [
+                {'id': 'tab-1', 'type': 'page', 'url': 'https://www.douyin.com/chat?isPopup=1', 'webSocketDebuggerUrl': 'ws://127.0.0.1:9224/cdp/page/1'},
+                {'id': 'tab-dup', 'type': 'page', 'url': 'https://www.douyin.com/chat', 'webSocketDebuggerUrl': 'ws://127.0.0.1:9224/cdp/page/2'},
+            ]
+            self.closed: list[str] = []
+            self.reloaded: list[str] = []
+
+        async def close_target(self, target_id: str):
+            self.closed.append(target_id)
+            self.targets = [t for t in self.targets if t.get('id') != target_id]
+
+        async def reload(self, target):
+            self.reloaded.append(str(target))
+
+    convs = {
+        _CONV_1: {
+            'title': '改名后的好友A', 'creatorUid': _OWNER_UID,
+            'peerSecUid': 'peer_1', 'sortOrder': '100', 'consecutiveChatData': due_dec11, 'editorEmpty': True,
+        },
+    }
+    state_file = tmp_path / 'rename_heal.json'
+    targets = [
+        StreakTargetConfig(
+            conv_id=_CONV_1, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_1', display_title='旧名字好友A', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+    ]
+    cdp = HealableCDP(convs)
+    svc = MultiDouyinStreakService(
+        cdp, targets, state_file=state_file, auto_send_enabled=True,
+        between_targets_s=0, wall=lambda: _TS_DEC11,
+    )
+
+    # Duplicate tabs fail closed in health_check and report chat_tabs=2
+    h1 = await svc.health_check()
+    assert h1['status'] == 'unavailable'
+    assert h1['chat_tabs'] == 2
+
+    # heal_browser closes duplicate tab safely (zero messages sent)
+    healed = await svc.heal_browser(force_reload=False)
+    assert cdp.closed == ['tab-dup']
+    assert healed['chat_tabs'] == 1
+    assert cdp.sends == []
+
+    # After heal, renamed friend still renews because all 4 unforgeable IDs match
+    res = await svc.renew_once()
+    assert res['status'] in ('sent_confirmed', 'renewed_confirmed')
+    assert cdp.sends == [(_CONV_1, '1')]
+    assert '改名' in res['message'] and '改名后的好友A' in res['message']
+
+    # Health check now reports unreplied_targets (since _RENEWED_CHAT_DATA is Dec 10, still gray on Dec 11)
+    h2 = await svc.health_check()
+    assert h2['chat_tabs'] == 1
+    assert len(h2['unreplied_targets']) == 1

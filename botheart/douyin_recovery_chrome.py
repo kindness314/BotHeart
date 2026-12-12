@@ -468,6 +468,26 @@ class AiohttpCDPClient:
                         break
         raise OSError('CDP closed during Target.createTarget')
 
+    async def close_target(self, target_id: str) -> None:
+        if not target_id:
+            return
+        async with aiohttp.ClientSession(timeout=self._timeout, trust_env=False,
+                                         cookie_jar=aiohttp.DummyCookieJar()) as session:
+            browser_ws = await self._browser_ws_url(session)
+            async with session.ws_connect(browser_ws, max_msg_size=4 * 1024 * 1024) as ws:
+                await ws.send_json({
+                    'id': 1,
+                    'method': 'Target.closeTarget',
+                    'params': {'targetId': target_id},
+                })
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        payload = json.loads(msg.data)
+                        if payload.get('id') == 1:
+                            return
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+
     async def clear_and_type(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
         """Click an input at viewport CSS coordinates, clear existing value, and insert text."""
         await self._send_cdp_commands(target, [
@@ -549,23 +569,63 @@ class AiohttpCDPClient:
         await self._send_cdp_commands(target, commands)
 
 
-def resolve_douyin_chat_target(targets: list[dict[str, Any]]) -> str | CDPTargetRef | None:
-    """Return the unique Douyin /chat target, failing closed on zero or multiple matches."""
-    matches: list[str | CDPTargetRef] = []
+def list_douyin_chat_targets(targets: list[dict[str, Any]]) -> list[tuple[str, str | CDPTargetRef]]:
+    """Return all matching Douyin /chat page targets as (target_id, ref)."""
+    matches: list[tuple[str, str | CDPTargetRef]] = []
     for target in targets:
         if not isinstance(target, dict) or target.get('type') != 'page':
             continue
         if not _is_douyin_chat_url(str(target.get('url') or '')):
             continue
+        tid = str(target.get('id') or '')
         direct_ws = target.get('webSocketDebuggerUrl')
         if isinstance(direct_ws, str) and direct_ws:
-            matches.append(direct_ws)
+            matches.append((tid, direct_ws))
             continue
         browser_ws = target.get('_browserWsUrl')
-        target_id = target.get('id')
-        if isinstance(browser_ws, str) and browser_ws and isinstance(target_id, str) and target_id:
-            matches.append(CDPTargetRef(ws_url=browser_ws, target_id=target_id))
-    return matches[0] if len(matches) == 1 else None
+        if isinstance(browser_ws, str) and browser_ws and tid:
+            matches.append((tid, CDPTargetRef(ws_url=browser_ws, target_id=tid)))
+    return matches
+
+
+def resolve_douyin_chat_target(targets: list[dict[str, Any]]) -> str | CDPTargetRef | None:
+    """Return the unique Douyin /chat target, failing closed on zero or multiple matches."""
+    matches = list_douyin_chat_targets(targets)
+    return matches[0][1] if len(matches) == 1 else None
+
+
+async def heal_douyin_chat_targets(cdp: Any, *, force_reload: bool = False) -> dict[str, Any]:
+    """Safely heal duplicate, missing, or stale Douyin /chat tabs without ever signing out or sending."""
+    targets = await cdp.list_targets()
+    matches = list_douyin_chat_targets(targets)
+    closed_duplicates = 0
+    created_tab = False
+    reloaded = False
+
+    if len(matches) > 1 and hasattr(cdp, 'close_target'):
+        for tid, _ in matches[1:]:
+            if tid:
+                try:
+                    await cdp.close_target(tid)
+                    closed_duplicates += 1
+                except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+                    pass
+    elif len(matches) == 0 and hasattr(cdp, 'create_target'):
+        await cdp.create_target('https://www.douyin.com/chat?isPopup=1')
+        created_tab = True
+
+    if force_reload and len(matches) >= 1 and hasattr(cdp, 'reload'):
+        await cdp.reload(matches[0][1])
+        reloaded = True
+
+    healed = bool(closed_duplicates or created_tab or reloaded)
+    return {
+        'healed': healed,
+        'chat_tabs_before': len(matches),
+        'closed_duplicates': closed_duplicates,
+        'created_tab': created_tab,
+        'reloaded': reloaded,
+    }
 
 
 class ChromeDouyinBrowser:

@@ -84,7 +84,7 @@ class PluginContext:
         history_segments = list(getattr(response, "segments", []))
         confirmed = "".join(s.data.get("text", "") for s in history_segments if s.type == SegmentType.TEXT)
         if not confirmed:
-            return
+            raise PluginSendError("插件消息未送达或未取得确认正文")
         if self.msg is not None and self.msg.channel.key() == channel.key():
             target = {"id": self.msg.msg_id, "sender_id": self.msg.sender_id, "sender_name": self.msg.sender_name}
             history_segments = [s for s in history_segments if s.type != SegmentType.REPLY]

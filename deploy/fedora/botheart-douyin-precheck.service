@@ -1,0 +1,16 @@
+[Unit]
+Description=BotHeart Douyin Daily Pre-Check and Tab Refresh (08:50)
+After=botheart-douyin-relay.service
+Wants=botheart-douyin-relay.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/botheart
+EnvironmentFile=%h/.config/botheart-douyin/relay.env
+ExecStart=%h/botheart/.venv/bin/python -B -m botheart.douyin_recovery_relay --precheck
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/botheart %h/.config/botheart-douyin
+UMask=0077
