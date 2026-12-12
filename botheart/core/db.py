@@ -821,6 +821,9 @@ class DB:
             ('messages', {'archived', 'role', 'ts'},
              'CREATE INDEX IF NOT EXISTS idx_messages_archived_role_ts '
              'ON messages(archived, role, ts)'),
+            ('messages', {'consolidated_at', 'ts'},
+             'CREATE INDEX IF NOT EXISTS idx_messages_pending_consolidation '
+             'ON messages(ts, id) WHERE consolidated_at=0'),
             ('scheduled_tasks', {'status', 'run_at'},
              'CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due '
              'ON scheduled_tasks(status, run_at)'),

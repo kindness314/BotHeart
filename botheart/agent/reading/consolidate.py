@@ -417,12 +417,16 @@ async def scan(db: QueryableDB) -> ConsolidationReport:
         "SELECT id, work_id, viewpoint_a, viewpoint_b, nature, handling FROM reading_tensions"
         " ORDER BY created_at ASC, id ASC"
     )
-    tension_groups, _ = _group(tensions, _KIND_TENSION, _tension_identity)
+    tension_groups, tension_mapping = _group(tensions, _KIND_TENSION, _tension_identity)
     candidates = await db.query(
         "SELECT id, support_viewpoints FROM reading_candidates ORDER BY id ASC"
     )
-    alive = {str(row["id"]) for row in viewpoints} - set(mapping)
-    repoints, warnings = _plan_candidates(candidates, mapping, alive)
+    combined_mapping = {**mapping, **tension_mapping}
+    alive = (
+        ({str(row["id"]) for row in viewpoints} | {str(row["id"]) for row in tensions})
+        - set(combined_mapping)
+    )
+    repoints, warnings = _plan_candidates(candidates, combined_mapping, alive)
     return ConsolidationReport(
         dry_run=True,
         scanned_viewpoints=len(viewpoints),

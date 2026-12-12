@@ -490,17 +490,19 @@ class PanelProxy:
             return not (digits.isdigit() and int(digits) == 0)
         return "chunked" in request.headers.get("transfer-encoding", "").lower()
 
-    async def _body(self, request: Request) -> AsyncIterator[bytes]:
-        """边读边发，上传大文件也不整包进内存。"""
+    async def _body(self, request: Request, completed: list[bool]) -> AsyncIterator[bytes]:
+        """边读边发，上传大文件也不整包进内存；正常读完才置 completed[0]=True。"""
         async for chunk in request.stream():
             if chunk:
                 yield chunk
+        completed[0] = True
 
     async def _finish_upstream(
         self,
         upstream: aiohttp.ClientResponse,
         writer: asyncio.Task | None,
         body: AsyncIterator[bytes] | None,
+        body_completed: list[bool],
     ) -> None:
         """响应阶段收尾：还连接；请求体没发完就掐断上传（不排空剩余 body）。
 
@@ -515,7 +517,8 @@ class PanelProxy:
             writer.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.wait({writer}, timeout=UPLOAD_ABORT_TIMEOUT)
-        complete = body is None or _uploaded(writer)
+        # aiohttp 上传完成后会清空 upstream._writer=None，结合 body_completed 保留 keep-alive 连接复用
+        complete = body is None or _uploaded(writer) or (writer is None and body_completed[0])
         with contextlib.suppress(Exception):
             # 响应体没读完（客户端中途断开）也不能回池：连接上还挂着未消费的 payload。
             if complete and upstream.content.at_eof():
@@ -544,8 +547,9 @@ class PanelProxy:
             return JSONResponse(
                 {"detail": "面板代理尚未就绪（上游会话未建立）"}, status_code=503
             )
+        body_completed = [False]
         body: AsyncIterator[bytes] | None = (
-            self._body(request) if self._has_body(request) else None
+            self._body(request, body_completed) if self._has_body(request) else None
         )
         try:
             upstream = await session.request(
@@ -576,7 +580,7 @@ class PanelProxy:
             headers,
             self._stream(upstream),
             upload_writer=writer,
-            finish=lambda: self._finish_upstream(upstream, writer, body),
+            finish=lambda: self._finish_upstream(upstream, writer, body, body_completed),
         )
 
     async def _stream(self, upstream: aiohttp.ClientResponse) -> AsyncIterator[bytes]:

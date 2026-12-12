@@ -72,7 +72,7 @@ class VectorStore:
         self._initializing = True
         client: AsyncQdrantClient | None = None
         try:
-            client = AsyncQdrantClient(url=self.url, timeout=_QDRANT_TIMEOUT)
+            client = AsyncQdrantClient(url=self.url, timeout=_QDRANT_TIMEOUT, check_compatibility=False)
             collections = await asyncio.wait_for(client.get_collections(), timeout=_QDRANT_TIMEOUT)
             probe = await asyncio.wait_for(self.embed_fn(["记忆维度探针"]), timeout=self.probe_timeout)
             dim = len(probe[0]) if probe else 0

@@ -496,7 +496,7 @@
       },
     },
     guardrails: {
-      kind: "gate", period: 9200, still: 0.62,
+      kind: "shield", period: 9200, still: 0.62,
       at: function (u) {
         /* 沿用配置门形运动，以横向展开、偏置轨道区分页身份；不代表真实门禁状态。 */
         var open = 0.5 - 0.5 * Math.cos(TAU * u);
@@ -702,7 +702,7 @@
   }
 
   /* 中景（0.58 速）：地平线、数据路径与地面、真实活跃日期刻度、段间校准点。 */
-  function drawMid(ctx, W, H, horizon, world, state, companion, warm, now) {
+  function drawMid(ctx, W, H, horizon, world, state, companion, warm, now, dt) {
     var shift = -(world.x || 0) * W * 0.58;
     var span = SLOT_COUNT * W;
     var line = mix(MACHINE, WARM, warm * 0.6);
@@ -767,7 +767,7 @@
         ctx.stroke();
       }
 
-      var phase = (now * 0.00004) % 1;
+      var phase = dt === 0 ? 0.25 : ((now * 0.00004) % 1);
       for (var i = 0; i < 7; i++) {
         var u = (phase + i / 7) % 1;
         var wx = -W * 0.4 + u * span * 1.2;
@@ -1882,7 +1882,7 @@
 
     drawSky(ctx, W, H, runtime.horizon, runtime.warm);
     drawFar(ctx, W, H, runtime.horizon, runtime.frontier, runtime.warm);
-    drawMid(ctx, W, H, runtime.horizon, runtime.frontier, runtime.state, runtime.companion, runtime.warm, runtime.now);
+    drawMid(ctx, W, H, runtime.horizon, runtime.frontier, runtime.state, runtime.companion, runtime.warm, runtime.now, runtime.dt);
     for (var slot = 0; slot < SLOT_COUNT; slot++) drawStage(ctx, runtime, slot);
     /* 红蓝两点是每一屏背景的主体：它不属于任何槽，换页只换运动路径。 */
     drawPagePoints(ctx, runtime);

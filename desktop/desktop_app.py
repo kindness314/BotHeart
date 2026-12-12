@@ -95,9 +95,10 @@ def backend_ready(timeout: float) -> bool:
     import urllib.error
 
     deadline = time.time() + timeout
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(f"{PANEL_URL}/api/status", timeout=2) as resp:
+            with opener.open(f"{PANEL_URL}/api/status", timeout=2) as resp:
                 if resp.status < 500:
                     return True
         except urllib.error.HTTPError as exc:
@@ -269,7 +270,7 @@ def main() -> int:
                 show_startup_error("远程服务不可用，请检查 SSH 隧道和服务器状态。")
                 return 1
             panel_url = proxy.url
-            token = os.environ.get("BOTHEART_API_TOKEN", "").strip() or read_token()
+            token = os.environ.pop("BOTHEART_API_TOKEN", "").strip() or read_token()
         elif direct_url:
             panel_url = direct_url
             token = read_token()

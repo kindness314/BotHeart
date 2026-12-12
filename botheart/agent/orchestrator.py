@@ -991,7 +991,11 @@ class AgentOrchestrator:
             "confidence": e.confidence,
             "content": redact_secrets(e.content),
         }, ensure_ascii=False) for e in unique_recalls.values()]
+        is_owner_private, owner_channels, emo_key = await self._resolve_owner_private_channels(msg, person)
+        rel_channel = emo_key if (is_owner_private and emo_key) else msg.channel.key()
         profile_ctx = await self.person_profiles.context(person.id, msg.channel.key()) if person.id != "global" else ""
+        if not profile_ctx and person.id != "global" and rel_channel != msg.channel.key():
+            profile_ctx = await self.person_profiles.context(person.id, rel_channel)
         self_context = await self.autobiography.context(person.id, msg.channel.key())
         work_snap = await self.workbench.turn_snapshot(person.id, msg.channel.key())
         work_context = work_snap["context"]
@@ -1019,13 +1023,12 @@ class AgentOrchestrator:
 
         # 4. 静态 + 准静态 system prompt 前缀（跨轮字节级稳定，覆盖 system + 多轮历史前缀缓存）
         card = self.persona.get()
-        is_owner_private, owner_channels, emo_key = await self._resolve_owner_private_channels(msg, person)
         if hasattr(self.emotion, "_load"):
             await self.emotion._load(emo_key)
         emo = self.emotion.get_state(emo_key)
         now_str = clock.format_current_time_block(now_dt, last_msg_ts=last_history_ts or None)
         growth_context = await self._growth_context(
-            msg.channel.key(), person.id, query_text=msg.raw_text or "", record_turn=True
+            rel_channel, person.id, query_text=msg.raw_text or "", record_turn=True
         )
         reading_context = await self._reading_context(msg.channel)
         reading_notes = await self._reading_notes(msg.channel)
@@ -1122,7 +1125,12 @@ class AgentOrchestrator:
         if tools and current_message_source:
             turn_blocks.append(f"本轮用户原话的已保存来源 ID：{current_message_source}")
         turn_blocks.append(NATURAL_VOICE_ANCHOR)
-        sys_msg = {"role": "system", "content": system + "\n\n" + "\n\n".join(turn_blocks)}
+        # 动态段插在多轮历史之后、本轮 user 消息之前，保证 [sys_msg, *history] 跨轮字节级稳定以命中 KV Prefix Cache
+        turn_ctx_msg = {"role": "system", "content": "\n\n".join(turn_blocks)}
+        if messages and messages[-1].get("role") == "user":
+            messages.insert(-1, turn_ctx_msg)
+        else:
+            messages.append(turn_ctx_msg)
 
         # 5. 流式 + 工具循环
         all_content: list[str] = []

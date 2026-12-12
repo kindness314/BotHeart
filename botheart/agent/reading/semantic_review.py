@@ -315,6 +315,7 @@ async def review_candidates(
         raw = await llm.chat(
             build_review_messages(foundations=foundations, candidates=batch),
             session_id=session_id,
+            thinking_disabled=True,
         )
     except Exception as exc:  # 网络/鉴权/超时都按「评审不可用」处理，候选全部待审
         log.warning("语义评审调用失败：%s", exc)

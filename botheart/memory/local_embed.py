@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+from pathlib import Path
 from typing import Any
+
+from botheart.config import settings
 
 log = logging.getLogger(__name__)
 
@@ -27,12 +31,15 @@ class LocalEmbedder:
         self._embedder: Any = None
         self.available = False
         self._lock = asyncio.Lock()
+        self._infer_lock = threading.Lock()
         self._last_failed_at: float = 0.0
 
     def _init_sync(self) -> Any:
         from fastembed import TextEmbedding
 
-        return TextEmbedding(model_name=self.model_name)
+        cache_dir = Path(settings.data_dir) / "fastembed_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return TextEmbedding(model_name=self.model_name, cache_dir=str(cache_dir))
 
     async def _ensure(self) -> bool:
         """异步惰性初始化 fastembed；在工作线程加载模型，失败后带冷却降级。"""
@@ -67,9 +74,10 @@ class LocalEmbedder:
         if not await self._ensure():
             return None
         try:
-            return await asyncio.to_thread(
-                lambda: [v.tolist() for v in self._embedder.embed(texts)]
-            )
+            def _run() -> list[list[float]]:
+                with self._infer_lock:
+                    return [v.tolist() for v in self._embedder.embed(texts)]
+            return await asyncio.to_thread(_run)
         except Exception:
             log.warning("本地嵌入调用失败，降级 SQLite", exc_info=True)
             return None

@@ -73,12 +73,14 @@ async def test_prompt_prefix_stable_across_turns_and_cached_tokens_recorded(tmp_
         assert len(captured_messages) == 2
         sys1 = captured_messages[0][0]["content"]
         sys2 = captured_messages[1][0]["content"]
-        # 静态 + 准静态前缀（# 当前状态 之前）必须字节级一致以最大化 KV Prefix Cache 命中
-        prefix1, tail1 = sys1.split("\n\n# 当前状态\n", 1)
-        prefix2, tail2 = sys2.split("\n\n# 当前状态\n", 1)
-        assert prefix1 == prefix2
-        assert "# 当前时间" in tail1 and "# 当前时间" in tail2
-        assert "# 当前时间" not in prefix1
+        # 静态 + 准静态 system 前缀必须跨轮 100% 字节级一致，动态段后置在多轮历史之后以命中全量 KV Prefix Cache
+        assert sys1 == sys2
+        assert "# 当前时间" not in sys1
+        assert "# 当前状态" not in sys1
+        turn_ctx1 = captured_messages[0][-2]
+        turn_ctx2 = captured_messages[1][-2]
+        assert turn_ctx1["role"] == "system" and "# 当前时间" in turn_ctx1["content"]
+        assert turn_ctx2["role"] == "system" and "# 当前时间" in turn_ctx2["content"]
         # 最新 user 消息正文保持纯净
         assert captured_messages[0][-1] == {"role": "user", "content": "第一轮测试消息"}
         assert captured_messages[1][-1] == {"role": "user", "content": "第二轮测试消息"}

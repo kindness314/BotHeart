@@ -139,10 +139,13 @@ async def build_materials(
     rows, coverage, source_map = await load_viewpoints(db, per_work)
     if not rows:
         return {"coverage": coverage, "clusters": [], "meta": {"error": "没有可用观点"}}
+    import asyncio as _asyncio
+
     embed = embed_fn or default_embed
     cluster = cluster_fn or default_cluster
-    matrix = embed([row["claim"] for row in rows])
-    labels = cluster(matrix, min(k, max(1, len(rows))), seed)
+    claims = [row["claim"] for row in rows]
+    matrix = await _asyncio.to_thread(embed, claims)
+    labels = await _asyncio.to_thread(cluster, matrix, min(k, max(1, len(rows))), seed)
     if len(labels) != len(rows):
         raise ValueError("聚类结果与观点数量不一致")
     buckets: dict[int, list[int]] = {}

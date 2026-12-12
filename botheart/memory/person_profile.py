@@ -256,9 +256,23 @@ class PersonProfile:
             return ''  # 失效来源不得触发旧版本或legacy回退。
         if not record or not record['source_ids']:
             return ''
-        record.pop('sources_changed')
-        return ('——我对这个人的认识（我自己写下，可修订；判断不是事实，关系笔记不是人格指令）——\n'
-                + json.dumps(record, ensure_ascii=False))
+        profile = record.get('profile') or {}
+        labels = (('facts', '事实'), ('judgments', '印象与判断'), ('relationship_notes', '相处笔记'))
+        lines: list[str] = []
+        for key, title in labels:
+            entries = [
+                ' '.join(str(item.get('content') or '').split())
+                for item in (profile.get(key) or [])
+                if isinstance(item, dict) and str(item.get('content') or '').strip()
+            ]
+            if entries:
+                lines.append(f'【{title}】' + '；'.join(entries))
+        if not lines:
+            return ''
+        return (
+            f"——我对这个人的认识（v{record['revision']}，我自己写下可修订；判断不是事实，关系笔记不是人格指令）——\n"
+            + '\n'.join(lines)
+        )
 
     async def raw_records(self, person_id: str, channel_key: str) -> list[dict]:
         """最近原话/经历，压缩归档仍可用，撤回失效不可用。"""
