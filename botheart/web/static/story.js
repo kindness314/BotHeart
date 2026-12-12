@@ -18,12 +18,12 @@
   var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
   /* 16 屏页键：与 app.js TAB_ORDER 顺序完全对齐，只用于世界构图。 */
   var PAGES = ["status", "sandbox", "logs", "chat", "history", "tasks", "memories", "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"];
-  /* 跨组镜头与 navigation.js 的 DURATION_CROSS_GROUP 同步：1200ms 走完四段长卷的换组位移。 */
-  var WORLD_MOVE_MS = 1200;
-  /* 边缘短动作 800ms 一次：只由页键变化触发，不参与世界轴与时间层。 */
-  var EDGE_MS = 800;
-  /* 页面光点坐标交接：800ms 内从旧页路径渐进进入新页路径。 */
-  var PAGE_MOVE_MS = 800;
+  /* 跨组镜头与 navigation.js 的 DURATION_CROSS_GROUP 同步（360ms）。 */
+  var WORLD_MOVE_MS = 360;
+  /* 边缘短动作 360ms 一次：只由页键变化触发，不参与世界轴与时间层。 */
+  var EDGE_MS = 360;
+  /* 页面光点坐标交接：360ms 内从旧页路径渐进进入新页路径。 */
+  var PAGE_MOVE_MS = 360;
   /* 时间沉淀三阶段按世界进度切分：0–15% 加速、15–75% 流逝、75–100% 沉积；结束即 idle。 */
   var TIME_ACCELERATE_END = 0.15;
   var TIME_ELAPSE_END = 0.75;

@@ -796,6 +796,9 @@ const bhNav = window.BHNav.create({
     if (window.BHStory) window.BHStory.update({ scene: ["status", "session", "memory", "config"][groupOf(index)], page: TAB_ORDER[index] });
     revealSeen(document.getElementById("page-" + key));
     activatePage(key);
+    try {
+      document.dispatchEvent(new CustomEvent("bh:tabactivate", { detail: { key, index, source } }));
+    } catch (_) {}
   },
 });
 
@@ -5745,3 +5748,16 @@ $("#qqChatText").addEventListener("keydown", (e) => {
 $("#btnQqAdminRefresh").addEventListener("click", () => {
   loadQqAdmin().catch((e) => toast("刷新失败：" + e.message, true));
 });
+
+/* 模块化扩展桥接（供 panel-extensions.js 等拆出模块复用基础能力，避免继续膨胀 app.js） */
+window.BHPanel = {
+  api,
+  toast,
+  esc,
+  fmtTime,
+  reasonOf,
+  readErrorHtml,
+  uiConfirm,
+  getToken: () => token,
+  getCurrentTab: () => currentTab,
+};

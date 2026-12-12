@@ -6,11 +6,12 @@
   <title>BotHeart 管理面板</title>
   <link rel="preload" href="/static/fonts/cinzel-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/static/fonts/jetbrainsmono-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/static/style.css?v=ui-20261210-v5">
-  <script src="/static/navigation.js?v=ui-20261210-v5" defer></script>
-  <script src="/static/story-art.js?v=ui-20261210-v5" defer></script>
-  <script src="/static/story.js?v=ui-20261210-v5" defer></script>
-  <script src="/static/app.js?v=ui-20261210-v5" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=ui-20261212-d7">
+  <script src="/static/navigation.js?v=ui-20261212-d7" defer></script>
+  <script src="/static/story-art.js?v=ui-20261212-d7" defer></script>
+  <script src="/static/story.js?v=ui-20261212-d7" defer></script>
+  <script src="/static/app.js?v=ui-20261212-d7" defer></script>
+  <script src="/static/panel-extensions.js?v=ui-20261212-d7" defer></script>
 </head>
 <body>
   <div class="bg-layers" id="bg">
@@ -99,6 +100,47 @@
       <div class="diag rv" id="statusDiag" aria-hidden="true"></div>
       <div class="usage" id="statusUsage"></div>
       <div class="card" id="statusExtra"></div>
+
+      <!-- D7 模块化扩展卡片：自我演进 / 伴侣设备 / 运维备份与中继健康 -->
+      <div class="card rv" id="extEvolutionCard">
+        <div class="row">
+          <h3>自我演进与里程碑</h3>
+          <button id="btnExtEvoRefresh" class="btn btn-sm" type="button">刷新</button>
+        </div>
+        <div id="extEvoBody" role="status" aria-live="polite"><p class="hint">正在读取自我演进状态…</p></div>
+        <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap;">
+          <input type="text" id="extEvoSummary" placeholder="记录一条人话成长里程碑，例如：伴侣 App 支持流式回复与停止生成" style="flex:1;min-width:220px;">
+          <select id="extEvoCategory" style="width:auto;">
+            <option value="capability">新能力</option>
+            <option value="communication">表达优化</option>
+            <option value="reliability">稳定性</option>
+            <option value="relationship">相处默契</option>
+          </select>
+          <button id="btnExtEvoAdd" class="btn btn-primary btn-sm" type="button">登记里程碑</button>
+        </div>
+      </div>
+
+      <div class="card rv" id="extDevicesCard">
+        <div class="row">
+          <h3>已配对伴侣设备</h3>
+          <button id="btnExtDevRefresh" class="btn btn-sm" type="button">刷新</button>
+        </div>
+        <p class="hint">每台 Android 伴侣设备独立持令牌；撤销后对应设备立即失效，可在 QQ 发送 /配对手机 重新配对。</p>
+        <div id="extDevBody" role="status" aria-live="polite"><p class="hint">正在读取配对设备…</p></div>
+      </div>
+
+      <div class="card rv" id="extOpsCard">
+        <div class="row">
+          <h3>运维健康与一键备份</h3>
+          <div class="row" style="gap:8px;">
+            <button id="btnExtBackupNow" class="btn btn-sm" type="button">服务端立即备份</button>
+            <button id="btnExtSqliteDownload" class="btn btn-sm" type="button">下载 SQLite 快照</button>
+            <button id="btnExtQqbotReload" class="btn btn-sm" type="button">重载 QQBot</button>
+            <button id="btnExtOpsRefresh" class="btn btn-sm" type="button">刷新</button>
+          </div>
+        </div>
+        <div id="extOpsBody" role="status" aria-live="polite"><p class="hint">正在读取中继与适配器健康状态…</p></div>
+      </div>
     </div></section>
 
     <!-- 沙盒 -->
@@ -449,6 +491,15 @@
         </div>
         <div id="growthList" class="growth-list"><p class="hint">正在读取成长记录…</p></div>
         <button id="btnGrowthMore" class="btn hidden" type="button">加载更多</button>
+      </div>
+
+      <div class="card rv" id="extPersonaRevCard">
+        <div class="row">
+          <h3>人设修订提案审批</h3>
+          <button id="btnExtRevRefresh" class="btn btn-sm" type="button">刷新</button>
+        </div>
+        <p class="hint">所有待审修订均需人工显式批准后才会落盘并广播；驳回会保留历史审计记录。</p>
+        <div id="extRevBody" role="status" aria-live="polite"><p class="hint">正在读取人设修订记录…</p></div>
       </div>
     </div></section>
 

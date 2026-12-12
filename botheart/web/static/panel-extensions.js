@@ -1,0 +1,316 @@
+"use strict";
+
+/* BotHeart 面板模块化扩展域（D7）：
+ * - SelfEvolution 自我演进状态与里程碑登记
+ * - 已配对伴侣设备查看与单独撤销
+ * - 运维健康（QQBot / NapCat）与服务端备份 / SQLite 快照下载
+ * - 人设修订提案审批（批准 / 驳回，409 冲突自动刷新且不重试写）
+ */
+(function () {
+  function P() { return window.BHPanel; }
+  const $ = (sel) => document.querySelector(sel);
+
+  let evoSeq = 0;
+  let devSeq = 0;
+  let opsSeq = 0;
+  let revSeq = 0;
+
+  async function loadEvolution() {
+    const box = $("#extEvoBody");
+    if (!box || !P()) return;
+    const seq = ++evoSeq;
+    box.innerHTML = "<p class='hint'>正在读取自我演进状态…</p>";
+    try {
+      const data = await P().api("/api/evolution");
+      if (seq !== evoSeq) return;
+      const fluency = data.fluency || {};
+      const growth = data.growth || {};
+      const milestones = Array.isArray(data.recent_milestones) ? data.recent_milestones : [];
+      const felt = String(data.felt || "").trim();
+      const statsHtml =
+        "<div class='row' style='gap:16px;flex-wrap:wrap;margin-bottom:8px;'>" +
+        "<span>自然度均分：<b>" + P().esc(fluency.avg_score != null ? Number(fluency.avg_score).toFixed(2) : "—") + "</b></span>" +
+        "<span>近期评估样本：<b>" + P().esc(fluency.samples != null ? fluency.samples : "—") + "</b></span>" +
+        "<span>生效成长认识：<b>" + P().esc(growth.active != null ? growth.active : "—") + "</b></span>" +
+        "<span>待审候选：<b>" + P().esc(growth.candidate != null ? growth.candidate : "—") + "</b></span>" +
+        "</div>";
+      const feltHtml = felt ? "<p class='hint' style='white-space:pre-line;margin-bottom:8px;'>" + P().esc(felt) + "</p>" : "";
+      const listHtml = milestones.length
+        ? "<ul style='margin:0;padding-left:18px;display:grid;gap:6px;'>" +
+          milestones.slice(0, 8).map((m) =>
+            "<li><span class='badge'>" + P().esc(m.category || "成长") + "</span> " +
+            P().esc(m.summary || "") +
+            " <span class='hint'>(" + P().esc(P().fmtTime(m.created_at)) + ")</span></li>"
+          ).join("") + "</ul>"
+        : "<p class='hint'>还没有登记过成长里程碑。</p>";
+      box.innerHTML = statsHtml + feltHtml + listHtml;
+    } catch (e) {
+      if (seq !== evoSeq) return;
+      box.innerHTML = P().readErrorHtml(P().reasonOf(e));
+    }
+  }
+
+  async function addMilestone() {
+    if (!P()) return;
+    const input = $("#extEvoSummary");
+    const cat = $("#extEvoCategory");
+    const btn = $("#btnExtEvoAdd");
+    const summary = (input?.value || "").trim();
+    if (!summary) {
+      P().toast("请先输入里程碑内容", true);
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await P().api("/api/evolution/milestones", {
+        method: "POST",
+        body: { summary, category: cat?.value || "capability" },
+      });
+      input.value = "";
+      P().toast("成长里程碑已登记");
+      await loadEvolution();
+    } catch (e) {
+      P().toast("登记失败：" + P().reasonOf(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function loadDevices() {
+    const box = $("#extDevBody");
+    if (!box || !P()) return;
+    const seq = ++devSeq;
+    box.innerHTML = "<p class='hint'>正在读取配对设备…</p>";
+    try {
+      const data = await P().api("/api/companion/devices");
+      if (seq !== devSeq) return;
+      const list = Array.isArray(data.devices) ? data.devices : [];
+      if (!list.length) {
+        box.innerHTML = "<p class='hint'>当前没有已配对的伴侣设备。</p>";
+        return;
+      }
+      box.innerHTML = list.map((d) =>
+        "<div class='row' style='justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line);gap:10px;flex-wrap:wrap;'>" +
+        "<div><b>" + P().esc(d.label || d.id || "伴侣设备") + "</b>" +
+        " <span class='hint'>(" + P().esc(d.platform || "") + ":" + P().esc(d.account || "") + ")</span>" +
+        "<div class='hint'>配对：" + P().esc(P().fmtTime(d.created_at)) + " · 最近活跃：" + P().esc(P().fmtTime(d.last_seen_at)) + "</div></div>" +
+        "<button type='button' class='btn btn-sm' data-revoke-device='" + P().esc(d.id) + "'>撤销授权</button>" +
+        "</div>"
+      ).join("");
+      box.querySelectorAll("[data-revoke-device]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-revoke-device");
+          const ok = await P().uiConfirm("确定撤销该伴侣设备的授权吗？撤销后手机端需重新配对。", {
+            title: "撤销伴侣设备",
+            okText: "撤销授权",
+          });
+          if (!ok) return;
+          btn.disabled = true;
+          try {
+            await P().api("/api/companion/devices/" + encodeURIComponent(id), { method: "DELETE" });
+            P().toast("设备授权已撤销");
+            await loadDevices();
+          } catch (e) {
+            P().toast("撤销失败：" + P().reasonOf(e), true);
+            btn.disabled = false;
+          }
+        });
+      });
+    } catch (e) {
+      if (seq !== devSeq) return;
+      box.innerHTML = P().readErrorHtml(P().reasonOf(e));
+    }
+  }
+
+  async function loadOps() {
+    const box = $("#extOpsBody");
+    if (!box || !P()) return;
+    const seq = ++opsSeq;
+    box.innerHTML = "<p class='hint'>正在读取适配器与备份状态…</p>";
+    const [qqbotRes, napcatRes] = await Promise.allSettled([
+      P().api("/api/qqbot/status"),
+      P().api("/api/napcat/status"),
+    ]);
+    if (seq !== opsSeq) return;
+    const parts = [];
+    if (qqbotRes.status === "fulfilled") {
+      const q = qqbotRes.value || {};
+      const state = q.connected ? "在线" : (q.enabled === false ? "未启用" : "未连接");
+      parts.push("<div><b>QQ 官方 Bot</b>：" + P().esc(state) + (q.bot_name ? "（" + P().esc(q.bot_name) + "）" : "") + "</div>");
+    } else {
+      parts.push("<div class='error-state'>QQ 官方 Bot：读取失败（" + P().esc(P().reasonOf(qqbotRes.reason)) + "）</div>");
+    }
+    if (napcatRes.status === "fulfilled") {
+      const n = napcatRes.value || {};
+      const state = n.connected || n.running ? "运行中" : "未运行/未启用";
+      parts.push("<div><b>NapCat</b>：" + P().esc(state) + "</div>");
+    } else {
+      parts.push("<div class='error-state'>NapCat：读取失败（" + P().esc(P().reasonOf(napcatRes.reason)) + "）</div>");
+    }
+    box.innerHTML = "<div style='display:grid;gap:6px;'>" + parts.join("") + "</div>";
+  }
+
+  async function triggerServerBackup() {
+    if (!P()) return;
+    const btn = $("#btnExtBackupNow");
+    btn.disabled = true;
+    try {
+      const res = await P().api("/api/backup", { method: "POST" });
+      P().toast("服务端备份完成" + (res?.path ? "：" + res.path : ""));
+    } catch (e) {
+      P().toast("服务端备份失败：" + P().reasonOf(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function downloadSqliteSnapshot() {
+    if (!P()) return;
+    const btn = $("#btnExtSqliteDownload");
+    btn.disabled = true;
+    try {
+      const headers = {};
+      const tok = P().getToken();
+      if (tok) headers["Authorization"] = "Bearer " + tok;
+      const resp = await fetch("/api/export/sqlite", { headers });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "botheart-snapshot-" + new Date().toISOString().slice(0, 10) + ".db";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      P().toast("已开始下载 SQLite 快照");
+    } catch (e) {
+      P().toast("下载失败：" + P().reasonOf(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function reloadQqbot() {
+    if (!P()) return;
+    const ok = await P().uiConfirm("确定重载 QQ 官方 Bot 连接吗？重连期间消息会有短暂中断。", {
+      title: "重载 QQBot",
+      okText: "立即重载",
+    });
+    if (!ok) return;
+    const btn = $("#btnExtQqbotReload");
+    btn.disabled = true;
+    try {
+      await P().api("/api/qqbot/reload", { method: "POST" });
+      P().toast("QQBot 已触发重载");
+      await loadOps();
+    } catch (e) {
+      P().toast("重载失败：" + P().reasonOf(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function loadPersonaRevisions() {
+    const box = $("#extRevBody");
+    if (!box || !P()) return;
+    const seq = ++revSeq;
+    box.innerHTML = "<p class='hint'>正在读取人设修订记录…</p>";
+    try {
+      const data = await P().api("/api/persona/revisions?limit=15");
+      if (seq !== revSeq) return;
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (!items.length) {
+        box.innerHTML = "<p class='hint'>暂无人设修订提案。</p>";
+        return;
+      }
+      const statusText = { pending: "待审", approved: "已生效", rejected: "已驳回", archived: "已归档" };
+      box.innerHTML = items.map((item) => {
+        const pending = item.status === "pending";
+        const actions = pending
+          ? "<div class='row' style='gap:8px;'>" +
+            "<button type='button' class='btn btn-primary btn-sm' data-rev-act='approved' data-rev-id='" + P().esc(item.id) + "' data-rev-exp='" + P().esc(item.expected_revision ?? "") + "'>批准生效</button>" +
+            "<button type='button' class='btn btn-sm' data-rev-act='rejected' data-rev-id='" + P().esc(item.id) + "' data-rev-exp='" + P().esc(item.expected_revision ?? "") + "'>驳回</button>" +
+            "</div>"
+          : "";
+        return "<div style='padding:10px 0;border-bottom:1px solid var(--line);'>" +
+          "<div class='row' style='justify-content:space-between;gap:8px;flex-wrap:wrap;'>" +
+          "<div><span class='badge'>" + P().esc(statusText[item.status] || item.status) + "</span> " +
+          "<b>" + P().esc(item.author || "unknown") + "</b>" +
+          " <span class='hint'>" + P().esc(P().fmtTime(item.created_at)) + "</span></div>" +
+          actions + "</div>" +
+          (item.note ? "<p class='hint' style='margin:6px 0 0;'>" + P().esc(item.note) + "</p>" : "") +
+          (item.content ? "<details style='margin-top:6px;'><summary class='hint'>查看修订 YAML</summary><pre style='max-height:200px;overflow:auto;font-size:12px;'>" + P().esc(item.content) + "</pre></details>" : "") +
+          "</div>";
+      }).join("");
+
+      box.querySelectorAll("[data-rev-act]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const act = btn.getAttribute("data-rev-act");
+          const id = btn.getAttribute("data-rev-id");
+          const expRaw = btn.getAttribute("data-rev-exp");
+          const ok = await P().uiConfirm(
+            act === "approved" ? "确认批准此版人设修订并立即生效？" : "确认驳回此版人设修订？",
+            { title: act === "approved" ? "批准人设修订" : "驳回人设修订", okText: act === "approved" ? "批准生效" : "确认驳回" }
+          );
+          if (!ok) return;
+          btn.disabled = true;
+          try {
+            const body = { status: act, note: "" };
+            if (expRaw !== "" && Number.isFinite(Number(expRaw))) body.expected_revision = Number(expRaw);
+            await P().api("/api/persona/revisions/" + encodeURIComponent(id) + "/decide", { method: "POST", body });
+            P().toast(act === "approved" ? "人设修订已生效" : "已驳回人设修订");
+            await loadPersonaRevisions();
+          } catch (e) {
+            if (e?.status === 409) {
+              P().toast("版本已变化（409 冲突），已刷新列表，请核对后再操作", true);
+              await loadPersonaRevisions();
+            } else {
+              P().toast("操作失败：" + P().reasonOf(e), true);
+              btn.disabled = false;
+            }
+          }
+        });
+      });
+    } catch (e) {
+      if (seq !== revSeq) return;
+      box.innerHTML = P().readErrorHtml(P().reasonOf(e));
+    }
+  }
+
+  function wire() {
+    if (!P()) return;
+    $("#btnExtEvoRefresh")?.addEventListener("click", loadEvolution);
+    $("#btnExtEvoAdd")?.addEventListener("click", addMilestone);
+    $("#btnExtDevRefresh")?.addEventListener("click", loadDevices);
+    $("#btnExtOpsRefresh")?.addEventListener("click", loadOps);
+    $("#btnExtBackupNow")?.addEventListener("click", triggerServerBackup);
+    $("#btnExtSqliteDownload")?.addEventListener("click", downloadSqliteSnapshot);
+    $("#btnExtQqbotReload")?.addEventListener("click", reloadQqbot);
+    $("#btnExtRevRefresh")?.addEventListener("click", loadPersonaRevisions);
+
+    document.addEventListener("bh:tabactivate", (ev) => {
+      const key = ev?.detail?.key;
+      if (key === "status") {
+        loadEvolution();
+        loadDevices();
+        loadOps();
+      } else if (key === "persona") {
+        loadPersonaRevisions();
+      }
+    });
+
+    // 首屏若是状态页，静默加载扩展卡片
+    if (P().getCurrentTab() === "status") {
+      loadEvolution();
+      loadDevices();
+      loadOps();
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", wire);
+  } else {
+    wire();
+  }
+})();
