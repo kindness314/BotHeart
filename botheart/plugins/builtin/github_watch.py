@@ -33,10 +33,12 @@ import aiohttp
 
 from botheart.config import settings
 from botheart.core import clock
+from botheart.core.outbound_history import record_safe_plugin_event
 from botheart.guardrails import GuardrailBlocked
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext
 from botheart.schemas.message import ChatChannel, Platform
+from botheart.tasks import OPEN_STATUSES, TaskStore
 
 log = get_logger(__name__)
 
@@ -85,6 +87,27 @@ CREATE TABLE IF NOT EXISTS github_recommended_seen (
   language TEXT DEFAULT '',
   reason TEXT DEFAULT '',
   recommended_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS github_ci_seen (
+  repo TEXT NOT NULL,
+  run_id INTEGER NOT NULL,
+  workflow TEXT DEFAULT '',
+  branch TEXT DEFAULT '',
+  conclusion TEXT DEFAULT '',
+  html_url TEXT DEFAULT '',
+  notified_at REAL DEFAULT 0,
+  PRIMARY KEY(repo, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS github_release_seen (
+  repo TEXT NOT NULL,
+  tag TEXT NOT NULL,
+  name TEXT DEFAULT '',
+  html_url TEXT DEFAULT '',
+  published_at TEXT DEFAULT '',
+  notified_at REAL DEFAULT 0,
+  PRIMARY KEY(repo, tag)
 );
 """
 
@@ -869,6 +892,260 @@ async def _maybe_send_daily_recommendation(ctx: PluginContext) -> bool:
     return True
 
 
+def distill_release_notes(body: str, *, max_lines: int = 4, max_chars: int = 280) -> str:
+    """确定性提炼 Release Markdown 变更要点（跳过图片/HTML 注释/空标题）。"""
+    text = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+    picked: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("![") or line.startswith("<img") or line.startswith("---"):
+            continue
+        if re.fullmatch(r"#{1,6}\s*(?:what's changed|changelog|full changelog|release notes|更新日志|变更内容)\s*:?", line, re.I):
+            continue
+        if line.lower().startswith("**full changelog**:"):
+            continue
+        clean = re.sub(r"^#{1,6}\s*", "", line)
+        clean = re.sub(r"^[-*•]\s*", "· ", clean)
+        clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
+        clean = re.sub(r"`([^`]+)`", r"\1", clean).strip()
+        if clean:
+            picked.append(clean[:110])
+        if len(picked) >= max_lines:
+            break
+    joined = "\n".join(picked)
+    return joined[:max_chars] if len(joined) > max_chars else joined
+
+
+async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, repo: str) -> list[dict[str, Any]]:
+    """巡检仓库已完成 GitHub Actions 运行记录：首轮建基线，后续失败/超时立即告警。"""
+    url = f"{_API}/repos/{repo}/actions/runs"
+    headers = _headers()
+    etag = await ctx.db.kv_get(f"github:ci_etag:{repo}")
+    if etag:
+        headers["If-None-Match"] = etag
+    params = {"status": "completed", "per_page": "5"}
+    try:
+        async with ctx.guardrails.request(_API, operation="github_ci", billable=False):
+            async with session.get(url, headers=headers, params=params) as resp:
+                if resp.status in (304, 403, 404):
+                    return []
+                resp.raise_for_status()
+                payload = await resp.json()
+                new_etag = resp.headers.get("ETag")
+    except GuardrailBlocked:
+        raise
+    except Exception:
+        log.debug("GitHub CI 巡检失败 %s", repo, exc_info=True)
+        return []
+    if new_etag:
+        await ctx.db.kv_set(f"github:ci_etag:{repo}", new_etag)
+
+    runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+    if not isinstance(runs, list):
+        return []
+    baseline_key = f"github:ci_baseline:{repo}"
+    is_first = (await ctx.db.kv_get(baseline_key)) != "1"
+    alerted: list[dict[str, Any]] = []
+    channel = _target_channel()
+
+    for run in runs:
+        if not isinstance(run, dict) or not run.get("id"):
+            continue
+        run_id = int(run["id"])
+        exists = await ctx.db.query_one(
+            "SELECT 1 FROM github_ci_seen WHERE repo=? AND run_id=?", (repo, run_id)
+        )
+        if exists is not None:
+            continue
+        workflow = str(run.get("name") or "Workflow").strip()
+        branch = str(run.get("head_branch") or "").strip()
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        html_url = str(run.get("html_url") or "")
+        commit_msg = ""
+        head_commit = run.get("head_commit")
+        if isinstance(head_commit, dict):
+            commit_msg = str(head_commit.get("message") or "").splitlines()[0][:80]
+        should_alert = (not is_first) and conclusion in ("failure", "timed_out")
+        notified_at = 0.0
+        if should_alert and channel is not None:
+            msg_text = (
+                f"❌ GitHub CI 失败：{repo} · {workflow}"
+                + (f" ({branch})" if branch else "")
+                + (f"\n提交：{commit_msg}" if commit_msg else "")
+                + (f"\n{html_url}" if html_url else "")
+            )
+            try:
+                await ctx.send_text(channel, msg_text)
+                notified_at = time.time()
+                with contextlib.suppress(Exception):
+                    await record_safe_plugin_event(ctx.db, channel.key(), "github_watch", msg_text)
+                alerted.append({"repo": repo, "run_id": run_id, "workflow": workflow, "conclusion": conclusion, "url": html_url})
+            except GuardrailBlocked:
+                raise
+            except Exception:
+                log.exception("GitHub CI 失败提醒发送失败: %s#%s", repo, run_id)
+                continue
+        await ctx.db.execute(
+            "INSERT OR IGNORE INTO github_ci_seen(repo,run_id,workflow,branch,conclusion,html_url,notified_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (repo, run_id, workflow, branch, conclusion, html_url, notified_at),
+        )
+    if is_first:
+        await ctx.db.kv_set(baseline_key, "1")
+    return alerted
+
+
+async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, repo: str) -> list[dict[str, Any]]:
+    """巡检仓库新发布的正式/预发布 Release：首轮建基线，后续新版本提炼变更要点推送。"""
+    url = f"{_API}/repos/{repo}/releases"
+    headers = _headers()
+    etag = await ctx.db.kv_get(f"github:rel_etag:{repo}")
+    if etag:
+        headers["If-None-Match"] = etag
+    params = {"per_page": "3"}
+    try:
+        async with ctx.guardrails.request(_API, operation="github_release", billable=False):
+            async with session.get(url, headers=headers, params=params) as resp:
+                if resp.status in (304, 403, 404):
+                    return []
+                resp.raise_for_status()
+                payload = await resp.json()
+                new_etag = resp.headers.get("ETag")
+    except GuardrailBlocked:
+        raise
+    except Exception:
+        log.debug("GitHub Release 巡检失败 %s", repo, exc_info=True)
+        return []
+    if new_etag:
+        await ctx.db.kv_set(f"github:rel_etag:{repo}", new_etag)
+
+    if not isinstance(payload, list):
+        return []
+    baseline_key = f"github:rel_baseline:{repo}"
+    is_first = (await ctx.db.kv_get(baseline_key)) != "1"
+    alerted: list[dict[str, Any]] = []
+    channel = _target_channel()
+
+    for rel in payload:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        if not tag:
+            continue
+        exists = await ctx.db.query_one(
+            "SELECT 1 FROM github_release_seen WHERE repo=? AND tag=?", (repo, tag)
+        )
+        if exists is not None:
+            continue
+        name = str(rel.get("name") or "").strip()
+        html_url = str(rel.get("html_url") or "")
+        published_at = str(rel.get("published_at") or "")
+        notes = distill_release_notes(str(rel.get("body") or ""))
+        notified_at = 0.0
+        if (not is_first) and channel is not None:
+            title_suffix = f" · {name}" if name and name != tag else ""
+            msg_text = (
+                f"🚀 新版本发布：{repo} {tag}{title_suffix}"
+                + (f"\n{notes}" if notes else "")
+                + (f"\n{html_url}" if html_url else "")
+            )
+            try:
+                await ctx.send_text(channel, msg_text)
+                notified_at = time.time()
+                with contextlib.suppress(Exception):
+                    await record_safe_plugin_event(ctx.db, channel.key(), "github_watch", msg_text)
+                alerted.append({"repo": repo, "tag": tag, "name": name, "notes": notes, "url": html_url})
+            except GuardrailBlocked:
+                raise
+            except Exception:
+                log.exception("GitHub Release 提醒发送失败: %s %s", repo, tag)
+                continue
+        await ctx.db.execute(
+            "INSERT OR IGNORE INTO github_release_seen(repo,tag,name,html_url,published_at,notified_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (repo, tag, name, html_url, published_at, notified_at),
+        )
+    if is_first:
+        await ctx.db.kv_set(baseline_key, "1")
+    return alerted
+
+
+async def _create_task_from_github(
+    ctx: PluginContext,
+    repo: str,
+    number: int,
+    *,
+    priority: str = "normal",
+    note: str = "",
+    session: aiohttp.ClientSession | None = None,
+) -> dict[str, Any]:
+    clean_repo = repo.strip().strip("/")
+    if not _REPO_RE.match(clean_repo) or number <= 0:
+        return {"error": "请提供有效的 owner/repo 和正整数编号。"}
+    url = f"{_API}/repos/{clean_repo}/issues/{number}"
+    own_session = session is None
+    if own_session:
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+    try:
+        async with ctx.guardrails.request(_API, operation="github_to_task", billable=False):
+            async with session.get(url, headers=_headers()) as resp:
+                if resp.status != 200:
+                    return {"error": f"拉取 {clean_repo}#{number} 失败（HTTP {resp.status}）。"}
+                item = await resp.json()
+    except GuardrailBlocked:
+        raise
+    except Exception as exc:
+        return {"error": f"拉取 {clean_repo}#{number} 失败：{exc}"}
+    finally:
+        if own_session and session is not None:
+            await session.close()
+
+    if not isinstance(item, dict):
+        return {"error": "GitHub 返回格式异常。"}
+    is_pr = "pull_request" in item
+    kind_tag = "pr" if is_pr else "issue"
+    title_raw = str(item.get("title") or "").strip() or f"#{number}"
+    html_url = str(item.get("html_url") or f"https://github.com/{clean_repo}/issues/{number}")
+    author = str((item.get("user") or {}).get("login") or "")
+    body_excerpt = " ".join(str(item.get("body") or "").split())[:260]
+    desc_parts = [f"来源：GitHub {'PR' if is_pr else 'Issue'} {clean_repo}#{number}（作者 @{author}）" if author else f"来源：GitHub {clean_repo}#{number}"]
+    if note.strip():
+        desc_parts.append(f"备注：{note.strip()[:200]}")
+    if body_excerpt:
+        desc_parts.append(f"摘要：{body_excerpt}")
+
+    store = getattr(ctx, "tasks", None)
+    if not isinstance(store, TaskStore):
+        store = TaskStore(ctx.db)
+        await store.init()
+
+    existing = await ctx.db.query_one(
+        "SELECT id,title,status FROM tasks WHERE external_url=? AND status IN ('todo','in_progress','blocked') LIMIT 1",
+        (html_url,),
+    )
+    if existing is not None:
+        return {"deduplicated": True, "task_id": existing["id"], "title": existing["title"], "url": html_url}
+
+    prio = priority if priority in ("low", "normal", "high", "urgent") else "normal"
+    actor_id = "owner"
+    actor_name = "主人"
+    if ctx.msg is not None:
+        actor_name = ctx.msg.sender_name or "主人"
+        if getattr(ctx, "person_id_of", None) is not None:
+            actor_id = await ctx.person_id_of(ctx.msg)
+    created = await store.create(
+        title=f"[{clean_repo}#{number}] {title_raw}"[:120],
+        description="\n".join(desc_parts),
+        priority=prio,
+        created_by=actor_id,
+        created_by_name=actor_name,
+        source="github",
+        tags=["github", kind_tag, clean_repo.split("/")[-1][:24]],
+        external_url=html_url,
+    )
+    return {"created": True, "task_id": created["id"], "title": created["title"], "url": html_url, "kind": kind_tag}
+
+
 async def _poll_once(ctx: PluginContext, *, force_sync: bool = False) -> list[tuple[str, dict, str]]:
     async with _poll_lock:
         timeout = aiohttp.ClientTimeout(total=30)
@@ -881,6 +1158,8 @@ async def _poll_once(ctx: PluginContext, *, force_sync: bool = False) -> list[tu
             for repo in repos:
                 try:
                     fresh = await _poll_repo(ctx, session, repo)
+                    await _poll_ci_failures(ctx, session, repo)
+                    await _poll_releases(ctx, session, repo)
                 except GuardrailBlocked:
                     await _record_check(ctx, repo, "failed", error="请求被运行策略阻止")
                     raise
@@ -997,7 +1276,34 @@ async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> 
     return json.dumps(res, ensure_ascii=False)
 
 
-@plugin.command("github", aliases=("gh",), description="GitHub 监控状态 / 立即检查 / 同步仓库 / 推荐项目", permission="owner")
+@plugin.tool(
+    "github_to_task",
+    description=(
+        "把指定的 GitHub Issue 或 PR 一键转为 BotHeart 任务板待办（自动拉取标题、链接、摘要并去重）。"
+        "用于用户说「把这个 PR 记到任务板」「把 owner/repo#12 转成待办」。仅拥有者可用。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "repo": {"type": "string", "description": "仓库名 owner/repo，例如 kindness314/BotHeart"},
+            "number": {"type": "integer", "minimum": 1, "description": "Issue 或 PR 编号"},
+            "priority": {"type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal"},
+            "note": {"type": "string", "description": "可选补充备注"},
+        },
+        "required": ["repo", "number"],
+        "additionalProperties": False,
+    },
+)
+async def tool_github_to_task(
+    ctx: PluginContext, repo: str, number: int, priority: str = "normal", note: str = ""
+) -> str:
+    if ctx.msg is None or not await ctx.is_owner(ctx.msg):
+        return json.dumps({"error": "仅拥有者可将 GitHub 条目转入任务板。"}, ensure_ascii=False)
+    res = await _create_task_from_github(ctx, repo, number, priority=priority, note=note)
+    return json.dumps(res, ensure_ascii=False)
+
+
+@plugin.command("github", aliases=("gh",), description="GitHub 监控状态 / 立即检查 / 同步仓库 / 推荐项目 / 转任务板", permission="owner")
 async def cmd_github(ctx: PluginContext, msg, args: str):
     if not await ctx.is_owner(msg):
         return "只有主人能操作 GitHub 监控"
@@ -1005,6 +1311,17 @@ async def cmd_github(ctx: PluginContext, msg, args: str):
     parts = raw.split(None, 1)
     action = parts[0].lower() if parts else ""
     rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if action in ("task", "转任务", "待办"):
+        match = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)(?:\s+(.*))?", rest)
+        if not match:
+            return "用法：/github task owner/repo#编号 [备注]"
+        res = await _create_task_from_github(ctx, match.group(1), int(match.group(2)), note=(match.group(3) or ""))
+        if "error" in res:
+            return res["error"]
+        if res.get("deduplicated"):
+            return f"该条目已在任务板中：{res['task_id']} {res['title']}"
+        return f"已转入任务板：{res['task_id']} {res['title']}\n{res['url']}"
 
     if action in ("check", "检查", "now"):
         fresh = await _poll_once(ctx)

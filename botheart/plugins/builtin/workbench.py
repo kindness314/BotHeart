@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import json
+import time
 
 from botheart.guardrails import GuardrailBlocked
 from botheart.plugins.base import BotPlugin, PluginContext
+from botheart.schemas.message import Platform
 
-plugin = BotPlugin(name="workbench", description="工作续接与可验证的方法库", version="1.0", author="BotHeart")
+plugin = BotPlugin(name="workbench", description="工作续接、情绪轻承诺回访与可验证的方法库", version="1.1", author="BotHeart")
+CARE_PREFIX = "[轻回访] "
+_MAX_ACTIVE_CARE_THREADS = 3
 
 
 async def _context(ctx: PluginContext):
@@ -126,3 +130,104 @@ async def work_skills(ctx: PluginContext, action: str, skill_id: str = "", revis
         raise
     except ValueError as exc:
         return _json({"error": f"方法操作未完成：{exc}"})
+
+
+@plugin.tool(
+    "care_thread",
+    description=(
+        "登记、查看或关闭针对拥有者的情绪/近况轻承诺回访（Care Thread）。"
+        "当拥有者提到近期重要或令人牵挂的事（如考试、答辩、面试、生病、赶工截止），"
+        "且适合在几小时或一两天后自然关心一句近况时调用 create；事后聊完或对方已说明结果时调用 close。"
+        "不要为了小事频繁登记，同时最多保留 3 条进行中的轻回访。"
+    ),
+    parameters={
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": ["create", "list", "close"]},
+            "topic": {"type": "string", "description": "简短主题，例如「明天下午答辩」「感冒恢复」"},
+            "context": {"type": "string", "description": "对方提到的真实背景（禁止脑补）"},
+            "follow_up_hours": {"type": "number", "minimum": 1, "maximum": 168,
+                                "description": "多少小时后适合自然回访，默认 24"},
+            "thread_id": {"type": "string", "description": "close 时要关闭的回访 ID"},
+            "outcome": {"type": "string", "description": "close 时简短记录结果"},
+        },
+        "required": ["action"],
+    },
+)
+async def care_thread(
+    ctx: PluginContext,
+    action: str,
+    topic: str = "",
+    context: str = "",
+    follow_up_hours: float = 24.0,
+    thread_id: str = "",
+    outcome: str = "",
+) -> str:
+    try:
+        bench, person_id, channel_key = await _context(ctx)
+        if not await ctx.is_owner(ctx.msg):
+            raise ValueError("情绪轻承诺回访仅限拥有者私聊使用")
+        # 伴侣 App 登记的轻回访路由到关联的 QQ 私聊，使主动联系能够准时送达
+        if ctx.msg.platform == Platform.COMPANION and ctx.msg.paired_qq is not None:
+            channel_key = ctx.msg.paired_qq.key()
+
+        if action == "list":
+            all_open = await bench.list_threads(person_id, channel_key, status="open")
+            care_items = [t for t in all_open if str(t.get("title") or "").startswith(CARE_PREFIX)]
+            return _json({"care_threads": care_items})
+
+        if action == "create":
+            clean_topic = topic.strip()[:60]
+            clean_ctx = context.strip()[:240]
+            if not clean_topic:
+                raise ValueError("请提供具体的回访主题")
+            hours = max(1.0, min(168.0, float(follow_up_hours)))
+            all_open = await bench.list_threads(person_id, channel_key, status="open")
+            care_items = [t for t in all_open if str(t.get("title") or "").startswith(CARE_PREFIX)]
+            full_title = CARE_PREFIX + clean_topic
+            for existing in care_items:
+                if existing.get("title") == full_title:
+                    updated = await bench.update_thread(
+                        person_id, channel_key, existing["id"], existing["revision"],
+                        progress=clean_ctx or existing.get("progress", ""),
+                        reason=f"轻承诺回访：{clean_topic}" + (f"（{clean_ctx}）" if clean_ctx else ""),
+                        due_at=time.time() + hours * 3600.0,
+                        contact_requested=True,
+                    )
+                    return _json({"deduplicated": True, "thread": updated})
+            if len(care_items) >= _MAX_ACTIVE_CARE_THREADS:
+                raise ValueError(f"当前已有 {_MAX_ACTIVE_CARE_THREADS} 条进行中的轻回访，请先关闭已结束的再新增")
+            created = await bench.create_thread(
+                person_id,
+                channel_key,
+                title=full_title,
+                progress=clean_ctx,
+                reason=f"轻承诺回访：{clean_topic}" + (f"（{clean_ctx}）" if clean_ctx else ""),
+                due_at=time.time() + hours * 3600.0,
+                contact_requested=True,
+            )
+            return _json({"created": True, "thread": created})
+
+        if action == "close":
+            if not thread_id.strip():
+                raise ValueError("关闭轻回访需要提供 thread_id")
+            current = await bench.read_thread(person_id, channel_key, thread_id.strip())
+            updated = await bench.update_thread(
+                person_id,
+                channel_key,
+                current["id"],
+                current["revision"],
+                status="done",
+                progress=(outcome.strip() or current.get("progress") or "已完成回访")[:240],
+                contact_requested=False,
+            )
+            return _json({"closed": True, "thread": updated})
+
+        raise ValueError("action 必须是 create、list 或 close")
+    except GuardrailBlocked:
+        raise
+    except ValueError as exc:
+        return _json({"error": f"轻承诺回访未完成：{exc}"})
+    except Exception:
+        return _json({"error": "轻承诺回访执行失败，请稍后重试"})
