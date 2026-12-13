@@ -105,7 +105,7 @@ _TOOL_PROTOCOL_TAG = re.compile(r"</?\s*[|｜]{2}DSML[|｜]{2}(?=\s|>|$)")
 _INVALID_TOOL_REPLY = "这次没能生成正常回复。已经执行的操作仍可能生效，请在重试前核对结果。"
 
 # 工具返回值里代表“没有成功执行”的固定前缀（插件加载器与沙箱管理器各自约定）
-_TOOL_ERROR_PREFIXES = ("工具执行出错：", "未知工具：", "工具参数必须是 JSON 对象", "搜索失败：",
+_TOOL_ERROR_PREFIXES = ("工具执行出错：", "未知工具：", "工具参数必须是 JSON 对象", "搜索失败：", "操作失败：",
                         "bocha 搜索需要配置", "tavily 搜索需要配置")
 _SANDBOX_FAILED_PREFIX = "执行失败"
 
@@ -320,57 +320,202 @@ class AgentOrchestrator:
             return row or {}
 
     async def _advance_inbound(self, msg_id: str, expected: str, next_phase: str) -> bool:
-        return bool(await self.db.execute_mod(
+        updated = bool(await self.db.execute_mod(
             'UPDATE messages SET inbound_phase=? WHERE id=? AND inbound_phase=? AND COALESCE(recalled_at,0)=0',
             (next_phase, msg_id, expected),
         ))
+        if updated and next_phase == 'done':
+            await self.db.execute("DELETE FROM kv WHERE key=?", (f"burst_members:{msg_id}",))
+        return updated
+
+    async def _load_persisted_burst(
+        self, driver_id: str, platform: Platform, channel: ChatChannel
+    ) -> tuple[bool, list[ChatMessage] | None]:
+        """P1-01：按驱动消息 ID 读取持久化的连发成员表。
+        返回 `(has_saved, members)`：
+        - `(False, None)` 表示普通单条消息；
+        - `(True, None)` 表示持久化聚合批次已因成员缺失或撤回而失效（不得单独重放末条）；
+        - `(True, members)` 表示完整重建的存活成员列表（末项为 driver_id）。
+        """
+        saved_raw = await self.db.kv_get(f"burst_members:{driver_id}")
+        if not saved_raw:
+            return False, None
+        try:
+            member_ids = json.loads(saved_raw)
+        except (TypeError, ValueError):
+            return True, None
+        if not isinstance(member_ids, list) or len(member_ids) < 2 or member_ids[-1] != driver_id:
+            return True, None
+        marks = ','.join('?' for _ in member_ids)
+        mrows = await self.db.query(
+            f"SELECT * FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0 AND restored_at=0",
+            tuple(member_ids),
+        )
+        by_id = {mr['id']: mr for mr in mrows}
+        if len(by_id) != len(member_ids):
+            return True, None
+        members: list[ChatMessage] = []
+        for mid in member_ids:
+            mr = by_id[mid]
+            try:
+                members.append(ChatMessage(
+                    id=mr['id'], platform=platform, channel=channel,
+                    sender_id=mr['sender_id'], sender_name=mr['sender_name'], raw_text=mr['content'],
+                    segments=json.loads(mr['segments_json']), msg_id=mr['platform_msg_id'], timestamp=mr['ts'],
+                    trigger=mr['inbound_trigger'], mentioned=bool(mr['inbound_mentioned']),
+                ))
+            except (TypeError, ValueError):
+                return True, None
+        return True, members
+
+    @staticmethod
+    def _compose_burst_message(driver: ChatMessage, members: list[ChatMessage]) -> ChatMessage:
+        if len(members) == 1:
+            only = members[0]
+            clean = only.model_copy(update={'burst_messages': []}) if only.burst_messages else only
+            return clean.model_copy(update={'burst_messages': [clean]})
+        merged_text = '\n'.join((m.raw_text or '').strip() for m in members if (m.raw_text or '').strip())
+        limit = max(256, int(getattr(settings, 'max_message_chars', 4000) or 4000))
+        if len(merged_text) > limit:
+            merged_text = merged_text[:limit]
+        return driver.model_copy(update={
+            'id': driver.id,
+            'raw_text': merged_text,
+            'segments': [text_segment(merged_text)],
+            'burst_messages': members,
+        })
 
     async def _handle_message_locked(self, msg: ChatMessage) -> None:
         phase = None
+        deferred_chunks: list[ChatMessage] = []
+        turn_failed = False
         try:
-            # #41: 连发聚合场景逐条以各自原始 platform_msg_id 落库，仅在 Prompt 阶段拼接未撤回文本
+            # #41 / P1-R04 / P1-F03 / P1-01：整批连发在同一 SQLite 事务内原子接纳、去重、规划所有分批、持久化各批成员关联并收口前序成员为 done
             if len(msg.burst_messages) > 1:
-                persisted_burst: list[ChatMessage] = []
-                last_row: dict = {}
-                for idx, raw_item in enumerate(msg.burst_messages):
-                    is_last = idx == len(msg.burst_messages) - 1
-                    item_row = await self._admit_inbound(raw_item, 'pending' if is_last else 'done')
-                    if not item_row or item_row['recalled_at']:
-                        continue
-                    item_saved = raw_item.model_copy(update={'id': item_row['id']})
-                    if item_saved.platform == Platform.QQ and item_saved.msg_id in self._pending_recalls:
-                        await self.db.execute(
-                            "UPDATE messages SET archived=1, recalled_at=?, inbound_phase='done' WHERE id=?",
-                            (time.time(), item_saved.id),
-                        )
-                        continue
-                    if is_last:
-                        if item_row['inbound_phase'] not in ('pending', 'reply_pending'):
-                            return
-                        last_row = item_row
-                    persisted_burst.append(item_saved)
-                if not persisted_burst:
-                    return
-                if not last_row:
-                    # 末条在落库前已被撤回：以最后一条存活消息作为本轮驱动并激活其 pending 阶段
-                    driver = persisted_burst[-1]
-                    await self.db.execute(
-                        "UPDATE messages SET inbound_phase='pending' WHERE id=? AND COALESCE(recalled_at,0)=0",
-                        (driver.id,),
+                has_saved_top, saved_members_top = await self._load_persisted_burst(msg.id, msg.platform, msg.channel)
+                recovered_burst = False
+                if has_saved_top:
+                    driver_row = await self.db.query_one(
+                        "SELECT id, inbound_phase, recalled_at, restored_at FROM messages WHERE id=?",
+                        (msg.id,),
                     )
-                    last_row = {'id': driver.id, 'inbound_phase': 'pending', 'recalled_at': 0}
-                merged_text = '\n'.join((m.raw_text or '').strip() for m in persisted_burst if (m.raw_text or '').strip())
-                limit = max(256, int(getattr(settings, 'max_message_chars', 4000) or 4000))
-                if len(merged_text) > limit:
-                    merged_text = merged_text[:limit]
-                driver = persisted_burst[-1]
-                msg = driver.model_copy(update={
-                    'id': last_row['id'],
-                    'raw_text': merged_text,
-                    'segments': [text_segment(merged_text)],
-                    'burst_messages': persisted_burst,
-                })
-                phase = last_row['inbound_phase']
+                    if (
+                        not driver_row
+                        or driver_row['recalled_at']
+                        or driver_row['restored_at']
+                        or driver_row['inbound_phase'] not in ('pending', 'reply_pending')
+                    ):
+                        return
+                    if saved_members_top is None:
+                        await self._advance_inbound(msg.id, driver_row['inbound_phase'], 'done')
+                        return
+                    if [m.id for m in saved_members_top] == [m.id for m in msg.burst_messages]:
+                        msg = self._compose_burst_message(saved_members_top[-1], saved_members_top)
+                        phase = driver_row['inbound_phase']
+                        recovered_burst = True
+                if not recovered_burst:
+                    chunks: list[list[ChatMessage]] = []
+                    cur_chunk: list[ChatMessage] = []
+                    cur_chars = 0
+                    seen_burst_ids: set[str] = set()
+                    burst_phases: dict[str, str] = {}
+                    superseded_burst_keys: list[str] = []
+                    max_chars = max(256, int(getattr(settings, 'max_message_chars', 4000) or 4000))
+                    max_items = 5
+                    async with self.db.transaction():
+                        for raw_item in msg.burst_messages:
+                            item_row = await self._admit_inbound(raw_item, 'pending')
+                            if not item_row or item_row['recalled_at']:
+                                continue
+                            item_id = item_row['id']
+                            if item_id in seen_burst_ids:
+                                continue
+                            item_phase = item_row['inbound_phase']
+                            if item_phase not in ('pending', 'reply_pending'):
+                                continue
+                            item_saved = raw_item.model_copy(update={'id': item_id})
+                            if item_saved.platform == Platform.QQ and item_saved.msg_id in self._pending_recalls:
+                                await self.db.execute(
+                                    "UPDATE messages SET archived=1, recalled_at=?, inbound_phase='done' WHERE id=?",
+                                    (time.time(), item_saved.id),
+                                )
+                                await self.db.execute("DELETE FROM kv WHERE key=?", (f"burst_members:{item_saved.id}",))
+                                continue
+                            # P1-01：若该成员本身曾是已持久化聚合批次的驱动（重启后重投并与新消息拼成新批次），展开并保留原批次全部前序成员
+                            has_prior_burst, prior_members = await self._load_persisted_burst(
+                                item_id, item_saved.platform, item_saved.channel
+                            )
+                            if has_prior_burst:
+                                if prior_members is None:
+                                    await self._advance_inbound(item_id, item_phase, 'done')
+                                    continue
+                                new_members = [pm for pm in prior_members if pm.id not in seen_burst_ids]
+                                if not new_members:
+                                    continue
+                                add_chars = sum(len((pm.raw_text or '').strip()) for pm in new_members)
+                                sep_chars = sum(1 for pm in new_members if (pm.raw_text or '').strip())
+                                if cur_chunk and (
+                                    len(cur_chunk) + len(new_members) > max_items
+                                    or cur_chars + sep_chars + add_chars > max_chars
+                                ):
+                                    chunks.append(cur_chunk)
+                                    cur_chunk = []
+                                    cur_chars = 0
+                                superseded_burst_keys.append(f"burst_members:{item_id}")
+                                for pm in new_members:
+                                    seen_burst_ids.add(pm.id)
+                                    pm_text = (pm.raw_text or '').strip()
+                                    if cur_chunk and pm_text:
+                                        cur_chars += 1
+                                    cur_chars += len(pm_text)
+                                    cur_chunk.append(pm)
+                                    burst_phases[pm.id] = item_phase if pm.id == item_id else 'done'
+                                continue
+                            item_text = (item_saved.raw_text or '').strip()
+                            extra_len = len(item_text) + (1 if cur_chunk and item_text else 0)
+                            if cur_chunk and (
+                                len(cur_chunk) + 1 > max_items
+                                or cur_chars + extra_len > max_chars
+                            ):
+                                chunks.append(cur_chunk)
+                                cur_chunk = []
+                                cur_chars = 0
+                                extra_len = len(item_text)
+                            seen_burst_ids.add(item_id)
+                            cur_chars += extra_len
+                            burst_phases[item_id] = item_phase
+                            cur_chunk.append(item_saved)
+                        if cur_chunk:
+                            chunks.append(cur_chunk)
+                        if not chunks:
+                            return
+                        # P1-01：在同一事务内持久化全部规划批次（含溢出批次的驱动与成员关联），防止中途崩溃重启后溢出消息拆散执行
+                        active_burst_keys = {
+                            f"burst_members:{chunk[-1].id}" for chunk in chunks if len(chunk) > 1
+                        }
+                        for chunk in chunks:
+                            chunk_driver = chunk[-1]
+                            for member in chunk[:-1]:
+                                await self.db.execute(
+                                    "UPDATE messages SET inbound_phase='done' "
+                                    "WHERE id=? AND inbound_phase IN ('pending', 'reply_pending')",
+                                    (member.id,),
+                                )
+                            if len(chunk) > 1:
+                                await self.db.kv_set(
+                                    f"burst_members:{chunk_driver.id}",
+                                    json.dumps([m.id for m in chunk]),
+                                )
+                        for old_key in superseded_burst_keys:
+                            if old_key not in active_burst_keys:
+                                await self.db.execute("DELETE FROM kv WHERE key=?", (old_key,))
+                    primary_chunk = chunks[0]
+                    driver = primary_chunk[-1]
+                    msg = self._compose_burst_message(driver, primary_chunk)
+                    phase = burst_phases[driver.id]
+                    deferred_chunks = [
+                        self._compose_burst_message(chunk[-1], chunk) for chunk in chunks[1:]
+                    ]
             else:
                 row = await self._admit_inbound(msg, 'pending')
                 if not row or row['recalled_at'] or row['inbound_phase'] not in ('pending', 'reply_pending'):
@@ -380,7 +525,17 @@ class AgentOrchestrator:
                 if msg.platform == Platform.QQ and msg.msg_id in self._pending_recalls:
                     await self.db.execute("UPDATE messages SET archived=1, recalled_at=?, inbound_phase='done' WHERE id=?",
                                           (time.time(), msg.id))
+                    await self.db.execute("DELETE FROM kv WHERE key=?", (f"burst_members:{msg.id}",))
                     return
+                # P1-01：单条重投命中曾持久化为连发驱动的行时，强制按原完整聚合批次恢复，禁止孤立执行末条
+                has_saved_single, saved_members_single = await self._load_persisted_burst(
+                    msg.id, msg.platform, msg.channel
+                )
+                if has_saved_single:
+                    if saved_members_single is None:
+                        await self._advance_inbound(msg.id, phase, 'done')
+                        return
+                    msg = self._compose_burst_message(saved_members_single[-1], saved_members_single)
             await self._record_channel(msg.channel)
             person = await self.identity.resolve(msg.platform, msg.sender_id, msg.sender_name)
 
@@ -397,11 +552,16 @@ class AgentOrchestrator:
                 if msg.trigger != 'poke':
                     _, _, emo_key = await self._resolve_owner_private_channels(msg, person)
                     await self.emotion.observe(msg.raw_text, is_user=True, channel_key=emo_key)
+                    # P1-R05：紧邻实际插件分发前复核整批聚合消息未撤回，消除 observe 期间撤回窗口
+                    if not await self._reply_current(msg):
+                        await self._advance_inbound(msg.id, phase, 'done')
+                        return
                     if await self.plugins.dispatch_message(msg):
                         await self.db.execute(
                             "UPDATE messages SET plugin_derived=1,inbound_phase='done' WHERE id=? AND inbound_phase='dispatching'",
                             (msg.id,),
                         )
+                        await self.db.execute("DELETE FROM kv WHERE key=?", (f"burst_members:{msg.id}",))
                         return
                 if not await self._advance_inbound(msg.id, phase, 'reply_pending'):
                     return
@@ -409,21 +569,33 @@ class AgentOrchestrator:
             if not await self._should_respond(msg) or (msg.trigger == 'poke' and not self._allow_poke(msg)):
                 await self._advance_inbound(msg.id, phase, 'done')
                 return
+            if not await self._reply_current(msg):
+                await self._advance_inbound(msg.id, phase, 'done')
+                return
             if not await self._advance_inbound(msg.id, phase, 'replying'):
                 return
             phase = 'replying'
             confirmed = await self._reply(msg, person)
             await self._advance_inbound(msg.id, phase, 'reply_review' if confirmed is False else 'done')
+        except asyncio.CancelledError:
+            turn_failed = True
+            raise
         except GuardrailBlocked as exc:
+            turn_failed = True
             if phase == 'replying':
                 await self._advance_inbound(msg.id, phase, 'reply_review' if exc.request_started else 'done')
             elif phase == 'dispatching':
                 await self._advance_inbound(msg.id, phase, 'dispatch_review')
             log.info("处理消息已暂停：%s", exc)
         except Exception:
+            turn_failed = True
             if phase in ('dispatching', 'replying'):
                 await self._advance_inbound(msg.id, phase, 'dispatch_review' if phase == 'dispatching' else 'reply_review')
             log.exception("处理消息失败: %s", redact_secrets(msg.raw_text[:100]))
+        finally:
+            if deferred_chunks and not turn_failed:
+                for next_msg in deferred_chunks:
+                    await self._handle_message_locked(next_msg)
 
     async def handle_text(self, text: str, *, on_chunk=None) -> str:
         lock = self._channel_locks.setdefault("console:private:console", asyncio.Lock())
@@ -476,7 +648,8 @@ class AgentOrchestrator:
 
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
-        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None, on_chunk=None,
+        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
+        device_id: str = '', on_chunk=None,
     ) -> str:
         """Generate a mobile private reply using the device's server-bound identity."""
         lock = self._channel_locks.setdefault(channel.key(), asyncio.Lock())
@@ -492,7 +665,8 @@ class AgentOrchestrator:
                 raise ValueError('Companion message exceeds the configured text limit')
             msg = ChatMessage(platform=Platform.COMPANION, channel=channel, sender_id=channel.channel_id,
                               sender_name="我", raw_text=text, segments=[text_segment(text), *(attachments or [])],
-                              msg_id=receipt.request_id if receipt else '', paired_qq=paired_qq)
+                              msg_id=receipt.request_id if receipt else '', paired_qq=paired_qq,
+                              companion_device_id=device_id)
             await self._record_channel(channel)
             if receipt is None:
                 await self._save_history(msg, "user")
@@ -564,6 +738,9 @@ class AgentOrchestrator:
             if msg.platform != Platform.CONSOLE:
                 if await self.db.kv_get(msg.channel.key()) != "0" or not await self._should_respond(msg):
                     return True
+        # P1-R05：限流等待结束后、进入模型生成与即时反馈前再次复核整批消息未撤回
+        if not await self._reply_current(msg):
+            return True
         await self.bus.emit(EVENT_AGENT_STARTED, {"channel": msg.channel.key()})
         t0 = time.time()
         parts: list[str] = []
@@ -931,12 +1108,18 @@ class AgentOrchestrator:
         # 1. 历史
         history, compacted = await self._prepare_history(msg)
         is_group = msg.channel.channel_type == ChannelType.GROUP
+        burst_ids = {m.id for m in msg.burst_messages} | {msg.id}
+        burst_platform_ids = {m.msg_id for m in msg.burst_messages if m.msg_id}
+        if msg.msg_id:
+            burst_platform_ids.add(msg.msg_id)
         feedback_context = ""
         if settings.communication_feedback_enabled and not self.llm.mock and msg.trigger != "poke":
             feedback_history = [
                 {"id": t.id, "role": t.role, "content": t.content,
                  "sender_id": t.sender_id, "ts": t.ts}
-                for t in history if t.id != msg.id and (
+                for t in history if t.id not in burst_ids and not (
+                    t.role == "user" and t.platform_msg_id and t.platform_msg_id in burst_platform_ids and t.sender_id == msg.sender_id
+                ) and (
                     (t.role == "user" and t.sender_id == msg.sender_id)
                     or (t.role == "assistant" and (not is_group or t.reply_to_id == msg.sender_id))
                 )
@@ -956,10 +1139,6 @@ class AgentOrchestrator:
         last_history_ts = 0.0
         current_message_source = None
         labels = {'reminder': '定时提醒', 'approval': '审批结果', 'plugin': '插件', 'proactive': '主动联系'}
-        burst_ids = {m.id for m in msg.burst_messages} | {msg.id}
-        burst_platform_ids = {m.msg_id for m in msg.burst_messages if m.msg_id}
-        if msg.msg_id:
-            burst_platform_ids.add(msg.msg_id)
         for t in history:
             # 当前入站（含连发聚合的逐条原始消息）已落库；统一只在下面追加一次当前轮。
             if t.role == "user" and (t.id in burst_ids or (
@@ -1104,8 +1283,9 @@ class AgentOrchestrator:
             await self.emotion._load(emo_key)
         emo = self.emotion.get_state(emo_key)
         now_str = clock.format_current_time_block(now_dt, last_msg_ts=last_history_ts or None)
+        # P2-05：防回声注入记录按实际对话通道登记，同时通过 extra_channels 合并主人私聊双通道认识
         growth_context = await self._growth_context(
-            rel_channel,
+            msg.channel.key(),
             person.id,
             query_text=msg.raw_text or "",
             record_turn=True,
@@ -1829,6 +2009,14 @@ class AgentOrchestrator:
             episode_id = await self.experience.episode_at(
                 channel_key, msg.timestamp if msg is not None else time.time()
             )
+            src_msg_ids: list[str] = []
+            if msg is not None:
+                # P1-05：连发聚合下行动经历关联全部参与本轮的原始消息 ID，撤回任一条都能使行动经历失效
+                for m in msg.burst_messages:
+                    if m.id and m.id not in src_msg_ids:
+                        src_msg_ids.append(m.id)
+                if msg.id and msg.id not in src_msg_ids:
+                    src_msg_ids.append(msg.id)
             await self.experience.record_action(
                 source_key=source_key,
                 context=GrowthContext(person_id="", channel_key=channel_key),
@@ -1836,15 +2024,39 @@ class AgentOrchestrator:
                 name=name,
                 outcome=outcome,
                 content=detail,
-                source_message_ids=[msg.id] if msg is not None and msg.id else [],
+                source_message_ids=src_msg_ids,
             )
         except Exception:
             log.warning("行动经历登记失败: %s", source_key, exc_info=True)
+
+    async def _companion_device_valid(self, msg: ChatMessage) -> bool:
+        """P1-R03：独立于工具角色权限的伴侣设备实时有效性校验，防止请求中途被撤销后继续执行非 owner 工具。"""
+        if msg.platform != Platform.COMPANION:
+            return True
+        if (
+            msg.channel.channel_type != ChannelType.PRIVATE
+            or msg.paired_qq is None
+            or msg.paired_qq.channel_type != ChannelType.PRIVATE
+            or msg.sender_id != msg.channel.channel_id
+            or not msg.companion_device_id
+        ):
+            return False
+        pairing = await CompanionDevices(self.db).authorized_pairing_match(
+            msg.channel.channel_id,
+            msg.paired_qq.platform.value,
+            msg.paired_qq.channel_id,
+            device_id=msg.companion_device_id,
+        )
+        return pairing is not None
 
     async def _exec_tool(
         self, name: str, arguments_json: str, msg: ChatMessage | None = None, call_id: str = ""
     ) -> str:
         log.info("工具调用: %s %s", name, arguments_json[:120])
+        if msg is not None and not await self._companion_device_valid(msg):
+            return "操作失败：当前伴侣设备授权已失效，未执行该操作。"
+        if msg is not None and not await self._reply_current(msg):
+            return "操作失败：原消息已撤回，未执行该操作。"
         source_key = self._action_source_key(name, arguments_json, msg, call_id)
 
         async def record(outcome: str, detail: str) -> None:
@@ -1907,9 +2119,22 @@ class AgentOrchestrator:
                 approval_reason = '当前沙箱配置要求人工审批'
             else:
                 approval_reason = '工具未登记或标记为敏感'
+            companion_origin = None
+            if msg.platform == Platform.COMPANION and msg.paired_qq is not None:
+                companion_origin = {
+                    "device_id": msg.companion_device_id or "",
+                    "paired_platform": msg.paired_qq.platform.value,
+                    "paired_account": msg.paired_qq.channel_id,
+                }
+            req_kwargs = {
+                "reason": approval_reason,
+                "requester_is_owner": await self.plugins._is_owner(msg),
+            }
+            if companion_origin is not None:
+                req_kwargs["companion_origin"] = companion_origin
             return await self.approval.request(
                 name, args, msg.channel, msg.sender_id, msg.sender_name,
-                reason=approval_reason, requester_is_owner=await self.plugins._is_owner(msg),
+                **req_kwargs,
             )
         if is_sandbox:
             try:
@@ -1990,11 +2215,47 @@ class AgentOrchestrator:
         except Exception:
             log.warning("历史压缩失败: %s", channel_key, exc_info=True)
 
+    @staticmethod
+    def _exclude_ids_clause(col: str, excluded_ids: set[str] | None) -> tuple[str, list[str]]:
+        if not excluded_ids:
+            return "", []
+        ordered = sorted(excluded_ids)
+        return f" AND {col} NOT IN ({','.join('?' for _ in ordered)})", ordered
+
+    async def _pending_burst_message_ids(self, channel_key: str, current_ids: set[str] | None = None) -> set[str]:
+        """P1-02：返回该会话尚未开始执行的后续批次（含已持久化的多条溢出批次成员）ID，用于隔离历史与压缩。"""
+        skip = set(current_ids or ())
+        rows = await self.db.query(
+            "SELECT id FROM messages WHERE channel_key=? AND role='user' AND archived=0 "
+            "AND inbound_phase IN ('pending', 'reply_pending')",
+            (channel_key,),
+        )
+        pending_ids: set[str] = set()
+        for r in rows:
+            mid = r['id']
+            if mid in skip:
+                continue
+            pending_ids.add(mid)
+            raw_members = await self.db.kv_get(f"burst_members:{mid}")
+            if raw_members:
+                try:
+                    parsed = json.loads(raw_members)
+                    if isinstance(parsed, list):
+                        for member_id in parsed:
+                            if isinstance(member_id, str) and member_id and member_id not in skip:
+                                pending_ids.add(member_id)
+                except (TypeError, ValueError):
+                    pass
+        return pending_ids
+
     async def _prepare_history(self, msg: ChatMessage) -> tuple[list[AgentTurn], dict | None]:
         """先覆盖超窗原文，再在同一压缩锁内读取历史与对应摘要。"""
         channel_key = msg.channel.key()
+        current_ids = {m.id for m in msg.burst_messages} | {msg.id}
         lock = self._compact_locks.setdefault(channel_key, asyncio.Lock())
         async with lock:
+            excluded_ids = await self._pending_burst_message_ids(channel_key, current_ids)
+            excl_sql, excl_params = self._exclude_ids_clause("id", excluded_ids)
             current = await self.db.query_one(
                 "SELECT rowid, id, ts FROM messages WHERE channel_key=? AND role='user' AND archived=0 "
                 "AND (id=? OR (?<>'' AND platform_msg_id=? AND sender_id=?)) ORDER BY ts,rowid LIMIT 1",
@@ -2005,11 +2266,15 @@ class AgentOrchestrator:
             while True:
                 count = await self.db.query_one(
                     "SELECT COUNT(*) AS c FROM messages WHERE channel_key=? AND archived=0 "
-                    "AND role IN ('user','assistant')", (channel_key,))
+                    "AND role IN ('user','assistant')" + excl_sql,
+                    (channel_key, *excl_params),
+                )
                 if count["c"] <= budget:
                     break
                 try:
-                    progress = await self._compact_history_locked(channel_key, budget, current)
+                    progress = await self._compact_history_locked(
+                        channel_key, budget, current, excluded_ids=excluded_ids
+                    )
                 except GuardrailBlocked:
                     raise
                 except Exception as exc:
@@ -2019,7 +2284,10 @@ class AgentOrchestrator:
                     raise HistoryContextBlocked("压缩失败，相同来源不自动重试") from exc
                 if not progress:
                     raise HistoryContextBlocked("未取得压缩进展，可能存在已尝试来源或过长会话片段")
-            return await self._load_history(channel_key, strict=True), await self._get_compacted(channel_key)
+            return (
+                await self._load_history(channel_key, strict=True, excluded_ids=excluded_ids),
+                await self._get_compacted(channel_key),
+            )
 
     async def _maybe_compact(self, channel_key: str) -> None:
         """后台每次压缩一个有序批次；生成前由 _prepare_history 确保窗口安全。"""
@@ -2036,11 +2304,15 @@ class AgentOrchestrator:
         async with self._channel_locks.setdefault(channel_key, asyncio.Lock()):
             async with self._compact_locks.setdefault(channel_key, asyncio.Lock()):
                 async with self.db.transaction():
+                    excluded_ids = await self._pending_burst_message_ids(channel_key)
+                    excl_sql, excl_params = self._exclude_ids_clause("m.id", excluded_ids)
                     state = await self.db.query_one(
                         'SELECT COUNT(*) AS active, COUNT(s.message_id) AS blocked FROM messages m '
                         'LEFT JOIN compaction_attempt_sources s ON s.channel_key=m.channel_key AND s.message_id=m.id '
-                        "WHERE m.channel_key=? AND m.archived=0 AND m.role IN ('user','assistant')", (channel_key,))
-                    rows = await self._compaction_rows(channel_key)
+                        "WHERE m.channel_key=? AND m.archived=0 AND m.role IN ('user','assistant')" + excl_sql,
+                        (channel_key, *excl_params),
+                    )
+                    rows = await self._compaction_rows(channel_key, excluded_ids=excluded_ids)
                     old = await self._get_compacted(channel_key)
                     token = await self._compaction_preview_token(channel_key, rows, old)
                 oversized = False
@@ -2051,7 +2323,9 @@ class AgentOrchestrator:
                     return plan
                 if preview_token != token or oversized or not plan['blocked']:
                     raise ValueError('阻塞状态已变化或无法压缩，请重新预览')
-                archived = await self._compact_history_locked(channel_key, budget, retry=True, preview_token=token)
+                archived = await self._compact_history_locked(
+                    channel_key, budget, retry=True, preview_token=token, excluded_ids=excluded_ids
+                )
                 return {**plan, 'archived': archived, 'active': plan['active'] - archived}
 
     async def _compaction_preview_token(self, channel_key: str, rows: list[dict], old: dict | None) -> str:
@@ -2064,18 +2338,22 @@ class AgentOrchestrator:
                     old, rows, last_attempt['version'])
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
-    async def _compaction_rows(self, channel_key: str, current: dict | None = None) -> list[dict]:
+    async def _compaction_rows(
+        self, channel_key: str, current: dict | None = None, *, excluded_ids: set[str] | None = None
+    ) -> list[dict]:
         boundary = ""
         params: list = [channel_key]
         if current:
             boundary = " AND (m.ts<? OR (m.ts=? AND m.rowid<?))"
             params.extend([current["ts"], current["ts"], current["rowid"]])
+        excl_sql, excl_params = self._exclude_ids_clause("m.id", excluded_ids)
+        params.extend(excl_params)
         read_limit = max(settings.history_compaction_batch, settings.history_turns * 2) + 1
         return await self.db.query(
             "SELECT m.*, EXISTS (SELECT 1 FROM compaction_attempt_sources s "
             "WHERE s.channel_key=m.channel_key AND s.message_id=m.id) AS attempted "
             "FROM messages m WHERE channel_key=? AND archived=0 AND role IN ('user','assistant')"
-            + boundary + " ORDER BY ts ASC, rowid ASC LIMIT ?", (*params, read_limit))
+            + boundary + excl_sql + " ORDER BY ts ASC, rowid ASC LIMIT ?", (*params, read_limit))
 
     def _compaction_prefix(self, channel_key: str, rows: list[dict], old: dict | None, *,
                            retry: bool) -> tuple[list[dict], str, bool]:
@@ -2124,14 +2402,18 @@ class AgentOrchestrator:
         return rows[:cut], COMPACTION_PROMPT.format(messages=header + "\n".join(lines[:cut])), False
 
     async def _compact_history_locked(self, channel_key: str, threshold: int, current: dict | None = None,
-                                      *, retry: bool = False, preview_token: str | None = None) -> int:
+                                      *, retry: bool = False, preview_token: str | None = None,
+                                      excluded_ids: set[str] | None = None) -> int:
+        if excluded_ids is None:
+            excluded_ids = await self._pending_burst_message_ids(channel_key)
+        excl_sql, excl_params = self._exclude_ids_clause("id", excluded_ids)
         count = await self.db.query_one(
             "SELECT COUNT(*) AS c FROM messages WHERE channel_key=? AND archived=0 "
-            "AND role IN ('user','assistant')", (channel_key,))
+            "AND role IN ('user','assistant')" + excl_sql, (channel_key, *excl_params))
         if count["c"] <= threshold or self.llm.mock:
             return 0
         # 不跳过失败来源：跳过会造成摘要覆盖空洞，之后无法安全裁剪。
-        rows = await self._compaction_rows(channel_key, current)
+        rows = await self._compaction_rows(channel_key, current, excluded_ids=excluded_ids)
         if not rows or bool(rows[0]['attempted']) != retry:
             return 0
         old = await self._get_compacted(channel_key)
@@ -2166,7 +2448,7 @@ class AgentOrchestrator:
         while True:
             async with self.db.transaction():
                 if preview_token is not None:
-                    current_rows = await self._compaction_rows(channel_key, current)
+                    current_rows = await self._compaction_rows(channel_key, current, excluded_ids=excluded_ids)
                     current_summary = await self._get_compacted(channel_key)
                     if await self._compaction_preview_token(channel_key, current_rows, current_summary) != preview_token:
                         raise ValueError('阻塞状态已变化，请重新预览')
@@ -2339,8 +2621,9 @@ class AgentOrchestrator:
             return
         if status != 'approved':
             return
-        if not await self._approval_source_allowed(channel):
-            reason = ('来源 App 配对已失效' if channel.platform == Platform.COMPANION else '来源会话已停用')
+        companion_origin = payload.get("companion_origin") if isinstance(payload.get("companion_origin"), dict) else None
+        if not await self._approval_execution_allowed(channel, companion_origin=companion_origin):
+            reason = ('来源 App 授权信息缺失或原设备已失效，请重新发起' if channel.platform == Platform.COMPANION else '来源会话已停用')
             notice = f'主人批准了，但{reason}，未执行。'
             await self._log_action(source_key=action_key, name=tool_name, outcome='denied',
                                    detail=notice, channel_key=channel_key)
@@ -2378,18 +2661,32 @@ class AgentOrchestrator:
                 requester = None
                 if payload.get('requester_id'):
                     paired_qq = None
+                    origin_device_id = ''
                     if channel.platform == Platform.COMPANION:
-                        pairing = await CompanionDevices(self.db).authorized_pairing_for_channel(channel.channel_id)
-                        if pairing is not None:
-                            paired_qq = ChatChannel(
-                                platform=Platform(pairing['platform']),
-                                channel_type=ChannelType.PRIVATE,
-                                channel_id=pairing['account'],
-                            )
+                        # P1-R02：审批执行阶段已严格验证完整 companion_origin，不再回退到通道级宽泛查询
+                        origin_device_id = str((companion_origin or {}).get('device_id') or '')
+                        pairing = await CompanionDevices(self.db).authorized_pairing_match(
+                            channel.channel_id,
+                            str((companion_origin or {}).get('paired_platform') or ''),
+                            str((companion_origin or {}).get('paired_account') or ''),
+                            device_id=origin_device_id,
+                        )
+                        if pairing is None:
+                            notice = '主人批准了，但来源 App 原设备已失效，未执行。'
+                            await self._log_action(source_key=action_key, name=tool_name, outcome='denied',
+                                                   detail=notice, channel_key=channel_key)
+                            await finish(notice, blocked=True)
+                            return
+                        paired_qq = ChatChannel(
+                            platform=Platform(pairing['platform']),
+                            channel_type=ChannelType.PRIVATE,
+                            channel_id=pairing['account'],
+                        )
                     requester = ChatMessage(platform=channel.platform, channel=channel,
                                             sender_id=payload['requester_id'],
                                             sender_name=payload.get('requester_name') or '',
-                                            paired_qq=paired_qq)
+                                            paired_qq=paired_qq,
+                                            companion_device_id=origin_device_id)
                 result = await self.plugins.invoke_tool(
                     tool_name, json.dumps(args, ensure_ascii=False), msg=requester, channel_key=channel_key
                 )
@@ -2422,7 +2719,32 @@ class AgentOrchestrator:
             text = f"主人批准了，但我执行失败了：{exc}"
         await finish(text)
 
-    async def _approval_source_allowed(self, channel: ChatChannel) -> bool:
+    async def _approval_execution_allowed(
+        self, channel: ChatChannel, *, companion_origin: dict | None = None
+    ) -> bool:
+        """P1-R02：审批执行授权严格绑定原发起设备与原 QQ 绑定，缺失来源或设备撤销直接拒绝，绝不跨设备替代。"""
+        if channel.platform == Platform.COMPANION:
+            if not isinstance(companion_origin, dict):
+                return False
+            device_id = str(companion_origin.get('device_id') or '').strip()
+            paired_platform = str(companion_origin.get('paired_platform') or '').strip()
+            paired_account = str(companion_origin.get('paired_account') or '').strip()
+            if not device_id or not paired_platform or not paired_account:
+                return False
+            return await CompanionDevices(self.db).authorized_pairing_match(
+                channel.channel_id,
+                paired_platform,
+                paired_account,
+                device_id=device_id,
+            ) is not None
+        return channel.platform == Platform.CONSOLE or await self.db.kv_get(channel.key()) == '0'
+
+    async def _approval_source_allowed(
+        self, channel: ChatChannel, *, companion_origin: dict | None = None
+    ) -> bool:
+        """兼容结果投递（通道级）与外部调用；执行授权请使用 _approval_execution_allowed。"""
+        if companion_origin is not None:
+            return await self._approval_execution_allowed(channel, companion_origin=companion_origin)
         if channel.platform == Platform.COMPANION:
             return await CompanionDevices(self.db).has_authorized_channel(channel.channel_id)
         return channel.platform == Platform.CONSOLE or await self.db.kv_get(channel.key()) == '0'
@@ -2852,17 +3174,26 @@ class AgentOrchestrator:
         for row in rows:
             try:
                 _, kind, channel_id = row['channel_key'].split(':', 2)
+                channel = ChatChannel(platform=platform, channel_type=ChannelType(kind), channel_id=channel_id)
                 msg = ChatMessage(
                     id=row['id'], platform=platform,
-                    channel=ChatChannel(platform=platform, channel_type=ChannelType(kind), channel_id=channel_id),
+                    channel=channel,
                     sender_id=row['sender_id'], sender_name=row['sender_name'], raw_text=row['content'],
                     segments=json.loads(row['segments_json']), msg_id=row['platform_msg_id'], timestamp=row['ts'],
                     trigger=row['inbound_trigger'], mentioned=bool(row['inbound_mentioned']),
                 )
             except (TypeError, ValueError):
                 continue
-            if self._inbound_digest(msg) == row['inbound_digest']:
-                await self.handle_message(msg)
+            if self._inbound_digest(msg) != row['inbound_digest']:
+                continue
+            # P1-F03 / P1-01：若该待处理行曾为连发聚合驱动，按持久化成员表完整重建聚合语义；任一成员缺失或已撤回则直接收口不误跑末条
+            has_saved, members = await self._load_persisted_burst(row['id'], platform, channel)
+            if has_saved:
+                if members is None:
+                    await self._advance_inbound(row['id'], row['inbound_phase'], 'done')
+                    continue
+                msg = self._compose_burst_message(members[-1], members)
+            await self.handle_message(msg)
 
     async def _on_adapter_disconnected(self, payload) -> None:
         if isinstance(payload, dict) and payload.get("platform"):
@@ -2968,13 +3299,18 @@ class AgentOrchestrator:
                     '\n历史预览已截断。' if len(context) > 4000 else '')})
         return evidence
 
-    async def _load_history(self, channel_key: str, *, strict: bool = False) -> list[AgentTurn]:
+    async def _load_history(
+        self, channel_key: str, *, strict: bool = False, excluded_ids: set[str] | None = None
+    ) -> list[AgentTurn]:
         # 回复生成要求完整覆盖；主动联系只读取明确标注为 recent_dialogue 的窗口。
+        if excluded_ids is None:
+            excluded_ids = await self._pending_burst_message_ids(channel_key)
+        excl_sql, excl_params = self._exclude_ids_clause("id", excluded_ids)
         order = "ASC" if strict else "DESC"
         rows = await self.db.query(
             "SELECT id, role, content, ts, sender_id, sender_name, platform_msg_id, segments_json, origin FROM messages "
-            f"WHERE channel_key=? AND role IN ('user','assistant') AND archived=0 ORDER BY ts {order}, rowid {order} LIMIT ?",
-            (channel_key, settings.history_turns * 2 + int(strict)),
+            f"WHERE channel_key=? AND role IN ('user','assistant') AND archived=0{excl_sql} ORDER BY ts {order}, rowid {order} LIMIT ?",
+            (channel_key, *excl_params, settings.history_turns * 2 + int(strict)),
         )
         if strict and len(rows) > settings.history_turns * 2:
             raise HistoryContextBlocked("未摘要历史超过上下文窗口")
@@ -3071,13 +3407,17 @@ class AgentOrchestrator:
 
         # 1. 其他端近 6 小时普通对话（QQ <-> App <-> Web 双向衔接）
         if other_channels:
+            peer_excluded: set[str] = set()
+            for ck in other_channels:
+                peer_excluded.update(await self._pending_burst_message_ids(ck))
+            excl_sql, excl_params = self._exclude_ids_clause("id", peer_excluded)
             ph = ",".join("?" for _ in other_channels)
             peer_rows = await self.db.query(
                 f"SELECT id, channel_key, role, content, ts FROM messages "
                 f"WHERE channel_key IN ({ph}) AND role IN ('user','assistant') "
                 f"AND COALESCE(recalled_at,0)=0 AND COALESCE(origin,'')='' AND COALESCE(plugin_derived,0)=0 "
-                f"AND ts>=? ORDER BY ts DESC, rowid DESC LIMIT 6",
-                (*other_channels, now - 6 * 3600),
+                f"AND ts>=?{excl_sql} ORDER BY ts DESC, rowid DESC LIMIT 6",
+                (*other_channels, now - 6 * 3600, *excl_params),
             )
             if peer_rows:
                 peer_rows.reverse()

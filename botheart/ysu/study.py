@@ -84,10 +84,23 @@ class StudyTasks:
         )
 
     async def create(self, person_id: str, owner_channel: str, source: str, request_id: str,
-                     subject: str, ends_at: int, *, exclusive: bool = False) -> dict | None:
+                     subject: str, ends_at: int, *, exclusive: bool = False,
+                     companion_channel_id: str = '', companion_device_id: str = '') -> dict | None:
         async with self.db.transaction():
             if await self.owner_channel(person_id) != owner_channel:
                 return None
+            # P1-F02：伴侣端直接复习任务在写事务内复验原设备与原 QQ 绑定，阻断查询期间撤销设备后的落库
+            if companion_channel_id or companion_device_id:
+                from botheart.identity.companion import CompanionDevices
+
+                parts = owner_channel.split(':', 2)
+                if len(parts) != 3 or not companion_channel_id or not companion_device_id:
+                    return None
+                pairing = await CompanionDevices(self.db).authorized_pairing_match(
+                    companion_channel_id, parts[0], parts[2], device_id=companion_device_id,
+                )
+                if pairing is None or pairing.get('person_id') != person_id:
+                    return None
             previous = await self.by_request(person_id, owner_channel, source, request_id)
             if previous and not exclusive:
                 return previous
@@ -255,6 +268,18 @@ async def study_reply(db: DB, msg: ChatMessage, person_id: str) -> str | None:
     source = 'app' if channel.platform == Platform.COMPANION else 'qq'
     if owner_channel is None or (source == 'qq' and channel.key() != owner_channel):
         return None
+    if source == 'app':
+        if not msg.companion_device_id:
+            return '当前伴侣设备授权已失效，无法下发复习任务。'
+        from botheart.identity.companion import CompanionDevices
+
+        parts = owner_channel.split(':', 2)
+        if len(parts) != 3:
+            return None
+        if await CompanionDevices(db).authorized_pairing_match(
+            channel.channel_id, parts[0], parts[2], device_id=msg.companion_device_id,
+        ) is None:
+            return '当前伴侣设备授权已失效，无法下发复习任务。'
     request_id = f'{channel.key()}:{msg.msg_id or msg.id}'
     task = await tasks.by_request(person_id, owner_channel, source, request_id)
     if task is None:
@@ -266,12 +291,16 @@ async def study_reply(db: DB, msg: ChatMessage, person_id: str) -> str | None:
         if exam is None:
             return clarification
         try:
-            task = await tasks.create(person_id, owner_channel, source, request_id, exam.subject,
-                                      int(exam.opens_at().timestamp() * 1000))
+            task = await tasks.create(
+                person_id, owner_channel, source, request_id, exam.subject,
+                int(exam.opens_at().timestamp() * 1000),
+                companion_channel_id=channel.channel_id if source == 'app' else '',
+                companion_device_id=msg.companion_device_id if source == 'app' else '',
+            )
         except StudyConflict as exc:
             return str(exc)
         if task is None:
-            return '拥有者授权已变更，无法下发复习任务。'
+            return '拥有者或设备授权已变更，无法下发复习任务。'
     if task['status'] == 'started':
         return f'手机已确认开始「{task["subject"]}」的复习监测。'
     if task['status'] == 'stopped':

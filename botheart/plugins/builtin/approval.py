@@ -47,16 +47,39 @@ async def allow(ctx, msg, args: str) -> str:
     return await _approve(ctx, msg, aid)
 
 
-async def _approve(ctx, msg, aid: str, *, only_pending: bool = False) -> str:
+def _consent_msg_ids(msg) -> list[str] | None:
+    """P1-02：非控制台入站消息一律无条件提取驱动与全部聚合成员 ID，交由 decide() 事务强制核验在库且未撤回。"""
+    if msg is None or getattr(msg, "platform", None) is None or msg.platform.value == "console":
+        return None
+    ids_list = list(dict.fromkeys([
+        *(m.id for m in getattr(msg, "burst_messages", ()) if getattr(m, "id", "")),
+        *([msg.id] if getattr(msg, "id", "") else []),
+    ]))
+    return ids_list or None
+
+
+async def _approve(ctx, msg, aid: str, *, only_pending: bool = False) -> str | None:
     item = await ctx.approval.get(aid)
     if item is None or item['status'] != 'pending':
         return f'审批单 {aid} 不存在或已处理'
     if len(approval_args_text(item['args'])) > settings.approval_qq_max_args_chars:
         return APPROVAL_PANEL_ONLY
-    ok = await ctx.approval.decide(aid, 'approve', msg.sender_name or msg.sender_id, defer=True,
-                                   only_pending=only_pending)
+    consent_ids = _consent_msg_ids(msg)
+    ok = await ctx.approval.decide(
+        aid, 'approve', msg.sender_name or msg.sender_id,
+        defer=True, only_pending=only_pending, consent_message_ids=consent_ids,
+    )
     if ok:
         return f'已批准 {aid}。可发送 /审批 {aid} 查看执行和投递结果。'
+    db = getattr(ctx, "db", None) or getattr(ctx.approval, "db", None)
+    if consent_ids is not None and db is not None:
+        marks = ",".join("?" for _ in consent_ids)
+        alive = await db.query(
+            f"SELECT id FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0 AND restored_at=0",
+            tuple(consent_ids),
+        )
+        if len(alive) != len(consent_ids):
+            return None
     if only_pending:
         return '待审批列表已变化，请用「审核通过 审批号」确认。'
     return f'审批单 {aid} 不存在或已处理'

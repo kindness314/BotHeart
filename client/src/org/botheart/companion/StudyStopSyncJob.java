@@ -10,7 +10,7 @@ import android.content.SharedPreferences;
 import org.json.JSONObject;
 
 /**
- * 后台复习停止状态同步器（R2-14）：
+ * 后台复习停止状态同步器（R2-14 / P2-10）：
  * 当用户在 Activity 已销毁状态下通过通知栏停止复习（或本机自然结束）时，
  * 通过持久化 JobService 向服务端补报 POST /companion/v1/study {status: "stopped"}。
  */
@@ -41,33 +41,36 @@ public final class StudyStopSyncJob extends JobService {
                     .putString(KEY_STUDY_ID, studyId)
                     .putString(KEY_PAIRING_GEN, pairingGen)
                     .commit();
+            var scheduler = app.getSystemService(JobScheduler.class);
+            if (scheduler == null) return false;
+            var component = new ComponentName(app, StudyStopSyncJob.class);
+            var info = new JobInfo.Builder(JOB_ID, component)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setMinimumLatency(0L)
+                    .setBackoffCriteria(10_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                    .setPersisted(true)
+                    .build();
+            return scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS;
         }
-        var scheduler = app.getSystemService(JobScheduler.class);
-        if (scheduler == null) return false;
-        var component = new ComponentName(app, StudyStopSyncJob.class);
-        var info = new JobInfo.Builder(JOB_ID, component)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setMinimumLatency(0L)
-                .setBackoffCriteria(10_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
-                .setPersisted(true)
-                .build();
-        return scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS;
     }
 
     static void clearPendingIfMatches(Context context, String studyId) {
+        clearPendingIfMatches(context, studyId, null);
+    }
+
+    /** P2-10：在 LOCK 内按 (studyId, pairingGen) 条件清除并同步取消 Job，防止旧任务误清重配后的新任务。 */
+    static void clearPendingIfMatches(Context context, String studyId, String expectedGen) {
         if (studyId == null || studyId.isBlank()) return;
         Context app = context.getApplicationContext();
-        boolean cleared = false;
         synchronized (LOCK) {
             var p = prefs(app);
-            if (studyId.equals(p.getString(KEY_STUDY_ID, ""))) {
+            boolean idMatches = studyId.equals(p.getString(KEY_STUDY_ID, ""));
+            boolean genMatches = expectedGen == null || expectedGen.equals(p.getString(KEY_PAIRING_GEN, ""));
+            if (idMatches && genMatches) {
                 p.edit().remove(KEY_STUDY_ID).remove(KEY_PAIRING_GEN).commit();
-                cleared = true;
+                var scheduler = app.getSystemService(JobScheduler.class);
+                if (scheduler != null) scheduler.cancel(JOB_ID);
             }
-        }
-        if (cleared) {
-            var scheduler = app.getSystemService(JobScheduler.class);
-            if (scheduler != null) scheduler.cancel(JOB_ID);
         }
     }
 
@@ -75,9 +78,9 @@ public final class StudyStopSyncJob extends JobService {
         Context app = context.getApplicationContext();
         synchronized (LOCK) {
             prefs(app).edit().remove(KEY_STUDY_ID).remove(KEY_PAIRING_GEN).commit();
+            var scheduler = app.getSystemService(JobScheduler.class);
+            if (scheduler != null) scheduler.cancel(JOB_ID);
         }
-        var scheduler = app.getSystemService(JobScheduler.class);
-        if (scheduler != null) scheduler.cancel(JOB_ID);
     }
 
     @Override
@@ -90,30 +93,34 @@ public final class StudyStopSyncJob extends JobService {
             pendingId = p.getString(KEY_STUDY_ID, "");
             pendingGen = p.getString(KEY_PAIRING_GEN, "");
         }
-        if (pendingId.isEmpty() || pendingGen.isEmpty()
-                || !pendingGen.equals(ChatConnection.activePairingGen(app))) {
-            clearPending(app);
+        if (pendingId.isEmpty() || pendingGen.isEmpty()) return false;
+        if (!pendingGen.equals(ChatConnection.activePairingGen(app))) {
+            clearPendingIfMatches(app, pendingId, pendingGen);
             return false;
         }
         Thread current = new Thread(() -> {
             boolean retry = false;
             try {
                 if (!pendingGen.equals(ChatConnection.activePairingGen(app))) {
-                    clearPending(app);
+                    clearPendingIfMatches(app, pendingId, pendingGen);
                     return;
                 }
                 var connection = ChatConnection.load(app);
                 if (connection == null) {
-                    clearPending(app);
+                    clearPendingIfMatches(app, pendingId, pendingGen);
                     return;
                 }
                 var body = new JSONObject().put("id", pendingId).put("status", "stopped");
-                connection.call("POST", "study", body);
-                clearPendingIfMatches(app, pendingId);
+                connection.callWhileAuthorized(
+                        "study",
+                        body,
+                        () -> pendingGen.equals(ChatConnection.activePairingGen(app))
+                );
+                clearPendingIfMatches(app, pendingId, pendingGen);
                 clearLocallyStartedIfMatches(app, pendingId);
             } catch (Exception failure) {
-                if (shouldClearAfterFailure(failure)) {
-                    clearPendingIfMatches(app, pendingId);
+                if (!pendingGen.equals(ChatConnection.activePairingGen(app)) || shouldClearAfterFailure(failure)) {
+                    clearPendingIfMatches(app, pendingId, pendingGen);
                     clearLocallyStartedIfMatches(app, pendingId);
                 } else {
                     retry = true;

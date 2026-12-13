@@ -1428,19 +1428,22 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         """
         if deps.persona is None:
             raise HTTPException(status_code=503, detail="人设模块未就绪")
-        current = deps.persona.get()
-        provided = card.model_fields_set
-        if "principles" in provided and card.principles != current.principles:
-            log.warning("忽略面板对人格根基 principles 的修改请求")
-        merged = current.model_copy(
-            update={name: getattr(card, name) for name in provided if name != "principles"}
-        )
-        await deps.persona.save(merged)
-        if deps.db is not None:
-            try:
-                await persona_revisions().record_applied(merged, author="admin", note="面板直接编辑")
-            except Exception:
-                log.exception("记录人设修订失败")
+        from botheart.agent.persona_revisions import persona_file_lock
+
+        async with persona_file_lock(deps.persona.path):
+            current = deps.persona.get()
+            provided = card.model_fields_set
+            if "principles" in provided and card.principles != current.principles:
+                log.warning("忽略面板对人格根基 principles 的修改请求")
+            merged = current.model_copy(
+                update={name: getattr(card, name) for name in provided if name != "principles"}
+            )
+            await deps.persona.save(merged)
+            if deps.db is not None:
+                try:
+                    await persona_revisions().record_applied(merged, author="admin", note="面板直接编辑")
+                except Exception:
+                    log.exception("记录人设修订失败")
         if deps.bus is not None:
             try:
                 await deps.bus.emit(EVENT_PERSONA_CHANGED, merged)

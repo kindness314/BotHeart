@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from time import monotonic
 from typing import Awaitable, Callable
@@ -61,6 +62,8 @@ class VectorStore:
         self._next_retry_at = 0.0
         self._retry_delay = _RETRY_INITIAL_DELAY
         self._recreated = False
+        self._recreated_at = 0.0
+        self._needs_sync_check = True
 
     async def init(self) -> None:
         """确认集合与嵌入维度兼容后启用语义检索。"""
@@ -91,6 +94,7 @@ class VectorStore:
                 if not created:
                     raise RuntimeError("Qdrant 未确认创建向量集合")
                 self._recreated = True
+                self._recreated_at = time.time()
             else:
                 info = await asyncio.wait_for(client.get_collection(self.collection), timeout=_QDRANT_TIMEOUT)
                 existing = info.config.params.vectors
@@ -105,6 +109,7 @@ class VectorStore:
             self.client = client
             self._dim = dim
             self.available = True
+            self._needs_sync_check = True
             self._retry_delay = _RETRY_INITIAL_DELAY
             self._next_retry_at = 0.0
             log.info("向量库就绪（集合 %s，维度 %d）", self.collection, dim)
@@ -136,23 +141,63 @@ class VectorStore:
     async def _handle_operation_failure(self, client: AsyncQdrantClient, exc: Exception) -> None:
         if self.client is not client:
             return
-        # Qdrant 的 HTTP 客户端会包装底层网络异常。
+        # Qdrant 的 HTTP 客户端会包装底层网络异常；P1-07：运行中集合被删返回 404 时立即触发重新初始化与重建回填。
         cause = getattr(exc, "source", exc)
         status = getattr(exc, "status_code", None)
+        missing_collection = (
+            isinstance(status, int)
+            and status == 404
+            and ("not found" in str(exc).lower() or "doesn't exist" in str(exc).lower() or self.collection in str(exc))
+        )
+        if missing_collection:
+            log.warning("检测到 Qdrant 向量集合 %s 不存在（404），重置连接以自动重建并回填", self.collection)
+            self.available = False
+            self.client = None
+            self._next_retry_at = 0.0
+            self._retry_delay = _RETRY_INITIAL_DELAY
+            await self._close_client(client)
+            return
         if isinstance(cause, (OSError, TransportError)) or (isinstance(status, int) and 500 <= status < 600):
             self.available = False
             self.client = None
             self._defer_retry()
             await self._close_client(client)
 
+    async def existing_point_ids(self, memory_ids: list[str]) -> tuple[bool, set[str]]:
+        """纯读抽样返回给定 memory_ids 中实际存在于 Qdrant 的 ID 集合（P1-F05）。
+        返回 `(ok, present_ids)`：ok=False 表示网络/服务异常不可判。
+        """
+        client = self.client
+        if not self.available or client is None or not memory_ids:
+            return False, set()
+        id_by_point = {str(_point_id(mid)): mid for mid in memory_ids}
+        try:
+            records = await asyncio.wait_for(
+                client.retrieve(
+                    collection_name=self.collection,
+                    ids=list(id_by_point.keys()),
+                    with_payload=False,
+                    with_vectors=False,
+                ),
+                timeout=_QDRANT_TIMEOUT,
+            )
+            present = {id_by_point[str(rec.id)] for rec in (records or []) if str(rec.id) in id_by_point}
+            return True, present
+        except Exception as exc:
+            await self._handle_operation_failure(client, exc)
+            return False, set()
+
     async def point_count(self) -> int | None:
-        """查询当前 Qdrant 集合中的向量点数量，用于检测集合被清空或重建（R2-13）。"""
+        """查询当前 Qdrant 集合中的向量点数量，缺失/异常返回 None（P2-06），用于检测集合被清空或重建（R2-13）。"""
         client = self.client
         if not self.available or client is None:
             return None
         try:
             info = await asyncio.wait_for(client.get_collection(self.collection), timeout=_QDRANT_TIMEOUT)
-            return int(getattr(info, "points_count", 0) or 0)
+            raw = getattr(info, "points_count", None)
+            if raw is None:
+                return None
+            return int(raw)
         except Exception as exc:
             await self._handle_operation_failure(client, exc)
             return None

@@ -28,6 +28,11 @@ DECISIONS = {"approved", "rejected"}
 _FILE_LOCKS: dict[Path, asyncio.Lock] = {}
 
 
+def persona_file_lock(path: Path) -> asyncio.Lock:
+    """统一串行化同一人设文件的所有应用内写路径（审批落盘与面板直接编辑，P1-01）。"""
+    return _FILE_LOCKS.setdefault(Path(path).resolve(), asyncio.Lock())
+
+
 class PersonaRevisionConflict(ValueError):
     """revision 不匹配，或人设文件已不是提议时的版本。"""
 
@@ -108,6 +113,28 @@ class PersonaRevisionService:
             created_at=created_at,
         )
 
+    async def _check_committed(self, revision_id: str) -> str:
+        """返回 'committed' / 'not_committed' / 'unknown'；外层取消等待收口，子任务自身取消立刻终止（P1-F01）。"""
+        task = asyncio.create_task(self.get(revision_id))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done():
+                    break
+                continue
+            except Exception:
+                return "unknown"
+        if task.cancelled():
+            return "unknown"
+        try:
+            latest = task.result()
+        except Exception:
+            return "unknown"
+        if latest is None:
+            return "unknown"
+        return "committed" if latest.get("status") == "approved" else "not_committed"
+
     async def decide(
         self, revision_id: str, *, status: str, note: str, expected_revision: int
     ) -> dict:
@@ -115,10 +142,11 @@ class PersonaRevisionService:
         if status not in DECISIONS:
             raise ValueError(f"未知决定：{status}")
         path = Path(self.manager.path)
-        lock = _FILE_LOCKS.setdefault(path.resolve(), asyncio.Lock())
+        lock = persona_file_lock(path)
         async with lock:
             prev_bytes: bytes | None = None
             file_written = False
+            written_sha = ""
             try:
                 async with self.db.transaction():
                     row = await self.get(revision_id)
@@ -149,21 +177,26 @@ class PersonaRevisionService:
                     if status == "approved" and card is not None:
                         await self.manager.save(card)
                         file_written = True
+                        written_sha = file_sha(path)
             except BaseException:
                 if file_written:
-                    try:
-                        if prev_bytes is not None:
-                            tmp = path.with_suffix(path.suffix + ".rollback.tmp")
-                            tmp.write_bytes(prev_bytes)
-                            tmp.replace(path)
-                        elif path.exists():
-                            path.unlink()
-                        if hasattr(self.manager, "_cache_key"):
-                            self.manager._cache_key = None
-                        if hasattr(self.manager, "_cache_card"):
-                            self.manager._cache_card = None
-                    except Exception:
-                        log.exception("人设修订回滚文件失败: %s", path)
+                    # P1-R01：区分 committed / not_committed / unknown；仅在确定未提交且文件仍为本次写入版本时回滚
+                    commit_state = await self._check_committed(revision_id)
+                    if commit_state == "not_committed":
+                        try:
+                            if written_sha and file_sha(path) == written_sha:
+                                if prev_bytes is not None:
+                                    tmp = path.with_suffix(path.suffix + ".rollback.tmp")
+                                    tmp.write_bytes(prev_bytes)
+                                    tmp.replace(path)
+                                elif path.exists():
+                                    path.unlink()
+                                if hasattr(self.manager, "_cache_key"):
+                                    self.manager._cache_key = None
+                                if hasattr(self.manager, "_cache_card"):
+                                    self.manager._cache_card = None
+                        except Exception:
+                            log.exception("人设修订回滚文件失败: %s", path)
                 raise
             log.info("人设修订 %s 已%s", revision_id, "批准并生效" if status == "approved" else "否决")
             result = await self.get(revision_id)

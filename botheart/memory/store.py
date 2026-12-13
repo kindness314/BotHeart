@@ -97,6 +97,11 @@ class MemoryStore:
     async def _embed_and_upsert(self, entry: MemoryEntry) -> None:
         if not self.vector.available or (self.db is not None and self.db.in_transaction) or entry.status != "active":
             return
+        # P1-06 / P1-R06：首次写入或重建后先完成集合代际/空集合同步核对，防止新写入掩盖外部重建或历史遗漏
+        if self.db is not None and (
+            getattr(self.vector, "_recreated", False) or getattr(self.vector, "_needs_sync_check", False)
+        ):
+            await self._reset_stale_embedded_on_rebuild()
         params = (entry.id, entry.person_id, entry.content)
         if self.db is not None and not await self.db.query_one(f"SELECT 1 FROM memories WHERE {_PENDING_EMBED}", params):
             return
@@ -106,43 +111,127 @@ class MemoryStore:
         ):
             entry.embedding = vectors[0]
 
-    async def _reset_stale_embedded_on_rebuild(self, batch_limit: int) -> int:
-        """检测 Qdrant 集合被重建为空后，分批重置 SQLite 中过期 embedded_at 以便限速回填（R2-13）。"""
-        recreated = bool(getattr(self.vector, "_recreated", False))
-        now = time.time()
-        last_check = float(getattr(self, "_last_rebuild_check_at", 0.0) or 0.0)
-        if not recreated and now - last_check < 300.0:
+    async def _reset_stale_embedded_on_rebuild(self, batch_limit: int = _VECTOR_WORK_LIMIT) -> int:
+        """检测 Qdrant 集合被内部/外部重建或清空，在写锁内通过纯读历史抽样 + 点数探测安全重置过期 embedded_at（P1-06/P1-R06）。"""
+        if not self.vector.available or self.db is None or self.db.in_transaction:
             return 0
-        self._last_rebuild_check_at = now
-        point_count_fn = getattr(self.vector, "point_count", None)
-        if not callable(point_count_fn):
-            return 0
-        pts = await point_count_fn()
-        if pts is None or pts > 0:
-            if recreated and pts is not None and pts > 0:
-                self.vector._recreated = False
-            return 0
-        # 集合当前为空：所有 SQLite 标记 embedded_at>0 的有效记忆均已不在集合内，
-        # 一次性清零标记后由 backfill_vectors(limit) 按批限速回填，避免首批写入后 pts>0 导致后续遗漏。
-        stale = await self.db.query_one(
-            "SELECT COUNT(*) AS c FROM memories WHERE status='active' AND embedded_at>0"
-        )
-        stale_count = int((stale or {}).get("c") or 0)
-        if stale_count <= 0:
+        async with self._vector_write_lock:
+            recreated = bool(getattr(self.vector, "_recreated", False))
+            needs_check = bool(getattr(self.vector, "_needs_sync_check", False))
+            now = time.time()
+            last_check = float(getattr(self, "_last_rebuild_check_at", 0.0) or 0.0)
+            if not recreated and not needs_check and now - last_check < 300.0:
+                return 0
+
+            # 1) 本进程明确新建集合：按重建时间戳重置历史记录（并发首写不掩盖历史回填）
             if recreated:
+                recreated_at = float(getattr(self.vector, "_recreated_at", 0.0) or 0.0)
+                if recreated_at > 0.0:
+                    reset_n = await self.db.execute_mod(
+                        "UPDATE memories SET embedded_at=0 WHERE status='active' AND embedded_at>0 AND embedded_at<?",
+                        (recreated_at,),
+                    )
+                else:
+                    reset_n = await self.db.execute_mod(
+                        "UPDATE memories SET embedded_at=0 WHERE status='active' AND embedded_at>0"
+                    )
                 self.vector._recreated = False
-            return 0
-        reset_n = await self.db.execute_mod(
-            "UPDATE memories SET embedded_at=0 WHERE status='active' AND embedded_at>0"
-        )
-        if reset_n:
-            log.warning(
-                "检测到 Qdrant 向量集合为空但 SQLite 有 %d 条历史已向量记忆，已重置 %d 条待分批限速回填",
-                stale_count, reset_n,
+                if hasattr(self.vector, "_needs_sync_check"):
+                    self.vector._needs_sync_check = False
+                self._last_rebuild_check_at = now
+                if reset_n:
+                    log.warning(
+                        "检测到 Qdrant 向量集合已重建，已重置 %d 条历史记忆待分批限速回填",
+                        reset_n,
+                    )
+                return reset_n
+
+            # 2) P1-F05：轮换抽样返回实际命中的 ID 集合，逐项识别缺失记录（避免固定最早三条或小样本被新点掩盖）
+            sample_size = 16
+            cursor_ts = float(getattr(self, "_sample_cursor_ts", 0.0) or 0.0)
+            cursor_id = str(getattr(self, "_sample_cursor_id", "") or "")
+            samples = await self.db.query(
+                "SELECT id, embedded_at FROM memories WHERE status='active' AND embedded_at>0 "
+                "AND (embedded_at > ? OR (embedded_at = ? AND id > ?)) "
+                "ORDER BY embedded_at ASC, id ASC LIMIT ?",
+                (cursor_ts, cursor_ts, cursor_id, sample_size),
             )
-        if recreated:
-            self.vector._recreated = False
-        return reset_n
+            if not samples and (cursor_ts > 0.0 or cursor_id):
+                # 游标到达末尾，回卷从头继续轮换
+                self._sample_cursor_ts = 0.0
+                self._sample_cursor_id = ""
+                samples = await self.db.query(
+                    "SELECT id, embedded_at FROM memories WHERE status='active' AND embedded_at>0 "
+                    "ORDER BY embedded_at ASC, id ASC LIMIT ?",
+                    (sample_size,),
+                )
+            if not samples:
+                self._last_rebuild_check_at = now
+                if hasattr(self.vector, "_needs_sync_check"):
+                    self.vector._needs_sync_check = False
+                return 0
+
+            existing_ids_fn = getattr(self.vector, "existing_point_ids", None)
+            if callable(existing_ids_fn):
+                sample_ids = [r["id"] for r in samples]
+                ok, present = await existing_ids_fn(sample_ids)
+                if not ok:
+                    return 0
+                self._last_rebuild_check_at = now
+                if hasattr(self.vector, "_needs_sync_check"):
+                    self.vector._needs_sync_check = False
+                if len(samples) < sample_size:
+                    self._sample_cursor_ts = 0.0
+                    self._sample_cursor_id = ""
+                else:
+                    self._sample_cursor_ts = float(samples[-1]["embedded_at"] or 0.0)
+                    self._sample_cursor_id = str(samples[-1]["id"])
+                missing = [mid for mid in sample_ids if mid not in present]
+                if not missing:
+                    return 0
+                # P2-02：仅在整集合点数确认为 0 时才整库重置；尾批单条/部分缺失只重置明确缺失 ID，避免误伤其余有效记忆
+                full_wipe = False
+                if not present:
+                    point_count_fn = getattr(self.vector, "point_count", None)
+                    if callable(point_count_fn):
+                        pts = await point_count_fn()
+                        full_wipe = (pts == 0)
+                if full_wipe:
+                    reset_n = await self.db.execute_mod(
+                        "UPDATE memories SET embedded_at=0 WHERE status='active' AND embedded_at>0"
+                    )
+                else:
+                    marks = ",".join("?" for _ in missing)
+                    reset_n = await self.db.execute_mod(
+                        f"UPDATE memories SET embedded_at=0 WHERE status='active' AND id IN ({marks})",
+                        tuple(missing),
+                    )
+                if reset_n:
+                    log.warning(
+                        "检测到 Qdrant 抽样缺失（本批缺失 %d/%d），已重置 %d 条记忆待分批限速回填",
+                        len(missing), len(sample_ids), reset_n,
+                    )
+                return reset_n
+
+            # 3) 精简测试替身回退路径：仅使用 point_count()
+            self._last_rebuild_check_at = now
+            if hasattr(self.vector, "_needs_sync_check"):
+                self.vector._needs_sync_check = False
+            point_count_fn = getattr(self.vector, "point_count", None)
+            if not callable(point_count_fn):
+                return 0
+            pts = await point_count_fn()
+            if pts is None or pts > 0:
+                return 0
+            reset_n = await self.db.execute_mod(
+                "UPDATE memories SET embedded_at=0 WHERE status='active' AND embedded_at>0"
+            )
+            if reset_n:
+                log.warning(
+                    "检测到 Qdrant 向量集合为空但 SQLite 有 %d 条历史已向量记忆，已重置待分批限速回填",
+                    reset_n,
+                )
+            return reset_n
 
     async def backfill_vectors(self, limit: int = _VECTOR_WORK_LIMIT) -> int:
         """回填一批待同步的 active 记忆，返回本次确认并登记的条数。"""

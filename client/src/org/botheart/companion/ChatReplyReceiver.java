@@ -75,12 +75,20 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
     static void notifyState(
             Context context, String pairingGen, String scope, String userText, String assistantText, boolean silent
     ) {
+        notifyStateIf(context, pairingGen, scope, userText, assistantText, silent, null);
+    }
+
+    static void notifyStateIf(
+            Context context, String pairingGen, String scope, String userText, String assistantText, boolean silent,
+            java.util.function.BooleanSupplier stillValid
+    ) {
         if (assistantText == null || assistantText.isBlank()
                 || scope == null || scope.isBlank()
                 || pairingGen == null || pairingGen.isBlank()) return;
-        // 与 ChatConnection.clear()/save() 共享串行边界，杜绝旧 worker 暂停后在解绑/重配完成之后复活旧通知（R4-02）
+        // 与 ChatConnection.clear()/save() 共享串行边界，并在锁内复验运行代际（P2-F04）
         synchronized (ChatConnection.PAIRING_NOTIFY_LOCK) {
             if (!pairingGen.equals(ChatConnection.activePairingGen(context))) return;
+            if (stillValid != null && !stillValid.getAsBoolean()) return;
             var manager = context.getSystemService(NotificationManager.class);
             if (manager == null) return;
             createChannel(manager);
@@ -107,7 +115,7 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
             var replyIntent = buildReplyIntent(context, pairingGen, scope);
             context.getApplicationContext()
                     .getSharedPreferences("chat_pairing_meta", Context.MODE_PRIVATE)
-                    .edit().putString("last_reply_gen", pairingGen).commit();
+                    .edit().putString("last_reply_gen", pairingGen).apply();
             var replyPending = PendingIntent.getBroadcast(
                     context, requestCodeForGen(pairingGen), replyIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
             var replyAction = new Notification.Action.Builder(null, "回复", replyPending)
@@ -134,12 +142,21 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
         return clean.length() <= max ? clean : clean.substring(0, max) + "…";
     }
 
-    static String formatQuickReplyOutcome(String requestId, JSONObject response) {
+    static ChatReceipt resolveQuickReplyReceipt(String requestId, JSONObject response) {
+        if (response == null) return ChatReceipt.UNCONFIRMED;
         var receipt = response.optJSONObject("receipt");
         String id = receipt != null ? receipt.optString("request_id") : response.has("receipt") ? "" : null;
         String status = receipt == null ? "" : receipt.optString("status");
         String reply = response.opt("reply") instanceof String s ? s.trim() : "";
-        var outcome = ChatReceipt.resolve(requestId, id, status, !reply.isEmpty());
+        return ChatReceipt.resolve(requestId, id, status, !reply.isEmpty());
+    }
+
+    static String formatQuickReplyOutcome(String requestId, JSONObject response) {
+        return formatQuickReplyOutcome(resolveQuickReplyReceipt(requestId, response), response);
+    }
+
+    static String formatQuickReplyOutcome(ChatReceipt outcome, JSONObject response) {
+        String reply = (response != null && response.opt("reply") instanceof String s) ? s.trim() : "";
         return switch (outcome) {
             case COMPLETED, ACCEPTED -> reply.isEmpty() ? "消息已送达，打开 App 查看回复。" : reply;
             case REJECTED -> "服务暂未接收这条消息，请打开 BotHeart 重试。";
@@ -147,14 +164,32 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
         };
     }
 
-    static boolean stillMatches(Context app, String expectedGen, String expectedScope) {
-        if (!expectedGen.equals(ChatConnection.activePairingGen(app))) return false;
+    enum MatchState { MATCH, MISMATCH, TRANSIENT_ERROR }
+
+    /** P1-03：区分明确解绑/代际不匹配与临时凭据读取失败，避免临时异常误删待发送或已发送未确认队列。 */
+    static MatchState checkMatchState(Context app, String expectedGen, String expectedScope) {
+        if (expectedGen == null || expectedGen.isEmpty()
+                || expectedScope == null || expectedScope.isEmpty()) {
+            return MatchState.MISMATCH;
+        }
+        if (!expectedGen.equals(ChatConnection.activePairingGen(app))) {
+            return MatchState.MISMATCH;
+        }
         try {
             var latestConn = ChatConnection.load(app);
-            return latestConn != null && expectedScope.equals(latestConn.scope());
-        } catch (Exception ignored) {
-            return false;
+            if (latestConn == null || !expectedScope.equals(latestConn.scope())) {
+                return MatchState.MISMATCH;
+            }
+            return MatchState.MATCH;
+        } catch (ChatConnection.Corrupt corrupt) {
+            return MatchState.MISMATCH;
+        } catch (Exception transientFailure) {
+            return MatchState.TRANSIENT_ERROR;
         }
+    }
+
+    static boolean stillMatches(Context app, String expectedGen, String expectedScope) {
+        return checkMatchState(app, expectedGen, expectedScope) == MatchState.MATCH;
     }
 
     static void cancelOnlyIfUnpaired(Context app) {

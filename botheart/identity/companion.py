@@ -103,6 +103,24 @@ class CompanionDevices:
             (channel_id, cutoff),
         )
 
+    async def authorized_pairing_match(
+        self, channel_id: str, platform: str, account: str, *, device_id: str = ""
+    ) -> dict | None:
+        """按通道、原 QQ 绑定及可选发起设备 ID 精确复验伴侣配对，防止多设备共享通道越权替代（P1-03）。"""
+        cutoff = time.time() - settings.companion_device_idle_days * 86400
+        if device_id:
+            return await self.db.query_one(
+                self._authorized_devices
+                + 'WHERE d.id=? AND d.channel_id=? AND d.platform=? AND d.account=? AND d.last_seen_at>? LIMIT 1',
+                (device_id, channel_id, platform, account, cutoff),
+            )
+        return await self.db.query_one(
+            self._authorized_devices
+            + 'WHERE d.channel_id=? AND d.platform=? AND d.account=? AND d.last_seen_at>? '
+            'ORDER BY d.last_seen_at DESC LIMIT 1',
+            (channel_id, platform, account, cutoff),
+        )
+
     async def list_devices(self) -> list[dict]:
         return await self.db.query('SELECT id,platform,account,created_at,last_seen_at,label FROM companion_devices '
                                    'ORDER BY created_at DESC,id')

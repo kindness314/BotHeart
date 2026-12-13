@@ -537,9 +537,10 @@ async def test_study_chat_preserves_old_client_and_dedupes_receipt(tmp_path, mon
     try:
         headers = await owner_headers(db, 'owner')
 
-        async def handler(channel, person_id, text, *, receipt=None, paired_qq=None):
+        async def handler(channel, person_id, text, *, receipt=None, paired_qq=None, device_id=''):
             msg = ChatMessage(platform=channel.platform, channel=channel, sender_id=channel.channel_id,
-                              sender_name='本人', raw_text=text, msg_id=receipt.request_id if receipt else '')
+                              sender_name='本人', raw_text=text, msg_id=receipt.request_id if receipt else '',
+                              paired_qq=paired_qq, companion_device_id=device_id)
             return await study.study_reply(db, msg, person_id) or '普通回复'
 
         async with companion_client(db, handler) as client:

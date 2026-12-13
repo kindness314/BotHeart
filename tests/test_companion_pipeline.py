@@ -548,7 +548,10 @@ async def test_companion_approved_tool_result_is_visible_in_messages(pipeline):
     device = await devices.authenticate(token)
     channel = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE,
                           channel_id=device['channel_id'])
-    request = await orch.approval.request('calculate', {'expression': '21*2'}, channel, channel.channel_id, '本人')
+    request = await orch.approval.request(
+        'calculate', {'expression': '21*2'}, channel, channel.channel_id, '本人',
+        companion_origin={'device_id': device['id'], 'paired_platform': device['platform'], 'paired_account': device['account']},
+    )
     approval_id = re.search(r'ap_[a-f0-9]+', request).group()
     qq.sent.clear()
     assert await orch.approval.decide(approval_id, 'approve', 'owner')

@@ -783,6 +783,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 task = await study_tasks.create(
                     person_id, owner_channel, 'app', f'exam:{body.id}', exam.subject,
                     int(opening.timestamp() * 1000), exclusive=True,
+                    companion_channel_id=device['channel_id'],
+                    companion_device_id=device['id'],
                 )
             except StudyConflict as exc:
                 raise HTTPException(409, str(exc)) from None
@@ -1099,9 +1101,13 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         channel = channel_of(device)
         paired_qq = ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
                                 channel_id=device['account'])
+        supports_device_id = 'device_id' in inspect.signature(orchestrator.handle_companion).parameters
         if body.request_id is None:
             try:
-                reply = await orchestrator.handle_companion(channel, device['person_id'], text, paired_qq=paired_qq)
+                call_kw: dict = {'paired_qq': paired_qq}
+                if supports_device_id:
+                    call_kw['device_id'] = device.get('id', '')
+                reply = await orchestrator.handle_companion(channel, device['person_id'], text, **call_kw)
             except CompanionBusy:
                 raise HTTPException(429, '上一条消息仍在处理，请稍后刷新对话。') from None
             await require_authorized(token)
@@ -1116,6 +1122,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             attachments = await _prepare_chat_attachments(channel, receipt, ids)
             await require_authorized(token)
             kwargs = {'receipt': receipt, 'paired_qq': paired_qq}
+            if supports_device_id:
+                kwargs['device_id'] = device.get('id', '')
             if attachments:
                 kwargs['attachments'] = attachments
             reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
@@ -1145,6 +1153,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             return json.dumps(payload, ensure_ascii=False) + '\n'
 
         supports_on_chunk = 'on_chunk' in inspect.signature(orchestrator.handle_companion).parameters
+        supports_device_id = 'device_id' in inspect.signature(orchestrator.handle_companion).parameters
 
         async def event_stream():
             if early_payload is not None:
@@ -1181,6 +1190,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                         attachments = await _prepare_chat_attachments(channel, receipt, ids)
                     await require_authorized(token)
                     kwargs: dict = {'paired_qq': paired_qq}
+                    if supports_device_id:
+                        kwargs['device_id'] = device.get('id', '')
                     if receipt is not None:
                         kwargs['receipt'] = receipt
                     if attachments:

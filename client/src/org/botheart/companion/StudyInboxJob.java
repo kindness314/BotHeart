@@ -70,34 +70,69 @@ public final class StudyInboxJob extends JobService {
         return context.getSharedPreferences("study_inbox", MODE_PRIVATE);
     }
 
+    static boolean snapshotStillMatches(
+            String snapGen, String curGen, String snapId, String curId, long snapEnd, long curEnd
+    ) {
+        if (snapGen == null || snapGen.isEmpty() || !snapGen.equals(curGen)) return false;
+        if (snapId == null || snapId.isBlank() || !snapId.equals(curId)) return false;
+        return snapEnd == curEnd;
+    }
+
+    /** P2-F02：仅当服务端明确返回 `"study": null` 才允许按缺席停本地检测；`{}` / HTTP 204 或非空解析失败绝不误停。 */
+    static boolean allowsRemoteReconcile(org.json.JSONObject response, StudyTask parsed) {
+        if (response == null) return false;
+        if (parsed != null) return true;
+        return response.has("study") && response.isNull("study");
+    }
+
+    private record LocalStudySnapshot(String pairingGen, String studyId, long studyEnd) {}
+
     @Override public boolean onStartJob(JobParameters params) {
+        var initialStore = new FocusStore(this);
         boolean inboxEnabled = enabled(this);
-        boolean localActive = MonitorWatchdogJob.studyInProgress(new FocusStore(this));
+        boolean localActive = MonitorWatchdogJob.studyInProgress(initialStore);
         if (!inboxEnabled && !localActive) {
             syncSchedule(this);
             return false;
         }
         long startedGeneration = generation;
+        // P1-10：请求前先捕获配对代际与本机复习任务快照，防止旧响应回来误停请求期间新启动的任务
+        var snapshot = new LocalStudySnapshot(
+                ChatConnection.activePairingGen(this),
+                initialStore.studyId(),
+                initialStore.studyEnd()
+        );
         worker = new Thread(() -> {
             var completed = Thread.currentThread();
             StudyTask task;
+            boolean allowReconcile;
             try {
+                if (snapshot.pairingGen().isEmpty()
+                        || !snapshot.pairingGen().equals(ChatConnection.activePairingGen(this))) {
+                    getMainExecutor().execute(() -> finish(completed, params));
+                    return;
+                }
                 var connection = ChatConnection.load(this);
                 if (connection == null) {
                     getMainExecutor().execute(() -> finish(completed, params));
                     return;
                 }
-                task = StudyTask.parse(connection.call("GET", "study", null).optJSONObject("study"));
+                var resp = connection.call("GET", "study", null);
+                task = StudyTask.parse(resp.optJSONObject("study"));
+                allowReconcile = allowsRemoteReconcile(resp, task);
             } catch (Exception unavailable) {
                 android.util.Log.d("StudyInbox", "Study inbox unavailable");
                 getMainExecutor().execute(() -> finish(completed, params));
                 return;
             }
+            boolean canReconcile = allowReconcile;
             getMainExecutor().execute(() -> {
                 if (worker != completed) return;
                 try {
-                    reconcileRemoteStop(task);
-                    updateNotice(task, startedGeneration);
+                    if (snapshot.pairingGen().equals(ChatConnection.activePairingGen(this))) {
+                        if (canReconcile) reconcileRemoteStop(snapshot, task);
+                        updateNotice(task, startedGeneration);
+                    }
                     syncSchedule(this);
                 } finally {
                     finish(completed, params);
@@ -108,8 +143,18 @@ public final class StudyInboxJob extends JobService {
         return true;
     }
 
-    private void reconcileRemoteStop(StudyTask task) {
+    private void reconcileRemoteStop(LocalStudySnapshot snapshot, StudyTask task) {
         var store = new FocusStore(this);
+        if (!snapshotStillMatches(
+                snapshot.pairingGen(),
+                ChatConnection.activePairingGen(this),
+                snapshot.studyId(),
+                store.studyId(),
+                snapshot.studyEnd(),
+                store.studyEnd()
+        )) {
+            return;
+        }
         if (shouldStopLocalFromBackground(store.studyStatus(), store.studyId(), store.studyEnd(), System.currentTimeMillis(), task)) {
             StudyStopSyncJob.clearLocallyStartedIfMatches(this, store.studyId());
             FocusService.stopStudyFromRemote(this);

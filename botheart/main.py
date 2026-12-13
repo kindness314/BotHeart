@@ -655,12 +655,13 @@ class _OrchestratorRef:
 
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
-        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None, on_chunk=None,
+        attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
+        device_id: str = '', on_chunk=None,
     ) -> str:
         orch = self._ctx.orchestrator
         if orch is None:
             raise CompanionBusy('编排器尚未就绪')
-        kwargs = dict(receipt=receipt, attachments=attachments, paired_qq=paired_qq)
+        kwargs = dict(receipt=receipt, attachments=attachments, paired_qq=paired_qq, device_id=device_id)
         if on_chunk is not None:
             kwargs['on_chunk'] = on_chunk
         return await orch.handle_companion(channel, person_id, text, **kwargs)

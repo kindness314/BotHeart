@@ -717,16 +717,9 @@ class GrowthService:
             " ORDER BY i.updated_at DESC, i.created_at DESC, i.id LIMIT ?",
             (*channels, context.person_id, STATUS_ACTIVE, KIND_TRAIT, fetch_limit),
         )
-        seen_keys: set[str] = set()
-        items: list[GrowthItem] = []
-        for r in rows:
-            it = await self._item(r["id"])
-            ckey = _content_key(it.content)
-            if ckey and ckey in seen_keys:
-                continue
-            if ckey:
-                seen_keys.add(ckey)
-            items.append(it)
+        items = [await self._item(r["id"]) for r in rows]
+        # P2-04：超过上限时先按相关性排序再去重；不超过上限时保持 updated_at 倒序以保护 KV Prefix Cache，
+        # 去重键包含 (内容键, 条件键) 避免不同适用条件的认识被误合并
         if q_terms and len(items) > count:
             items.sort(
                 key=lambda it: (
@@ -736,7 +729,20 @@ class GrowthService:
                 ),
                 reverse=True,
             )
-        return items[:count]
+        seen_keys: set[tuple[str, str]] = set()
+        deduped: list[GrowthItem] = []
+        for it in items:
+            ckey = _content_key(it.content)
+            cond_key = _content_key(it.condition)
+            pair = (ckey, cond_key)
+            if ckey and pair in seen_keys:
+                continue
+            if ckey:
+                seen_keys.add(pair)
+            deduped.append(it)
+            if len(deduped) >= count:
+                break
+        return deduped
 
     async def select_context_with_provenance(
         self,
@@ -1809,8 +1815,9 @@ class GrowthService:
     async def _valid_evidence_ids(self, item_id: str) -> set[str]:
         rows = await self.db.query(
             "SELECT ev.experience_id FROM growth_evidence ev"
+            " JOIN growth_items i ON i.id = ev.item_id"
             " JOIN experiences e ON e.id = ev.experience_id"
-            " WHERE ev.item_id=?"
+            " WHERE ev.item_id=? AND e.channel_key = i.channel_key"
             f" AND{_EVIDENCE_VALID}",
             (item_id,),
         )

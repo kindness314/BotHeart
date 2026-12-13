@@ -129,11 +129,13 @@ async def record_bedtime_presence(
         asleep_cycle = None
         manual_sleep_cycle = None
     elif manual_sleep:
-        # 显式手动「我准备睡了」：在当晚睡前周期内生效，不被短暂亮屏看时间/设闹钟覆盖（#33）
-        clean_off_since = ts
+        # 显式手动「我准备睡了」：仅在当晚睡前周期内生效（P2-07：窗口外不伪造息屏时间戳，避免误触发后续自动抑制）
         if cycle is not None:
+            clean_off_since = ts
             manual_sleep_cycle = cycle
             asleep_cycle = cycle
+        else:
+            clean_off_since = None
     elif in_use:
         clean_off_since = None
         if manual_sleep_cycle is not None:

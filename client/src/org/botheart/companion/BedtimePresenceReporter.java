@@ -95,7 +95,7 @@ final class BedtimePresenceReporter {
     static WakeReportResult classifyWakeResponse(JSONObject response) {
         if (response == null) return WakeReportResult.FAILED;
         var state = response.optJSONObject("state");
-        if (state == null) return WakeReportResult.FAILED;
+        if (state == null || !state.has("manual_sleep_cycle")) return WakeReportResult.FAILED;
         if (state.isNull("manual_sleep_cycle") || state.optString("manual_sleep_cycle", "").trim().isEmpty()) {
             return WakeReportResult.SUCCESS;
         }
@@ -127,23 +127,26 @@ final class BedtimePresenceReporter {
                 .put("screen_off_since", JSONObject.NULL);
     }
 
-    /** 桌面微件 / 小爱捷径 / NFC 床头贴一键报入睡：显式标记 manual_sleep=true，按服务端 state.asleep_cycle 如实反馈。 */
+    /** 桌面微件 / 小爱捷径 / NFC 床头贴一键报入睡：显式标记 manual_sleep=true，并绑定提交时的配对代际（P2-08/P2-R07）。 */
     static void reportSleepNow(Context context, int startMin, int endMin, Consumer<SleepReportResult> onResult) {
         Context app = context.getApplicationContext();
+        String expectedGen = ChatConnection.ensureLegacyPairingGen(app);
         Handler main = new Handler(Looper.getMainLooper());
         WORKER.execute(() -> {
             SleepReportResult outcome;
             try {
-                var connection = ChatConnection.load(app);
-                if (connection == null) {
+                var connection = expectedGen.isEmpty() ? null : ChatConnection.load(app);
+                if (connection == null || !expectedGen.equals(ChatConnection.activePairingGen(app))) {
                     outcome = SleepReportResult.UNPAIRED;
                 } else {
                     long nowMs = System.currentTimeMillis();
                     long backdatedOffMs = nowMs - (SUPPRESS_AFTER_SEC + 15L) * 1000L;
                     var body = buildManualSleepBody(startMin, endMin, nowMs);
-                    JSONObject resp = connection.call("POST", "bedtime-presence", body);
+                    JSONObject resp = connection.callWhileAuthorized(
+                            "bedtime-presence", body, () -> expectedGen.equals(ChatConnection.activePairingGen(app)));
                     outcome = classifySleepResponse(resp);
-                    if (outcome == SleepReportResult.SUCCESS || outcome == SleepReportResult.OUTSIDE_WINDOW) {
+                    if ((outcome == SleepReportResult.SUCCESS || outcome == SleepReportResult.OUTSIDE_WINDOW)
+                            && expectedGen.equals(ChatConnection.activePairingGen(app))) {
                         long sentMs = System.currentTimeMillis();
                         synchronized (BedtimePresenceReporter.class) {
                             lastEnabled = true;
@@ -158,28 +161,31 @@ final class BedtimePresenceReporter {
                 Log.w("BedtimePresence", "Manual sleep report failed: " + failure.getClass().getSimpleName());
                 outcome = SleepReportResult.FAILED;
             }
-            if (onResult != null) {
+            if (onResult != null && (outcome == SleepReportResult.UNPAIRED
+                    || expectedGen.equals(ChatConnection.activePairingGen(app)))) {
                 SleepReportResult finalOutcome = outcome;
                 main.post(() -> onResult.accept(finalOutcome));
             }
         });
     }
 
-    /** #33：显式报「我醒了」，解除当晚 manual_sleep 静默并恢复 QQ 早睡提醒。 */
+    /** #33：显式报「我醒了」，绑定提交时的配对代际（P2-08/P2-R07），解除当晚 manual_sleep 静默并恢复 QQ 早睡提醒。 */
     static void reportManualWake(Context context, int startMin, int endMin, Consumer<WakeReportResult> onResult) {
         Context app = context.getApplicationContext();
+        String expectedGen = ChatConnection.ensureLegacyPairingGen(app);
         Handler main = new Handler(Looper.getMainLooper());
         WORKER.execute(() -> {
             WakeReportResult outcome;
             try {
-                var connection = ChatConnection.load(app);
-                if (connection == null) {
+                var connection = expectedGen.isEmpty() ? null : ChatConnection.load(app);
+                if (connection == null || !expectedGen.equals(ChatConnection.activePairingGen(app))) {
                     outcome = WakeReportResult.UNPAIRED;
                 } else {
                     var body = buildManualWakeBody(startMin, endMin);
-                    JSONObject resp = connection.call("POST", "bedtime-presence", body);
+                    JSONObject resp = connection.callWhileAuthorized(
+                            "bedtime-presence", body, () -> expectedGen.equals(ChatConnection.activePairingGen(app)));
                     outcome = classifyWakeResponse(resp);
-                    if (outcome == WakeReportResult.SUCCESS) {
+                    if (outcome == WakeReportResult.SUCCESS && expectedGen.equals(ChatConnection.activePairingGen(app))) {
                         long sentMs = System.currentTimeMillis();
                         synchronized (BedtimePresenceReporter.class) {
                             lastEnabled = true;
@@ -194,7 +200,8 @@ final class BedtimePresenceReporter {
                 Log.w("BedtimePresence", "Manual wake report failed: " + failure.getClass().getSimpleName());
                 outcome = WakeReportResult.FAILED;
             }
-            if (onResult != null) {
+            if (onResult != null && (outcome == WakeReportResult.UNPAIRED
+                    || expectedGen.equals(ChatConnection.activePairingGen(app)))) {
                 WakeReportResult finalOutcome = outcome;
                 main.post(() -> onResult.accept(finalOutcome));
             }

@@ -245,7 +245,7 @@ public final class FocusService extends Service {
         var store = new FocusStore(context);
         if (!StudyLifecycle.canRestore(store.studyStatus()) || studyQueued || (live != null && live.study != null)) return;
         if (System.currentTimeMillis() >= store.studyEnd()) {
-            store.finishStudy(FocusStore.ENDED);
+            markStudyEndedWithSync(context, store);
         } else if (!store.studyAcknowledged()) {
             store.finishStudy(FocusStore.INTERRUPTED);
         } else if (!ready(context, false)) {
@@ -272,7 +272,7 @@ public final class FocusService extends Service {
 
     static void reconcile(Context context) {
         var store = new FocusStore(context);
-        reconcileInactive(store, System.currentTimeMillis());
+        reconcileInactive(context, store, System.currentTimeMillis());
         if (live != null) live.poll();
         restoreBedtime(context, true);
         restoreStudy(context, true);
@@ -284,13 +284,20 @@ public final class FocusService extends Service {
                 live != null && live.hasMode(BEDTIME), live != null && live.hasMode(STUDY), alreadyNotified);
     }
 
-    private static void reconcileInactive(FocusStore store, long now) {
+    private static void markStudyEndedWithSync(Context context, FocusStore store) {
+        String endedId = store.studyId();
+        boolean shouldSync = shouldSyncLocalStudyStop(context, store, endedId);
+        store.finishStudy(FocusStore.ENDED);
+        if (shouldSync) StudyStopSyncJob.enqueueStop(context, endedId);
+    }
+
+    private static void reconcileInactive(Context context, FocusStore store, long now) {
         if (!manualQueued && (live == null || live.manual == null) && inProgress(store.status())) {
             store.finish(now >= store.exam() ? FocusStore.ENDED : FocusStore.INTERRUPTED);
         }
         if (!studyQueued && (live == null || live.study == null) && StudyLifecycle.canRestore(store.studyStatus())
                 && now >= store.studyEnd()) {
-            store.finishStudy(FocusStore.ENDED);
+            markStudyEndedWithSync(context, store);
         }
     }
 
@@ -345,7 +352,7 @@ public final class FocusService extends Service {
     private boolean hasMode(int mode) { return (foregroundModes & mode) != 0; }
 
     private void configure(long now) {
-        reconcileInactive(store, now);
+        reconcileInactive(this, store, now);
         boolean usageReady = usage.allowed();
         var manager = getSystemService(NotificationManager.class);
         boolean notifications = manager.areNotificationsEnabled() && channelEnabled(manager, MONITOR);

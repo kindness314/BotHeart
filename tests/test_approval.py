@@ -147,6 +147,13 @@ async def test_card_and_pending_show_complete_args_or_panel_only(approval, monke
         assert '审核通过' not in card
 
 
+async def _seed_consent_msg(approval, msg: ChatMessage) -> None:
+    await approval.db.execute(
+        "INSERT OR IGNORE INTO messages(id, channel_key, role, content, ts, recalled_at, restored_at) VALUES(?,?,?,?,?,?,?)",
+        (msg.id, msg.channel.key(), "user", msg.raw_text or "", msg.timestamp, 0, 0),
+    )
+
+
 @pytest.mark.parametrize('text, owner, private, quoted, outcome', [
     ('好，审核通过。', True, True, False, 'approved'),
     ('我同意执行', True, True, False, 'approved'),
@@ -163,6 +170,7 @@ async def test_plain_approval_requires_direct_owner_consent(approval, text, owne
                if private else group('one'))
     msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人',
                       raw_text=text, segments=[Segment(type=SegmentType.REPLY)] if quoted else [])
+    await _seed_consent_msg(approval, msg)
 
     async def is_owner(msg):
         return owner
@@ -205,6 +213,7 @@ async def test_plain_approval_disambiguates_and_enforces_preview_limit(approval)
 
     ctx = SimpleNamespace(approval=approval, is_owner=is_owner)
     rule, = plugin.rules
+    await _seed_consent_msg(approval, msg)
     assert '审批号' in await rule.fn(ctx, msg.model_copy(update={'raw_text': '审核通过'}))
     assert '已批准' in await rule.fn(ctx, msg.model_copy(update={'raw_text': f"审核通过 {small['id']}"}))
     assert '面板' in await rule.fn(ctx, msg.model_copy(update={'raw_text': '审核通过'}))
@@ -234,6 +243,7 @@ async def test_semantic_approval_keeps_identity_and_decision_checks(approval, ow
 
     text = f"这项 {item['id']} 我看过了，按这个执行吧。"
     msg = ChatMessage(platform=channel.platform, channel=channel, sender_id='owner', sender_name='主人', raw_text=text)
+    await _seed_consent_msg(approval, msg)
     classify = AsyncMock(side_effect=result if isinstance(result, Exception) else None, return_value=result)
     ctx = SimpleNamespace(approval=approval, is_owner=AsyncMock(side_effect=owner_checks), llm=SimpleNamespace(chat=classify))
     await rule.fn(ctx, msg)

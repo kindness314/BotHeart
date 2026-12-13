@@ -74,6 +74,7 @@ class ApprovalService:
         *,
         reason: str = "",
         requester_is_owner: bool = False,
+        companion_origin: dict | None = None,
     ) -> str:
         """为敏感工具调用生成审批单，返回给 LLM 的回执文本。"""
         await self._expire_stale()
@@ -93,13 +94,25 @@ class ApprovalService:
                 "AND requester_id=? AND status='pending' ORDER BY created_at DESC",
                 (tool_name, channel.key(), requester_id),
             )
+            req_device_id = str((companion_origin or {}).get("device_id") or "")
             for candidate in candidates:
                 try:
                     existing_args = json.loads(candidate["args_json"])
                 except (TypeError, ValueError):
                     continue
-                if _json_equal(existing_args, normalized_args):
-                    return f"[审批中] 该操作已请求主人批准（审批号 {candidate['id']}），请等待结果"
+                if not _json_equal(existing_args, normalized_args):
+                    continue
+                if channel.platform.value == "companion":
+                    cand_origin_raw = await self.db.kv_get(f"approval_origin:{candidate['id']}")
+                    cand_device_id = ""
+                    if cand_origin_raw:
+                        try:
+                            cand_device_id = str((json.loads(cand_origin_raw) or {}).get("device_id") or "")
+                        except (TypeError, ValueError):
+                            cand_device_id = ""
+                    if cand_device_id != req_device_id:
+                        continue
+                return f"[审批中] 该操作已请求主人批准（审批号 {candidate['id']}），请等待结果"
             if not requester_is_owner:
                 requester_limit = settings.approval_max_pending_per_requester
                 if requester_limit and await self.db.query_one(
@@ -131,6 +144,11 @@ class ApprovalService:
                     time.time(),
                 ),
             )
+            if companion_origin:
+                await self.db.kv_set(
+                    f"approval_origin:{aid}",
+                    json.dumps(companion_origin, ensure_ascii=False),
+                )
         notice = {
             "id": aid,
             "tool_name": tool_name,
@@ -149,7 +167,9 @@ class ApprovalService:
     # ---------------------------------------------------------------- 决定
 
     async def decide(
-        self, approval_id: str, action: str, decided_by: str, *, defer: bool = False, only_pending: bool = False,
+        self, approval_id: str, action: str, decided_by: str, *,
+        defer: bool = False, only_pending: bool = False,
+        consent_message_ids: list[str] | tuple[str, ...] | None = None,
     ) -> bool:
         """批准/拒绝审批单。action: approve | reject。返回是否成功。"""
         await self._expire_stale()
@@ -157,12 +177,23 @@ class ApprovalService:
         # 原子决策:并发批准时只有先把 pending 翻走的那个成功(防同一审批单被执行两次)
         unique_pending = (" AND NOT EXISTS (SELECT 1 FROM approvals WHERE status='pending' AND id<>?)"
                           if only_pending else '')
-        changed = await self.db.execute_mod(
-            "UPDATE approvals SET status=?, decided_at=?, decided_by=?, dispatch_state=?"
-            " WHERE id=? AND status='pending'" + unique_pending,
-            (status, time.time(), decided_by, 'queued' if status == 'approved' else None, approval_id)
-            + ((approval_id,) if only_pending else ()),
-        )
+        clean_consent = list(dict.fromkeys(mid for mid in (consent_message_ids or ()) if mid))
+        async with self.db.transaction():
+            # P1-F04：在审批状态落库同一事务内复核批准消息及全部聚合成员仍未撤回，防止语义判定期间撤回仍误批
+            if clean_consent:
+                marks = ",".join("?" for _ in clean_consent)
+                alive = await self.db.query(
+                    f"SELECT id FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0 AND restored_at=0",
+                    tuple(clean_consent),
+                )
+                if len(alive) != len(clean_consent):
+                    return False
+            changed = await self.db.execute_mod(
+                "UPDATE approvals SET status=?, decided_at=?, decided_by=?, dispatch_state=?"
+                " WHERE id=? AND status='pending'" + unique_pending,
+                (status, time.time(), decided_by, 'queued' if status == 'approved' else None, approval_id)
+                + ((approval_id,) if only_pending else ()),
+            )
         if changed != 1:
             return False
         if status == 'approved':
@@ -201,6 +232,15 @@ class ApprovalService:
         row = await self.db.query_one('SELECT * FROM approvals WHERE id=?', (approval_id,))
         if row is None:
             return
+        origin_raw = await self.db.kv_get(f"approval_origin:{approval_id}")
+        companion_origin = None
+        if origin_raw:
+            try:
+                parsed = json.loads(origin_raw)
+                if isinstance(parsed, dict):
+                    companion_origin = parsed
+            except (TypeError, ValueError):
+                companion_origin = None
         await self.bus.emit(
             EVENT_APPROVAL_DECIDED,
             {
@@ -212,6 +252,7 @@ class ApprovalService:
                 "platform": row["platform"],
                 "requester_id": row["requester_id"],
                 "requester_name": row["requester_name"],
+                "companion_origin": companion_origin,
             },
         )
 
