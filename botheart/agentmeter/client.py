@@ -95,6 +95,8 @@ def format_tokens(value: Any) -> str:
         num = float(value)
     except (TypeError, ValueError):
         return "—"
+    if num >= 1_000_000_000:
+        return f"{num / 1_000_000_000:.2f}B"
     if num >= 1_000_000:
         return f"{num / 1_000_000:.2f}M"
     if num >= 1_000:

@@ -186,27 +186,55 @@ async def _get_companion_card(db: Any, _device: dict[str, Any], channel_key: str
     }
     speed_txt = f"{lv['output_per_second']} tok/s" if lv.get("output_per_second") is not None else "—"
     summary_lines = [
-        f"状态：{health_map.get(view['health'], '未知')} · 活跃 {t['active']} · 等待 {t['waiting']} · 失败 {t['failed']}",
-        f"今日：{t['total_fmt']} tokens（{t['requests']} 次请求，报错 {t['errors']}，会话 {t['sessions']}）",
-        f"实时：5m {lv['tokens_5m_fmt']} · 速率 {speed_txt} · 1h {lv['tokens_1h_fmt']}",
+        f"当前状态：{health_map.get(view['health'], '未知')}（今日 {t['sessions']} 会话 · {t['requests']} 次请求 · 报错 {t['errors']}）",
     ]
+
+    metrics = [
+        {"label": "活跃会话", "value": str(t["active"]), "tone": "good" if t["active"] > 0 else "neutral"},
+        {"label": "等待确认", "value": str(t["waiting"]), "tone": "warn" if t["waiting"] > 0 else "neutral"},
+        {"label": "失败会话", "value": str(t["failed"]), "tone": "danger" if t["failed"] > 0 else "neutral"},
+        {"label": "今日用量", "value": str(t["total_fmt"]), "tone": "neutral"},
+        {"label": "近 5 分钟", "value": str(lv["tokens_5m_fmt"]), "tone": "neutral"},
+        {"label": "实时速率", "value": speed_txt, "tone": "neutral"},
+    ]
+
+    rows: list[dict[str, str]] = []
+    for item in (view.get("tools") or [])[:6]:
+        flags: list[str] = []
+        tone = "neutral"
+        if item["failed"]:
+            flags.append(f"失败 {item['failed']}")
+            tone = "danger"
+        if item["waiting"]:
+            flags.append(f"等待 {item['waiting']}")
+            if tone == "neutral":
+                tone = "warn"
+        if item["active"]:
+            flags.append(f"活跃 {item['active']}")
+            if tone == "neutral":
+                tone = "good"
+        err_part = f" · 错 {item['errors']}" if item["errors"] else ""
+        rows.append({
+            "title": str(item["tool"]),
+            "detail": f"{format_tokens(item['total'])} · {item['requests']} 次{err_part}",
+            "badge": " / ".join(flags) if flags else "空闲",
+            "tone": tone,
+        })
 
     banner_lines: list[str] = []
     if t["failed"] > 0:
-        banner_lines.append(f"注意：今日有 {t['failed']} 个失败会话，请回电脑查看详情。")
+        banner_lines.append(f"有 {t['failed']} 个失败会话，建议回电脑排查。")
     if t["waiting"] > 0:
-        banner_lines.append(f"提醒：当前有 {t['waiting']} 个会话正在等待你输入或确认。")
-    tools = view.get("tools") or []
-    if tools:
-        tool_str = " / ".join(f"{x['tool']}({format_tokens(x['total'])},{x['requests']}次)" for x in tools[:5])
-        banner_lines.append(f"工具分布：{tool_str}")
-
+        banner_lines.append(f"有 {t['waiting']} 个会话正在等待你输入或确认。")
     banner_tone = "failed" if view["health"] == "failed" else ("partial" if view["health"] == "waiting" else "success")
 
     return {
         "reachable": True,
         "active_running": bool(t["active"] > 0 or t["waiting"] > 0),
         "summary_lines": summary_lines,
+        "metrics": metrics,
+        "rows_title": "各工具运行明细",
+        "rows": rows,
         "banner": {"tone": banner_tone, "lines": banner_lines} if banner_lines else None,
         "chip_groups": [],
         "action_rows": [[alert_btn]],

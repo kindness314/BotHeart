@@ -84,11 +84,27 @@ private data class ExtensionActionButton(
     val confirm: ExtensionConfirmSpec?,
 )
 
+private data class ExtensionMetricItem(
+    val label: String,
+    val value: String,
+    val tone: String,
+)
+
+private data class ExtensionRowItem(
+    val title: String,
+    val detail: String,
+    val badge: String,
+    val tone: String,
+)
+
 private data class ExtensionCardDetail(
     val state: String,
     val reachable: Boolean = false,
     val activeRunning: Boolean = false,
     val summaryLines: List<String> = emptyList(),
+    val metrics: List<ExtensionMetricItem> = emptyList(),
+    val rowsTitle: String = "",
+    val rows: List<ExtensionRowItem> = emptyList(),
     val bannerTone: String = "",
     val bannerLines: List<String> = emptyList(),
     val chipGroups: List<ExtensionChipGroup> = emptyList(),
@@ -120,6 +136,38 @@ private fun fetchExtensionCardDetail(connection: ChatConnection, extId: String):
             for (i in 0 until summaryArr.length()) {
                 val line = summaryArr.optString(i).trim()
                 if (line.isNotEmpty()) add(line)
+            }
+        }
+    }
+    val metrics = buildList {
+        val arr = data.optJSONArray("metrics")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val lbl = m.optString("label").trim()
+                val v = m.optString("value").trim()
+                if (lbl.isNotEmpty() && v.isNotEmpty()) {
+                    add(ExtensionMetricItem(label = lbl, value = v, tone = m.optString("tone").ifEmpty { "neutral" }))
+                }
+            }
+        }
+    }
+    val rows = buildList {
+        val arr = data.optJSONArray("rows")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                val title = r.optString("title").trim()
+                if (title.isNotEmpty()) {
+                    add(
+                        ExtensionRowItem(
+                            title = title,
+                            detail = r.optString("detail").trim(),
+                            badge = r.optString("badge").trim(),
+                            tone = r.optString("tone").ifEmpty { "neutral" },
+                        )
+                    )
+                }
             }
         }
     }
@@ -207,6 +255,9 @@ private fun fetchExtensionCardDetail(connection: ChatConnection, extId: String):
         reachable = reachable,
         activeRunning = data.optBoolean("active_running", false),
         summaryLines = summaryLines,
+        metrics = metrics,
+        rowsTitle = data.optString("rows_title").trim(),
+        rows = rows,
         bannerTone = bannerObj?.optString("tone").orEmpty(),
         bannerLines = bannerLines,
         chipGroups = chipGroups,
@@ -506,6 +557,58 @@ private fun InlineExtensionCard(
                     color = colors.onSurfaceVariant,
                 )
                 else -> {
+                    if (view.metrics.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            view.metrics.chunked(3).forEach { chunk ->
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    chunk.forEach { m ->
+                                        val tileBg = when (m.tone) {
+                                            "danger" -> colors.errorContainer
+                                            "warn" -> colors.secondaryContainer
+                                            "good" -> colors.tertiaryContainer
+                                            else -> colors.surfaceContainer
+                                        }
+                                        val tileFg = when (m.tone) {
+                                            "danger" -> colors.onErrorContainer
+                                            "warn" -> colors.onSecondaryContainer
+                                            "good" -> colors.onTertiaryContainer
+                                            else -> colors.onSurface
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = tileBg,
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Column(
+                                                Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    m.value,
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = tileFg,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    m.label,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = tileFg.copy(alpha = 0.78f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (view.summaryLines.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -523,6 +626,76 @@ private fun InlineExtensionCard(
                                         fontWeight = if (idx == 0) FontWeight.Medium else FontWeight.Normal,
                                         color = if (idx == 0) colors.onSurface else colors.onSurfaceVariant,
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    if (view.rows.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (view.rowsTitle.isNotEmpty()) {
+                                Text(
+                                    view.rowsTitle,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            view.rows.forEach { r ->
+                                val badgeBg = when (r.tone) {
+                                    "danger" -> colors.errorContainer
+                                    "warn" -> colors.secondaryContainer
+                                    "good" -> colors.tertiaryContainer
+                                    else -> colors.surfaceVariant
+                                }
+                                val badgeFg = when (r.tone) {
+                                    "danger" -> colors.onErrorContainer
+                                    "warn" -> colors.onSecondaryContainer
+                                    "good" -> colors.onTertiaryContainer
+                                    else -> colors.onSurfaceVariant
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = colors.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                r.title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (r.detail.isNotEmpty()) {
+                                                Text(
+                                                    r.detail,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                        if (r.badge.isNotEmpty()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = badgeBg,
+                                            ) {
+                                                Text(
+                                                    r.badge,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = badgeFg,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

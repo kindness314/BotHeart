@@ -141,39 +141,73 @@ internal fun CompanionChatPage(
 
 @Composable
 private fun CrossChannelNoticesStrip(notices: List<ChatSession.SyncNotice>) {
+    val latestTs = remember(notices) { notices.maxOfOrNull { it.ts() } ?: 0L }
+    var dismissedTs by rememberSaveable { mutableStateOf(-1L) }
     var expanded by rememberSaveable { mutableStateOf(false) }
+    if (dismissedTs >= latestTs && latestTs > 0L) return
     val fmt = remember { java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA) }
-    Surface(
+    val colors = MaterialTheme.colorScheme
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable { expanded = !expanded },
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable { expanded = !expanded },
+                shape = RoundedCornerShape(999.dp),
+                color = colors.surfaceVariant.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.45f)),
+            ) {
                 Text(
-                    "近期插件与提醒（${notices.size} 条）",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    if (expanded) "收起" else "展开",
+                    text = if (expanded) "插件与提醒（${notices.size}）▴" else "插件与提醒（${notices.size}）▾",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 )
             }
-            if (expanded) {
-                notices.forEach { notice ->
-                    val whenText = if (notice.ts() > 0L) fmt.format(java.util.Date(notice.ts())) else "近期"
-                    Text(
-                        "[$whenText · ${notice.source()}] ${notice.text()}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            Text(
+                text = "隐藏",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable {
+                        expanded = false
+                        dismissedTs = if (latestTs > 0L) latestTs else Long.MAX_VALUE
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
+        if (expanded) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = colors.surfaceContainerLow,
+                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.5f)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    notices.forEach { notice ->
+                        val whenText = if (notice.ts() > 0L) fmt.format(java.util.Date(notice.ts())) else "近期"
+                        Text(
+                            "[$whenText · ${notice.source()}] ${notice.text()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
