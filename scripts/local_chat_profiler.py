@@ -25,8 +25,9 @@ from urllib.parse import urlparse
 import urllib.request
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
-DEFAULT_MODEL = "qwen2.5:7b"
+DEFAULT_MODEL = "qwen3:14b"
 DEFAULT_CHUNK_CHARS = 3200
+_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
 
 _NOISE_PATTERNS = (
     re.compile(r"^\[(?:图片|动画表情|表情|语音|视频|视频通话|语音通话|文件|链接|位置|名片|转账|红包|拍一拍)\]$"),
@@ -283,6 +284,7 @@ def ollama_chat_local(
     payload: dict[str, Any] = {
         "model": model,
         "stream": False,
+        "think": False,
         "options": {"temperature": 0.2, "num_ctx": 8192},
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -302,7 +304,8 @@ def ollama_chat_local(
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout_s) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return str(((data.get("message") or {}).get("content")) or "").strip()
+    raw = str(((data.get("message") or {}).get("content")) or "").strip()
+    return _THINK_RE.sub("", raw).strip()
 
 
 _MAP_SYSTEM = """你是严谨的本机隐私对话分析助手。你正在离线分析一段聊天记录。

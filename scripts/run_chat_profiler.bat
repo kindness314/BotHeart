@@ -17,8 +17,8 @@ set /p TARGET_NAME=2. 请输入对方在聊天记录中的昵称（多个曾用�
 set /p SELF_NAME=3. 请输入你自己的昵称（直接回车默认「我」）: 
 if "%SELF_NAME%"=="" set SELF_NAME=我
 
-set /p MODEL_NAME=4. 本地模型名（直接回车默认 qwen2.5:7b）: 
-if "%MODEL_NAME%"=="" set MODEL_NAME=qwen2.5:7b
+set /p MODEL_NAME=4. 本地模型名（直接回车默认 qwen3:14b，也可选 qwen3.5:35b-a3b）: 
+if "%MODEL_NAME%"=="" set MODEL_NAME=qwen3:14b
 
 set OUT_FILE=%USERPROFILE%\Desktop\人物喜好与性格分析_%TARGET_NAME%.md
 echo.
