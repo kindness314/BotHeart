@@ -257,6 +257,14 @@ class Settings(BaseSettings):
     # ---- 外部扩展插件目录（可选，留空不加载；用于挂载独立维护的私有或第三方扩展） ----
     extra_plugins_dir: str = ""
 
+    # ---- 本机 AgentMeter 监控对接（可选，默认留空不启用，零硬编码私人信息） ----
+    agentmeter_endpoint: str = ""
+    agentmeter_token: str = ""
+    agentmeter_host: str = "127.0.0.1:7318"
+    agentmeter_owner_channel: str = ""
+    agentmeter_alert_enabled: bool = False
+    agentmeter_poll_min: int = Field(2, ge=1, le=60)
+
     # ---- 阅读塑造初始气质 ----
     # 总开关：关闭时不注入阅读段；plan/ingest/propose 不受它约束（启动时关闭则不装配服务）
     reading_enabled: bool = False
