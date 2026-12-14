@@ -1,5 +1,8 @@
 package org.botheart.companion
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -30,9 +33,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -288,11 +293,13 @@ internal fun CompanionExtensionsPage(
     var listState by remember(connection) { mutableStateOf(if (connection == null) "unpaired" else "loading") }
     var listSeq by remember(connection) { mutableIntStateOf(0) }
     var refreshEpoch by remember(connection) { mutableIntStateOf(0) }
+    var selectedId by rememberSaveable(connection?.origin() ?: "") { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     suspend fun loadList() {
         if (connection == null) {
             cards = emptyList()
+            selectedId = null
             listState = "unpaired"
             return
         }
@@ -302,6 +309,7 @@ internal fun CompanionExtensionsPage(
             val loaded = withContext(Dispatchers.IO) { fetchExtensionCardList(connection) }
             if (seq == listSeq) {
                 cards = loaded
+                if (selectedId != null && loaded.none { it.id == selectedId }) selectedId = null
                 listState = if (loaded.isEmpty()) "empty" else "ready"
             }
         } catch (error: CancellationException) {
@@ -317,6 +325,41 @@ internal fun CompanionExtensionsPage(
 
     LaunchedEffect(connection) { loadList() }
 
+    val selectedSummary = cards.firstOrNull { it.id == selectedId }
+    BackHandler(enabled = selectedSummary != null) { selectedId = null }
+
+    // 二级详情页：专注展示单个扩展功能的完整仪表盘与交互
+    if (connection != null && selectedSummary != null) {
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = { selectedId = null },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text("← 返回功能中心", style = MaterialTheme.typography.labelLarge)
+                }
+                RowActionButton(
+                    label = "刷新",
+                    onClick = { refreshEpoch++ },
+                )
+            }
+            InlineExtensionCard(
+                connection = connection,
+                summary = selectedSummary,
+                refreshEpoch = refreshEpoch,
+            )
+        }
+        return
+    }
+
+    // 一级菜单页：清晰分隔各个独立功能入口
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -334,7 +377,7 @@ internal fun CompanionExtensionsPage(
                     modifier = Modifier.semantics { heading() },
                 )
                 Text(
-                    "实时查看与快捷控制服务端挂载的扩展功能。",
+                    "选择一项功能进入独立控制与实时监控页。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
                 )
@@ -354,7 +397,7 @@ internal fun CompanionExtensionsPage(
             "unpaired" -> CompanionSection("尚未连接") {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "请先完成设备配对，配对后服务端挂载的扩展控制卡片会自动显示在这里。",
+                        "请先完成设备配对，配对后服务端挂载的扩展功能会自动显示在这里。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.onSurfaceVariant,
                     )
@@ -373,7 +416,7 @@ internal fun CompanionExtensionsPage(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Text("正在拉取服务端扩展卡片…", style = MaterialTheme.typography.bodyMedium)
+                    Text("正在拉取服务端功能入口…", style = MaterialTheme.typography.bodyMedium)
                 }
             }
             "denied" -> CompanionSection("无访问权限") {
@@ -384,7 +427,7 @@ internal fun CompanionExtensionsPage(
                     modifier = Modifier.padding(16.dp),
                 )
             }
-            "error" -> CompanionSection("暂时无法获取扩展列表") {
+            "error" -> CompanionSection("暂时无法获取功能列表") {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         "网络连接异常或服务端暂时不可达，请稍后重试。",
@@ -398,22 +441,67 @@ internal fun CompanionExtensionsPage(
                     )
                 }
             }
-            "empty" -> CompanionSection("暂无已挂载扩展") {
+            "empty" -> CompanionSection("暂无已挂载功能") {
                 Text(
-                    "服务端当前未启用任何扩展卡片；配置好扩展后点右上角「刷新」即可自动出现。",
+                    "服务端当前未启用任何扩展功能；配置好扩展后点右上角「刷新」即可自动出现。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
                     modifier = Modifier.padding(16.dp),
                 )
             }
             else -> {
-                if (connection != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     cards.forEach { summary ->
-                        InlineExtensionCard(
-                            connection = connection,
-                            summary = summary,
-                            refreshEpoch = refreshEpoch,
-                        )
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { selectedId = summary.id },
+                            shape = RoundedCornerShape(16.dp),
+                            color = colors.surfaceContainerLow,
+                            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.7f)),
+                        ) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 76.dp)
+                                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    Modifier.weight(1f).padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        summary.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.onSurface,
+                                    )
+                                    if (summary.subtitle.isNotEmpty()) {
+                                        Text(
+                                            summary.subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = colors.primaryContainer,
+                                ) {
+                                    Text(
+                                        "进入 ›",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

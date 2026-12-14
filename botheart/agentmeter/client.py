@@ -163,6 +163,46 @@ def summarize_agentmeter_snapshot(data: dict[str, Any]) -> dict[str, Any]:
     else:
         health = "idle"
 
+    periods_raw = omp_see.get("periods") if isinstance(omp_see.get("periods"), dict) else {}
+    periods: dict[str, dict[str, Any]] = {}
+    for pk in ("7d", "30d", "all"):
+        prow = periods_raw.get(pk)
+        if not isinstance(prow, dict):
+            continue
+        ptools: list[dict[str, Any]] = []
+        raw_pt = prow.get("tools") if isinstance(prow.get("tools"), dict) else {}
+        for tname, trow in raw_pt.items():
+            if not isinstance(trow, dict):
+                continue
+            preq = _int(trow.get("requests"))
+            perr = _int(trow.get("errors"))
+            psess = _int(trow.get("sessions"))
+            if preq == 0 and perr == 0 and psess == 0 and trow.get("total") is None:
+                continue
+            ptools.append({
+                "tool": str(tname),
+                "total": trow.get("total"),
+                "total_fmt": format_tokens(trow.get("total")),
+                "input": trow.get("input"),
+                "output": trow.get("output"),
+                "requests": preq,
+                "errors": perr,
+                "sessions": psess,
+            })
+        ptools.sort(key=lambda x: (-(x["total"] or 0), -x["requests"], x["tool"]))
+        periods[pk] = {
+            "total": prow.get("total"),
+            "total_fmt": format_tokens(prow.get("total")),
+            "input": prow.get("input"),
+            "input_fmt": format_tokens(prow.get("input")),
+            "output": prow.get("output"),
+            "output_fmt": format_tokens(prow.get("output")),
+            "requests": _int(prow.get("requests")),
+            "errors": _int(prow.get("errors")),
+            "sessions": _int(prow.get("sessions")),
+            "tools": ptools,
+        }
+
     return {
         "version": _int(data.get("version") or 1),
         "generated_at": data.get("generated_at"),
@@ -172,7 +212,9 @@ def summarize_agentmeter_snapshot(data: dict[str, Any]) -> dict[str, Any]:
             "total": today.get("total"),
             "total_fmt": format_tokens(today.get("total")),
             "input": today.get("input"),
+            "input_fmt": format_tokens(today.get("input")),
             "output": today.get("output"),
+            "output_fmt": format_tokens(today.get("output")),
             "requests": requests_n,
             "errors": errors_n,
             "sessions": sessions_n,
@@ -186,18 +228,45 @@ def summarize_agentmeter_snapshot(data: dict[str, Any]) -> dict[str, Any]:
             "tokens_5m": live.get("tokens_5m"),
             "tokens_5m_fmt": format_tokens(live.get("tokens_5m")),
             "output_5m": live.get("output_5m"),
+            "output_5m_fmt": format_tokens(live.get("output_5m")),
             "output_per_second": speed,
+            "tokens_1h": live.get("tokens_1h"),
             "tokens_1h_fmt": format_tokens(live.get("tokens_1h")),
+            "tokens_24h": live.get("tokens_24h"),
             "tokens_24h_fmt": format_tokens(live.get("tokens_24h")),
         },
         "tools": tools_list,
+        "periods": periods,
     }
 
 
-def format_agentmeter_summary(view: dict[str, Any], *, alerts_enabled: bool | None = None) -> str:
-    """将结构化视图格式化为清晰简洁的中文状态摘要（适用于 QQ 与移动端）。"""
+def normalize_window(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if s in ("", "today", "今日", "今天", "当日", "日"):
+        return "today"
+    if s in ("5m", "5分钟", "近5分钟", "5分"):
+        return "5m"
+    if s in ("1h", "1小时", "近1小时", "小时"):
+        return "1h"
+    if s in ("24h", "24小时", "近24小时"):
+        return "24h"
+    if s in ("7d", "7天", "近7天", "周", "本周", "一周"):
+        return "7d"
+    if s in ("30d", "30天", "近30天", "月", "本月", "一月"):
+        return "30d"
+    if s in ("all", "全部", "总计", "历史", "累计"):
+        return "all"
+    return "today"
+
+
+def format_agentmeter_summary(
+    view: dict[str, Any], *, alerts_enabled: bool | None = None, window: str = "today"
+) -> str:
+    """将结构化视图按指定时间窗格式化为清晰简洁的中文状态摘要（适用于 QQ 与移动端）。"""
+    win = normalize_window(window)
     t = view.get("today") or {}
     lv = view.get("live") or {}
+    periods = view.get("periods") or {}
     health_map = {
         "failed": "存在失败会话",
         "waiting": "有会话等待确认",
@@ -207,24 +276,54 @@ def format_agentmeter_summary(view: dict[str, Any], *, alerts_enabled: bool | No
     speed_txt = f"{lv['output_per_second']} tok/s" if lv.get("output_per_second") is not None else "—"
     lines = [
         f"💻 本机 Agent 运行监控（{health_map.get(view.get('health', 'idle'), '未知')}）",
-        f"- 会话：活跃 {t.get('active', 0)} ｜ 等待确认 {t.get('waiting', 0)} ｜ 失败 {t.get('failed', 0)} ｜ 今日共 {t.get('sessions', 0)}",
-        f"- 今日用量：{t.get('total_fmt', '—')} tokens（{t.get('requests', 0)} 次请求，报错 {t.get('errors', 0)}）",
-        f"- 实时吞吐：近 5 分钟 {lv.get('tokens_5m_fmt', '—')} ｜ 输出速率 {speed_txt} ｜ 近 1h {lv.get('tokens_1h_fmt', '—')}",
+        f"- 当前会话：活跃 {t.get('active', 0)} ｜ 等待确认 {t.get('waiting', 0)} ｜ 失败 {t.get('failed', 0)} ｜ 今日共 {t.get('sessions', 0)}",
     ]
-    tools = view.get("tools") or []
-    if tools:
-        parts = []
-        for item in tools[:6]:
-            flags = []
-            if item["active"]:
-                flags.append(f"活{item['active']}")
-            if item["waiting"]:
-                flags.append(f"等{item['waiting']}")
-            if item["failed"]:
-                flags.append(f"败{item['failed']}")
-            flag_s = f"[{'/'.join(flags)}]" if flags else ""
-            parts.append(f"{item['tool']}({format_tokens(item['total'])},{item['requests']}次{flag_s})")
-        lines.append("- 工具分布：" + " / ".join(parts))
+
+    if win in ("7d", "30d", "all") and isinstance(periods.get(win), dict):
+        p = periods[win]
+        wlabel = {"7d": "近 7 天", "30d": "近 30 天", "all": "全部历史"}[win]
+        lines.append(
+            f"- {wlabel}用量：{p.get('total_fmt', '—')} tokens（输入 {p.get('input_fmt', '—')} / 输出 {p.get('output_fmt', '—')}｜{p.get('requests', 0)} 次请求，报错 {p.get('errors', 0)}，{p.get('sessions', 0)} 会话）"
+        )
+        ptools = p.get("tools") or []
+        if ptools:
+            lines.append(
+                f"- {wlabel}工具分布："
+                + " / ".join(f"{x['tool']}({x['total_fmt']},{x['requests']}次)" for x in ptools[:6])
+            )
+    elif win == "5m":
+        lines.append(
+            f"- 近 5 分钟用量：{lv.get('tokens_5m_fmt', '—')} tokens（输出 {lv.get('output_5m_fmt', '—')}｜实时速率 {speed_txt}）"
+        )
+    elif win == "1h":
+        lines.append(f"- 近 1 小时用量：{lv.get('tokens_1h_fmt', '—')} tokens（近 5 分钟 {lv.get('tokens_5m_fmt', '—')}｜速率 {speed_txt}）")
+    elif win == "24h":
+        lines.append(f"- 近 24 小时用量：{lv.get('tokens_24h_fmt', '—')} tokens（今日 {t.get('total_fmt', '—')}｜近 1h {lv.get('tokens_1h_fmt', '—')}）")
+    else:
+        lines.append(f"- 今日用量：{t.get('total_fmt', '—')} tokens（{t.get('requests', 0)} 次请求，报错 {t.get('errors', 0)}）")
+        lines.append(f"- 实时吞吐：近 5 分钟 {lv.get('tokens_5m_fmt', '—')} ｜ 输出速率 {speed_txt} ｜ 近 1h {lv.get('tokens_1h_fmt', '—')} ｜ 近 24h {lv.get('tokens_24h_fmt', '—')}")
+        if periods:
+            p_bits = []
+            for pk, pl in (("7d", "7天"), ("30d", "30天"), ("all", "总计")):
+                if isinstance(periods.get(pk), dict):
+                    p_bits.append(f"{pl} {periods[pk].get('total_fmt', '—')}")
+            if p_bits:
+                lines.append("- 历史汇总：" + " ｜ ".join(p_bits))
+        tools = view.get("tools") or []
+        if tools:
+            parts = []
+            for item in tools[:6]:
+                flags = []
+                if item["active"]:
+                    flags.append(f"活{item['active']}")
+                if item["waiting"]:
+                    flags.append(f"等{item['waiting']}")
+                if item["failed"]:
+                    flags.append(f"败{item['failed']}")
+                flag_s = f"[{'/'.join(flags)}]" if flags else ""
+                parts.append(f"{item['tool']}({format_tokens(item['total'])},{item['requests']}次{flag_s})")
+            lines.append("- 今日工具：" + " / ".join(parts))
+
     if alerts_enabled is not None:
-        lines.append(f"- 异常/等待自动提醒：{'开启' if alerts_enabled else '关闭'}（发送「agent提醒开/关」可切换）")
+        lines.append(f"- 异常/等待自动提醒：{'开启' if alerts_enabled else '关闭'}（发送「agent用量 7天/30天/全部/5m/1h/24h」可查各时段）")
     return "\n".join(lines)

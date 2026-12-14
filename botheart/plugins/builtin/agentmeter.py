@@ -24,6 +24,7 @@ from botheart.agentmeter import (
     format_tokens,
     summarize_agentmeter_snapshot,
 )
+from botheart.agentmeter.client import normalize_window
 from botheart.config import settings
 from botheart.core.extensions import CompanionCardSpec, ExtensionRegistry, PanelSpec
 from botheart.logging import get_logger
@@ -39,8 +40,19 @@ plugin = BotPlugin(
 )
 
 _KV_ALERTS_ENABLED = "agentmeter:alerts_enabled"
+_KV_CARD_WINDOW = "agentmeter:card_window"
 _KV_LAST_ALERT_TS = "agentmeter:last_alert_ts"
 _KV_LAST_ALERT_SIG = "agentmeter:last_alert_sig"
+_ALLOWED_WINDOWS = ("today", "5m", "1h", "24h", "7d", "30d", "all")
+_WINDOW_LABELS = {
+    "today": "今日",
+    "5m": "近 5 分钟",
+    "1h": "近 1 小时",
+    "24h": "近 24 小时",
+    "7d": "近 7 天",
+    "30d": "近 30 天",
+    "all": "全部历史",
+}
 _ALERT_COOLDOWN_S = 300.0
 _ASSETS_DIR = Path(__file__).resolve().parents[2] / "agentmeter" / "assets"
 
@@ -178,6 +190,12 @@ async def _get_companion_card(db: Any, _device: dict[str, Any], channel_key: str
     view = data["view"]
     t = view["today"]
     lv = view["live"]
+    periods = view.get("periods") or {}
+    saved_win = await db.kv_get(_KV_CARD_WINDOW) if db is not None else "today"
+    win = saved_win if saved_win in _ALLOWED_WINDOWS else "today"
+    if win in ("7d", "30d", "all") and win not in periods:
+        win = "today"
+
     health_map = {
         "failed": "存在失败会话",
         "waiting": "有会话等待确认",
@@ -185,41 +203,120 @@ async def _get_companion_card(db: Any, _device: dict[str, Any], channel_key: str
         "idle": "空闲",
     }
     speed_txt = f"{lv['output_per_second']} tok/s" if lv.get("output_per_second") is not None else "—"
-    summary_lines = [
-        f"当前状态：{health_map.get(view['health'], '未知')}（今日 {t['sessions']} 会话 · {t['requests']} 次请求 · 报错 {t['errors']}）",
-    ]
 
-    metrics = [
+    # 第一排 3 格始终显示实时会话状态；第二排 3 格按选中时间窗显示用量汇总
+    session_metrics = [
         {"label": "活跃会话", "value": str(t["active"]), "tone": "good" if t["active"] > 0 else "neutral"},
         {"label": "等待确认", "value": str(t["waiting"]), "tone": "warn" if t["waiting"] > 0 else "neutral"},
         {"label": "失败会话", "value": str(t["failed"]), "tone": "danger" if t["failed"] > 0 else "neutral"},
-        {"label": "今日用量", "value": str(t["total_fmt"]), "tone": "neutral"},
-        {"label": "近 5 分钟", "value": str(lv["tokens_5m_fmt"]), "tone": "neutral"},
-        {"label": "实时速率", "value": speed_txt, "tone": "neutral"},
     ]
 
     rows: list[dict[str, str]] = []
-    for item in (view.get("tools") or [])[:6]:
-        flags: list[str] = []
-        tone = "neutral"
-        if item["failed"]:
-            flags.append(f"失败 {item['failed']}")
-            tone = "danger"
-        if item["waiting"]:
-            flags.append(f"等待 {item['waiting']}")
-            if tone == "neutral":
-                tone = "warn"
-        if item["active"]:
-            flags.append(f"活跃 {item['active']}")
-            if tone == "neutral":
-                tone = "good"
-        err_part = f" · 错 {item['errors']}" if item["errors"] else ""
-        rows.append({
-            "title": str(item["tool"]),
-            "detail": f"{format_tokens(item['total'])} · {item['requests']} 次{err_part}",
-            "badge": " / ".join(flags) if flags else "空闲",
-            "tone": tone,
-        })
+    rows_title = "今日各工具明细"
+    if win in ("7d", "30d", "all") and isinstance(periods.get(win), dict):
+        p = periods[win]
+        wlbl = _WINDOW_LABELS[win]
+        usage_metrics = [
+            {"label": f"{wlbl}用量", "value": str(p.get("total_fmt") or "—"), "tone": "neutral"},
+            {"label": f"{wlbl}请求", "value": str(p.get("requests", 0)), "tone": "neutral"},
+            {"label": f"{wlbl}报错", "value": str(p.get("errors", 0)), "tone": "danger" if p.get("errors", 0) > 0 else "neutral"},
+        ]
+        summary_lines = [
+            f"会话：{health_map.get(view['health'], '未知')} ｜ {wlbl}共 {p.get('sessions', 0)} 会话 · 输入 {p.get('input_fmt', '—')} / 输出 {p.get('output_fmt', '—')}",
+        ]
+        rows_title = f"{wlbl}各工具用量"
+        for item in (p.get("tools") or [])[:6]:
+            err_part = f" · 错 {item['errors']}" if item["errors"] else ""
+            rows.append({
+                "title": str(item["tool"]),
+                "detail": f"{item['total_fmt']} · {item['requests']} 次{err_part}",
+                "badge": f"{item['sessions']} 会话",
+                "tone": "neutral",
+            })
+    elif win == "5m":
+        usage_metrics = [
+            {"label": "近 5 分钟", "value": str(lv.get("tokens_5m_fmt") or "—"), "tone": "neutral"},
+            {"label": "5m 输出", "value": str(lv.get("output_5m_fmt") or "—"), "tone": "neutral"},
+            {"label": "实时速率", "value": speed_txt, "tone": "neutral"},
+        ]
+        summary_lines = [f"会话：{health_map.get(view['health'], '未知')} ｜ 实时窗口：近 5 分钟吞吐与输出速率"]
+    elif win == "1h":
+        usage_metrics = [
+            {"label": "近 1 小时", "value": str(lv.get("tokens_1h_fmt") or "—"), "tone": "neutral"},
+            {"label": "近 5 分钟", "value": str(lv.get("tokens_5m_fmt") or "—"), "tone": "neutral"},
+            {"label": "实时速率", "value": speed_txt, "tone": "neutral"},
+        ]
+        summary_lines = [f"会话：{health_map.get(view['health'], '未知')} ｜ 近 1 小时累计吞吐 {lv.get('tokens_1h_fmt', '—')}"]
+    elif win == "24h":
+        usage_metrics = [
+            {"label": "近 24 小时", "value": str(lv.get("tokens_24h_fmt") or "—"), "tone": "neutral"},
+            {"label": "今日用量", "value": str(t.get("total_fmt") or "—"), "tone": "neutral"},
+            {"label": "近 1 小时", "value": str(lv.get("tokens_1h_fmt") or "—"), "tone": "neutral"},
+        ]
+        summary_lines = [f"会话：{health_map.get(view['health'], '未知')} ｜ 滚动 24 小时累计 {lv.get('tokens_24h_fmt', '—')}"]
+    else:
+        usage_metrics = [
+            {"label": "今日用量", "value": str(t["total_fmt"]), "tone": "neutral"},
+            {"label": "近 5 分钟", "value": str(lv["tokens_5m_fmt"]), "tone": "neutral"},
+            {"label": "实时速率", "value": speed_txt, "tone": "neutral"},
+        ]
+        summary_lines = [
+            f"当前状态：{health_map.get(view['health'], '未知')}（今日 {t['sessions']} 会话 · {t['requests']} 次请求 · 报错 {t['errors']}）",
+        ]
+        for item in (view.get("tools") or [])[:6]:
+            flags: list[str] = []
+            tone = "neutral"
+            if item["failed"]:
+                flags.append(f"失败 {item['failed']}")
+                tone = "danger"
+            if item["waiting"]:
+                flags.append(f"等待 {item['waiting']}")
+                if tone == "neutral":
+                    tone = "warn"
+            if item["active"]:
+                flags.append(f"活跃 {item['active']}")
+                if tone == "neutral":
+                    tone = "good"
+            err_part = f" · 错 {item['errors']}" if item["errors"] else ""
+            rows.append({
+                "title": str(item["tool"]),
+                "detail": f"{format_tokens(item['total'])} · {item['requests']} 次{err_part}",
+                "badge": " / ".join(flags) if flags else "空闲",
+                "tone": tone,
+            })
+
+    # 若选中实时短窗口，也顺便展示今日各工具状态便于对照
+    if win in ("5m", "1h", "24h"):
+        for item in (view.get("tools") or [])[:6]:
+            flags = []
+            tone = "neutral"
+            if item["failed"]:
+                flags.append(f"失败 {item['failed']}")
+                tone = "danger"
+            if item["waiting"]:
+                flags.append(f"等待 {item['waiting']}")
+                if tone == "neutral":
+                    tone = "warn"
+            if item["active"]:
+                flags.append(f"活跃 {item['active']}")
+                if tone == "neutral":
+                    tone = "good"
+            rows.append({
+                "title": str(item["tool"]),
+                "detail": f"今日 {format_tokens(item['total'])} · {item['requests']} 次",
+                "badge": " / ".join(flags) if flags else "空闲",
+                "tone": tone,
+            })
+
+    chip_items = [
+        {"value": "today", "label": "今日"},
+        {"value": "5m", "label": "5分钟"},
+        {"value": "1h", "label": "1小时"},
+        {"value": "24h", "label": "24小时"},
+    ]
+    for pk, pl in (("7d", "7天"), ("30d", "30天"), ("all", "全部")):
+        if pk in periods:
+            chip_items.append({"value": pk, "label": pl})
 
     banner_lines: list[str] = []
     if t["failed"] > 0:
@@ -232,11 +329,20 @@ async def _get_companion_card(db: Any, _device: dict[str, Any], channel_key: str
         "reachable": True,
         "active_running": bool(t["active"] > 0 or t["waiting"] > 0),
         "summary_lines": summary_lines,
-        "metrics": metrics,
-        "rows_title": "各工具运行明细",
+        "metrics": session_metrics + usage_metrics,
+        "rows_title": rows_title,
         "rows": rows,
         "banner": {"tone": banner_tone, "lines": banner_lines} if banner_lines else None,
-        "chip_groups": [],
+        "chip_groups": [
+            {
+                "title": "切换用量统计时间窗口",
+                "action": "set_window",
+                "param_key": "window",
+                "selected": win,
+                "enabled": True,
+                "items": chip_items,
+            }
+        ],
         "action_rows": [[alert_btn]],
         "error": "",
     }
@@ -248,6 +354,13 @@ async def _run_companion_action(
     expected = (settings.agentmeter_owner_channel or "").strip()
     if expected and channel_key != expected:
         raise HTTPException(403, "只有指定拥有者的配对设备可以修改 AgentMeter 设置。")
+    if action_id == "set_window":
+        raw_win = str(payload.get("window") or "").strip().lower()
+        if raw_win not in _ALLOWED_WINDOWS:
+            raise HTTPException(400, f"不支持的时间窗口：{raw_win}")
+        if db is not None:
+            await db.kv_set(_KV_CARD_WINDOW, raw_win)
+        return {"ok": True, "message": f"已切换至「{_WINDOW_LABELS[raw_win]}」用量视图。"}
     if action_id == "toggle_alerts":
         raw_enabled = payload.get("enabled")
         if not isinstance(raw_enabled, bool):
@@ -383,23 +496,26 @@ async def _teardown(_ctx: PluginContext) -> None:
     _poll_task = None
 
 
-async def _build_status_text(db: Any) -> str:
+async def _build_status_text(db: Any, window: str = "today") -> str:
     data = await _fetch_status_payload(db)
     if not data.get("configured"):
         return "AgentMeter 尚未配置连接（请在 .env 设置 BOTHEART_AGENTMETER_ENDPOINT 与 BOTHEART_AGENTMETER_TOKEN）。"
     if not data.get("reachable"):
         return f"⚠️ 当前无法连接本机 AgentMeter：{data.get('error') or '电脑离线或隧道未开启'}"
-    return format_agentmeter_summary(data["view"], alerts_enabled=bool(data.get("alerts_enabled")))
+    return format_agentmeter_summary(data["view"], alerts_enabled=bool(data.get("alerts_enabled")), window=window)
 
 
 # ---------------- 主人私聊快捷规则 ----------------
 
-@plugin.on_message(pattern=r"^(?:agent|Agent|AGENT|电脑agent|电脑Agent)\s*(?:状态|监控|用量)$")
+@plugin.on_message(pattern=r"^(?:agent|Agent|AGENT|电脑agent|电脑Agent)\s*(?:状态|监控|用量)(?:\s*(.+))?$")
 async def _rule_status(ctx: PluginContext, msg: ChatMessage) -> None:
     ok, _ = await _authorized(ctx, msg)
     if not ok:
         return
-    await ctx.reply(msg, await _build_status_text(getattr(ctx, "db", None)))
+    import re
+    m = re.match(r"^(?:agent|Agent|AGENT|电脑agent|电脑Agent)\s*(?:状态|监控|用量)(?:\s*(.+))?$", (msg.raw_text or "").strip())
+    win = normalize_window(m.group(1) if m and m.group(1) else "today")
+    await ctx.reply(msg, await _build_status_text(getattr(ctx, "db", None), window=win))
     raise StopProcessing
 
 
@@ -422,14 +538,24 @@ async def _rule_alerts(ctx: PluginContext, msg: ChatMessage) -> None:
 
 @plugin.tool(
     name="agentmeter_status",
-    description="查看主人电脑上 AI Agent 的实时运行状态（活跃、等待确认、失败会话、今日用量与输出速率，仅主人私聊可用）。",
-    parameters={"type": "object", "properties": {}, "required": []},
+    description="查看主人电脑上 AI Agent 的实时运行状态及各时段用量汇总（支持 today / 5m / 1h / 24h / 7d / 30d / all，仅主人私聊可用）。",
+    parameters={
+        "type": "object",
+        "properties": {
+            "window": {
+                "type": "string",
+                "enum": ["today", "5m", "1h", "24h", "7d", "30d", "all"],
+                "default": "today",
+            }
+        },
+        "required": [],
+    },
 )
-async def tool_agentmeter_status(ctx: PluginContext) -> str:
+async def tool_agentmeter_status(ctx: PluginContext, window: str = "today") -> str:
     ok, err = await _authorized(ctx)
     if not ok:
         return f"操作失败：{err}"
-    return await _build_status_text(getattr(ctx, "db", None))
+    return await _build_status_text(getattr(ctx, "db", None), window=window)
 
 
 @plugin.tool(
