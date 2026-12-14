@@ -25,20 +25,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
+import html as _html
 import ipaddress
 import logging
+import secrets
 import socket
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
 import uvicorn
 import yarl
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.responses import StreamingResponse
 from starlette.staticfiles import StaticFiles
 
@@ -219,17 +223,124 @@ class _LogCapture(logging.Handler):
         return "；".join(self.records[-3:])
 
 
+_DESKTOP_SESSION_COOKIE = "bh_desktop_session"
+
+
+def _strip_cookie_key(cookie_header: str, drop_key: str) -> str:
+    """从 Cookie 请求头中剔除本地桌面会话键，避免本地网关凭据泄露到上游。"""
+    if not cookie_header:
+        return ""
+    kept: list[str] = []
+    for part in cookie_header.split(";"):
+        piece = part.strip()
+        if not piece:
+            continue
+        k = piece.split("=", 1)[0].strip()
+        if k == drop_key:
+            continue
+        kept.append(piece)
+    return "; ".join(kept)
+
+
+def _render_recovery_html(
+    *,
+    reason_code: str,
+    title: str,
+    detail: str,
+    api_url: str,
+) -> str:
+    safe_code = _html.escape(reason_code or "offline")
+    safe_title = _html.escape(title or "暂时无法连接到 BotHeart 中心")
+    safe_detail = _html.escape(detail or "请确认网络连接或 SSH 隧道正常后点击重试。")
+    safe_target = _html.escape(api_url)
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BotHeart 桌面恢复模式</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: #0b0e14; color: #e6ebf5; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }}
+  .box {{
+    width: min(520px, 90vw); padding: 24px 28px; border-radius: 14px;
+    background: #131823; border: 1px solid #263147; box-shadow: 0 18px 48px rgba(0,0,0,.45);
+  }}
+  .tag {{
+    display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px;
+    background: rgba(235, 168, 52, .16); color: #f6c25b; border: 1px solid rgba(235, 168, 52, .35);
+  }}
+  h1 {{ margin: 12px 0 6px; font-size: 20px; }}
+  p {{ margin: 6px 0; color: #aab6cc; }}
+  code {{ font-family: ui-monospace, Consolas, monospace; color: #cfe2ff; }}
+  .actions {{ margin-top: 18px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }}
+  button {{
+    cursor: pointer; padding: 8px 16px; border-radius: 8px; border: 1px solid #39629c;
+    background: #23508f; color: #fff; font-weight: 600;
+  }}
+  button:disabled {{ opacity: .55; cursor: wait; }}
+  #probeMsg {{ font-size: 12px; color: #9db0ce; }}
+</style>
+</head>
+<body>
+  <main class="box" role="main">
+    <span class="tag">RECOVERY · {safe_code}</span>
+    <h1>{safe_title}</h1>
+    <p>{safe_detail}</p>
+    <p>目标中心：<code>{safe_target}</code>（仅允许已验证可信连接，绝不自动降级）</p>
+    <div class="actions">
+      <button id="btnRetry" type="button">重新检测并连接</button>
+      <span id="probeMsg" role="status" aria-live="polite"></span>
+    </div>
+  </main>
+  <script>
+  (function () {{
+    const btn = document.getElementById("btnRetry");
+    const msg = document.getElementById("probeMsg");
+    async function probe() {{
+      btn.disabled = true;
+      msg.textContent = "正在校验中心连接与身份…";
+      try {{
+        const res = await fetch("/__desktop/probe", {{ method: "POST", cache: "no-store" }});
+        const data = await res.json().catch(() => ({{}}));
+        if (res.ok && data.ok) {{
+          msg.textContent = "连接已恢复，正在进入面板…";
+          window.location.replace("/");
+          return;
+        }}
+        msg.textContent = data.detail || ("中心仍不可用（HTTP " + res.status + "）");
+      }} catch (e) {{
+        msg.textContent = "本地网关探测失败：" + String(e);
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }}
+    btn.addEventListener("click", probe);
+  }})();
+  </script>
+</body>
+</html>"""
+
+
 class PanelProxy:
-    """本地面板服务器：静态文件 + `/api` 流式反向代理。"""
+    """本地面板安全网关：支持 Server-First 远端静态代理、短期桌面会话隔离与本地恢复界面。"""
 
     def __init__(
         self,
-        static_dir: Path,
+        static_dir: Path | None,
         api_url: str,
         host: str = "127.0.0.1",
         port: int = 8765,
+        *,
+        server_first: bool = False,
+        upstream_token: str = "",
+        require_desktop_session: bool = False,
+        initial_recovery: dict[str, str] | None = None,
     ) -> None:
-        self.static_dir = Path(static_dir)
+        self.static_dir = Path(static_dir) if static_dir is not None else None
         self.api_url = normalize_api_url(api_url)
         self.host = normalize_loopback_host(host)
         if isinstance(port, bool) or not isinstance(port, int):
@@ -237,6 +348,12 @@ class PanelProxy:
         if not 0 <= port <= 65535:
             raise ValueError(f"port 超出范围：{port}")
         self.port = port
+        self.server_first = bool(server_first)
+        self._upstream_token = (upstream_token or "").strip()
+        self.require_desktop_session = bool(require_desktop_session)
+        self._session_id = secrets.token_urlsafe(32)
+        self._boot_ticket: str | None = secrets.token_urlsafe(32)
+        self._recovery_state: dict[str, str] = dict(initial_recovery or {})
         self.start_timeout = 15.0
         self.stop_timeout = 15.0
 
@@ -258,6 +375,23 @@ class PanelProxy:
         return f"http://{self.host}:{port}"
 
     @property
+    def boot_url(self) -> str:
+        """一次性桌面会话引导 URL（仅供 pywebview 启动时加载一次，消费后即销毁）。"""
+        if not self.require_desktop_session or not self._boot_ticket:
+            return self.url + "/"
+        return f"{self.url}/__desktop/boot?ticket={self._boot_ticket}"
+
+    @property
+    def recovery_url(self) -> str:
+        return f"{self.url}/__desktop/recovery"
+
+    def set_recovery_state(self, *, code: str, title: str, detail: str) -> None:
+        self._recovery_state = {"code": code, "title": title, "detail": detail}
+
+    def clear_recovery_state(self) -> None:
+        self._recovery_state = {}
+
+    @property
     def running(self) -> bool:
         thread = self._thread
         return thread is not None and thread.is_alive()
@@ -266,10 +400,11 @@ class PanelProxy:
         """在专用线程启动 Uvicorn 并等待就绪；失败抛 RuntimeError。"""
         if self.running:
             raise RuntimeError("面板代理已在运行")
-        if not self.static_dir.is_dir():
-            raise ValueError(f"静态目录不存在：{self.static_dir}")
-        if not (self.static_dir / "index.html").is_file():
-            raise ValueError(f"静态目录缺少 index.html：{self.static_dir}")
+        if not self.server_first:
+            if self.static_dir is None or not self.static_dir.is_dir():
+                raise ValueError(f"静态目录不存在：{self.static_dir}")
+            if not (self.static_dir / "index.html").is_file():
+                raise ValueError(f"静态目录缺少 index.html：{self.static_dir}")
         if self.port:
             self._assert_port_free()
 
@@ -409,42 +544,179 @@ class PanelProxy:
 
     # ---- FastAPI 应用 ---------------------------------------------------
 
+    def _allowed_hosts(self) -> set[str]:
+        port = self._bound_port if self._bound_port is not None else self.port
+        return {f"{self.host}:{port}", f"localhost:{port}", f"127.0.0.1:{port}"}
+
+    def _allowed_origins(self) -> set[str]:
+        return {f"http://{h}" for h in self._allowed_hosts()}
+
+    def _check_gateway_security(self, request: Request, *, require_session: bool) -> JSONResponse | None:
+        """校验本地回环网关安全边界：防 DNS Rebinding、跨站 CSRF 与外部本地进程借用。"""
+        if not self.require_desktop_session:
+            return None
+        host_hdr = (request.headers.get("host") or "").strip().lower()
+        if host_hdr and host_hdr not in self._allowed_hosts():
+            return JSONResponse({"detail": "拒绝非本机回环 Host 请求"}, status_code=403)
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin and origin != "null" and origin not in self._allowed_origins():
+            return JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
+        if require_session:
+            supplied = request.cookies.get(_DESKTOP_SESSION_COOKIE, "")
+            if not supplied or not hmac.compare_digest(supplied, self._session_id):
+                return JSONResponse({"detail": "需要有效的桌面会话认证"}, status_code=401)
+        return None
+
     def _build_app(self) -> FastAPI:
         app = FastAPI(
-            title="BotHeart 本地面板代理",
+            title="BotHeart 本地面板安全网关",
             docs_url=None,
             redoc_url=None,
             openapi_url=None,
             lifespan=self._lifespan,
         )
-        index_file = self.static_dir / "index.html"
+
+        @app.get("/__desktop/boot", include_in_schema=False)
+        async def desktop_boot(request: Request, ticket: str = "") -> Response:
+            if not self.require_desktop_session:
+                return RedirectResponse("/", status_code=302)
+            expected = self._boot_ticket
+            if not expected or not ticket or not hmac.compare_digest(ticket, expected):
+                return JSONResponse({"detail": "无效或已消费的桌面引导票据"}, status_code=403)
+            # 一次性消费，防止重复借用
+            self._boot_ticket = None
+            target = "/__desktop/recovery" if self._recovery_state else "/"
+            resp = RedirectResponse(target, status_code=302, headers={"Cache-Control": "no-store"})
+            resp.set_cookie(
+                key=_DESKTOP_SESSION_COOKIE,
+                value=self._session_id,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+            return resp
+
+        @app.get("/__desktop/recovery", include_in_schema=False)
+        async def desktop_recovery(request: Request) -> Response:
+            err = self._check_gateway_security(request, require_session=False)
+            if err is not None:
+                return err
+            st = self._recovery_state or {
+                "code": "offline",
+                "title": "暂时无法连接到 BotHeart 中心",
+                "detail": "远程中心暂不可达，请确认 SSH 隧道或 Tailscale 连接正常后点击重试。",
+            }
+            html = _render_recovery_html(
+                reason_code=st.get("code", "offline"),
+                title=st.get("title", "暂时无法连接到 BotHeart 中心"),
+                detail=st.get("detail", ""),
+                api_url=self.api_url,
+            )
+            return HTMLResponse(
+                content=html,
+                status_code=200,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Security-Policy": "default-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'",
+                },
+            )
+
+        @app.post("/__desktop/probe", include_in_schema=False)
+        async def desktop_probe(request: Request) -> Response:
+            err = self._check_gateway_security(request, require_session=False)
+            if err is not None:
+                return err
+            session = self._session
+            if session is None:
+                return JSONResponse({"ok": False, "detail": "本地网关尚未就绪"}, status_code=503)
+            try:
+                async with session.get(
+                    f"{self._api_base}/api/panel/meta",
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=8.0),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if isinstance(data, dict) and data.get("product") == "BotHeart":
+                            self.clear_recovery_state()
+                            return JSONResponse({"ok": True, "meta": data}, headers={"Cache-Control": "no-store"})
+                        return JSONResponse(
+                            {"ok": False, "detail": "目标地址身份校验未通过（非 BotHeart 中心）"},
+                            status_code=502,
+                        )
+                    # 兼容旧版尚未含 /api/panel/meta 的服务端：回退探测 /api/status
+                    if resp.status == 404:
+                        async with session.get(
+                            f"{self._api_base}/api/status",
+                            allow_redirects=False,
+                            timeout=aiohttp.ClientTimeout(total=8.0),
+                        ) as st_resp:
+                            if st_resp.status < 500:
+                                self.clear_recovery_state()
+                                return JSONResponse({"ok": True, "legacy": True}, headers={"Cache-Control": "no-store"})
+                    return JSONResponse({"ok": False, "detail": f"中心返回异常状态 HTTP {resp.status}"}, status_code=502)
+            except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                return JSONResponse({"ok": False, "detail": f"中心暂不可达（{type(exc).__name__}）"}, status_code=502)
 
         @app.get("/", include_in_schema=False)
-        async def index() -> Response:
-            # 与 botheart/web/api.py 的首页路由保持一致：页面资源全是 `/static/*`。
-            return FileResponse(index_file, media_type="text/html; charset=utf-8")
+        async def index(request: Request) -> Response:
+            err = self._check_gateway_security(request, require_session=False)
+            if err is not None:
+                return err
+            if self.server_first:
+                resp = await self._forward(request, inject_auth=False, fallback_recovery=True)
+                return resp
+            assert self.static_dir is not None
+            return FileResponse(self.static_dir / "index.html", media_type="text/html; charset=utf-8")
 
         @app.api_route("/api", methods=PROXY_METHODS)
         async def api_root(request: Request) -> Response:
-            return await self._forward(request)
+            err = self._check_gateway_security(request, require_session=True)
+            if err is not None:
+                return err
+            return await self._forward(request, inject_auth=True)
 
         @app.api_route("/api/{path:path}", methods=PROXY_METHODS)
         async def api_path(request: Request, path: str) -> Response:
-            return await self._forward(request)
+            err = self._check_gateway_security(request, require_session=True)
+            if err is not None:
+                return err
+            return await self._forward(request, inject_auth=True)
 
         @app.websocket("/ext-console/{path:path}")
         async def ext_console_ws(ws: WebSocket, path: str) -> None:
+            if self.require_desktop_session:
+                origin = (ws.headers.get("origin") or "").strip().lower()
+                if origin and origin not in self._allowed_origins():
+                    await ws.close(code=1008)
+                    return
+                supplied = ws.cookies.get(_DESKTOP_SESSION_COOKIE, "")
+                if not supplied or not hmac.compare_digest(supplied, self._session_id):
+                    await ws.close(code=1008)
+                    return
             await self._forward_ws(ws)
 
         @app.api_route("/ext-console/{path:path}", methods=PROXY_METHODS)
         async def ext_console_path(request: Request, path: str) -> Response:
-            return await self._forward(request)
+            err = self._check_gateway_security(request, require_session=True)
+            if err is not None:
+                return err
+            # /ext-console/* 明确不注入全局管理员 Authorization（与主面板认证隔离，只走其受限 bh_ext_console Cookie）
+            return await self._forward(request, inject_auth=False)
 
-        # 资源目录挂在 `/static`（与 index.html 里的 `/static/*` 引用一致），
-        # 其余路径一律 404，避免把面板目录当成任意静态根暴露。
-        app.mount(
-            "/static", StaticFiles(directory=str(self.static_dir)), name="static"
-        )
+        if self.server_first:
+            @app.get("/static/{path:path}", include_in_schema=False)
+            async def remote_static(request: Request, path: str) -> Response:
+                err = self._check_gateway_security(request, require_session=False)
+                if err is not None:
+                    return err
+                # 静态资源绝不附带管理员令牌
+                return await self._forward(request, inject_auth=False)
+        else:
+            assert self.static_dir is not None
+            app.mount(
+                "/static", StaticFiles(directory=str(self.static_dir)), name="static"
+            )
         return app
 
     @contextlib.asynccontextmanager
@@ -479,15 +751,27 @@ class PanelProxy:
         query = request.url.query
         return yarl.URL(f"{url}?{query}" if query else url, encoded=True)
 
-    def _upstream_headers(self, request: Request) -> dict[str, str]:
+    def _upstream_headers(self, request: Request, *, inject_auth: bool = False) -> dict[str, str]:
         # 只剔 host：Content-Length 由 Uvicorn 校验过请求体帧，原样带上才能和
         # `request.stream()` 的字节数一致；Transfer-Encoding 属逐跳头会被剔掉。
         drop = _drop_headers(request.headers, extra=("host",))
-        return {
-            name: value
-            for name, value in request.headers.items()
-            if name.lower() not in drop
-        }
+        out: dict[str, str] = {}
+        has_auth = False
+        for name, value in request.headers.items():
+            low = name.lower()
+            if low in drop:
+                continue
+            if low == "cookie":
+                cleaned = _strip_cookie_key(value, _DESKTOP_SESSION_COOKIE)
+                if cleaned:
+                    out[name] = cleaned
+                continue
+            if low == "authorization":
+                has_auth = True
+            out[name] = value
+        if inject_auth and self._upstream_token and not has_auth:
+            out["Authorization"] = f"Bearer {self._upstream_token}"
+        return out
 
     @staticmethod
     def _has_body(request: Request) -> bool:
@@ -549,7 +833,13 @@ class PanelProxy:
             raw.append((low.encode("latin-1"), value.encode("latin-1")))
         return raw
 
-    async def _forward(self, request: Request) -> Response:
+    async def _forward(
+        self,
+        request: Request,
+        *,
+        inject_auth: bool = False,
+        fallback_recovery: bool = False,
+    ) -> Response:
         session = self._session
         if session is None:
             return JSONResponse(
@@ -563,7 +853,7 @@ class PanelProxy:
             upstream = await session.request(
                 request.method,
                 self._upstream_url(request),
-                headers=self._upstream_headers(request),
+                headers=self._upstream_headers(request, inject_auth=inject_auth),
                 data=body,
                 allow_redirects=False,
                 # 不重试：非幂等请求绝不能重复投递。
@@ -573,6 +863,18 @@ class PanelProxy:
             await _aclose_body(body)
             # 不记录 URL / 请求头：query 与 Authorization 都可能带 token。
             logger.warning("面板代理上游不可达：%s", type(exc).__name__)
+            if fallback_recovery:
+                html = _render_recovery_html(
+                    reason_code="upstream_unreachable",
+                    title="暂时无法连接到 BotHeart 中心",
+                    detail=f"拉取中心面板失败（{type(exc).__name__}），请确认网络或隧道后重试。",
+                    api_url=self.api_url,
+                )
+                return HTMLResponse(
+                    content=html,
+                    status_code=503,
+                    headers={"Cache-Control": "no-store"},
+                )
             return JSONResponse(
                 {"detail": f"远程服务不可用（{type(exc).__name__}）"}, status_code=502
             )
@@ -624,7 +926,13 @@ class PanelProxy:
         fwd_headers: dict[str, str] = {}
         for key in ("cookie", "authorization"):
             val = ws.headers.get(key)
-            if val:
+            if not val:
+                continue
+            if key == "cookie":
+                cleaned = _strip_cookie_key(val, _DESKTOP_SESSION_COOKIE)
+                if cleaned:
+                    fwd_headers[key] = cleaned
+            else:
                 fwd_headers[key] = val
         try:
             async with session.ws_connect(

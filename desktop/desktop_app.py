@@ -237,6 +237,70 @@ def ensure_backend() -> tuple[bool, str]:
     return True, ""
 
 
+DESKTOP_VERSION = "2.0.0"
+DESKTOP_BRIDGE_VERSION = 1
+DESKTOP_CAPABILITIES = ("external_url.open", "connection.reconnect")
+
+
+def verify_remote_hub(api_url: str, *, timeout_s: float = 8.0) -> tuple[bool, str, str, str]:
+    """显式启动状态机核验：校验传输可达、中心产品身份与 Bridge 版本兼容（绝不静默降级）。"""
+    import urllib.error
+
+    base = api_url.rstrip("/")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(base + "/api/panel/meta", timeout=timeout_s) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read(8192).decode("utf-8", errors="replace"))
+                if not isinstance(data, dict) or data.get("product") != "BotHeart":
+                    return (
+                        False,
+                        "identity_mismatch",
+                        "目标中心身份校验未通过",
+                        "连接目标未返回合法的 BotHeart 中心标识，已阻断加载。",
+                    )
+                min_bridge = int(data.get("bridge_min_version") or 1)
+                if min_bridge > DESKTOP_BRIDGE_VERSION:
+                    return (
+                        False,
+                        "bridge_incompatible",
+                        "桌面薄壳版本过旧",
+                        f"中心要求 Bridge v{min_bridge}，当前桌面为 v{DESKTOP_BRIDGE_VERSION}，请更新 BotHeart.exe。",
+                    )
+                return True, "ok", "", ""
+            return (
+                False,
+                "server_error",
+                f"中心服务返回异常状态（HTTP {resp.status}）",
+                "请检查云端 BotHeart 容器运行状态后重试。",
+            )
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            # 兼容尚未升级 /api/panel/meta 的旧中心，仅允许在已验证地址上回退检测 /api/status
+            if remote_ready(base):
+                return True, "ok_legacy", "", ""
+        if 400 <= exc.code < 500:
+            return (
+                False,
+                "auth_or_client_error",
+                f"中心拒绝握手（HTTP {exc.code}）",
+                "请检查管理员凭据与服务端路由配置。",
+            )
+        return (
+            False,
+            "server_error",
+            f"中心服务内部异常（HTTP {exc.code}）",
+            "请检查云端 BotHeart 日志后重试。",
+        )
+    except (OSError, ValueError) as exc:
+        return (
+            False,
+            "offline",
+            "暂时无法连接到 BotHeart 中心",
+            f"远程中心不可达（{type(exc).__name__}），请确认 SSH 隧道或 Tailscale 网络正常。",
+        )
+
+
 def is_allowed_external_url(url: str) -> bool:
     """仅放行私有 Tailscale 域名（https://*.ts.net）或本机回环地址，防止滥用系统浏览器打开任意协议/链接。"""
     text = (url or "").strip()
@@ -252,26 +316,38 @@ def is_allowed_external_url(url: str) -> bool:
 
 
 class _DesktopBridge:
-    """暴露给 WebView 页面的最小安全桥接：受控唤起系统默认浏览器。"""
+    """暴露给 WebView 页面的最小安全桥接（严禁暴露 Token、文件或 Shell 能力）。"""
+
+    def __init__(self, *, proxy=None, window_ref: list | None = None) -> None:
+        self._proxy = proxy
+        self._window_ref = window_ref if window_ref is not None else []
+
+    def get_desktop_info(self) -> dict:
+        return {
+            "bridge_version": DESKTOP_BRIDGE_VERSION,
+            "desktop_version": DESKTOP_VERSION,
+            "capabilities": list(DESKTOP_CAPABILITIES),
+        }
 
     def open_external_url(self, url: str) -> bool:
         if not is_allowed_external_url(url):
             return False
         return bool(webbrowser.open(url.strip(), new=2))
 
-
-def inject_token(window, token: str) -> None:
-    """页面加载后注入 token 并刷新，实现免登录。"""
-    time.sleep(2.0)
-    if not token:
-        return
-    try:
-        window.evaluate_js(
-            f"localStorage.setItem('botheart_admin_token', {json.dumps(token)});"
-            "location.reload();"
-        )
-    except Exception:
-        pass
+    def reconnect(self) -> dict:
+        if self._proxy is None:
+            return {"ok": False, "detail": "非网关模式不支持重连"}
+        ok, code, title, detail = verify_remote_hub(self._proxy.api_url)
+        if not ok:
+            self._proxy.set_recovery_state(code=code, title=title, detail=detail)
+            return {"ok": False, "code": code, "detail": detail}
+        self._proxy.clear_recovery_state()
+        if self._window_ref:
+            try:
+                self._window_ref[0].load_url(self._proxy.url + "/")
+            except Exception:
+                pass
+        return {"ok": True}
 
 
 def main() -> int:
@@ -282,46 +358,66 @@ def main() -> int:
     proxy = None
     try:
         if api_url:
-            desired_port = int(os.environ.get("BOTHEART_PANEL_PORT", "8765"))
-            try:
-                proxy = make_panel_proxy(
-                    static_dir=static_resource_dir(), api_url=api_url,
-                    port=desired_port,
-                )
-                proxy.start()
-            except Exception:
-                # 若默认端口被旧实例占用，自动回退到系统分配空闲回环端口，避免无法打开第二窗口
-                try:
-                    proxy = make_panel_proxy(
-                        static_dir=static_resource_dir(), api_url=api_url,
-                        port=0,
-                    )
-                    proxy.start()
-                except Exception as exc:
-                    show_startup_error(f"本地面板代理启动失败（{type(exc).__name__}），请检查远程地址、静态资源与本地端口配置。")
-                    return 1
-            if not remote_ready(api_url):
-                show_startup_error("远程服务不可用，请检查 SSH 隧道和服务器状态。")
-                return 1
-            panel_url = proxy.url
+            target_url = api_url
             token = os.environ.pop("BOTHEART_API_TOKEN", "").strip() or read_token()
+            server_first = True
         elif direct_url:
-            panel_url = direct_url
-            token = read_token()
+            target_url = direct_url
+            token = os.environ.pop("BOTHEART_API_TOKEN", "").strip() or read_token()
+            server_first = True
         else:
             ok, hint = ensure_backend()
             if not ok:
                 show_startup_error(hint)
                 return 1
-            panel_url = PANEL_URL
+            target_url = PANEL_URL
             token = read_token()
+            server_first = True
 
+        # 显式启动状态机：校验目标中心身份与兼容性；失败进入内置 Recovery UI 而不静默降级
+        ok_hub, code, title, detail = verify_remote_hub(target_url)
+        initial_recovery = None if ok_hub else {"code": code, "title": title, "detail": detail}
+
+        desired_port = int(os.environ.get("BOTHEART_PANEL_PORT", "8765"))
+        try:
+            proxy = make_panel_proxy(
+                static_dir=static_resource_dir() if static_resource_dir().is_dir() else None,
+                api_url=target_url,
+                port=desired_port,
+                server_first=server_first,
+                upstream_token=token,
+                require_desktop_session=True,
+                initial_recovery=initial_recovery,
+            )
+            proxy.start()
+        except Exception:
+            try:
+                proxy = make_panel_proxy(
+                    static_dir=static_resource_dir() if static_resource_dir().is_dir() else None,
+                    api_url=target_url,
+                    port=0,
+                    server_first=server_first,
+                    upstream_token=token,
+                    require_desktop_session=True,
+                    initial_recovery=initial_recovery,
+                )
+                proxy.start()
+            except Exception as exc:
+                show_startup_error(f"本地安全网关启动失败（{type(exc).__name__}），请检查远程地址与本地端口配置。")
+                return 1
+
+        window_ref: list = []
+        bridge = _DesktopBridge(proxy=proxy, window_ref=window_ref)
         window = webview.create_window(
-            "BotHeart — 有心的 AI 家人", panel_url,
-            width=1280, height=840, min_size=(960, 640),
-            js_api=_DesktopBridge(),
+            "BotHeart — 有心的 AI 家人",
+            proxy.boot_url,
+            width=1280,
+            height=840,
+            min_size=(960, 640),
+            js_api=bridge,
         )
-        webview.start(lambda: inject_token(window, token))
+        window_ref.append(window)
+        webview.start()
         return 0
     finally:
         if proxy is not None:

@@ -25,7 +25,7 @@ from datetime import datetime
 from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool, ValidationError
@@ -3570,16 +3570,85 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         content = await asyncio.to_thread(_read_log_tail, log_path, lines)
         return {"lines": content}
 
-    # ------------------------------------------------------------ 静态页
+    # ------------------------------------------------------------ 静态页与版本化资源
+
+    def _compute_release_id() -> str:
+        import hashlib
+
+        h = hashlib.sha256()
+        for rel in (
+            "index.html",
+            "style.css",
+            "navigation.js",
+            "app.js",
+            "panel-extensions.js",
+            "core/host.js",
+            "core/sync.js",
+            "features/declarative-card.js",
+            "features/feature-center.js",
+        ):
+            p = STATIC_DIR / rel
+            if p.is_file():
+                try:
+                    st = p.stat()
+                    h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
+                except OSError:
+                    pass
+        return "r-" + h.hexdigest()[:10]
+
+    @router.get("/api/panel/meta", include_in_schema=False)
+    async def panel_meta() -> Response:
+        """桌面薄壳与前端轻量身份/版本握手端点（只含非敏感元信息，Cache-Control: no-store）。"""
+        payload = {
+            "product": "BotHeart",
+            "panel_release": _compute_release_id(),
+            "api_version": 2,
+            "bridge_min_version": 1,
+        }
+        return Response(
+            content=json.dumps(payload, ensure_ascii=False),
+            media_type="application/json; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     router.include_router(api)
 
     @router.get("/", include_in_schema=False)
-    async def index() -> FileResponse:
-        """管理面板首页。"""
-        return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
+    async def index() -> Response:
+        """管理面板首页（no-store + 版本化静态资源前缀，防止 WebView2/浏览器混用新旧 ES Module）。"""
+        rel_id = _compute_release_id()
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        versioned = html.replace('"/static/', f'"/static/releases/{rel_id}/').replace(
+            "'/static/", f"'/static/releases/{rel_id}/"
+        )
+        return HTMLResponse(
+            content=versioned,
+            headers={"Cache-Control": "no-store"},
+        )
 
-    # 先注册完 API 与首页路由，最后再挂载 /static，避免静态挂载吞掉 API 路径
+    @router.get("/static/releases/{release_id}/{asset_path:path}", include_in_schema=False)
+    async def versioned_static(release_id: str, asset_path: str) -> Response:
+        """版本化静态资源路由（immutable 强缓存，严防路径穿越）。"""
+        import mimetypes
+
+        if not release_id or "/" in release_id or "\\" in release_id or ".." in release_id:
+            raise HTTPException(status_code=404, detail="Not Found")
+        base = STATIC_DIR.resolve()
+        candidate = (base / asset_path).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Not Found") from None
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        ctype, _ = mimetypes.guess_type(str(candidate))
+        return FileResponse(
+            candidate,
+            media_type=ctype or "application/octet-stream",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    # 先注册完 API、首页与版本化静态路由，最后再挂载 /static 兼容路径
     router.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     return router
 

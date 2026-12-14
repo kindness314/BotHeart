@@ -17,7 +17,8 @@ param(
     [string]$ExePath = "",
     [int]$ReadyTimeoutSec = 30,
     [string]$SshConnectHost = "",
-    [string]$SshHostKeyAlias = ""
+    [string]$SshHostKeyAlias = "",
+    [string]$DirectUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -149,6 +150,26 @@ if (-not (Test-Path $ExePath)) {
     exit 1
 }
 $ExePath = (Resolve-Path $ExePath).Path
+
+# ---------- 0b. 直连模式（Tailscale / HTTPS，免建 SSH 隧道，禁止非回环 HTTP 降级） ----------
+if (-not [string]::IsNullOrWhiteSpace($DirectUrl)) {
+    $cleanDirect = $DirectUrl.Trim().TrimEnd("/")
+    if ($cleanDirect -notmatch '^https://' -and $cleanDirect -notmatch '^http://(127\.0\.0\.1|localhost)(:\d+)?$') {
+        Write-Host "[错误] -DirectUrl 仅允许 https:// 或本机回环 http://127.0.0.1，拒绝不安全降级：$cleanDirect" -ForegroundColor Red
+        exit 1
+    }
+    $env:BOTHEART_API_URL = $cleanDirect
+    $token = Get-BotHeartDeviceToken -Path $deviceTokenPath -SshHost $SshHost
+    if ([string]::IsNullOrWhiteSpace($token)) {
+        Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
+        Write-Warning "当前电脑未绑定服务器令牌，面板需要手动认证。"
+    } else {
+        $env:BOTHEART_API_TOKEN = $token
+    }
+    Write-Host "[直连模式] 启动 BotHeart.exe -> $cleanDirect" -ForegroundColor Cyan
+    $directProc = Start-Process -FilePath $ExePath -PassThru -Wait
+    exit $directProc.ExitCode
+}
 
 $sshCommand = Get-Command ssh -ErrorAction SilentlyContinue
 if ($null -eq $sshCommand) {

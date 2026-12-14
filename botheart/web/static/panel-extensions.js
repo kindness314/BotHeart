@@ -313,9 +313,9 @@
         return;
       }
       if (data.external) {
-        if (window.pywebview?.api?.open_external_url) {
-          const r = await window.pywebview.api.open_external_url(url);
-          if (r && r.ok === false) P().toast("无法打开外部控制台：" + (r.error || ""), true);
+        if (window.BHHost && typeof window.BHHost.openExternal === "function") {
+          const r = await window.BHHost.openExternal(url);
+          if (r && r.ok === false) P().toast("无法打开外部控制台：" + (r.error || "目标地址不在桌面白名单"), true);
           return;
         }
         window.open(url, "_blank", "noopener,noreferrer");
@@ -351,10 +351,11 @@
     $("#btnExtConsoleClose")?.addEventListener("click", closeExtensionConsole);
     $("#btnExtConsoleNewTab")?.addEventListener("click", () => {
       if (!extConsoleUrl) return;
-      if (window.pywebview?.api?.open_external_url) {
-        window.pywebview.api.open_external_url(new URL(extConsoleUrl, window.location.origin).href);
+      const absUrl = new URL(extConsoleUrl, window.location.origin).href;
+      if (window.BHHost && typeof window.BHHost.openExternal === "function") {
+        window.BHHost.openExternal(absUrl);
       } else {
-        window.open(extConsoleUrl, "_blank", "noopener,noreferrer");
+        window.open(absUrl, "_blank", "noopener,noreferrer");
       }
     });
 
