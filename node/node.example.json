@@ -1,0 +1,28 @@
+{
+  "hub_ws_url": "wss://your-botheart-hub.example.com/api/nodes/ws",
+  "node_id": "win-pc",
+  "token_env": "BOTHEART_NODE_TOKEN",
+  "max_concurrency": 8,
+  "services": {
+    "agentmeter": {
+      "type": "http_service",
+      "upstream": "http://127.0.0.1:7318",
+      "host_header": "127.0.0.1:7318",
+      "health_path": "/api/botheart/v1/status",
+      "auth": {
+        "type": "bearer",
+        "secret_env": "OMP_SEE_BOTHEART_TOKEN"
+      },
+      "routes": [
+        {
+          "id": "status",
+          "method": "GET",
+          "path": "/api/botheart/v1/status",
+          "semantics": "read_only",
+          "timeout_ms": 5000,
+          "max_response_bytes": 1048576
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# BotHeart Go 分支节点 Linux systemd 用户级自启安装脚本
+# 用法：./node/scripts/install-node.sh /usr/local/bin/botheart-node ~/.config/botheart-node/node.json ~/.config/botheart-node/node.env
+set -euo pipefail
+
+BIN_PATH="${1:?missing botheart-node binary path}"
+CFG_PATH="${2:?missing node.json path}"
+ENV_PATH="${3:-}"
+
+"$BIN_PATH" -config "$CFG_PATH" -validate
+
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+mkdir -p "$UNIT_DIR"
+
+ENV_LINE=""
+if [[ -n "$ENV_PATH" ]]; then
+  ENV_LINE="EnvironmentFile=$ENV_PATH"
+fi
+
+cat > "$UNIT_DIR/botheart-node.service" <<EOF
+[Unit]
+Description=BotHeart Branch Node Agent (Reverse WS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+$ENV_LINE
+ExecStart=$BIN_PATH -config $CFG_PATH
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now botheart-node.service
+systemctl --user status --no-pager botheart-node.service

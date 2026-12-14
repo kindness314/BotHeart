@@ -1,0 +1,769 @@
+"""BotHeart 双模分支节点中枢（Phase 3：NodeHub + Direct / UnixSocket / Reverse WS）。
+
+严格遵循 protocol/v1/specification.md：
+- 传输层（NodeTransport）与服务执行/权限策略分层，绝不透传任意 URL；
+- 显式区分 legacy_http（存量直连）与 managed_node（受管节点，双向权限交集）；
+- Reverse WS 维护 session_id + generation 防休眠唤醒旧会话串台，有界并发与字节预算；
+- 非幂等请求派发后断连或超时明确返回 OUTCOME_UNKNOWN，严禁自动重试或跨链路重放。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import tempfile
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlencode
+
+import aiohttp
+
+from botheart.core.sync_bus import sync_bus
+
+_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+_SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+_AMBIGUOUS_ENCODED_RE = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
+
+_MAX_CONCURRENCY = 8
+_MAX_CONTROL_BYTES = 64 * 1024
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_TIMEOUT_S = 30.0
+_HOP_BY_HOP = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "cookie",
+    "authorization", "content-length",
+})
+
+TrustTier = Literal["legacy_http", "managed_node"]
+TransportMode = Literal["direct", "unix_socket", "reverse_ws"]
+RouteSemantics = Literal["read_only", "idempotent", "non_idempotent"]
+
+
+class NodeCallError(RuntimeError):
+    """节点调用结构化错误（区分 OUTCOME_UNKNOWN、越权、过载与传输不可达）。"""
+
+    def __init__(self, code: str, message: str, *, outcome_unknown: bool = False) -> None:
+        self.code = code
+        self.outcome_unknown = outcome_unknown
+        super().__init__(message)
+
+
+def validate_node_id(node_id: str) -> str:
+    clean = (node_id or "").strip().lower()
+    if not _NODE_ID_RE.fullmatch(clean):
+        raise ValueError(f"非法节点 ID：{node_id!r}（仅允许小写字母、数字、-、_，最长 40 字符）")
+    return clean
+
+
+def validate_service_id(service_id: str) -> str:
+    clean = (service_id or "").strip().lower()
+    if not _SERVICE_ID_RE.fullmatch(clean):
+        raise ValueError(f"非法服务 ID：{service_id!r}")
+    return clean
+
+
+def validate_service_path(path: str) -> str:
+    """严格路径规范化校验（与 protocol/v1/fixtures/valid_and_invalid.json 完全对齐）。"""
+    if not isinstance(path, str) or not path or len(path) > 1024:
+        raise NodeCallError("INVALID_PATH", "路径为空或超过 1024 字符上限")
+    if not path.startswith("/"):
+        raise NodeCallError("INVALID_PATH", "路径必须以 / 开头")
+    if "://" in path or "\\" in path or "?" in path or "#" in path or "//" in path:
+        raise NodeCallError("INVALID_PATH", "路径包含非法协议、反斜杠、重复斜杠、查询串或片段")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        raise NodeCallError("INVALID_PATH", "路径包含非法控制字符")
+    if _AMBIGUOUS_ENCODED_RE.search(path):
+        raise NodeCallError("INVALID_PATH", "路径包含有歧义的转义序列（%2e/%2f/%5c/%00）")
+    segments = path.split("/")[1:]
+    if any(seg in (".", "..") for seg in segments):
+        raise NodeCallError("INVALID_PATH", "路径禁止包含 . 或 .. 段")
+    return path
+
+
+def match_route(pattern: str, route_method: str, method: str, path: str) -> bool:
+    """精确匹配或完整路径段前缀匹配（/api/v1/*），严禁简单 startswith。"""
+    if (route_method or "").strip().upper() != (method or "").strip().upper():
+        return False
+    validate_service_path(path)
+    pat = (pattern or "").strip()
+    if not pat.startswith("/"):
+        return False
+    if pat.endswith("/*"):
+        prefix = pat[:-2]
+        if not prefix:
+            return path != "/"
+        return path.startswith(prefix + "/") and len(path) > len(prefix) + 1
+    return path == pat
+
+
+def parse_node_uri(endpoint: str) -> tuple[str, str] | None:
+    """解析 ``node://<node_id>/<service_id>`` 节点引用格式；非 node:// 返回 None。"""
+    raw = (endpoint or "").strip()
+    if not raw.lower().startswith("node://"):
+        return None
+    rest = raw[7:].strip("/")
+    if "/" not in rest:
+        raise ValueError(f"无效节点服务地址：{endpoint!r}（应为 node://<node_id>/<service_id>）")
+    node_id, service_id = rest.split("/", 1)
+    return validate_node_id(node_id), validate_service_id(service_id)
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class NodeRouteRule:
+    id: str
+    method: str
+    path: str
+    semantics: RouteSemantics = "read_only"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> NodeRouteRule:
+        sem = str(raw.get("semantics") or "read_only").strip().lower()
+        if sem not in ("read_only", "idempotent", "non_idempotent"):
+            sem = "non_idempotent"
+        return cls(
+            id=str(raw.get("id") or "default").strip(),
+            method=str(raw.get("method") or "GET").strip().upper(),
+            path=str(raw.get("path") or "/").strip(),
+            semantics=sem,  # type: ignore[arg-type]
+        )
+
+
+@dataclass
+class NodeRecord:
+    node_id: str
+    title: str
+    trust_tier: TrustTier = "managed_node"
+    transport_mode: TransportMode = "reverse_ws"
+    direct_url: str = ""
+    unix_socket: str = ""
+    direct_host_header: str = ""
+    direct_token_env: str = ""
+    allowed_services: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    token_hash: str = ""
+    enabled: bool = True
+    created_at: int = field(default_factory=lambda: int(time.time()))
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "title": self.title,
+            "trust_tier": self.trust_tier,
+            "transport_mode": self.transport_mode,
+            "direct_url": self.direct_url,
+            "unix_socket": self.unix_socket,
+            "allowed_services": self.allowed_services,
+            "has_token": bool(self.token_hash),
+            "enabled": self.enabled,
+            "created_at": self.created_at,
+        }
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_storage_dict(cls, raw: dict[str, Any]) -> NodeRecord:
+        tier = str(raw.get("trust_tier") or "managed_node")
+        if tier not in ("legacy_http", "managed_node"):
+            tier = "managed_node"
+        mode = str(raw.get("transport_mode") or "reverse_ws")
+        if mode not in ("direct", "unix_socket", "reverse_ws"):
+            mode = "reverse_ws"
+        return cls(
+            node_id=validate_node_id(str(raw.get("node_id") or "")),
+            title=str(raw.get("title") or raw.get("node_id") or ""),
+            trust_tier=tier,  # type: ignore[arg-type]
+            transport_mode=mode,  # type: ignore[arg-type]
+            direct_url=str(raw.get("direct_url") or "").strip().rstrip("/"),
+            unix_socket=str(raw.get("unix_socket") or "").strip(),
+            direct_host_header=str(raw.get("direct_host_header") or "").strip(),
+            direct_token_env=str(raw.get("direct_token_env") or "").strip(),
+            allowed_services=dict(raw.get("allowed_services") or {}),
+            token_hash=str(raw.get("token_hash") or ""),
+            enabled=bool(raw.get("enabled", True)),
+            created_at=int(raw.get("created_at") or time.time()),
+        )
+
+
+@dataclass
+class NodeHttpResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+    route_id: str
+    semantics: RouteSemantics
+    transport: str
+
+    def json(self) -> Any:
+        return json.loads(self.body.decode("utf-8"))
+
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+class _ReverseWsSession:
+    """单个活跃的分支节点 Reverse WS 会话（带代次、有界并发、取消与断连清理）。"""
+
+    def __init__(
+        self,
+        node_id: str,
+        ws: Any,
+        *,
+        session_id: str,
+        generation: int,
+        instance_id: str,
+        agent_version: str,
+        declared_services: dict[str, list[NodeRouteRule]],
+        max_concurrency: int = _MAX_CONCURRENCY,
+    ) -> None:
+        self.node_id = node_id
+        self.ws = ws
+        self.session_id = session_id
+        self.generation = generation
+        self.instance_id = instance_id
+        self.agent_version = agent_version
+        self.declared_services = declared_services
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.connected_at = time.time()
+        self.last_heartbeat_at = time.time()
+        self.service_statuses: dict[str, str] = {sid: "unknown" for sid in declared_services}
+        self._pending: dict[str, tuple[asyncio.Future[NodeHttpResponse], RouteSemantics, str]] = {}
+        self._send_lock = asyncio.Lock()
+        self._closed = False
+
+    @property
+    def in_flight(self) -> int:
+        return len(self._pending)
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw) > _MAX_CONTROL_BYTES:
+            raise NodeCallError("BAD_PROTOCOL", "控制消息超过 64 KiB 上限")
+        async with self._send_lock:
+            if self._closed:
+                raise NodeCallError("NODE_OFFLINE", "节点会话已关闭")
+            await self.ws.send_text(raw.decode("utf-8"))
+
+    async def dispatch_http(
+        self,
+        *,
+        service: str,
+        route: NodeRouteRule,
+        method: str,
+        path: str,
+        query: dict[str, str],
+        headers: dict[str, str],
+        body: bytes,
+        timeout_s: float,
+    ) -> NodeHttpResponse:
+        if self._closed:
+            raise NodeCallError("NODE_OFFLINE", f"节点 {self.node_id} 反向隧道未连接")
+        if len(self._pending) >= self.max_concurrency:
+            raise NodeCallError("OVERLOADED", f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）")
+
+        req_id = "req-" + uuid.uuid4().hex[:12]
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[NodeHttpResponse] = loop.create_future()
+        self._pending[req_id] = (fut, route.semantics, route.id)
+
+        timeout_ms = max(500, min(int(_MAX_TIMEOUT_S * 1000), int(timeout_s * 1000)))
+        msg = {
+            "v": 1,
+            "type": "http_request",
+            "request_id": req_id,
+            "service": service,
+            "route_id": route.id,
+            "method": method,
+            "path": path,
+            "query": query,
+            "headers": headers,
+            "body_b64": base64.b64encode(body).decode("ascii") if body else "",
+            "timeout_ms": timeout_ms,
+        }
+
+        dispatched = False
+        try:
+            await self.send_json(msg)
+            dispatched = True
+            return await asyncio.wait_for(fut, timeout=timeout_ms / 1000.0 + 0.5)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(Exception):
+                await self.send_json({"v": 1, "type": "cancel", "request_id": req_id, "reason": "timeout"})
+            if dispatched and route.semantics == "non_idempotent":
+                raise NodeCallError(
+                    "OUTCOME_UNKNOWN",
+                    "请求已发出但在返回结果前超时，操作可能已经执行，请先检查目标状态后再决定是否重试。",
+                    outcome_unknown=True,
+                ) from None
+            raise NodeCallError("UPSTREAM_TIMEOUT", f"节点 {self.node_id} 响应超时（>{timeout_s:.1f}s）") from None
+        except NodeCallError:
+            raise
+        except Exception as exc:
+            if dispatched and route.semantics == "non_idempotent":
+                raise NodeCallError(
+                    "OUTCOME_UNKNOWN",
+                    f"请求已发出但连接中断（{type(exc).__name__}），操作可能已执行，请先核实状态。",
+                    outcome_unknown=True,
+                ) from None
+            raise NodeCallError("UPSTREAM_ERROR", f"节点通信异常：{exc}") from None
+        finally:
+            self._pending.pop(req_id, None)
+
+    def handle_incoming(self, data: dict[str, Any]) -> None:
+        mtype = str(data.get("type") or "")
+        if mtype == "heartbeat":
+            self.last_heartbeat_at = time.time()
+            raw_ss = data.get("service_statuses")
+            if isinstance(raw_ss, dict):
+                for k, v in raw_ss.items():
+                    self.service_statuses[str(k)] = str(v)
+            return
+
+        req_id = str(data.get("request_id") or "")
+        entry = self._pending.get(req_id)
+        if entry is None:
+            return
+        fut, semantics, route_id = entry
+        if fut.done():
+            return
+
+        if mtype == "http_response":
+            b64 = str(data.get("body_b64") or "")
+            try:
+                raw_body = base64.b64decode(b64.encode("ascii")) if b64 else b""
+            except Exception:
+                fut.set_exception(NodeCallError("BAD_PROTOCOL", "节点返回了无效的 Base64 响应体"))
+                return
+            if len(raw_body) > _MAX_RESPONSE_BYTES:
+                fut.set_exception(NodeCallError("RESPONSE_TOO_LARGE", "节点响应超过 8 MiB 上限"))
+                return
+            raw_hdrs = data.get("headers") if isinstance(data.get("headers"), dict) else {}
+            clean_hdrs = {str(k).lower(): str(v) for k, v in raw_hdrs.items() if str(k).lower() not in _HOP_BY_HOP}
+            fut.set_result(
+                NodeHttpResponse(
+                    status=int(data.get("status") or 502),
+                    headers=clean_hdrs,
+                    body=raw_body,
+                    route_id=route_id,
+                    semantics=semantics,
+                    transport="reverse_ws",
+                )
+            )
+        elif mtype == "error":
+            code = str(data.get("code") or "UPSTREAM_ERROR")
+            msg = str(data.get("message") or "节点返回错误")
+            fut.set_exception(NodeCallError(code, msg, outcome_unknown=(code == "OUTCOME_UNKNOWN")))
+
+    async def close(self, reason: str = "closed") -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for req_id, (fut, semantics, _) in list(self._pending.items()):
+            if not fut.done():
+                if semantics == "non_idempotent":
+                    fut.set_exception(
+                        NodeCallError(
+                            "OUTCOME_UNKNOWN",
+                            f"请求在途时节点连接中断（{reason}），操作可能已执行，请先检查实际状态。",
+                            outcome_unknown=True,
+                        )
+                    )
+                else:
+                    fut.set_exception(NodeCallError("NODE_OFFLINE", f"节点连接断开（{reason}）"))
+        self._pending.clear()
+        with contextlib.suppress(Exception):
+            await self.ws.close(code=1000)
+
+
+class NodeHub:
+    """BotHeart 中心分支节点注册与双模调度中枢。"""
+
+    def __init__(self, store_path: Path | None = None) -> None:
+        self._store_path: Path | None = store_path
+        self._nodes: dict[str, NodeRecord] = {}
+        self._sessions: dict[str, _ReverseWsSession] = {}
+        self._generations: dict[str, int] = {}
+        if store_path is not None:
+            self.load(store_path)
+
+    def configure_store(self, store_path: Path) -> None:
+        self._store_path = store_path
+        self.load(store_path)
+
+    def load(self, store_path: Path) -> None:
+        self._store_path = store_path
+        self._nodes.clear()
+        if not store_path.is_file():
+            return
+        try:
+            raw = json.loads(store_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        items = raw.get("nodes") if isinstance(raw, dict) else []
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    rec = NodeRecord.from_storage_dict(it)
+                    self._nodes[rec.node_id] = rec
+                except ValueError:
+                    continue
+
+    def _persist(self) -> None:
+        if self._store_path is None:
+            return
+        self._store_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": 1,
+            "nodes": [n.to_storage_dict() for n in sorted(self._nodes.values(), key=lambda x: x.node_id)],
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".nodes-", suffix=".json", dir=str(self._store_path.parent))
+        os.close(fd)
+        tmp_path = Path(tmp)
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._store_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def register_node(
+        self,
+        *,
+        node_id: str,
+        title: str = "",
+        trust_tier: TrustTier = "managed_node",
+        transport_mode: TransportMode = "reverse_ws",
+        direct_url: str = "",
+        unix_socket: str = "",
+        direct_host_header: str = "",
+        direct_token_env: str = "",
+        allowed_services: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> tuple[NodeRecord, str]:
+        """注册或更新节点并签发一次性独立节点令牌（仅此次返回明文，存储仅留 SHA-256）。"""
+        nid = validate_node_id(node_id)
+        if transport_mode == "direct" and direct_url:
+            if not (direct_url.startswith("https://") or direct_url.startswith("http://127.0.0.1") or direct_url.startswith("http://localhost") or ".ts.net" in direct_url):
+                raise ValueError("direct_url 仅允许 https://、回环地址或 Tailscale 内网地址")
+        token = "bhn_" + secrets.token_urlsafe(32)
+        rec = NodeRecord(
+            node_id=nid,
+            title=(title or nid).strip(),
+            trust_tier=trust_tier,
+            transport_mode=transport_mode,
+            direct_url=direct_url.strip().rstrip("/"),
+            unix_socket=unix_socket.strip(),
+            direct_host_header=direct_host_header.strip(),
+            direct_token_env=direct_token_env.strip(),
+            allowed_services=dict(allowed_services or {}),
+            token_hash=_hash_token(token),
+            enabled=True,
+        )
+        self._nodes[nid] = rec
+        self._persist()
+        sync_bus.bump("extension:nodes:state", actor="node_hub")
+        return rec, token
+
+    async def rotate_token(self, node_id: str) -> str:
+        nid = validate_node_id(node_id)
+        rec = self._nodes.get(nid)
+        if rec is None:
+            raise KeyError(f"节点不存在：{nid}")
+        token = "bhn_" + secrets.token_urlsafe(32)
+        rec.token_hash = _hash_token(token)
+        self._persist()
+        old = self._sessions.pop(nid, None)
+        if old is not None:
+            await old.close("token_rotated")
+        sync_bus.bump("extension:nodes:state", actor="node_hub")
+        return token
+
+    async def delete_node(self, node_id: str) -> bool:
+        nid = validate_node_id(node_id)
+        rec = self._nodes.pop(nid, None)
+        if rec is None:
+            return False
+        self._persist()
+        old = self._sessions.pop(nid, None)
+        if old is not None:
+            await old.close("node_revoked")
+        sync_bus.bump("extension:nodes:state", actor="node_hub")
+        return True
+
+    def authenticate_token(self, token: str) -> NodeRecord | None:
+        tok = (token or "").strip()
+        if not tok:
+            return None
+        digest = _hash_token(tok)
+        for rec in self._nodes.values():
+            if rec.enabled and rec.token_hash and hmac.compare_digest(rec.token_hash, digest):
+                return rec
+        return None
+
+    async def attach_ws_session(
+        self,
+        rec: NodeRecord,
+        ws: Any,
+        *,
+        instance_id: str,
+        agent_version: str,
+        services_raw: list[dict[str, Any]],
+    ) -> _ReverseWsSession:
+        """接管新 WS 会话：递增 generation 并立刻驱逐旧会话，彻底防止休眠唤醒双会话串台。"""
+        declared: dict[str, list[NodeRouteRule]] = {}
+        for svc in services_raw:
+            if not isinstance(svc, dict):
+                continue
+            try:
+                sid = validate_service_id(str(svc.get("id") or ""))
+            except ValueError:
+                continue
+            rules: list[NodeRouteRule] = []
+            for r in svc.get("routes") or []:
+                if isinstance(r, dict):
+                    rules.append(NodeRouteRule.from_dict(r))
+            declared[sid] = rules
+
+        gen = self._generations.get(rec.node_id, 0) + 1
+        self._generations[rec.node_id] = gen
+        sid = "sess-" + uuid.uuid4().hex[:12]
+
+        old = self._sessions.get(rec.node_id)
+        sess = _ReverseWsSession(
+            rec.node_id,
+            ws,
+            session_id=sid,
+            generation=gen,
+            instance_id=instance_id,
+            agent_version=agent_version,
+            declared_services=declared,
+        )
+        self._sessions[rec.node_id] = sess
+        if old is not None:
+            await old.close("replaced_by_new_generation")
+        sync_bus.bump("extension:nodes:state", actor="node_ws")
+        return sess
+
+    async def detach_ws_session(self, sess: _ReverseWsSession, reason: str = "disconnected") -> None:
+        # 只有当前仍挂着该 generation 会话时才移除，绝不误删已被新会话取代的条目
+        cur = self._sessions.get(sess.node_id)
+        if cur is sess:
+            self._sessions.pop(sess.node_id, None)
+            sync_bus.bump("extension:nodes:state", actor="node_ws")
+        await sess.close(reason)
+
+    def get_node(self, node_id: str) -> NodeRecord | None:
+        return self._nodes.get((node_id or "").strip().lower())
+
+    def list_nodes_with_status(self) -> list[dict[str, Any]]:
+        now = time.time()
+        out: list[dict[str, Any]] = []
+        for rec in sorted(self._nodes.values(), key=lambda x: x.node_id):
+            sess = self._sessions.get(rec.node_id)
+            if rec.transport_mode == "reverse_ws":
+                if sess is not None and not sess._closed:
+                    age = max(0.0, now - sess.last_heartbeat_at)
+                    transport_st = "connected"
+                    node_st = "ready" if age <= 60.0 else "degraded"
+                    runtime = {
+                        "transport_status": transport_st,
+                        "node_status": node_st,
+                        "service_statuses": dict(sess.service_statuses),
+                        "session_id": sess.session_id,
+                        "generation": sess.generation,
+                        "agent_version": sess.agent_version,
+                        "in_flight": sess.in_flight,
+                        "last_heartbeat_age_s": round(age, 1),
+                        "declared_services": list(sess.declared_services.keys()),
+                    }
+                else:
+                    runtime = {
+                        "transport_status": "disconnected",
+                        "node_status": "offline",
+                        "service_statuses": {},
+                        "generation": self._generations.get(rec.node_id, 0),
+                        "declared_services": [],
+                    }
+            else:
+                runtime = {
+                    "transport_status": "configured",
+                    "node_status": "ready" if rec.enabled else "disabled",
+                    "service_statuses": {},
+                    "declared_services": list(rec.allowed_services.keys()),
+                }
+            out.append({**rec.to_public_dict(), "runtime": runtime})
+        return out
+
+    def _resolve_authorized_route(
+        self,
+        rec: NodeRecord,
+        service: str,
+        method: str,
+        path: str,
+        sess: _ReverseWsSession | None,
+    ) -> NodeRouteRule:
+        """执行中心策略 ∩ 节点声明能力的双向交集授权校验。"""
+        # 1. 若中心配置了 allowed_services 白名单，则必须在中心策略内
+        hub_rules_raw = rec.allowed_services.get(service) if rec.allowed_services else None
+        hub_matched: NodeRouteRule | None = None
+        if rec.allowed_services:
+            if not hub_rules_raw:
+                raise NodeCallError("FORBIDDEN_ROUTE", f"中心策略未授权节点 {rec.node_id} 的服务 {service}")
+            for raw in hub_rules_raw:
+                rule = NodeRouteRule.from_dict(raw)
+                if match_route(rule.path, rule.method, method, path):
+                    hub_matched = rule
+                    break
+            if hub_matched is None:
+                raise NodeCallError("FORBIDDEN_ROUTE", f"中心策略拒绝 {service} {method} {path}")
+
+        # 2. 对 Reverse WS 受管节点，还必须命中节点实际声明的能力（且幂等语义以节点声明为准）
+        if sess is not None:
+            node_rules = sess.declared_services.get(service)
+            if not node_rules:
+                raise NodeCallError("FORBIDDEN_ROUTE", f"节点 {rec.node_id} 未声明服务 {service}")
+            for rule in node_rules:
+                if match_route(rule.path, rule.method, method, path):
+                    return rule
+            raise NodeCallError("FORBIDDEN_ROUTE", f"节点 {rec.node_id} 未开放路由 {service} {method} {path}")
+
+        if hub_matched is not None:
+            return hub_matched
+        # legacy_http 无显式白名单时按 HTTP 方法保守判定幂等性
+        default_sem: RouteSemantics = "read_only" if method in ("GET", "HEAD") else "non_idempotent"
+        return NodeRouteRule(id="legacy", method=method, path=path, semantics=default_sem)
+
+    async def call_service(
+        self,
+        node_id: str,
+        service: str,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        json_body: Any = None,
+        timeout_s: float = 10.0,
+    ) -> NodeHttpResponse:
+        """统一节点服务调用入口（透明屏蔽 Direct / UnixSocket / Reverse WS 传输差异）。"""
+        nid = validate_node_id(node_id)
+        sid = validate_service_id(service)
+        m = (method or "GET").strip().upper()
+        if m not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            raise NodeCallError("BAD_PROTOCOL", f"不支持的 HTTP 方法：{method!r}")
+        clean_path = validate_service_path(path)
+        rec = self._nodes.get(nid)
+        if rec is None or not rec.enabled:
+            raise NodeCallError("NODE_OFFLINE", f"节点 {nid} 未注册或已禁用")
+
+        clean_query = {str(k): str(v) for k, v in (query or {}).items()}
+        clean_hdrs = {
+            str(k).lower(): str(v)
+            for k, v in (headers or {}).items()
+            if str(k).lower() not in _HOP_BY_HOP
+        }
+        payload = body
+        if json_body is not None:
+            payload = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            clean_hdrs.setdefault("content-type", "application/json")
+        eff_timeout = max(0.5, min(_MAX_TIMEOUT_S, float(timeout_s)))
+
+        if rec.transport_mode == "reverse_ws":
+            sess = self._sessions.get(nid)
+            if sess is None or sess._closed:
+                raise NodeCallError("NODE_OFFLINE", f"节点 {nid} 反向隧道当前离线")
+            route = self._resolve_authorized_route(rec, sid, m, clean_path, sess)
+            return await sess.dispatch_http(
+                service=sid,
+                route=route,
+                method=m,
+                path=clean_path,
+                query=clean_query,
+                headers=clean_hdrs,
+                body=payload,
+                timeout_s=eff_timeout,
+            )
+
+        # Direct HTTP(S) / UnixSocket 传输（同一策略与安全红线：禁跟随 3xx、限响应字节、未知结果不重试）
+        route = self._resolve_authorized_route(rec, sid, m, clean_path, None)
+        if rec.transport_mode == "unix_socket":
+            if not rec.unix_socket or not os.path.exists(rec.unix_socket):
+                raise NodeCallError("NODE_OFFLINE", f"节点 {nid} Unix Socket 不可达")
+            base_url = "http://localhost"
+            skw: dict[str, Any] = {"connector": aiohttp.UnixConnector(path=rec.unix_socket)}
+            if rec.direct_host_header:
+                clean_hdrs["host"] = rec.direct_host_header
+            transport_name = "unix_socket"
+        else:
+            if not rec.direct_url:
+                raise NodeCallError("NODE_OFFLINE", f"节点 {nid} 未配置 direct_url")
+            base_url = rec.direct_url
+            skw = {}
+            transport_name = "direct"
+
+        if rec.direct_token_env:
+            tok_val = os.environ.get(rec.direct_token_env, "").strip()
+            if tok_val:
+                clean_hdrs["authorization"] = f"Bearer {tok_val}"
+
+        qs = urlencode(clean_query) if clean_query else ""
+        url = f"{base_url}{clean_path}" + (f"?{qs}" if qs else "")
+        timeout = aiohttp.ClientTimeout(total=eff_timeout)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, **skw) as session:
+                async with session.request(
+                    m,
+                    url,
+                    headers=clean_hdrs,
+                    data=payload if payload else None,
+                    allow_redirects=False,
+                ) as resp:
+                    buf = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        buf.extend(chunk)
+                        if len(buf) > _MAX_RESPONSE_BYTES:
+                            raise NodeCallError("RESPONSE_TOO_LARGE", "节点响应超过 8 MiB 上限")
+                    out_hdrs = {k.lower(): v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
+                    return NodeHttpResponse(
+                        status=resp.status,
+                        headers=out_hdrs,
+                        body=bytes(buf),
+                        route_id=route.id,
+                        semantics=route.semantics,
+                        transport=transport_name,
+                    )
+        except NodeCallError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            if route.semantics == "non_idempotent":
+                raise NodeCallError(
+                    "OUTCOME_UNKNOWN",
+                    f"直连请求中断（{type(exc).__name__}），操作可能已执行，请先检查目标状态。",
+                    outcome_unknown=True,
+                ) from None
+            raise NodeCallError("NODE_OFFLINE", f"无法连接节点 {nid}：{exc}") from None
+
+    def clear(self) -> None:
+        self._nodes.clear()
+        self._sessions.clear()
+        self._generations.clear()
+
+
+node_hub = NodeHub()

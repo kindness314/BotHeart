@@ -1,0 +1,86 @@
+{
+  "protocol_version": 1,
+  "path_validation": {
+    "valid": [
+      "/",
+      "/api/status",
+      "/api/v1/items/42",
+      "/health-check_1.json"
+    ],
+    "invalid": [
+      "",
+      "api/status",
+      "http://127.0.0.1:7318/api/status",
+      "//127.0.0.1/api/status",
+      "/api//status",
+      "/api/../secret",
+      "/api/./status",
+      "/api/%2e%2e/secret",
+      "/api/%2E%2E/secret",
+      "/api/%2fsecret",
+      "/api/%5csecret",
+      "/api\\secret",
+      "/api/status?foo=1",
+      "/api/status#frag",
+      "/api/status\u0000"
+    ]
+  },
+  "route_matching": [
+    {
+      "pattern": "/api/status",
+      "method": "GET",
+      "cases": [
+        { "method": "GET", "path": "/api/status", "match": true },
+        { "method": "POST", "path": "/api/status", "match": false },
+        { "method": "GET", "path": "/api/status/extra", "match": false },
+        { "method": "GET", "path": "/api/status2", "match": false }
+      ]
+    },
+    {
+      "pattern": "/api/v1/*",
+      "method": "GET",
+      "cases": [
+        { "method": "GET", "path": "/api/v1/items", "match": true },
+        { "method": "GET", "path": "/api/v1/items/42", "match": true },
+        { "method": "GET", "path": "/api/v10/items", "match": false },
+        { "method": "GET", "path": "/api/v1", "match": false }
+      ]
+    }
+  ],
+  "messages": {
+    "valid_hello": {
+      "v": 1,
+      "type": "hello",
+      "node_id": "win-pc",
+      "instance_id": "inst-01",
+      "agent_version": "1.0.0",
+      "services": [
+        {
+          "id": "agentmeter",
+          "type": "http_service",
+          "routes": [
+            {
+              "id": "status",
+              "method": "GET",
+              "path": "/api/status",
+              "semantics": "read_only"
+            }
+          ]
+        }
+      ]
+    },
+    "valid_http_request": {
+      "v": 1,
+      "type": "http_request",
+      "request_id": "req-001",
+      "service": "agentmeter",
+      "route_id": "status",
+      "method": "GET",
+      "path": "/api/status",
+      "query": { "window": "7d" },
+      "headers": { "accept": "application/json" },
+      "body_b64": "",
+      "timeout_ms": 5000
+    }
+  }
+}

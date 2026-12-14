@@ -57,7 +57,40 @@ class AgentMeterClient:
         return "http://localhost", {"connector": aiohttp.UnixConnector(path=self.endpoint), "timeout": timeout}
 
     async def status(self) -> dict[str, Any]:
-        """读取 ``GET /api/botheart/v1/status`` 返回的脱敏计数快照。"""
+        """读取 ``GET /api/botheart/v1/status`` 返回的脱敏计数快照（支持 HTTP / Unix Socket / node:// 双模中枢）。"""
+        from botheart.core.nodes import NodeCallError, node_hub, parse_node_uri
+
+        node_ref = parse_node_uri(self.endpoint)
+        if node_ref is not None:
+            node_id, service_id = node_ref
+            try:
+                resp = await node_hub.call_service(
+                    node_id,
+                    service_id,
+                    "GET",
+                    "/api/botheart/v1/status",
+                    headers={"Accept": "application/json"},
+                    timeout_s=self.timeout_s,
+                )
+            except NodeCallError as exc:
+                raise AgentMeterError(
+                    f"无法通过分支节点 {node_id} 访问 AgentMeter（{exc.code}）：{exc}",
+                    unavailable=True,
+                ) from exc
+            if resp.status == 401:
+                raise AgentMeterError("AgentMeter 密钥认证失败（401），请检查节点本地令牌配置", status_code=401)
+            if resp.status == 503:
+                raise AgentMeterError("AgentMeter 正在初始化扫描或已暂停采集（503）", status_code=503, unavailable=True)
+            if resp.status != 200:
+                raise AgentMeterError(f"AgentMeter 返回异常状态码 HTTP {resp.status}", status_code=resp.status)
+            try:
+                data = resp.json()
+            except Exception as exc:
+                raise AgentMeterError(f"AgentMeter 返回无效 JSON：{exc}") from exc
+            if not isinstance(data, dict) or not isinstance(data.get("services"), dict):
+                raise AgentMeterError("AgentMeter 返回数据格式无效")
+            return data
+
         base_url, skw = self._session_kwargs()
         headers = {
             "Authorization": f"Bearer {self.token}",

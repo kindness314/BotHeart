@@ -82,7 +82,10 @@ _PANEL_HTML = """
 
 
 def _is_configured() -> bool:
-    return bool((settings.agentmeter_endpoint or "").strip() and (settings.agentmeter_token or "").strip())
+    ep = (settings.agentmeter_endpoint or "").strip()
+    if ep.lower().startswith("node://"):
+        return True
+    return bool(ep and (settings.agentmeter_token or "").strip())
 
 
 def _get_client(*, timeout_s: float = 8.0) -> AgentMeterClient:

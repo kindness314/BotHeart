@@ -91,6 +91,10 @@ def register_extension_routes(
     reg = registry or default_extensions
     sbus = bus or default_sync_bus
 
+    from botheart.web.nodes_routes import register_node_routes
+
+    register_node_routes(router, api, deps, require_owner, registry=reg)
+
     @api.get("/extensions/catalog", dependencies=[Depends(require_owner)])
     async def list_extension_catalog(response: Response) -> dict[str, Any]:
         """返回纯静态 Manifest 目录（零外部网络请求，秒开功能中心）。"""
