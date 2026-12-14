@@ -739,6 +739,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
         if spec.owner_only:
             await require_device_owner(device)
+        from botheart.core.sync_bus import sync_bus
+        sync_bus.bump(f'extension:{spec.id}:state', actor='companion')
         response.headers.update(no_store)
         return {'ok': bool(result['ok']), 'message': str(result.get('message') or '')}
 

@@ -1,29 +1,42 @@
-"""通用外部扩展 Web 路由与受鉴权控制台反代槽。
+"""通用外部扩展 Web 路由、功能中心 API、轻量同步 SSE 与受鉴权控制台反代槽。
 
 挂接路径：
-- ``GET /api/extensions/panels``：列出已注册的扩展管理面板元信息（主人鉴权）
-- ``GET /api/extensions/{ext_id}/asset/{filename}``：提供扩展静态脚本/样式资源（主人鉴权）
-- ``POST /api/extensions/{ext_id}/console-session``：签发受限控制台 Cookie 或外部免登链接（主人鉴权）
-- ``ANY /api/ext/{ext_id}/{subpath:path}``：按注册表分发至扩展 API 处理器
+- ``GET /api/extensions/catalog``：功能中心静态清单（Manifest 层，绝不阻塞于慢节点）
+- ``GET /api/extensions/runtime``：独立扩展健康态（Runtime 层，单扩展超时隔离）
+- ``GET /api/extensions/panels``：兼容 v1 的已注册自定义面板列表
+- ``GET /api/extensions/{ext_id}/card``：Web/Android 共享声明式卡片（带 revision 元信息）
+- ``POST /api/extensions/{ext_id}/actions/{action_id}``：执行声明式卡片动作（支持 expected_revision 409 冲突检测）
+- ``GET/POST /api/extensions/{ext_id}/settings``：扩展用户配置层（支持 expected_revision）
+- ``GET /api/extensions/{ext_id}/asset/{filename}``：扩展静态资源（主人鉴权）
+- ``POST /api/extensions/{ext_id}/console-session``：受限控制台会话（主人鉴权）
+- ``GET /api/sync/events``：轻量状态变更 SSE 推送（``resource.changed``）
+- ``GET /api/ops/doctor``：只读系统体检 JSON 报告（Phase 0 能力挂接 Web）
+- ``ANY /api/ext/{ext_id}/{subpath:path}``：扩展自定义 API 分发（写操作自动广播状态变更）
 - ``ANY /ext-console/{ext_id}/{subpath:path}`` & ``WS /ext-console/{ext_id}/{subpath:path}``：受鉴权控制台反代
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import hmac
+import json
 import mimetypes
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from botheart.config import settings
 from botheart.core.extensions import ExtensionRegistry, extensions as default_extensions
+from botheart.core.sync_bus import RevisionConflictError, SyncBus, sync_bus as default_sync_bus
 from botheart.web.body_limits import panel_authorized
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _CONSOLE_COOKIE = "bh_ext_console"
 _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 def _console_cookie_value(admin_token: str) -> str:
@@ -39,6 +52,32 @@ def _console_authorized(scope: dict[str, Any], cookies: dict[str, str], admin_to
     return bool(offered and hmac.compare_digest(offered, _console_cookie_value(admin_token)))
 
 
+async def _parse_optional_json_dict(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体 JSON 格式无效") from None
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    return parsed
+
+
+def _resolve_web_owner_channel(deps: Any) -> str:
+    """将已通过 Web 管理员鉴权的请求映射为主人主私聊通道键（如 qq:private:xxx），供声明式扩展卡片复用。"""
+    raw = str(getattr(getattr(deps, "settings", None), "owner_binding", "") or getattr(settings, "owner_binding", "") or "").strip()
+    for part in raw.split(","):
+        item = part.strip()
+        if ":" in item:
+            plat, acct = item.split(":", 1)
+            plat, acct = plat.strip(), acct.strip()
+            if plat and acct:
+                return f"{plat}:private:{acct}"
+    return "web:owner"
+
+
 def register_extension_routes(
     router: APIRouter,
     api: APIRouter,
@@ -46,9 +85,42 @@ def register_extension_routes(
     require_owner: Any,
     *,
     registry: ExtensionRegistry | None = None,
+    bus: SyncBus | None = None,
 ) -> None:
-    """将通用扩展槽路由挂接到 BotHeart Web 主路由。"""
+    """将通用扩展槽、功能中心与轻量同步路由挂接到 BotHeart Web 主路由。"""
     reg = registry or default_extensions
+    sbus = bus or default_sync_bus
+
+    @api.get("/extensions/catalog", dependencies=[Depends(require_owner)])
+    async def list_extension_catalog(response: Response) -> dict[str, Any]:
+        """返回纯静态 Manifest 目录（零外部网络请求，秒开功能中心）。"""
+        response.headers.update(_NO_STORE)
+        items: list[dict[str, Any]] = []
+        for m in reg.list_manifests():
+            panel = reg.get_panel(m.id)
+            card = reg.get_companion_card(m.id)
+            console = reg.get_console(m.id)
+            script_url = f"/api/extensions/{m.id}/asset/{panel.script_asset}" if (panel and panel.script_asset) else ""
+            entry = m.to_dict()
+            entry["has_custom_panel"] = panel is not None
+            entry["has_declarative_card"] = card is not None
+            entry["has_console"] = console is not None
+            entry["preferred_surface"] = "custom" if panel is not None else ("declarative" if card is not None else "none")
+            entry["custom_panel"] = (
+                {"html": panel.html, "script_url": script_url}
+                if panel is not None
+                else None
+            )
+            entry["state_meta"] = sbus.get_meta(f"extension:{m.id}:state")
+            items.append(entry)
+        return {"schema_version": 2, "extensions": items}
+
+    @api.get("/extensions/runtime", dependencies=[Depends(require_owner)])
+    async def list_extension_runtime(response: Response) -> dict[str, Any]:
+        """独立异步探测各扩展运行态（单扩展受 2.5s 超时隔离，互不阻塞）。"""
+        response.headers.update(_NO_STORE)
+        runtimes = await reg.check_all_runtimes(deps, timeout_s=2.5)
+        return {"runtimes": [r.to_dict() for r in runtimes]}
 
     @api.get("/extensions/panels", dependencies=[Depends(require_owner)])
     async def list_extension_panels(response: Response) -> dict[str, Any]:
@@ -65,6 +137,147 @@ def register_extension_routes(
                 "order": p.order,
             })
         return {"panels": panels}
+
+    @api.get("/extensions/{ext_id}/card", dependencies=[Depends(require_owner)])
+    async def get_extension_declarative_card(ext_id: str, response: Response) -> dict[str, Any]:
+        """Web 端复用声明式卡片契约（与 Android Companion 共享同一份业务结构）。"""
+        response.headers.update(_NO_STORE)
+        spec = reg.get_companion_card(ext_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail="扩展未提供声明式卡片")
+        db = getattr(deps, "db", None)
+        owner_device = {"platform": "web", "account": "owner", "id": "web-owner"}
+        data = await spec.get_card_fn(db, owner_device, _resolve_web_owner_channel(deps))
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=502, detail="声明式卡片响应格式无效")
+        res_key = f"extension:{spec.id}:state"
+        return {
+            **data,
+            "_meta": sbus.get_meta(res_key),
+        }
+
+    @api.post("/extensions/{ext_id}/actions/{action_id}", dependencies=[Depends(require_owner)])
+    async def run_extension_declarative_action(
+        ext_id: str, action_id: str, request: Request, response: Response
+    ) -> dict[str, Any]:
+        """执行声明式卡片动作，支持 expected_revision 乐观并发保护并广播状态变更。"""
+        response.headers.update(_NO_STORE)
+        spec = reg.get_companion_card(ext_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail="扩展未提供声明式动作")
+        payload = await _parse_optional_json_dict(request)
+        exp_raw = payload.pop("expected_revision", None)
+        exp_rev: int | None = None
+        if exp_raw is not None:
+            if isinstance(exp_raw, bool) or not isinstance(exp_raw, int):
+                raise HTTPException(status_code=400, detail="expected_revision 必须为整数")
+            exp_rev = exp_raw
+
+        res_key = f"extension:{spec.id}:state"
+        try:
+            sbus.check_expected_revision(res_key, exp_rev)
+        except RevisionConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "resource": exc.resource, "current_revision": exc.current},
+            ) from None
+
+        db = getattr(deps, "db", None)
+        owner_device = {"platform": "web", "account": "owner", "id": "web-owner"}
+        result = await spec.run_action_fn(db, owner_device, _resolve_web_owner_channel(deps), action_id, payload)
+        if not isinstance(result, dict) or "ok" not in result:
+            raise HTTPException(status_code=502, detail="扩展动作响应缺少结果标志")
+        ev = sbus.bump(res_key, actor="web")
+        return {
+            "ok": bool(result["ok"]),
+            "message": str(result.get("message") or ""),
+            "revision": ev.revision,
+        }
+
+    @api.get("/extensions/{ext_id}/settings", dependencies=[Depends(require_owner)])
+    async def get_extension_settings(ext_id: str, response: Response) -> dict[str, Any]:
+        response.headers.update(_NO_STORE)
+        spec = reg.get_settings_spec(ext_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail="该扩展未声明独立配置项")
+        values = await spec.get_fn(deps)
+        res_key = f"extension:{spec.ext_id}:settings"
+        return {
+            "schema": spec.schema,
+            "values": values if isinstance(values, dict) else {},
+            "_meta": sbus.get_meta(res_key),
+        }
+
+    @api.post("/extensions/{ext_id}/settings", dependencies=[Depends(require_owner)])
+    async def save_extension_settings(ext_id: str, request: Request, response: Response) -> dict[str, Any]:
+        response.headers.update(_NO_STORE)
+        spec = reg.get_settings_spec(ext_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail="该扩展未声明独立配置项")
+        body = await _parse_optional_json_dict(request)
+        exp_raw = body.pop("expected_revision", None)
+        exp_rev: int | None = None
+        if exp_raw is not None:
+            if isinstance(exp_raw, bool) or not isinstance(exp_raw, int):
+                raise HTTPException(status_code=400, detail="expected_revision 必须为整数")
+            exp_rev = exp_raw
+        res_key = f"extension:{spec.ext_id}:settings"
+        try:
+            sbus.check_expected_revision(res_key, exp_rev)
+        except RevisionConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "resource": exc.resource, "current_revision": exc.current},
+            ) from None
+        values = body.get("values") if isinstance(body.get("values"), dict) else body
+        saved = await spec.save_fn(deps, values)
+        ev = sbus.bump(res_key, actor="web")
+        sbus.bump(f"extension:{spec.ext_id}:state", actor="web")
+        return {"ok": True, "values": saved if isinstance(saved, dict) else {}, "revision": ev.revision}
+
+    @api.get("/sync/events", dependencies=[Depends(require_owner)])
+    async def stream_sync_events(request: Request) -> StreamingResponse:
+        """轻量 SSE 状态变更失效流（仅发送资源名与版本号，由客户端按需拉取最新快照）。"""
+        try:
+            q = sbus.subscribe()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+
+        async def _gen():
+            try:
+                yield "event: ready\ndata: {\"ok\":true}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=25.0)
+                        payload = json.dumps(ev.to_dict(), ensure_ascii=False)
+                        yield f"event: {ev.type}\ndata: {payload}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            except asyncio.CancelledError:
+                pass
+            finally:
+                sbus.unsubscribe(q)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @api.get("/ops/doctor", dependencies=[Depends(require_owner)])
+    async def get_ops_doctor(response: Response, pre_export: bool = False) -> dict[str, Any]:
+        """只读系统体检 API（复用 Phase 0 botheart.ops.doctor）。"""
+        from botheart.ops.doctor import run_doctor
+
+        response.headers.update(_NO_STORE)
+        data_dir = Path(getattr(deps.settings, "data_dir", settings.data_dir))
+        report = await asyncio.to_thread(run_doctor, data_dir=data_dir, pre_export=bool(pre_export))
+        return report.to_dict()
 
     @api.get("/extensions/{ext_id}/asset/{filename}", dependencies=[Depends(require_owner)])
     async def get_extension_asset(ext_id: str, filename: str) -> Response:
@@ -117,6 +330,9 @@ def register_extension_routes(
             if not panel_authorized(request.scope, admin_tok):
                 raise HTTPException(status_code=401, detail="需要管理员认证")
         res = await spec.handler(request, deps)
+        if request.method in _WRITE_METHODS:
+            with contextlib.suppress(Exception):
+                sbus.bump(f"extension:{spec.ext_id}:state", actor="web_ext_api")
         if isinstance(res, Response):
             res.headers.setdefault("Cache-Control", "no-store")
         return res

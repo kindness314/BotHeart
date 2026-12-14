@@ -26,7 +26,14 @@ from botheart.agentmeter import (
 )
 from botheart.agentmeter.client import normalize_window
 from botheart.config import settings
-from botheart.core.extensions import CompanionCardSpec, ExtensionRegistry, PanelSpec
+from botheart.core.extensions import (
+    CompanionCardSpec,
+    ExtensionManifest,
+    ExtensionRegistry,
+    PanelSpec,
+    SurfaceSpec,
+)
+from botheart.core.sync_bus import sync_bus
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext, StopProcessing
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
@@ -114,6 +121,7 @@ async def set_alerts_enabled(db: Any, enabled: bool) -> bool:
     val = bool(enabled)
     if db is not None:
         await db.kv_set(_KV_ALERTS_ENABLED, "1" if val else "0")
+    sync_bus.bump("extension:agentmeter:state", actor="agentmeter")
     return val
 
 
@@ -420,6 +428,36 @@ def register_extensions(registry: ExtensionRegistry) -> None:
                 order=60,
             )
         )
+        registry.register_manifest(
+            ExtensionManifest(
+                id="agentmeter",
+                title="本机 Agent 监控",
+                subtitle="实时会话状态、7 档时间窗 Token 用量与可选异常提醒",
+                category="monitor",
+                version=plugin.version,
+                order=60,
+                owner_only=True,
+                surfaces=(
+                    SurfaceSpec(kind="custom", clients=("web",), schema_version=1),
+                    SurfaceSpec(kind="declarative", clients=("web", "android"), schema_version=1),
+                ),
+            )
+        )
+
+        async def _health_check(_deps: Any) -> dict[str, Any]:
+            if not _is_configured():
+                return {"status": "disabled", "message": "未配置 AgentMeter 连接地址或令牌"}
+            try:
+                raw = await _get_client(timeout_s=2.0).status()
+                view = summarize_agentmeter_snapshot(raw)
+                health = str(view.get("health") or "idle")
+                if health == "failed":
+                    return {"status": "degraded", "message": "本机存在失败会话"}
+                return {"status": "healthy", "message": f"在线（状态：{health}）"}
+            except AgentMeterError as exc:
+                return {"status": "unavailable", "message": str(exc)}
+
+        registry.register_health_check("agentmeter", _health_check)
 
 
 def unregister_extensions(registry: ExtensionRegistry) -> None:

@@ -294,17 +294,7 @@
     }
   }
 
-  let extPanelsSeq = 0;
-  let extAuthGen = 0;
   let extConsoleUrl = "";
-  const extCleanups = [];
-
-  function runExtCleanups() {
-    while (extCleanups.length) {
-      const fn = extCleanups.pop();
-      try { if (typeof fn === "function") fn(); } catch (_) {}
-    }
-  }
 
   function closeExtensionConsole() {
     const modal = $("#extConsoleModal");
@@ -343,63 +333,10 @@
     }
   }
 
-  async function loadExtensionPanels() {
-    const host = $("#extPanelsHost");
-    if (!host) return;
-    const seq = ++extPanelsSeq;
-    const gen = extAuthGen;
-    try {
-      const data = await P().api("/api/extensions/panels");
-      if (seq !== extPanelsSeq || gen !== extAuthGen) return;
-      const panels = Array.isArray(data?.panels) ? data.panels : [];
-      runExtCleanups();
-      host.innerHTML = "";
-      if (!panels.length) {
-        host.hidden = true;
-        return;
-      }
-      host.hidden = false;
-      host.style.display = "grid";
-      host.style.gap = "16px";
-      window.BotHeartExt = {
-        api: (...a) => P().api(...a),
-        esc: (v) => P().esc(v),
-        toast: (m, isErr) => P().toast(m, isErr),
-        uiConfirm: (m, opts) => P().uiConfirm(m, opts),
-        reasonOf: (e) => P().reasonOf(e),
-        getToken: () => P().getToken(),
-        getCurrentTab: () => P().getCurrentTab(),
-        authGen: () => extAuthGen,
-        openConsole: (id, title) => openExtensionConsole(id, title),
-        registerCleanup: (fn) => { if (typeof fn === "function") extCleanups.push(fn); },
-      };
-      for (const p of panels) {
-        const wrap = document.createElement("div");
-        wrap.className = "card rv seen";
-        wrap.dataset.extPanelId = String(p.id || "");
-        wrap.innerHTML = String(p.html || "");
-        host.appendChild(wrap);
-        if (p.script_url) {
-          try {
-            const token = P().getToken();
-            const hdr = token ? { Authorization: "Bearer " + token } : {};
-            const resp = await fetch(String(p.script_url), { headers: hdr, cache: "no-store" });
-            if (!resp.ok || seq !== extPanelsSeq || gen !== extAuthGen) continue;
-            const code = await resp.text();
-            const blobUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
-            const s = document.createElement("script");
-            s.src = blobUrl;
-            s.onload = () => URL.revokeObjectURL(blobUrl);
-            s.onerror = () => URL.revokeObjectURL(blobUrl);
-            host.appendChild(s);
-          } catch (_) {}
-        }
-      }
-    } catch (_) {
-      if (seq !== extPanelsSeq || gen !== extAuthGen) return;
-      host.hidden = true;
-    }
-  }
+  window.BHExtHost = {
+    openConsole: openExtensionConsole,
+    closeConsole: closeExtensionConsole,
+  };
 
   function wire() {
     if (!P()) return;
@@ -427,15 +364,7 @@
       devSeq++;
       opsSeq++;
       revSeq++;
-      extAuthGen++;
-      extPanelsSeq++;
-      runExtCleanups();
       closeExtensionConsole();
-      const host = $("#extPanelsHost");
-      if (host) {
-        host.innerHTML = "";
-        host.hidden = true;
-      }
       const devBox = $("#extDevBody");
       const revBox = $("#extRevBody");
       const evoBox = $("#extEvoBody");
@@ -444,9 +373,6 @@
       if (revBox) revBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
       if (evoBox) evoBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
       if (opsBox) opsBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
-      if (P().getCurrentTab() === "status") {
-        loadExtensionPanels();
-      }
     });
 
     document.addEventListener("bh:tabactivate", (ev) => {
@@ -455,18 +381,16 @@
         loadEvolution();
         loadDevices();
         loadOps();
-        loadExtensionPanels();
       } else if (key === "persona") {
         loadPersonaRevisions();
       }
     });
 
-    // 首屏若是状态页，静默加载扩展卡片
+    // 首屏若是状态页，静默加载基础运维卡片（扩展功能中心由 ES Module features/feature-center.js 接管）
     if (P().getCurrentTab() === "status") {
       loadEvolution();
       loadDevices();
       loadOps();
-      loadExtensionPanels();
     }
   }
 

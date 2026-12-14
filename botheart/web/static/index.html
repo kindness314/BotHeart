@@ -10,8 +10,9 @@
   <script src="/static/navigation.js?v=ui-20261212-d7" defer></script>
   <script src="/static/story-art.js?v=ui-20261212-d7" defer></script>
   <script src="/static/story.js?v=ui-20261212-d7" defer></script>
-  <script src="/static/app.js?v=ui-20261212-d7" defer></script>
-  <script src="/static/panel-extensions.js?v=ui-20261212-d7" defer></script>
+  <script src="/static/app.js?v=ui-20261214-p1" defer></script>
+  <script src="/static/panel-extensions.js?v=ui-20261214-p1" defer></script>
+  <script type="module" src="/static/features/feature-center.js?v=ui-20261214-p1"></script>
 </head>
 <body>
   <div class="bg-layers" id="bg">
@@ -31,6 +32,7 @@
       <button class="tab" data-group="1" type="button"><span class="zh">会话</span></button>
       <button class="tab" data-group="2" type="button"><span class="zh">记忆</span></button>
       <button class="tab" data-group="3" type="button"><span class="zh">配置</span></button>
+      <button class="tab" data-group="4" type="button"><span class="zh">功能</span></button>
       <span class="nav-fill" id="navfill"></span>
     </nav>
     <div class="topbar-right">
@@ -1167,6 +1169,18 @@
         <p id="logState" class="hint" role="status"></p>
         <pre id="logContent" class="log-view"></pre>
       </div>
+    </div></section>
+
+    <!-- 功能中心（Phase 1：独立一级扩展工作台 + 二级目录 + 声明式/自定义双表面） -->
+    <section class="panel" id="page-features"><div class="panel-in">
+      <div class="page-head sec-head rv"><span class="no" aria-hidden="true">17</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>功能中心</h2>
+        <div class="row" style="gap:8px;align-items:center;">
+          <span id="fcSyncBadge" class="badge">实时同步：连接中…</span>
+          <button id="btnFcRefresh" class="btn btn-sm" type="button">刷新目录与健康</button>
+        </div>
+      </div>
+      <div id="fcMenuBar" class="card rv seen" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;" role="tablist" aria-label="扩展功能列表"></div>
+      <div id="fcStage" style="margin-top:12px;display:grid;gap:14px;"></div>
     </div></section>
     </div><!-- /pageStage -->
   </main>

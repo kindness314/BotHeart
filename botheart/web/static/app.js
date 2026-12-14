@@ -527,17 +527,18 @@ if (!REDUCE) {
 
 /* ---------------- 页面清单与统一导航（双裁切控制器） ---------------- */
 
-const TAB_ORDER = ["status", "sandbox", "logs", "chat", "history", "tasks", "memories", "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"];
-/* 顶栏 4 组页签 ↔ 16 屏的映射（组内子页由 subbar 切换）
+const TAB_ORDER = ["status", "sandbox", "logs", "chat", "history", "tasks", "memories", "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals", "features"];
+/* 顶栏 5 组页签 ↔ 17 屏的映射（组内子页由 subbar 切换）
    阅读归入「记忆」组：它产出的是长期知识（作品/观点/候选），和记忆库、人物一样
-   属于「关于人与世界已知什么」，而不是运行设置。 */
+   属于「关于人与世界已知什么」，而不是运行设置；功能中心独立为第 5 组一级页。 */
 const GROUP_PAGES = [
   ["status", "sandbox", "logs"],
   ["chat", "history", "tasks"],
   ["memories", "persons", "reading"],
   ["settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"],
+  ["features"],
 ];
-const PAGE_LABELS = { status: "运行状态", sandbox: "沙盒", settings: "设置", persona: "人设", memories: "记忆库", persons: "人物", reading: "阅读", plugins: "插件", guardrails: "禁令", approvals: "审批", qq: "QQ 接入", qqadmin: "QQ 管理", chat: "测试对话", history: "会话", tasks: "任务", logs: "日志" };
+const PAGE_LABELS = { status: "运行状态", sandbox: "沙盒", settings: "设置", persona: "人设", memories: "记忆库", persons: "人物", reading: "阅读", plugins: "插件", guardrails: "禁令", approvals: "审批", qq: "QQ 接入", qqadmin: "QQ 管理", chat: "测试对话", history: "会话", tasks: "任务", logs: "日志", features: "功能中心" };
 /* ---------------- 叙事事实：只由真实 API / 数据库结果写入 ---------------- */
 
 const storyFacts = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, personCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0 };
@@ -793,7 +794,7 @@ const bhNav = window.BHNav.create({
     currentTab = key;
     activeIdx = index;
     renderSubbar(index);
-    if (window.BHStory) window.BHStory.update({ scene: ["status", "session", "memory", "config"][groupOf(index)], page: TAB_ORDER[index] });
+    if (window.BHStory) window.BHStory.update({ scene: ["status", "session", "memory", "config", "status"][groupOf(index)], page: TAB_ORDER[index] });
     revealSeen(document.getElementById("page-" + key));
     activatePage(key);
     try {
@@ -5764,6 +5765,7 @@ window.BHPanel = {
   reasonOf,
   readErrorHtml,
   uiConfirm,
+  switchTab,
   getToken: () => token,
   getCurrentTab: () => currentTab,
 };
