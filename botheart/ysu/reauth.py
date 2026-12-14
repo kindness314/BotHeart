@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 CREDENTIAL_NAME = 'botheart-ysu-login'
 _TTL = 180
 _COOLDOWN = 1800
+_MANUAL_START_COOLDOWN = 15.0
 _CAPTCHA_REFRESH_COOLDOWN = 5.0
 _MAX_COOLDOWN = 4 * 3600
 
@@ -39,12 +40,14 @@ class CASReauthentication:
     def __init__(self, cookie_path: Path, encrypted_path: Path):
         self.cookie_path = cookie_path
         self.frozen_file = cookie_path.with_suffix('.ip-frozen')
+        self.pause_file = cookie_path.with_suffix('.sync-paused')
         self.encrypted_path = encrypted_path
         self.client = None
         self.challenge = None
         self.original = b''
         self.view = {'state': 'idle'}
         self.next_attempt = 0.0
+        self._next_manual_attempt = 0.0
         self._next_captcha_refresh = 0.0
         self._fail_streak = 0
         self.expiry: asyncio.TimerHandle | None = None
@@ -107,8 +110,13 @@ class CASReauthentication:
             raise ValueError('CAS did not issue a login cookie')
         # Always persist fresh interactive login credential; never silently drop it on concurrent session rotation.
         save_cas_file(self.cookie_path, credential.to_json())
+        try:
+            self.pause_file.unlink(missing_ok=True)
+        except OSError:
+            pass
         self._fail_streak = 0
         self.next_attempt = 0.0
+        self._next_manual_attempt = 0.0
         return {'state': 'ready'}
 
     def _close(self) -> None:
@@ -152,17 +160,27 @@ class CASReauthentication:
     async def on_cas_rejected(self) -> None:
         if self.is_frozen():
             return
-        await self.start()
+        if self.view.get('state') == 'ready':
+            self.view = {'state': 'idle'}
+        await self.start(manual=False)
 
-    async def start(self) -> dict:
+    async def start(self, *, manual: bool = False) -> dict:
         if self.lock.locked() or (self.task is not None and not self.task.done()):
             return await self.status()
-        if self.view['state'] in {'captcha', 'mfa'} or monotonic() < self.next_attempt:
+        if self.view['state'] in {'captcha', 'mfa'}:
+            return await self.status()
+        now = monotonic()
+        if manual:
+            if now < self._next_manual_attempt:
+                return await self.status()
+            self._next_manual_attempt = now + _MANUAL_START_COOLDOWN
+        elif now < self.next_attempt:
             return await self.status()
         if not self.encrypted_path.is_file():
             self.view = {'state': 'unconfigured'}
             return self.view
-        self.next_attempt = monotonic() + _COOLDOWN
+        if not manual:
+            self.next_attempt = now + _COOLDOWN
         self.view = {'state': 'processing'}
         self.task = asyncio.create_task(self._begin())
         return self.view
@@ -197,10 +215,22 @@ class CASReauthentication:
             return False
         return frozen_generation == credential_generation(self.cookie_path)
 
+    def is_sync_paused(self) -> bool:
+        try:
+            paused_generation = self.pause_file.read_text(encoding='ascii')
+        except FileNotFoundError:
+            return False
+        generation = credential_generation(self.cookie_path)
+        return bool(generation and paused_generation == generation)
+
     async def status(self) -> dict:
         if self.view['state'] in {'processing', 'captcha', 'mfa'}:
             return self.view
-        return {'state': 'ip_frozen'} if self.is_frozen() else self.view
+        if self.is_frozen():
+            return {'state': 'ip_frozen'}
+        if self.view.get('state') == 'ready' and self.is_sync_paused():
+            self.view = {'state': 'idle'}
+        return self.view
 
     async def submit(self, challenge_id: str, code: str) -> dict:
         if (await self.status())['state'] == 'ip_frozen':

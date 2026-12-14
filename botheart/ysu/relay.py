@@ -72,7 +72,7 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
                 temporary = pause_file.with_suffix('.sync-paused.tmp')
                 temporary.write_text(generation, encoding='ascii')
                 temporary.replace(pause_file)
-            if login is not None and not is_background and not already_paused:
+            if login is not None and not is_background:
                 await login.on_cas_rejected()
         return web.Response(text=result, headers={'Cache-Control': 'no-store'})
 
@@ -89,7 +89,7 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
                 try:
                     data = await request.json()
                     if data == {'action': 'start'}:
-                        result = await login.start()
+                        result = await login.start(manual=True)
                         return web.json_response(result, headers={'Cache-Control': 'no-store'})
                     if data == {'action': 'refresh'}:
                         result = await login.refresh_captcha()

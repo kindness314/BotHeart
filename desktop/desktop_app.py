@@ -15,7 +15,9 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 PANEL_URL = (__import__("os").environ.get("BOTHEART_PANEL_URL") or "http://127.0.0.1:8080").rstrip("/")
@@ -235,6 +237,29 @@ def ensure_backend() -> tuple[bool, str]:
     return True, ""
 
 
+def is_allowed_external_url(url: str) -> bool:
+    """仅放行私有 Tailscale 域名（https://*.ts.net）或本机回环地址，防止滥用系统浏览器打开任意协议/链接。"""
+    text = (url or "").strip()
+    if not text or len(text) > 512:
+        return False
+    parts = urllib.parse.urlsplit(text)
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "https" and host.endswith(".ts.net") and len(host) > len(".ts.net"):
+        return True
+    if parts.scheme in ("http", "https") and host in ("127.0.0.1", "localhost"):
+        return True
+    return False
+
+
+class _DesktopBridge:
+    """暴露给 WebView 页面的最小安全桥接：受控唤起系统默认浏览器。"""
+
+    def open_external_url(self, url: str) -> bool:
+        if not is_allowed_external_url(url):
+            return False
+        return bool(webbrowser.open(url.strip(), new=2))
+
+
 def inject_token(window, token: str) -> None:
     """页面加载后注入 token 并刷新，实现免登录。"""
     time.sleep(2.0)
@@ -257,15 +282,24 @@ def main() -> int:
     proxy = None
     try:
         if api_url:
+            desired_port = int(os.environ.get("BOTHEART_PANEL_PORT", "8765"))
             try:
                 proxy = make_panel_proxy(
                     static_dir=static_resource_dir(), api_url=api_url,
-                    port=int(os.environ.get("BOTHEART_PANEL_PORT", "8765")),
+                    port=desired_port,
                 )
                 proxy.start()
             except Exception:
-                show_startup_error("本地面板代理启动失败，请检查远程地址、静态资源与本地端口配置。")
-                return 1
+                # 若默认端口被旧实例占用，自动回退到系统分配空闲回环端口，避免无法打开第二窗口
+                try:
+                    proxy = make_panel_proxy(
+                        static_dir=static_resource_dir(), api_url=api_url,
+                        port=0,
+                    )
+                    proxy.start()
+                except Exception as exc:
+                    show_startup_error(f"本地面板代理启动失败（{type(exc).__name__}），请检查远程地址、静态资源与本地端口配置。")
+                    return 1
             if not remote_ready(api_url):
                 show_startup_error("远程服务不可用，请检查 SSH 隧道和服务器状态。")
                 return 1
@@ -285,6 +319,7 @@ def main() -> int:
         window = webview.create_window(
             "BotHeart — 有心的 AI 家人", panel_url,
             width=1280, height=840, min_size=(960, 640),
+            js_api=_DesktopBridge(),
         )
         webview.start(lambda: inject_token(window, token))
         return 0

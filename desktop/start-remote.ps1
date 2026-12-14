@@ -77,9 +77,9 @@ function Test-ApiReachable {
 }
 
 function Test-BotHeartIdentity {
-    param([string]$BaseUrl, [int]$TimeoutMs = 3000)
-    # 轻量身份确证：面板首页含 BotHeart，或 /openapi.json 暴露 /api/status。
-    # 无法识别时拒绝复用，避免把生产 token 发送给其他本地服务。
+    param([string]$BaseUrl, [int]$TimeoutMs = 10000)
+    # 轻量身份确证：只读首页前 4 KiB 即可匹配 <title>...BotHeart...</title>，
+    # 避免跨 Tailscale SSH 隧道下载整份 75 KB index.html 在 3 秒内超时误判。
     $probes = @(
         @{ Path = "/"; Marker = "BotHeart" },
         @{ Path = "/openapi.json"; Marker = "/api/status" }
@@ -97,8 +97,10 @@ function Test-BotHeartIdentity {
             $req.Proxy = $null
             $resp = $req.GetResponse()
             $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-            $body = $reader.ReadToEnd()
-            if (-not [string]::IsNullOrEmpty($body) -and $body.Contains($probe.Marker)) {
+            $buf = New-Object char[] 4096
+            $n = $reader.ReadBlock($buf, 0, $buf.Length)
+            $head = if ($n -gt 0) { New-Object string($buf, 0, $n) } else { "" }
+            if (-not [string]::IsNullOrEmpty($head) -and $head.Contains($probe.Marker)) {
                 return $true
             }
         } catch {
@@ -109,6 +111,32 @@ function Test-BotHeartIdentity {
         }
     }
     return $false
+}
+
+function Stop-StaleBotHeartTunnel {
+    param([int]$Port, [int]$RemotePort, [string]$TargetHost)
+    # 只清理明确属于本启动器映射规则（-L 127.0.0.1:<Port>:127.0.0.1:<RemotePort> 且目标一致）的失联 ssh.exe，
+    # 绝不误杀其他程序或其他 SSH 隧道。
+    $forwardSpec = "127.0.0.1:${Port}:127.0.0.1:${RemotePort}"
+    $stopped = $false
+    try {
+        $conns = Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        $pids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique)
+        foreach ($ownerPid in $pids) {
+            if (-not $ownerPid) { continue }
+            $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
+            if ($null -eq $proc -or $proc.Name -ne "ssh.exe") { continue }
+            $cmd = [string]$proc.CommandLine
+            if ($cmd -like "*$forwardSpec*" -and $cmd -like "*$TargetHost*") {
+                Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+                $stopped = $true
+            }
+        }
+    } catch {
+        return $false
+    }
+    if ($stopped) { Start-Sleep -Milliseconds 300 }
+    return $stopped
 }
 
 # ---------- 0. 前置检查 ----------
@@ -145,7 +173,7 @@ $exeExitCode = 0
 $sshArgs = @(
     "-N", "-L", "127.0.0.1:${LocalPort}:127.0.0.1:${RemoteApiPort}",
     "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"
+    "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"
 )
 if ($SshConnectHost) { $sshArgs += @("-o", "HostName=$SshConnectHost") }
 if ($SshHostKeyAlias) { $sshArgs += @("-o", "HostKeyAlias=$SshHostKeyAlias", "-o", "StrictHostKeyChecking=yes") }
@@ -153,7 +181,12 @@ $sshArgs += $SshHost
 
 try {
     # ---------- 1. 复用或建立隧道 ----------
-    $existingStatus = Get-ApiStatusCode -Url $probeUrl
+    $existingStatus = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 5000
+    if ($existingStatus -eq 0 -and (Test-PortOpen -Port $LocalPort)) {
+        if (Stop-StaleBotHeartTunnel -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost) {
+            Write-Host "[1/3] 检测到残留失联的旧 BotHeart SSH 隧道，已自动清理并重建。" -ForegroundColor Yellow
+        }
+    }
     if (Test-ApiReachable -Status $existingStatus) {
         if (Test-BotHeartIdentity -BaseUrl $apiBase) {
             Write-Host "[1/3] 复用已有隧道：$apiBase（已确证是 BotHeart 面板，/api/status 返回 $existingStatus）" -ForegroundColor Green
@@ -232,7 +265,7 @@ try {
     while (-not $exeProcess.WaitForExit(1000)) {
         if ((Get-Date) -lt $nextTunnelCheck) { continue }
         $nextTunnelCheck = (Get-Date).AddSeconds(5)
-        $status = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 2000
+        $status = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 5000
         if (Test-ApiReachable -Status $status) {
             $failedChecks = 0
             if ($connectionLost) {
@@ -246,13 +279,15 @@ try {
             Write-Warning "远程连接中断，正在等待网络恢复；不会重放业务请求。"
             $connectionLost = $true
         }
-        # 只终止本启动器拥有且连续探测失败的隧道，绝不回收借用的进程。
+        if ($failedChecks -lt 3) { continue }
+        # 连续 3 次探测失败：回收本启动器拥有的隧道，或仅当确认是失联的旧 BotHeart ssh 隧道时自动清理重建。
         if ($createdTunnel -and $null -ne $sshProcess -and -not $sshProcess.HasExited) {
-            if ($failedChecks -lt 2) { continue }
             Stop-Process -Id $sshProcess.Id -Force -ErrorAction SilentlyContinue
             $sshProcess.WaitForExit()
+        } elseif (Test-PortOpen -Port $LocalPort) {
+            [void](Stop-StaleBotHeartTunnel -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost)
         }
-        # 端口仍被外部进程占用时等待，不能盲目接管或杀掉其他应用。
+        # 端口仍被其他外部程序占用时等待，不能盲目接管或杀掉其他应用。
         if (Test-PortOpen -Port $LocalPort) { continue }
         if ($null -ne $sshProcess) { $sshProcess.Dispose() }
         $sshProcess = Start-Process -FilePath $sshPath -ArgumentList $sshArgs -PassThru `

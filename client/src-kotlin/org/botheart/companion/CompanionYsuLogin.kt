@@ -69,7 +69,7 @@ internal fun YsuLoginPanel(
 ) {
     val state = login?.state
     val challenge = login?.takeIf { it.state == "captcha" || it.state == "mfa" }
-    val canStart = state in setOf(null, "idle", "expired", "stale", "failed", "ip_frozen")
+    val canStart = state in setOf(null, "idle", "ready", "expired", "stale", "failed", "ip_frozen")
     var processingTimedOut by remember(state) { mutableStateOf(false) }
 
     // 验证码/MFA 展示期间对当前窗口施加防截屏保护

@@ -62,3 +62,14 @@ def test_daemon_ready_false_without_cli(monkeypatch):
     mod = _load_desktop()
     monkeypatch.setattr(mod, "_docker_cli", lambda: None)
     assert mod._docker_daemon_ready(0.1) is False
+
+
+def test_is_allowed_external_url():
+    """桌面端系统浏览器白名单：只放行私有 Tailscale HTTPS 与回环地址。"""
+    mod = _load_desktop()
+    assert mod.is_allowed_external_url("https://console.example.ts.net:8443/") is True
+    assert mod.is_allowed_external_url("http://127.0.0.1:18080/ext-console/demo/") is True
+    assert mod.is_allowed_external_url("http://console.example.ts.net:8443/") is False
+    assert mod.is_allowed_external_url("https://evil.example.com/") is False
+    assert mod.is_allowed_external_url("file:///C:/Windows/win.ini") is False
+    assert mod.is_allowed_external_url("javascript:alert(1)") is False
