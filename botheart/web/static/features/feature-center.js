@@ -58,10 +58,16 @@ function runActiveCleanups() {
 function makeDot(status) {
   const info = RUNTIME_BADGE[status] || RUNTIME_BADGE.unknown;
   const dot = document.createElement("span");
-  dot.style.cssText =
-    "display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:" + info.color + ";";
+  dot.className = "fc-dot is-" + String(status || "unknown");
   dot.title = info.text;
   return dot;
+}
+
+function badgeClassFor(status) {
+  if (status === "healthy") return "badge badge-ok";
+  if (status === "degraded") return "badge badge-warn";
+  if (status === "unavailable" || status === "error") return "badge badge-err";
+  return "badge badge-unknown";
 }
 
 function renderStatusOverview() {
@@ -79,11 +85,9 @@ function renderStatusOverview() {
   card.className = "card rv seen";
 
   const head = document.createElement("div");
-  head.className = "row";
-  head.style.cssText = "justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;";
+  head.className = "fc-overview-head";
 
   const h3 = document.createElement("h3");
-  h3.style.margin = "0";
   h3.textContent = "扩展功能中心";
 
   const btnAll = document.createElement("button");
@@ -100,12 +104,11 @@ function renderStatusOverview() {
 
   const hint = document.createElement("p");
   hint.className = "hint";
-  hint.style.margin = "6px 0 10px";
   hint.textContent = "已按独立功能域收拢，点击任意扩展直达对应工作台（单扩展离线不影响状态页加载）。";
   card.appendChild(hint);
 
   const grid = document.createElement("div");
-  grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;";
+  grid.className = "fc-overview-grid";
 
   for (const ext of catalog) {
     const rt = runtimeMap.get(ext.id);
@@ -114,30 +117,26 @@ function renderStatusOverview() {
 
     const tile = document.createElement("button");
     tile.type = "button";
-    tile.className = "btn";
-    tile.style.cssText =
-      "text-align:left;padding:12px;display:grid;gap:4px;height:auto;align-content:start;" +
-      "border:1px solid var(--line);border-radius:10px;";
+    tile.className = "fc-overview-tile";
 
     const top = document.createElement("div");
-    top.style.cssText = "display:flex;align-items:center;gap:8px;width:100%;";
+    top.className = "fc-overview-top";
     top.appendChild(makeDot(st));
 
-    const name = document.createElement("strong");
+    const name = document.createElement("span");
+    name.className = "fc-overview-name";
     name.textContent = String(ext.title || ext.id);
     top.appendChild(name);
 
     const badge = document.createElement("span");
-    badge.className = "badge";
-    badge.style.marginLeft = "auto";
+    badge.className = badgeClassFor(st);
     badge.textContent = info.text;
     top.appendChild(badge);
     tile.appendChild(top);
 
     if (ext.subtitle) {
       const sub = document.createElement("span");
-      sub.className = "hint";
-      sub.style.cssText = "font-size:12px;white-space:normal;";
+      sub.className = "fc-overview-sub";
       sub.textContent = String(ext.subtitle);
       tile.appendChild(sub);
     }
@@ -161,19 +160,24 @@ function renderFeatureMenu() {
   if (!catalog.length) {
     const p = document.createElement("p");
     p.className = "hint";
+    p.style.margin = "0";
     p.textContent = "当前尚未加载外部或内置功能扩展。";
     bar.appendChild(p);
     return;
   }
+
+  const tabsWrap = document.createElement("div");
+  tabsWrap.className = "fc-tabs";
 
   for (const ext of catalog) {
     const rt = runtimeMap.get(ext.id);
     const st = rt ? rt.status : "unknown";
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.setAttribute("role", "tab");
     const isActive = ext.id === activeExtId;
-    btn.className = "btn btn-sm" + (isActive ? " btn-primary" : "");
-    btn.style.cssText = "display:inline-flex;align-items:center;gap:6px;";
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    btn.className = "fc-tab" + (isActive ? " active" : "");
     btn.appendChild(makeDot(st));
 
     const lbl = document.createElement("span");
@@ -183,9 +187,8 @@ function renderFeatureMenu() {
     const cat = CATEGORY_LABELS[ext.category] || ext.category;
     if (cat) {
       const tag = document.createElement("span");
-      tag.className = "hint";
-      tag.style.fontSize = "11px";
-      tag.textContent = "·" + cat;
+      tag.className = "fc-tab-cat";
+      tag.textContent = cat;
       btn.appendChild(tag);
     }
 
@@ -196,17 +199,16 @@ function renderFeatureMenu() {
       renderFeatureMenu();
       mountActiveExtension();
     });
-    bar.appendChild(btn);
+    tabsWrap.appendChild(btn);
   }
+  bar.appendChild(tabsWrap);
 
-  // 若当前扩展同时支持 custom 与 declarative，提供视图模式切换按钮便于核验或轻量化查看
   const cur = catalog.find((e) => e.id === activeExtId);
   if (cur && cur.has_custom_panel && cur.has_declarative_card) {
     const effective = activeSurfaceMode === "auto" ? cur.preferred_surface : activeSurfaceMode;
     const sw = document.createElement("button");
     sw.type = "button";
-    sw.className = "btn btn-sm";
-    sw.style.marginLeft = "auto";
+    sw.className = "btn btn-sm fc-mode-switch";
     sw.textContent = effective === "custom" ? "切换轻量卡片视图" : "切换完整控制台视图";
     sw.addEventListener("click", () => {
       activeSurfaceMode = effective === "custom" ? "declarative" : "custom";

@@ -1175,13 +1175,15 @@
     <!-- 功能中心（Phase 1：独立一级扩展工作台 + 二级目录 + 声明式/自定义双表面） -->
     <section class="panel" id="page-features"><div class="panel-in">
       <div class="page-head sec-head rv"><span class="no" aria-hidden="true">17</span><svg class="glyph" aria-hidden="true" viewBox="0 0 42 20"><polyline class="dash" points="0,10 9,10 12,4 15,16 18,10 27,10 30,6 32,14 35,10 42,10"/></svg><h2>功能中心</h2>
-        <div class="row" style="gap:8px;align-items:center;">
+        <div class="row">
           <span id="fcSyncBadge" class="badge">实时同步：连接中…</span>
           <button id="btnFcRefresh" class="btn btn-sm" type="button">刷新目录与健康</button>
         </div>
       </div>
-      <div id="fcMenuBar" class="card rv seen" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;" role="tablist" aria-label="扩展功能列表"></div>
-      <div id="fcStage" style="margin-top:12px;display:grid;gap:14px;"></div>
+      <div class="card rv seen fc-menu-card">
+        <div id="fcMenuBar" class="fc-menu-inner" role="tablist" aria-label="扩展功能列表"></div>
+      </div>
+      <div id="fcStage"></div>
     </div></section>
     </div><!-- /pageStage -->
   </main>

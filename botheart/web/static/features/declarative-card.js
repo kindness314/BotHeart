@@ -7,11 +7,11 @@
  * - 任何只注册了后端 CompanionCardSpec 的新扩展，在 Web 功能中心零前端代码即可直接渲染。
  */
 
-function toneBorder(tone) {
-  if (tone === "ok" || tone === "good" || tone === "success") return "var(--ok, #2e9e6f)";
-  if (tone === "warn" || tone === "warning") return "var(--warn, #e0a800)";
-  if (tone === "danger" || tone === "error") return "var(--err, #d9534f)";
-  return "var(--line)";
+function toneClass(tone) {
+  if (tone === "ok" || tone === "good" || tone === "success") return " fc-tone-ok";
+  if (tone === "warn" || tone === "warning") return " fc-tone-warn";
+  if (tone === "danger" || tone === "error") return " fc-tone-danger";
+  return "";
 }
 
 /**
@@ -35,25 +35,21 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
   wrap.dataset.extDeclarativeId = extId;
 
   const head = document.createElement("div");
-  head.className = "row";
-  head.style.cssText = "justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;";
+  head.className = "fc-card-head";
 
   const titleWrap = document.createElement("div");
   const h3 = document.createElement("h3");
-  h3.style.margin = "0";
   h3.textContent = title || extId;
   titleWrap.appendChild(h3);
   if (subtitle) {
     const sub = document.createElement("p");
     sub.className = "hint";
-    sub.style.margin = "2px 0 0";
     sub.textContent = subtitle;
     titleWrap.appendChild(sub);
   }
 
   const headRight = document.createElement("div");
   headRight.className = "row";
-  headRight.style.gap = "8px";
 
   const revBadge = document.createElement("span");
   revBadge.className = "badge";
@@ -72,7 +68,7 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
   wrap.appendChild(head);
 
   const body = document.createElement("div");
-  body.style.cssText = "margin-top:10px;display:grid;gap:10px;";
+  body.className = "fc-card-body";
   body.textContent = "正在读取扩展状态…";
   wrap.appendChild(body);
   container.appendChild(wrap);
@@ -133,13 +129,9 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
     // Banner
     if (data?.banner && Array.isArray(data.banner.lines) && data.banner.lines.length) {
       const ban = document.createElement("div");
-      ban.style.cssText =
-        "padding:8px 10px;border-radius:8px;border:1px solid " +
-        toneBorder(data.banner.tone) +
-        ";background:var(--surface-2,rgba(255,255,255,0.03));display:grid;gap:2px;";
+      ban.className = "fc-banner" + toneClass(data.banner.tone);
       for (const ln of data.banner.lines) {
         const p = document.createElement("div");
-        p.style.fontSize = "13px";
         p.textContent = String(ln);
         ban.appendChild(p);
       }
@@ -163,20 +155,16 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
     // KPI metrics
     if (Array.isArray(data?.metrics) && data.metrics.length) {
       const grid = document.createElement("div");
-      grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;";
+      grid.className = "fc-kpi-grid";
       for (const m of data.metrics) {
         if (!m || !m.label) continue;
         const tile = document.createElement("div");
-        tile.style.cssText =
-          "padding:10px 12px;border-radius:10px;border:1px solid " +
-          toneBorder(m.tone) +
-          ";background:var(--surface-2,rgba(255,255,255,0.03));display:flex;flex-direction:column;gap:4px;";
+        tile.className = "fc-kpi-tile" + toneClass(m.tone);
         const vEl = document.createElement("div");
-        vEl.style.cssText = "font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;";
+        vEl.className = "fc-kpi-val";
         vEl.textContent = String(m.value ?? "—");
         const lEl = document.createElement("div");
-        lEl.className = "hint";
-        lEl.style.cssText = "font-size:12px;margin:0;";
+        lEl.className = "fc-kpi-lbl";
         lEl.textContent = String(m.label);
         tile.appendChild(vEl);
         tile.appendChild(lEl);
@@ -190,16 +178,16 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
       for (const grp of data.chip_groups) {
         if (!grp || !Array.isArray(grp.items) || !grp.items.length) continue;
         const sec = document.createElement("div");
-        sec.style.cssText = "display:grid;gap:6px;";
+        sec.className = "fc-chip-sec";
         if (grp.title) {
           const lbl = document.createElement("span");
           lbl.className = "hint";
-          lbl.style.fontSize = "12px";
+          lbl.style.margin = "0";
           lbl.textContent = String(grp.title);
           sec.appendChild(lbl);
         }
         const row = document.createElement("div");
-        row.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+        row.className = "fc-chip-bar";
         for (const it of grp.items) {
           if (!it) continue;
           const b = document.createElement("button");
@@ -223,7 +211,7 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
     // Structured rows
     if (Array.isArray(data?.rows) && data.rows.length) {
       const listSec = document.createElement("div");
-      listSec.style.cssText = "display:grid;gap:6px;";
+      listSec.className = "fc-row-list";
       if (data.rows_title) {
         const hdr = document.createElement("strong");
         hdr.style.fontSize = "13px";
@@ -233,16 +221,11 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
       for (const r of data.rows) {
         if (!r || !r.title) continue;
         const item = document.createElement("div");
-        item.style.cssText =
-          "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;" +
-          "border-radius:8px;border:1px solid " +
-          toneBorder(r.tone) +
-          ";font-size:13px;";
+        item.className = "fc-row-item" + toneClass(r.tone);
         const left = document.createElement("strong");
         left.textContent = String(r.title);
         const mid = document.createElement("span");
-        mid.className = "hint";
-        mid.style.flex = "1";
+        mid.className = "fc-row-detail";
         mid.textContent = String(r.detail || "");
         item.appendChild(left);
         item.appendChild(mid);
@@ -260,12 +243,11 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
     // Action rows
     if (Array.isArray(data?.action_rows) && data.action_rows.length) {
       const actSec = document.createElement("div");
-      actSec.style.cssText = "display:grid;gap:8px;padding-top:6px;border-top:1px solid var(--line);";
+      actSec.className = "fc-actions";
       for (const aRow of data.action_rows) {
         if (!Array.isArray(aRow) || !aRow.length) continue;
         const line = document.createElement("div");
-        line.className = "row";
-        line.style.cssText = "gap:8px;flex-wrap:wrap;";
+        line.className = "fc-actions-line";
         for (const a of aRow) {
           if (!a || !a.id) continue;
           const b = document.createElement("button");
