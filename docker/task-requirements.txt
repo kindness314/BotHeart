@@ -1,14 +1,27 @@
-# Linux amd64 / Python 3.12.16. Direct inputs: numpy, pandas, matplotlib, yt-dlp.
+# Linux amd64 / Python 3.12.16. 办公文档、数据分析、绘图、测试与下载工具链。
+beautifulsoup4==4.13.4
 contourpy==1.4.0
 cycler==0.12.1
+et-xmlfile==2.0.0
 fonttools==4.69.1
+iniconfig==2.1.0
 kiwisolver==1.5.1
+lxml==5.4.0
 matplotlib==3.11.2
 numpy==2.5.5
+openpyxl==3.1.5
 packaging==26.4
 pandas==3.1.1
 pillow==13.0.0
+pluggy==1.6.0
 pyparsing==3.3.3
+pypdf==5.4.0
+pytest==8.3.5
 python-dateutil==4.0.0
+python-docx==1.1.2
+PyYAML==6.0.2
+reportlab==4.4.0
+scipy==1.15.2
+soupsieve==2.7
 tzdata==2026.6
 yt-dlp==2026.11.23

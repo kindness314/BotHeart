@@ -3611,6 +3611,29 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             headers={"Cache-Control": "no-store"},
         )
 
+    @api.get("/sandbox/outputs/{file_id}")
+    async def download_sandbox_output(file_id: str) -> Response:
+        """下载 Web 对话中沙盒生成的图表/文档产物（需管理员鉴权）。"""
+        import re as _re
+        from urllib.parse import quote
+
+        if not _re.fullmatch(r"[0-9a-f]{32}", file_id or ""):
+            raise HTTPException(status_code=400, detail="非法文件编号")
+        out_dir = (settings.data_dir / "sandbox_outputs").resolve()
+        meta_path = (out_dir / f"{file_id}.json").resolve()
+        bin_path = (out_dir / f"{file_id}.bin").resolve()
+        if meta_path.parent != out_dir or not meta_path.is_file() or not bin_path.is_file():
+            raise HTTPException(status_code=404, detail="产物不存在或已过期")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        fname = str(meta.get("name") or f"{file_id}.bin")
+        mime = str(meta.get("mime") or "application/octet-stream")
+        disposition = f"inline; filename*=UTF-8''{quote(fname)}" if mime.startswith("image/") else f"attachment; filename*=UTF-8''{quote(fname)}"
+        return Response(
+            content=bin_path.read_bytes(),
+            media_type=mime,
+            headers={"Content-Disposition": disposition, "Cache-Control": "no-store"},
+        )
+
     router.include_router(api)
 
     @router.get("/", include_in_schema=False)

@@ -8,6 +8,7 @@ RUN sh /tmp/install-debian-packages.sh bash git curl build-essential fonts-noto-
 COPY docker/task-requirements.txt /tmp/task-requirements.txt
 RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r /tmp/task-requirements.txt \
     && rm /tmp/task-requirements.txt \
+    && python3 -c 'import matplotlib, re; p = matplotlib.matplotlib_fname(); t = open(p, encoding="utf-8").read(); t = re.sub(r"(?m)^#?\s*font\.sans-serif\s*:.*$", "font.sans-serif: Noto Sans CJK SC, Noto Sans CJK JP, DejaVu Sans", t, count=1); t = re.sub(r"(?m)^#?\s*axes\.unicode_minus\s*:.*$", "axes.unicode_minus: False", t, count=1); open(p, "w", encoding="utf-8").write(t)' \
     && mkdir -p /workspace/out \
     && tar --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./tmp/task-rootfs.tar \
         -C / -cf /tmp/task-rootfs.tar .

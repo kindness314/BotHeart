@@ -2092,15 +2092,23 @@ class AgentOrchestrator:
 
         # 沙箱名称保留：能力缺失时拒绝，不能转交同名插件绕过审批。
         is_sandbox = name in ("sandbox_exec", "sandbox_shell", "sandbox_download")
-        readonly_plan = parse_public_shell(args.get("commands", "")) if name == "sandbox_shell" else None
+        shell_offline = name == "sandbox_shell" and args.get("network") is False
+        readonly_plan = (
+            parse_public_shell(args.get("commands", ""))
+            if name == "sandbox_shell" and not shell_offline
+            else None
+        )
         urls = None
         if is_sandbox:
             capability_error = self._sandbox_capability_error(name)
             if capability_error:
                 await record("denied", capability_error)
                 return capability_error
-            sensitive = (name == 'sandbox_download' or (name == 'sandbox_shell' and readonly_plan is None)
-                         or settings.sandbox_requires_approval)
+            sensitive = (
+                name == 'sandbox_download'
+                or (name == 'sandbox_shell' and not shell_offline and readonly_plan is None)
+                or settings.sandbox_requires_approval
+            )
         else:
             is_owner_private = False
             if msg is not None and msg.channel.channel_type == ChannelType.PRIVATE and hasattr(self.plugins, "_is_owner"):
@@ -2160,12 +2168,24 @@ class AgentOrchestrator:
             try:
                 if name == "sandbox_shell" and readonly_plan is not None:
                     text, files = await self._run_readonly_shell(readonly_plan), []
+                elif name == "sandbox_shell" and shell_offline:
+                    in_bytes, in_manifest = await self._collect_turn_sandbox_inputs(msg)
+                    text, files = await self.sandbox.run_shell_with_files(
+                        args.get("commands", ""), network=False, inputs=in_bytes or None
+                    )
+                    if in_manifest:
+                        text = "挂载输入文件：\n" + "\n".join(in_manifest) + "\n" + text
                 elif name == "sandbox_shell":
-                    text, files = await self.sandbox.run_shell_with_files(args.get("commands", ""))
+                    text, files = await self.sandbox.run_shell_with_files(args.get("commands", ""), network=True)
                 elif name == "sandbox_download":
                     text, files = await self._run_sandbox_download(args)
                 else:
-                    text, files = await self.sandbox.run_offline_with_files(args.get("code", ""))
+                    in_bytes, in_manifest = await self._collect_turn_sandbox_inputs(msg)
+                    if in_bytes:
+                        text, files = await self.sandbox.run_offline_with_files(args.get("code", ""), inputs=in_bytes)
+                        text = "挂载输入文件：\n" + "\n".join(in_manifest) + "\n" + text
+                    else:
+                        text, files = await self.sandbox.run_offline_with_files(args.get("code", ""))
             except Exception as exc:
                 await record("failed", f"{type(exc).__name__}: {exc}")
                 raise
@@ -2183,28 +2203,136 @@ class AgentOrchestrator:
         await record(self._tool_outcome(result), result)
         return result
 
+    async def _collect_turn_sandbox_inputs(self, msg: ChatMessage | None) -> tuple[list[bytes], list[str]]:
+        """自动提取本轮伴侣端上传的附件（最多 4 个、单个 ≤1 MiB），供无网沙箱按 /workspace/inputs/1..4 读取。"""
+        if msg is None or not getattr(msg, "segments", None):
+            return [], []
+        from botheart.web.companion import _read_attachment_blob
+
+        inputs: list[bytes] = []
+        manifest: list[str] = []
+        max_file_bytes = 1024 * 1024
+        for seg in msg.segments:
+            if len(inputs) >= 4:
+                break
+            aid = str((seg.data or {}).get("companion_attachment_id") or "").strip()
+            if not aid:
+                continue
+            row = await self.db.query_one(
+                "SELECT id, name, mime, body, byte_count FROM companion_attachments WHERE id=? AND channel_key=?",
+                (aid, msg.channel.key()),
+            )
+            if not row or int(row.get("byte_count") or 0) > max_file_bytes:
+                continue
+            blob = await asyncio.to_thread(_read_attachment_blob, self.db, aid, row.get("body"))
+            if not blob or len(blob) > max_file_bytes:
+                continue
+            idx = len(inputs) + 1
+            inputs.append(blob)
+            manifest.append(f"/workspace/inputs/{idx} -> {row['name']} ({row['mime']}, {len(blob)} bytes)")
+        return inputs, manifest
+
+    async def _deliver_companion_sandbox_file(self, channel: ChatChannel, name: str, mime: str, payload: bytes) -> bool:
+        """把沙盒生成的图表/文档原生写入伴侣端附件库与消息气泡，Android App 无需升级即可预览与下载。"""
+        from uuid import uuid4
+        from botheart.web.companion import _thumbnail, _unlink_attachment_blobs, _write_attachment_blob
+
+        aid = uuid4().hex
+        msg_id = uuid4().hex
+        kind = SegmentType.IMAGE if mime.startswith("image/") else SegmentType.FILE
+        metadata: dict[str, Any] = {"companion_attachment_id": aid, "name": name, "mime": mime}
+        if kind == SegmentType.IMAGE:
+            try:
+                metadata["thumbnail"] = await asyncio.to_thread(_thumbnail, payload)
+            except Exception:
+                pass
+        seg = Segment(type=kind, data=metadata)
+        written = False
+        try:
+            await asyncio.to_thread(_write_attachment_blob, self.db, aid, payload)
+            written = True
+            now_ts = time.time()
+            description = f"〔已生成文件：{name}〕"
+            async with self.db.transaction():
+                await self.db.execute(
+                    "INSERT INTO messages(id, channel_key, role, content, sender_id, sender_name, segments_json,"
+                    " ts, platform_msg_id, plugin_derived, origin) VALUES(?,?,?,?,?,?,?,?,?,1,'plugin')",
+                    (msg_id, channel.key(), "assistant", description, "self", self.persona.get().name,
+                     dumps_json([seg.model_dump()]), now_ts, f"sandbox:{aid}"),
+                )
+                await self.db.execute(
+                    "INSERT INTO companion_attachments(id, channel_key, name, mime, body, byte_count, created_at, message_id)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (aid, channel.key(), name, mime, b"", len(payload), now_ts, msg_id),
+                )
+            return True
+        except Exception:
+            if written:
+                await asyncio.to_thread(_unlink_attachment_blobs, self.db, [aid])
+            log.warning("伴侣端沙盒附件写入失败: %s", name, exc_info=True)
+            return False
+
+    def _save_web_sandbox_output(self, name: str, mime: str, payload: bytes) -> str:
+        """为 Web 面板会话保存沙盒产物并返回受鉴权下载路径（保留最近 50 份防占盘）。"""
+        from uuid import uuid4
+
+        out_dir = settings.data_dir / "sandbox_outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fid = uuid4().hex
+        (out_dir / f"{fid}.bin").write_bytes(payload)
+        (out_dir / f"{fid}.json").write_text(
+            json.dumps({"id": fid, "name": name, "mime": mime, "size": len(payload), "ts": time.time()}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # 清理超出 50 份的旧文件
+        metas = sorted(out_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in metas[50:]:
+            old.unlink(missing_ok=True)
+            old.with_suffix(".bin").unlink(missing_ok=True)
+        return f"/api/sandbox/outputs/{fid}"
+
     async def _send_sandbox_files(self, channel: ChatChannel, files: list[dict]) -> str:
-        """只把得到平台确认的附件记入原会话，正文保存文件名。"""
-        adapter = self.adapters.get(channel.platform)
+        """三端统一沙盒产物交付：QQ/QQBot 走原生适配器、手机 App 写入原生附件气泡、Web 面板生成下载链接。"""
+        import base64
+
+        adapter = self.adapters.get(channel.platform) if self.adapters is not None else None
         results = []
         for item in files:
             name = str(item.get('name') or 'file')
+            mime = str(item.get('mime') or 'application/octet-stream')
+            b64 = str(item.get('b64') or '')
+            if channel.platform == Platform.COMPANION:
+                try:
+                    raw = base64.b64decode(b64)
+                    ok = await self._deliver_companion_sandbox_file(channel, name, mime, raw)
+                except Exception:
+                    ok = False
+                results.append(f'{name}：' + ('已投递到手机 App（可直接预览或下载）' if ok else '手机端投递失败'))
+                continue
+            if channel.platform == Platform.CONSOLE:
+                try:
+                    raw = base64.b64decode(b64)
+                    url = await asyncio.to_thread(self._save_web_sandbox_output, name, mime, raw)
+                    results.append(f'{name}：已生成（Web 下载地址：{url}）')
+                except Exception:
+                    results.append(f'{name}：Web 产物保存失败')
+                continue
             receipt = ''
             confirmed = False
             try:
                 if adapter is None:
                     results.append(f'{name}：当前端不支持附件交付')
                     continue
-                if str(item.get('mime', '')).startswith('image/'):
+                if mime.startswith('image/'):
                     response = await adapter.send(channel, [Segment(
-                        type=SegmentType.IMAGE, data={'file': f"base64://{item['b64']}"},
+                        type=SegmentType.IMAGE, data={'file': f"base64://{b64}"},
                     )])
                     receipt = str(response.group_msg_id or '')
                     confirmed = (response.channel.key() == channel.key() and not response.delivery_uncertain
                                  and bool(receipt or channel.platform == Platform.CONSOLE)
                                  and any(segment.type == SegmentType.IMAGE for segment in response.segments))
                 else:
-                    confirmed = await adapter.send_file(channel, name, item.get('b64') or '')
+                    confirmed = await adapter.send_file(channel, name, b64)
             except Exception:
                 log.warning('沙箱附件投递未确认：%s', channel.key(), exc_info=True)
             if confirmed:
