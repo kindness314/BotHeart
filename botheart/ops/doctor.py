@@ -105,6 +105,7 @@ def run_doctor(
     data_dir: Path | None = None,
     extra_plugins_dir: Path | None = None,
     pre_export: bool = False,
+    post_import: bool = False,
 ) -> DoctorReport:
     """执行只读系统体检，返回结构化报告。"""
     root = (repo_root or Path.cwd()).resolve()
@@ -205,7 +206,7 @@ def run_doctor(
 
     db_path = dd / "botheart.db"
     sql_lvl, sql_msg, sql_det = _check_sqlite_readonly(db_path)
-    if pre_export and not db_path.exists():
+    if (pre_export or post_import) and not db_path.exists():
         sql_lvl = "FAIL"
     checks.append(
         CheckResult(
@@ -216,6 +217,41 @@ def run_doctor(
             details=sql_det,
         )
     )
+
+    nodes_path = dd / "nodes.json"
+    if nodes_path.is_file():
+        try:
+            n_raw = json.loads(nodes_path.read_text(encoding="utf-8"))
+            n_list = n_raw.get("nodes") if isinstance(n_raw, dict) else None
+            if not isinstance(n_list, list):
+                raise ValueError("nodes 字段缺失或非数组")
+            checks.append(
+                CheckResult(
+                    domain="nodes",
+                    code="NODES_REGISTRY",
+                    level="PASS",
+                    summary=f"分支节点注册表有效（已登记 {len(n_list)} 台节点）",
+                    details={"count": len(n_list)},
+                )
+            )
+        except Exception as exc:
+            checks.append(
+                CheckResult(
+                    domain="nodes",
+                    code="NODES_REGISTRY",
+                    level="FAIL",
+                    summary=f"分支节点注册表损坏：{exc}",
+                )
+            )
+    else:
+        checks.append(
+            CheckResult(
+                domain="nodes",
+                code="NODES_REGISTRY",
+                level="SKIP",
+                summary="尚未创建 data/nodes.json（无已登记分支节点）",
+            )
+        )
 
     backup_dir = dd / "backups"
     snaps = sorted(backup_dir.glob("*.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True) if backup_dir.is_dir() else []
@@ -358,10 +394,11 @@ def run_doctor(
     else:
         overall = "PASS"
 
+    mode_name = "pre-export" if pre_export else ("post-import" if post_import else "standard")
     inventory = [item.to_dict() for item in collect_state_inventory(root, dd, ext_dir)]
     return DoctorReport(
         schema_version=1,
-        mode="pre-export" if pre_export else "standard",
+        mode=mode_name,
         generated_at=int(time.time()),
         overall=overall,
         counts=counts,
@@ -392,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BotHeart 只读系统体检与持久化状态盘点")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON 报告")
     parser.add_argument("--pre-export", action="store_true", help="启用导出前严格校验模式")
+    parser.add_argument("--post-import", action="store_true", help="启用恢复后严格验收模式")
     parser.add_argument("--root", type=Path, default=None, help="项目根目录（默认当前目录）")
     parser.add_argument("--data-dir", type=Path, default=None, help="覆盖数据目录路径")
     args = parser.parse_args(argv)
@@ -400,6 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=args.root,
         data_dir=args.data_dir,
         pre_export=args.pre_export,
+        post_import=args.post_import,
     )
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))

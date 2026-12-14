@@ -1,0 +1,39 @@
+# BotHeart 宿主机反向代理网关参数化模板（HAProxy）
+# 覆盖：Android Companion (/companion/v1/*) + 扩展卡片 (/companion/v1/extensions/*)
+#       + 分支节点 Reverse WS 隧道 (WS /api/nodes/ws)
+#
+# 部署前替换占位符（证书私钥独立保管，严禁随普通迁移包覆盖）：
+#   {{LISTEN_PORT}}   例: 8444
+#   {{TLS_PEM_PATH}}  例: /etc/botheart-gateway/fullchain-key.pem
+#   {{UPSTREAM_ADDR}} 例: 127.0.0.1:8080
+
+global
+    maxconn 256
+    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+
+defaults
+    mode http
+    timeout connect 5s
+    timeout client  60s
+    timeout server  60s
+    timeout tunnel  1h
+
+frontend botheart_tls_in
+    bind *:{{LISTEN_PORT}} ssl crt {{TLS_PEM_PATH}} alpn h2,http/1.1
+    option forwardfor
+
+    acl is_companion path_beg /companion/v1/
+    acl is_node_ws   path /api/nodes/ws
+
+    # 仅显式放行手机伴侣接口与分支节点 WS 隧道，管理面板仍走 SSH 隧道或 Tailscale 内网
+    http-request deny unless is_companion or is_node_ws
+
+    use_backend botheart_node_ws if is_node_ws
+    default_backend botheart_companion
+
+backend botheart_companion
+    server hub {{UPSTREAM_ADDR}} check
+
+backend botheart_node_ws
+    timeout tunnel 1h
+    server hub {{UPSTREAM_ADDR}} check

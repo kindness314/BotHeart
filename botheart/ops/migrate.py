@@ -1,0 +1,494 @@
+"""BotHeart 整机便携迁移与灾难恢复工具（Phase 4：认证加密 .bhpack 包）。
+
+核心安全与一致性保证：
+- 认证加密：AES-256-GCM + PBKDF2-HMAC-SHA256（600,000 次迭代），头部作 AAD 认证防篡改；
+  口令仅从环境变量（--passphrase-env）或交互 getpass 获取，严禁出现在命令行参数或日志；
+- SQLite 一致性：通过 SQLite Online Backup API 导出并强制执行 PRAGMA integrity_check；
+- 强安全解包：拒绝路径穿越（.. / 绝对路径）、符号链接、硬链接、设备文件与超额解压炸弹；
+- 四步隔离恢复：预检（--check）→ 隔离解包（默认拒绝覆盖非空目录）→ 全量校验 → 显式切换。
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import io
+import json
+import os
+import platform
+import secrets
+import shutil
+import tarfile
+import tempfile
+import time
+import urllib.request
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+from botheart.ops.sqlite_backup import create_verified_backup, verify_sqlite_backup
+
+_MAGIC = b"BHPK\x01"
+_SALT_LEN = 16
+_NONCE_LEN = 12
+_PBKDF2_ITERS = 600_000
+_FORMAT_VERSION = 1
+_MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB 解压上限防炸弹
+
+
+def _derive_key(passphrase: str, salt: bytes) -> bytes:
+    if not passphrase or len(passphrase) < 8:
+        raise ValueError("迁移加密口令长度至少需要 8 个字符")
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=_PBKDF2_ITERS,
+    )
+    return kdf.derive(passphrase.encode("utf-8"))
+
+
+def encrypt_bundle_bytes(plaintext: bytes, passphrase: str) -> bytes:
+    salt = secrets.token_bytes(_SALT_LEN)
+    nonce = secrets.token_bytes(_NONCE_LEN)
+    header = _MAGIC + salt + nonce
+    key = _derive_key(passphrase, salt)
+    ct = AESGCM(key).encrypt(nonce, plaintext, header)
+    return header + ct
+
+
+def decrypt_bundle_bytes(blob: bytes, passphrase: str) -> bytes:
+    min_len = len(_MAGIC) + _SALT_LEN + _NONCE_LEN + 16
+    if len(blob) < min_len or not blob.startswith(_MAGIC):
+        raise ValueError("无效的 .bhpack 迁移包格式（魔数或长度不合法）")
+    offset = len(_MAGIC)
+    salt = blob[offset : offset + _SALT_LEN]
+    offset += _SALT_LEN
+    nonce = blob[offset : offset + _NONCE_LEN]
+    offset += _NONCE_LEN
+    header = blob[:offset]
+    ct = blob[offset:]
+    key = _derive_key(passphrase, salt)
+    try:
+        return AESGCM(key).decrypt(nonce, ct, header)
+    except InvalidTag as exc:
+        raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）") from exc
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _try_qdrant_snapshot(qdrant_url: str, collection: str, out_dir: Path) -> dict[str, Any]:
+    """尝试通过 Qdrant 官方 HTTP API 导出集合快照；不可达时显式标注可重建而非静默忽略。"""
+    base = (qdrant_url or "").strip().rstrip("/")
+    col = (collection or "").strip()
+    if not base or not col:
+        return {"status": "skipped", "reason": "qdrant_not_configured"}
+    try:
+        req = urllib.request.Request(f"{base}/collections/{col}/snapshots", method="POST")
+        with urllib.request.urlopen(req, timeout=15) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        snap_name = str((res.get("result") or {}).get("name") or "").strip()
+        if not snap_name:
+            return {"status": "skipped", "reason": "empty_snapshot_name"}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"{col}.snapshot"
+        with urllib.request.urlopen(f"{base}/collections/{col}/snapshots/{snap_name}", timeout=30) as r:
+            with out_file.open("wb") as f:
+                shutil.copyfileobj(r, f)
+        return {
+            "status": "captured",
+            "collection": col,
+            "snapshot_name": snap_name,
+            "file": f"vectors/{col}.snapshot",
+            "size_bytes": out_file.stat().st_size,
+        }
+    except Exception as exc:
+        return {
+            "status": "rebuildable_only",
+            "collection": col,
+            "reason": f"Qdrant 快照不可达（{type(exc).__name__}），恢复后可由 SQLite memories 重建向量索引",
+        }
+
+
+def _collect_dir_files(src_dir: Path, archive_prefix: str, *, exclude_dirs: tuple[str, ...] = ("__pycache__", ".git", ".pytest_cache")) -> list[tuple[str, Path]]:
+    out: list[tuple[str, Path]] = []
+    if not src_dir.is_dir():
+        return out
+    base = src_dir.resolve()
+    for p in sorted(base.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(base)
+        if any(part in exclude_dirs for part in rel.parts):
+            continue
+        arc = f"{archive_prefix}/{rel.as_posix()}"
+        out.append((arc, p))
+    return out
+
+
+@dataclass(frozen=True)
+class ExportSummary:
+    output_file: str
+    bundle_size_bytes: int
+    file_count: int
+    sqlite_schema_version: int
+    qdrant_status: str
+    extensions_included: list[str]
+    exported_at: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def export_bundle(
+    *,
+    repo_root: Path,
+    data_dir: Path,
+    output_file: Path,
+    passphrase: str,
+    include_qq_state: bool = False,
+    qdrant_url: str = "",
+    qdrant_collection: str = "botheart_memories",
+) -> ExportSummary:
+    """将中心全部持久化状态打包为认证加密的 .bhpack 迁移包。"""
+    root = repo_root.resolve()
+    dd = data_dir.resolve()
+    db_path = dd / "botheart.db"
+    if not db_path.is_file():
+        raise FileNotFoundError(f"主数据库不存在：{db_path}")
+
+    with tempfile.TemporaryDirectory(prefix="bh-export-") as tmp_str:
+        stage = Path(tmp_str)
+        # 1. SQLite 在线热备 + 完整性校验
+        db_stage = stage / "databases"
+        receipt = create_verified_backup(db_path, db_stage, filename="botheart.sqlite3")
+
+        # 2. Qdrant 官方快照（若指定地址）
+        qdrant_info = _try_qdrant_snapshot(qdrant_url, qdrant_collection, stage / "vectors")
+
+        # 3. 归集所有受控文件（arcname -> actual Path）
+        entries: list[tuple[str, Path]] = [
+            ("databases/botheart.sqlite3", Path(receipt.backup_file)),
+        ]
+        if qdrant_info.get("status") == "captured":
+            entries.append((qdrant_info["file"], stage / qdrant_info["file"]))
+
+        if (dd / "nodes.json").is_file():
+            entries.append(("state/nodes.json", dd / "nodes.json"))
+        entries.extend(_collect_dir_files(dd / "napcat_config", "state/napcat_config"))
+        entries.extend(_collect_dir_files(dd / "extensions", "extensions"))
+        entries.extend(_collect_dir_files(dd / "secrets", "secrets/files"))
+        if include_qq_state:
+            entries.extend(_collect_dir_files(dd / "qq", "secrets/qq"))
+
+        if (root / ".env").is_file():
+            entries.append(("config/root.env", root / ".env"))
+        if (root / "docker" / ".env").is_file():
+            entries.append(("config/docker.env", root / "docker" / ".env"))
+
+        # 4. 计算逐文件校验和与扩展清单
+        checksums: dict[str, str] = {}
+        file_records: list[dict[str, Any]] = []
+        for arc, src in entries:
+            digest = _sha256_file(src)
+            checksums[arc] = digest
+            file_records.append({"path": arc, "size_bytes": src.stat().st_size, "sha256": digest})
+
+        ext_dir = dd / "extensions"
+        ext_names = (
+            sorted(p.name for p in ext_dir.iterdir() if p.is_dir() and not p.name.startswith((".", "__")))
+            if ext_dir.is_dir()
+            else []
+        )
+
+        now = int(time.time())
+        manifest = {
+            "format_version": _FORMAT_VERSION,
+            "product": "BotHeart",
+            "exported_at": now,
+            "host_platform": platform.system(),
+            "host_arch": platform.machine(),
+            "sqlite_schema_version": receipt.schema_version,
+            "sqlite_sha256": receipt.sha256,
+            "sqlite_foreign_key_violations": receipt.foreign_key_violations,
+            "qdrant": qdrant_info,
+            "extensions": ext_names,
+            "includes_qq_state": bool(include_qq_state),
+            "excluded_by_policy": [
+                {"id": "dind_dockerd_volume", "policy": "rebuild_on_target_host"},
+                {"id": "desktop_device_token", "policy": "rebind_per_windows_machine"},
+                {"id": "host_gateway_tls", "policy": "apply_parameterized_template_separately"},
+            ],
+            "files": file_records,
+        }
+
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+        checksum_lines = "\n".join(f"{h}  {p}" for p, h in sorted(checksums.items())) + "\n"
+        checksum_bytes = checksum_lines.encode("utf-8")
+
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            for meta_name, meta_bytes in (("manifest.json", manifest_bytes), ("checksums.sha256", checksum_bytes)):
+                ti = tarfile.TarInfo(name=meta_name)
+                ti.size = len(meta_bytes)
+                ti.mtime = now
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(meta_bytes))
+            for arc, src in entries:
+                tf.add(src, arcname=arc, recursive=False)
+
+        encrypted = encrypt_bundle_bytes(tar_buf.getvalue(), passphrase)
+        out = output_file.resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_out = tempfile.mkstemp(prefix=".bhpack-", suffix=".tmp", dir=str(out.parent))
+        os.close(fd)
+        tmp_out_path = Path(tmp_out)
+        try:
+            tmp_out_path.write_bytes(encrypted)
+            os.replace(tmp_out_path, out)
+        except BaseException:
+            tmp_out_path.unlink(missing_ok=True)
+            raise
+
+        return ExportSummary(
+            output_file=str(out),
+            bundle_size_bytes=out.stat().st_size,
+            file_count=len(entries),
+            sqlite_schema_version=receipt.schema_version,
+            qdrant_status=str(qdrant_info.get("status") or "skipped"),
+            extensions_included=ext_names,
+            exported_at=now,
+        )
+
+
+def _validate_tar_member_name(name: str) -> str:
+    clean = name.replace("\\", "/")
+    if not clean or clean.startswith("/") or clean.startswith(".."):
+        raise ValueError(f"非法归档成员路径：{name!r}")
+    parts = [p for p in clean.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ValueError(f"归档成员包含路径穿越段：{name!r}")
+    return "/".join(parts)
+
+
+def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Path) -> dict[str, Any]:
+    """解密、校验全部安全约束与 SHA-256，并在隔离临时目录验证 SQLite 完整性。"""
+    raw = bundle_path.resolve().read_bytes()
+    tar_gz_bytes = decrypt_bundle_bytes(raw, passphrase)
+
+    total_bytes = 0
+    extracted: dict[str, Path] = {}
+    with tarfile.open(fileobj=io.BytesIO(tar_gz_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise ValueError(f"拒绝不安全的归档成员类型：{member.name!r}")
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise ValueError(f"拒绝非普通文件成员：{member.name!r}")
+            rel = _validate_tar_member_name(member.name)
+            total_bytes += max(0, int(member.size))
+            if total_bytes > _MAX_EXTRACT_BYTES:
+                raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
+            out_path = (dest_dir / rel).resolve()
+            try:
+                out_path.relative_to(dest_dir.resolve())
+            except ValueError:
+                raise ValueError(f"检测到越界解包目标：{member.name!r}") from None
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                continue
+            with fobj, out_path.open("wb") as wf:
+                shutil.copyfileobj(fobj, wf)
+            extracted[rel] = out_path
+
+    if "manifest.json" not in extracted or "checksums.sha256" not in extracted:
+        raise ValueError("迁移包缺少 manifest.json 或 checksums.sha256")
+    manifest = json.loads(extracted["manifest.json"].read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("format_version") != _FORMAT_VERSION:
+        raise ValueError(f"不支持的迁移包格式版本：{manifest.get('format_version')!r}")
+
+    # 逐项核对 checksums.sha256
+    for line in extracted["checksums.sha256"].read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        expected_hash, rel_path = s.split("  ", 1)
+        target = extracted.get(rel_path)
+        if target is None or not target.is_file():
+            raise ValueError(f"迁移包缺少清单声明的文件：{rel_path}")
+        actual_hash = _sha256_file(target)
+        if actual_hash.lower() != expected_hash.lower():
+            raise ValueError(f"文件校验和不一致：{rel_path}")
+
+    # 校验 SQLite 副本完整性
+    db_file = extracted.get("databases/botheart.sqlite3")
+    if db_file is None:
+        raise ValueError("迁移包缺少核心数据库 databases/botheart.sqlite3")
+    verify_sqlite_backup(db_file, expected_sha256=manifest.get("sqlite_sha256"))
+    return manifest
+
+
+def check_bundle(bundle_path: Path, passphrase: str) -> dict[str, Any]:
+    """只读预检迁移包（不写入目标生产目录）。"""
+    with tempfile.TemporaryDirectory(prefix="bh-check-") as tmp_str:
+        manifest = _unpack_and_verify_to_temp(bundle_path, passphrase, Path(tmp_str))
+    return {
+        "ok": True,
+        "format_version": manifest["format_version"],
+        "exported_at": manifest["exported_at"],
+        "sqlite_schema_version": manifest["sqlite_schema_version"],
+        "file_count": len(manifest.get("files") or []),
+        "extensions": manifest.get("extensions") or [],
+        "qdrant": manifest.get("qdrant") or {},
+    }
+
+
+def import_bundle(
+    *,
+    bundle_path: Path,
+    target_root: Path,
+    passphrase: str,
+    force_overwrite: bool = False,
+) -> dict[str, Any]:
+    """四步隔离恢复到新实例目录（默认拒绝覆盖非空目录），恢复后自动执行 post-import 体检。"""
+    target = target_root.resolve()
+    if target.exists() and any(target.iterdir()) and not force_overwrite:
+        raise FileExistsError(f"目标目录非空，已拒绝覆盖：{target}（如需覆盖请显式传 --force-overwrite）")
+
+    with tempfile.TemporaryDirectory(prefix="bh-import-") as tmp_str:
+        stage = Path(tmp_str)
+        manifest = _unpack_and_verify_to_temp(bundle_path, passphrase, stage)
+
+        data_dst = target / "data"
+        data_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(stage / "databases" / "botheart.sqlite3", data_dst / "botheart.db")
+
+        if (stage / "state" / "nodes.json").is_file():
+            shutil.copy2(stage / "state" / "nodes.json", data_dst / "nodes.json")
+
+        for src_rel, dst_rel in (
+            ("state/napcat_config", "data/napcat_config"),
+            ("extensions", "data/extensions"),
+            ("secrets/files", "data/secrets"),
+            ("secrets/qq", "data/qq"),
+            ("vectors", "data/qdrant_snapshots"),
+        ):
+            src_sub = stage / src_rel
+            if src_sub.is_dir():
+                dst_sub = target / dst_rel
+                shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True)
+
+        if (stage / "config" / "root.env").is_file():
+            env_dst = target / ".env"
+            shutil.copy2(stage / "config" / "root.env", env_dst)
+            if os.name != "nt":
+                os.chmod(env_dst, 0o600)
+        if (stage / "config" / "docker.env").is_file():
+            (target / "docker").mkdir(parents=True, exist_ok=True)
+            denv_dst = target / "docker" / ".env"
+            shutil.copy2(stage / "config" / "docker.env", denv_dst)
+            if os.name != "nt":
+                os.chmod(denv_dst, 0o600)
+
+    from botheart.ops.doctor import run_doctor
+
+    post_report = run_doctor(repo_root=target, data_dir=target / "data", post_import=True)
+    return {
+        "ok": post_report.overall != "FAIL",
+        "target_root": str(target),
+        "sqlite_schema_version": manifest["sqlite_schema_version"],
+        "extensions_restored": manifest.get("extensions") or [],
+        "doctor_overall": post_report.overall,
+        "doctor_counts": post_report.counts,
+        "switchover_notice": (
+            "单写切换提醒：启动新实例前请先停止旧实例，防止 QQ 消息重复消费、定时任务双跑或 Reverse WS 节点争抢连接。"
+        ),
+    }
+
+
+def _read_passphrase(env_name: str | None) -> str:
+    if env_name:
+        val = os.environ.get(env_name, "")
+        if not val:
+            raise ValueError(f"环境变量 {env_name} 为空，无法读取迁移口令")
+        return val
+    return getpass.getpass("请输入迁移包加密口令（至少 8 字符）: ")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="BotHeart 认证加密整机迁移工具（.bhpack）")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_exp = sub.add_parser("export", help="导出认证加密整机迁移包")
+    p_exp.add_argument("--root", type=Path, default=Path.cwd())
+    p_exp.add_argument("--data-dir", type=Path, default=None)
+    p_exp.add_argument("--output", type=Path, required=True)
+    p_exp.add_argument("--passphrase-env", default="BOTHEART_MIGRATE_PASSPHRASE")
+    p_exp.add_argument("--include-qq-state", action="store_true")
+    p_exp.add_argument("--qdrant-url", default="")
+    p_exp.add_argument("--qdrant-collection", default="botheart_memories")
+
+    p_imp = sub.add_parser("import", help="预检或隔离恢复 .bhpack 迁移包")
+    p_imp.add_argument("bundle", type=Path)
+    p_imp.add_argument("--check", action="store_true", help="仅解密并校验完整性，不落盘")
+    p_imp.add_argument("--target", type=Path, default=None, help="隔离恢复的新实例根目录")
+    p_imp.add_argument("--passphrase-env", default="BOTHEART_MIGRATE_PASSPHRASE")
+    p_imp.add_argument("--force-overwrite", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        pw = _read_passphrase(args.passphrase_env)
+        if args.cmd == "export":
+            dd = args.data_dir or (args.root / "data")
+            summary = export_bundle(
+                repo_root=args.root,
+                data_dir=dd,
+                output_file=args.output,
+                passphrase=pw,
+                include_qq_state=args.include_qq_state,
+                qdrant_url=args.qdrant_url,
+                qdrant_collection=args.qdrant_collection,
+            )
+            print(json.dumps({"ok": True, **summary.to_dict()}, ensure_ascii=False, indent=2))
+            return 0
+        if args.check:
+            res = check_bundle(args.bundle, pw)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.target is None:
+            raise ValueError("恢复模式必须提供 --target <new-instance-dir>（或使用 --check 预检）")
+        res = import_bundle(
+            bundle_path=args.bundle,
+            target_root=args.target,
+            passphrase=pw,
+            force_overwrite=args.force_overwrite,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

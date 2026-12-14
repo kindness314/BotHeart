@@ -1,0 +1,19 @@
+# BotHeart 宿主机反向代理网关参数化模板（Caddy v2，自动 TLS）
+# 替换占位符：
+#   {{DOMAIN}}        例: botheart.example.com
+#   {{UPSTREAM_ADDR}} 例: 127.0.0.1:8080
+
+{{DOMAIN}} {
+    @allowed {
+        path /companion/v1/*
+        path /api/nodes/ws
+    }
+    handle @allowed {
+        reverse_proxy {{UPSTREAM_ADDR}} {
+            flush_interval -1
+        }
+    }
+    handle {
+        respond "Forbidden" 403
+    }
+}

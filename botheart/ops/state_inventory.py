@@ -184,6 +184,14 @@ def collect_state_inventory(repo_root: Path, data_dir: Path, extra_plugins_dir: 
             "NapCat OneBot 适配器配置（含接入令牌）",
         ),
         (
+            "nodes_registry",
+            data_dir / "nodes.json",
+            "required",
+            True,
+            "encrypt_in_bundle",
+            "分支节点注册表（仅存节点令牌 SHA-256 哈希与允许路由策略，迁移后节点自动重连）",
+        ),
+        (
             "extra_extensions",
             ext_dir,
             "optional",
