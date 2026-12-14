@@ -94,7 +94,8 @@ public record ChatConnection(String origin, String token, String identity) {
         connection.setConnectTimeout(10_000);
         boolean douyinRecovery = route.equals("douyin/recovery") || route.startsWith("douyin/recovery/");
         boolean anyrouterRecovery = route.equals("anyrouter/recovery") || route.startsWith("anyrouter/recovery/");
-        connection.setReadTimeout(douyinRecovery ? 15_000 : anyrouterRecovery ? 30_000
+        boolean extRoute = route.equals("extensions/cards") || route.startsWith("extensions/");
+        connection.setReadTimeout(douyinRecovery ? 15_000 : (anyrouterRecovery || extRoute) ? 30_000
                 : method.equals("DELETE") && route.startsWith("attachments/") ? 10_000 : switch (route) {
             case "study" -> 10_000;
             case "attachments/storage" -> 10_000;
@@ -129,6 +130,7 @@ public record ChatConnection(String origin, String token, String identity) {
             }
             try (var in = connection.getInputStream()) {
                 int limit = (douyinRecovery || anyrouterRecovery) ? 128 * 1024
+                        : extRoute ? 256 * 1024
                         : route.startsWith("attachments/") && !route.equals("attachments/storage")
                         ? 17_000_000 : route.equals("mail-alerts") ? 512 : 4_000_000;
                 byte[] bytes = in.readNBytes(limit + 1);

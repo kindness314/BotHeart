@@ -96,6 +96,7 @@ internal fun CompanionSettingsPage(
                 CompanionDouyinRecovery(connection)
                 HorizontalDivider(color = colors.outlineVariant)
                 CompanionAnyRouterRecovery(connection)
+                CompanionExtensionCards(connection)
             }
             if (state.pending != null) {
                 HorizontalDivider(color = colors.outlineVariant)

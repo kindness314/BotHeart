@@ -650,6 +650,98 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers.update(no_store)
         return result
 
+    async def is_device_owner(device) -> bool:
+        row = await db.query_one(
+            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
+            (device['platform'], device['account']),
+        )
+        return bool(row and row.get('is_owner'))
+
+    async def require_device_owner(device) -> None:
+        no_store = {'Cache-Control': 'no-store'}
+        if not await is_device_owner(device):
+            raise HTTPException(403, '仅主人配对设备可以访问此扩展功能。', headers=no_store)
+
+    @router.get('/extensions/cards')
+    async def companion_list_extension_cards(response: Response, auth=Depends(current_device)):
+        from botheart.core.extensions import extensions
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        owner_ok = await is_device_owner(device)
+        cards = []
+        for spec in extensions.list_companion_cards():
+            if spec.owner_only and not owner_ok:
+                continue
+            cards.append({
+                'id': spec.id,
+                'title': spec.title,
+                'subtitle': spec.subtitle,
+            })
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        response.headers.update(no_store)
+        return {'cards': cards}
+
+    @router.get('/extensions/{ext_id}/card')
+    async def companion_get_extension_card(ext_id: str, response: Response, auth=Depends(current_device)):
+        from botheart.core.extensions import extensions
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        spec = extensions.get_companion_card(ext_id)
+        if spec is None:
+            raise HTTPException(404, '未找到对应扩展卡片。', headers=no_store)
+        if spec.owner_only:
+            await require_device_owner(device)
+        result = await spec.get_card_fn(db, device, agenda_channel(device))
+        if not isinstance(result, dict):
+            raise HTTPException(502, '扩展卡片响应格式无效。', headers=no_store)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        if spec.owner_only:
+            await require_device_owner(device)
+        response.headers.update(no_store)
+        return result
+
+    @router.post('/extensions/{ext_id}/actions/{action_id}')
+    async def companion_run_extension_action(
+        ext_id: str, action_id: str, request: Request, response: Response, auth=Depends(current_device)
+    ):
+        from botheart.core.extensions import extensions
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        spec = extensions.get_companion_card(ext_id)
+        if spec is None:
+            raise HTTPException(404, '未找到对应扩展卡片。', headers=no_store)
+        if spec.owner_only:
+            await require_device_owner(device)
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                payload = json.loads(raw_body.decode('utf-8'))
+            except Exception:
+                raise HTTPException(400, '请求体 JSON 格式无效。', headers=no_store) from None
+            if not isinstance(payload, dict):
+                raise HTTPException(400, '请求体必须是 JSON 对象。', headers=no_store)
+        else:
+            payload = {}
+        # 下发实际控制前二次复验设备授权与主人绑定，压缩撤权窗口
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        if spec.owner_only:
+            await require_device_owner(device)
+        result = await spec.run_action_fn(db, device, agenda_channel(device), action_id, payload)
+        if not isinstance(result, dict) or 'ok' not in result:
+            raise HTTPException(502, '扩展动作响应缺少结果标志。', headers=no_store)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        if spec.owner_only:
+            await require_device_owner(device)
+        response.headers.update(no_store)
+        return {'ok': bool(result['ok']), 'message': str(result.get('message') or '')}
+
 
     def agenda_channel(device) -> str:
         return ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,

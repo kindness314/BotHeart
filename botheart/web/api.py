@@ -3559,6 +3559,10 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         content = await asyncio.to_thread(_read_log_tail, log_path, lines)
         return {"lines": content}
 
+    from botheart.web.extensions_routes import register_extension_routes
+
+    register_extension_routes(router, api, deps, _make_require_auth(deps, require_owner=True))
+
     @api.get("/logs/chat")
     async def get_chat_logs(lines: int = Query(200, ge=1, le=2000)) -> dict:
         """读取 data/logs/chat.log 尾部内容（聊天记录）。"""

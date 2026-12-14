@@ -294,6 +294,111 @@
     }
   }
 
+  let extPanelsSeq = 0;
+  let extAuthGen = 0;
+  let extConsoleUrl = "";
+  const extCleanups = [];
+
+  function runExtCleanups() {
+    while (extCleanups.length) {
+      const fn = extCleanups.pop();
+      try { if (typeof fn === "function") fn(); } catch (_) {}
+    }
+  }
+
+  function closeExtensionConsole() {
+    const modal = $("#extConsoleModal");
+    const frame = $("#extConsoleFrame");
+    if (frame) frame.src = "about:blank";
+    if (modal) modal.classList.add("hidden");
+    extConsoleUrl = "";
+  }
+
+  async function openExtensionConsole(extId, title) {
+    try {
+      const data = await P().api("/api/extensions/" + encodeURIComponent(extId) + "/console-session", { method: "POST" });
+      const url = String(data?.url || "");
+      if (!url) {
+        P().toast("扩展未返回控制台地址", true);
+        return;
+      }
+      if (data.external) {
+        if (window.pywebview?.api?.open_external_url) {
+          const r = await window.pywebview.api.open_external_url(url);
+          if (r && r.ok === false) P().toast("无法打开外部控制台：" + (r.error || ""), true);
+          return;
+        }
+        window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      extConsoleUrl = url;
+      const modal = $("#extConsoleModal");
+      const frame = $("#extConsoleFrame");
+      const heading = $("#extConsoleTitle");
+      if (heading) heading.textContent = title || "扩展控制台";
+      if (frame) frame.src = url;
+      if (modal) modal.classList.remove("hidden");
+    } catch (e) {
+      P().toast("打开控制台失败：" + P().reasonOf(e), true);
+    }
+  }
+
+  async function loadExtensionPanels() {
+    const host = $("#extPanelsHost");
+    if (!host) return;
+    const seq = ++extPanelsSeq;
+    const gen = extAuthGen;
+    try {
+      const data = await P().api("/api/extensions/panels");
+      if (seq !== extPanelsSeq || gen !== extAuthGen) return;
+      const panels = Array.isArray(data?.panels) ? data.panels : [];
+      runExtCleanups();
+      host.innerHTML = "";
+      if (!panels.length) {
+        host.hidden = true;
+        return;
+      }
+      host.hidden = false;
+      window.BotHeartExt = {
+        api: (...a) => P().api(...a),
+        esc: (v) => P().esc(v),
+        toast: (m, isErr) => P().toast(m, isErr),
+        uiConfirm: (m, opts) => P().uiConfirm(m, opts),
+        reasonOf: (e) => P().reasonOf(e),
+        getToken: () => P().getToken(),
+        getCurrentTab: () => P().getCurrentTab(),
+        authGen: () => extAuthGen,
+        openConsole: (id, title) => openExtensionConsole(id, title),
+        registerCleanup: (fn) => { if (typeof fn === "function") extCleanups.push(fn); },
+      };
+      for (const p of panels) {
+        const wrap = document.createElement("div");
+        wrap.className = "card rv in";
+        wrap.dataset.extPanelId = String(p.id || "");
+        wrap.innerHTML = String(p.html || "");
+        host.appendChild(wrap);
+        if (p.script_url) {
+          try {
+            const token = P().getToken();
+            const hdr = token ? { Authorization: "Bearer " + token } : {};
+            const resp = await fetch(String(p.script_url), { headers: hdr, cache: "no-store" });
+            if (!resp.ok || seq !== extPanelsSeq || gen !== extAuthGen) continue;
+            const code = await resp.text();
+            const blobUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+            const s = document.createElement("script");
+            s.src = blobUrl;
+            s.onload = () => URL.revokeObjectURL(blobUrl);
+            s.onerror = () => URL.revokeObjectURL(blobUrl);
+            host.appendChild(s);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {
+      if (seq !== extPanelsSeq || gen !== extAuthGen) return;
+      host.hidden = true;
+    }
+  }
+
   function wire() {
     if (!P()) return;
     $("#btnExtEvoRefresh")?.addEventListener("click", loadEvolution);
@@ -304,6 +409,15 @@
     $("#btnExtSqliteDownload")?.addEventListener("click", downloadSqliteSnapshot);
     $("#btnExtQqbotReload")?.addEventListener("click", reloadQqbot);
     $("#btnExtRevRefresh")?.addEventListener("click", loadPersonaRevisions);
+    $("#btnExtConsoleClose")?.addEventListener("click", closeExtensionConsole);
+    $("#btnExtConsoleNewTab")?.addEventListener("click", () => {
+      if (!extConsoleUrl) return;
+      if (window.pywebview?.api?.open_external_url) {
+        window.pywebview.api.open_external_url(new URL(extConsoleUrl, window.location.origin).href);
+      } else {
+        window.open(extConsoleUrl, "_blank", "noopener,noreferrer");
+      }
+    });
 
     document.addEventListener("bh:authchanged", () => {
       // 使旧身份尚未返回的异步请求全部失效，并立刻清空敏感视图 DOM
@@ -311,6 +425,15 @@
       devSeq++;
       opsSeq++;
       revSeq++;
+      extAuthGen++;
+      extPanelsSeq++;
+      runExtCleanups();
+      closeExtensionConsole();
+      const host = $("#extPanelsHost");
+      if (host) {
+        host.innerHTML = "";
+        host.hidden = true;
+      }
       const devBox = $("#extDevBody");
       const revBox = $("#extRevBody");
       const evoBox = $("#extEvoBody");
@@ -319,6 +442,9 @@
       if (revBox) revBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
       if (evoBox) evoBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
       if (opsBox) opsBox.innerHTML = "<p class='hint'>身份已变更，正在重新读取…</p>";
+      if (P().getCurrentTab() === "status") {
+        loadExtensionPanels();
+      }
     });
 
     document.addEventListener("bh:tabactivate", (ev) => {
@@ -327,6 +453,7 @@
         loadEvolution();
         loadDevices();
         loadOps();
+        loadExtensionPanels();
       } else if (key === "persona") {
         loadPersonaRevisions();
       }
@@ -337,6 +464,7 @@
       loadEvolution();
       loadDevices();
       loadOps();
+      loadExtensionPanels();
     }
   }
 

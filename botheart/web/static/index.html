@@ -141,6 +141,9 @@
         </div>
         <div id="extOpsBody" role="status" aria-live="polite"><p class="hint">正在读取中继与适配器健康状态…</p></div>
       </div>
+
+      <!-- 通用外部扩展面板挂载槽（仅在挂载了外部扩展时自动展开） -->
+      <div id="extPanelsHost" hidden></div>
     </div></section>
 
     <!-- 沙盒 -->
@@ -1217,6 +1220,20 @@
         <button id="btnTaskEditCancel" class="btn" type="button">取消</button>
         <button id="btnTaskEditSave" class="btn btn-primary" type="button">保存</button>
       </div>
+    </div>
+  </div>
+
+  <!-- 通用扩展控制台弹窗 -->
+  <div class="modal-backdrop hidden" id="extConsoleModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="extConsoleTitle" style="width:min(1180px,96vw);max-width:96vw;height:min(820px,90vh);display:flex;flex-direction:column;gap:10px;">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <h3 id="extConsoleTitle" style="margin:0;">扩展控制台</h3>
+        <div class="row" style="gap:8px;">
+          <button id="btnExtConsoleNewTab" class="btn btn-sm" type="button">新窗口打开</button>
+          <button id="btnExtConsoleClose" class="btn btn-sm" type="button">关闭</button>
+        </div>
+      </div>
+      <iframe id="extConsoleFrame" title="扩展控制台" style="flex:1;width:100%;border:1px solid var(--line);border-radius:8px;background:#0d0e12;" src="about:blank"></iframe>
     </div>
   </div>
 

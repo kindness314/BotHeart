@@ -90,6 +90,25 @@ class PluginLoader:
         user_dir.mkdir(parents=True, exist_ok=True)
         for path in sorted(user_dir.glob("*.py")):
             found.append((f"botheart_user_plugins.{path.stem}", path))
+        # 可选外部扩展目录：BOTHEART_EXTRA_PLUGINS_DIR（支持单文件 *.py 与子包 */plugin.py）
+        extra_raw = (getattr(settings, "extra_plugins_dir", "") or "").strip()
+        if extra_raw:
+            extra_dir = Path(extra_raw).expanduser().resolve()
+            if extra_dir.is_dir():
+                extra_str = str(extra_dir)
+                if extra_str not in sys.path:
+                    sys.path.insert(0, extra_str)
+                for path in sorted(extra_dir.glob("*.py")):
+                    if not path.name.startswith("_"):
+                        found.append((f"botheart_ext_plugins.{path.stem}", path))
+                for sub in sorted(extra_dir.iterdir()):
+                    if sub.is_dir() and not sub.name.startswith(("_", ".")):
+                        entry = sub / "plugin.py"
+                        if entry.is_file():
+                            sub_str = str(sub)
+                            if sub_str not in sys.path:
+                                sys.path.insert(0, sub_str)
+                            found.append((f"botheart_ext_plugins.{sub.name}", entry))
         return found
 
     def _import_module(self, import_name: str, path: Path) -> ModuleType:
@@ -164,6 +183,18 @@ class PluginLoader:
         log.info("插件已加载: %s v%s（启用=%s）", plugin.name, plugin.version, enabled)
 
     async def _setup_plugin(self, plugin: BotPlugin) -> bool:
+        mod = self._modules.get(plugin.name)
+        if mod is not None:
+            reg_fn = getattr(mod, "register_extensions", None)
+            if callable(reg_fn):
+                from botheart.core.extensions import extensions
+                try:
+                    reg_fn(extensions)
+                except Exception as exc:
+                    self._setup_errors[plugin.name] = f"{type(exc).__name__}: {exc}"[:200]
+                    log.exception("插件注册扩展失败: %s", plugin.name)
+                    await self._teardown_plugin(plugin)
+                    return False
         if plugin._setup is not None:
             try:
                 await plugin._setup(self._build_ctx(plugin.name))
@@ -176,6 +207,15 @@ class PluginLoader:
         return True
 
     async def _teardown_plugin(self, plugin: BotPlugin) -> None:
+        mod = self._modules.get(plugin.name)
+        if mod is not None:
+            unreg_fn = getattr(mod, "unregister_extensions", None)
+            if callable(unreg_fn):
+                from botheart.core.extensions import extensions
+                try:
+                    unreg_fn(extensions)
+                except Exception:
+                    log.exception("插件注销扩展失败: %s", plugin.name)
         if plugin._teardown is not None:
             try:
                 await plugin._teardown(self._build_ctx(plugin.name))

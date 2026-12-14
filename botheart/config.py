@@ -254,6 +254,9 @@ class Settings(BaseSettings):
     # 运行中切换即时生效；启动时关闭则本轮不装配成长服务（改回开启需重启装配）。
     growth_enabled: bool = True
 
+    # ---- 外部扩展插件目录（可选，留空不加载；用于挂载独立维护的私有或第三方扩展） ----
+    extra_plugins_dir: str = ""
+
     # ---- 阅读塑造初始气质 ----
     # 总开关：关闭时不注入阅读段；plan/ingest/propose 不受它约束（启动时关闭则不装配服务）
     reading_enabled: bool = False

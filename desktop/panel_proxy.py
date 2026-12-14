@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 import aiohttp
 import uvicorn
 import yarl
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.responses import StreamingResponse
 from starlette.staticfiles import StaticFiles
@@ -432,6 +432,14 @@ class PanelProxy:
         async def api_path(request: Request, path: str) -> Response:
             return await self._forward(request)
 
+        @app.websocket("/ext-console/{path:path}")
+        async def ext_console_ws(ws: WebSocket, path: str) -> None:
+            await self._forward_ws(ws)
+
+        @app.api_route("/ext-console/{path:path}", methods=PROXY_METHODS)
+        async def ext_console_path(request: Request, path: str) -> Response:
+            return await self._forward(request)
+
         # 资源目录挂在 `/static`（与 index.html 里的 `/static/*` 引用一致），
         # 其余路径一律 404，避免把面板目录当成任意静态根暴露。
         app.mount(
@@ -597,4 +605,69 @@ class PanelProxy:
             # 不记录 URL 与响应头。
             logger.warning("面板代理上游响应流中断：%s", type(exc).__name__)
             raise
+
+    async def _forward_ws(self, ws: WebSocket) -> None:
+        """透明转发 /ext-console/* WebSocket 连接，透传 Cookie/Authorization 鉴权。"""
+        session = self._session
+        if session is None:
+            await ws.close(code=1011)
+            return
+        raw_path = ws.scope.get("raw_path") or b""
+        suffix = raw_path.decode("latin-1") if raw_path else ws.url.path
+        if not suffix.startswith("/"):
+            suffix = "/" + suffix
+        query = ws.url.query
+        target = yarl.URL(
+            f"{self._api_base}{suffix}?{query}" if query else f"{self._api_base}{suffix}",
+            encoded=True,
+        )
+        fwd_headers: dict[str, str] = {}
+        for key in ("cookie", "authorization"):
+            val = ws.headers.get(key)
+            if val:
+                fwd_headers[key] = val
+        try:
+            async with session.ws_connect(
+                target, headers=fwd_headers, max_msg_size=16 * 1024 * 1024
+            ) as upstream:
+                await ws.accept()
+
+                async def _c2u() -> None:
+                    try:
+                        while True:
+                            msg = await ws.receive()
+                            if msg.get("type") == "websocket.disconnect":
+                                break
+                            if msg.get("text") is not None:
+                                await upstream.send_str(msg["text"])
+                            elif msg.get("bytes") is not None:
+                                await upstream.send_bytes(msg["bytes"])
+                    except WebSocketDisconnect:
+                        pass
+                    finally:
+                        await upstream.close()
+
+                async def _u2c() -> None:
+                    async for msg in upstream:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws.send_text(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws.send_bytes(msg.data)
+                        elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+
+                tasks = [asyncio.create_task(_c2u()), asyncio.create_task(_u2c())]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in pending:
+                    t.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await t
+                for t in done:
+                    with contextlib.suppress(Exception):
+                        t.result()
+        except Exception as exc:
+            logger.debug("面板代理 WebSocket 结束：%s", type(exc).__name__)
+        finally:
+            with contextlib.suppress(Exception):
+                await ws.close()
 
