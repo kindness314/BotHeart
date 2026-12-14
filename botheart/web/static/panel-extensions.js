@@ -359,6 +359,8 @@
         return;
       }
       host.hidden = false;
+      host.style.display = "grid";
+      host.style.gap = "16px";
       window.BotHeartExt = {
         api: (...a) => P().api(...a),
         esc: (v) => P().esc(v),
@@ -373,7 +375,7 @@
       };
       for (const p of panels) {
         const wrap = document.createElement("div");
-        wrap.className = "card rv in";
+        wrap.className = "card rv seen";
         wrap.dataset.extPanelId = String(p.id || "");
         wrap.innerHTML = String(p.html || "");
         host.appendChild(wrap);
