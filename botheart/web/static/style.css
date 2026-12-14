@@ -2061,7 +2061,40 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 .mem .meta .mem-act:focus-visible { outline: 2px solid var(--theme); outline-offset: 2px; }
 .btn-primary:focus-visible { outline-color: var(--ink-0); outline-offset: -2px; }
 
+/* 全局强制语义：任何组件（.btn/.row/.card 等）带 hidden 属性时必须隐藏，防止 display:flex 覆盖 */
+[hidden] { display: none !important; }
+
 /* ---------- 功能中心与扩展工作台对齐规范 ---------- */
+
+/* 容器真实内边距防线：彻底替代脆弱的 .card > * 伪边距，确保内部任意扩展内容永不顶边或错位 */
+.fc-card,
+.fc-menu-card,
+#fcStage .card,
+#extPanelsHost .card {
+  padding: var(--s4) var(--s5);
+  box-sizing: border-box;
+  display: grid;
+  gap: var(--s3);
+}
+.fc-card > *,
+.fc-menu-card > *,
+#fcStage .card > *,
+#extPanelsHost .card > * {
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+}
+.fc-card > :first-child,
+.fc-menu-card > :first-child,
+#fcStage .card > :first-child,
+#extPanelsHost .card > :first-child {
+  margin-top: 0 !important;
+}
+.fc-card > :last-child,
+.fc-menu-card > :last-child,
+#fcStage .card > :last-child,
+#extPanelsHost .card > :last-child {
+  margin-bottom: 0 !important;
+}
 
 .fc-dot {
   display: inline-block;
@@ -2131,15 +2164,15 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
   color: var(--muted);
 }
 
-/* 功能中心二级菜单栏（内层包裹避免命中 .card > :first-child 错位） */
-.fc-menu-card { margin-bottom: var(--s4); }
+/* 功能中心二级菜单栏 */
+.fc-menu-card { margin-bottom: var(--s4); padding: var(--s3) var(--s5); }
 .fc-menu-inner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--s3);
   flex-wrap: wrap;
-  margin: var(--s3) var(--s4);
+  margin: 0;
 }
 .fc-tabs {
   display: flex;
@@ -2196,15 +2229,26 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
   margin: 0;
   gap: 8px;
 }
-#fcStage .card > .row:first-child { margin-top: var(--s4); }
-#fcStage .card > .row:last-child { margin-bottom: var(--s4); }
 #fcStage .row > input[type="text"],
 #fcStage .row > input[type="password"],
 #fcStage .row > select {
   flex: 0 1 auto;
+  min-width: 210px;
   height: 34px;
   margin: 0;
 }
+#fcStage input[type="text"],
+#fcStage input[type="password"] {
+  min-width: 210px;
+  height: 34px;
+  margin: 0;
+}
+#fcStage select {
+  height: 34px;
+  margin: 0;
+}
+#fcStage h3 { margin: 0; }
+#fcStage p.hint { margin: 0; }
 #fcStage label {
   display: inline-flex;
   align-items: center;
