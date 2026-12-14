@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -17,7 +18,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -33,6 +33,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -226,48 +228,160 @@ private fun sendExtensionAction(
 }
 
 @Composable
-internal fun CompanionExtensionCards(connection: ChatConnection) {
+internal fun CompanionExtensionsPage(
+    connection: ChatConnection?,
+    openSettings: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
     var cards by remember(connection) { mutableStateOf<List<ExtensionCardSummary>>(emptyList()) }
-    var activeCard by remember(connection) { mutableStateOf<ExtensionCardSummary?>(null) }
+    var listState by remember(connection) { mutableStateOf(if (connection == null) "unpaired" else "loading") }
+    var listSeq by remember(connection) { mutableIntStateOf(0) }
+    var refreshEpoch by remember(connection) { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(connection) {
-        cards = try {
-            withContext(Dispatchers.IO) { fetchExtensionCardList(connection) }
+    suspend fun loadList() {
+        if (connection == null) {
+            cards = emptyList()
+            listState = "unpaired"
+            return
+        }
+        val seq = ++listSeq
+        if (cards.isEmpty()) listState = "loading"
+        try {
+            val loaded = withContext(Dispatchers.IO) { fetchExtensionCardList(connection) }
+            if (seq == listSeq) {
+                cards = loaded
+                listState = if (loaded.isEmpty()) "empty" else "ready"
+            }
         } catch (error: CancellationException) {
             throw error
+        } catch (error: ChatConnection.Failure) {
+            if (seq == listSeq) {
+                listState = if (error.code == 401 || error.code == 403) "denied" else "error"
+            }
         } catch (_: Exception) {
-            emptyList()
+            if (seq == listSeq) listState = "error"
         }
     }
 
-    val colors = MaterialTheme.colorScheme
-    cards.forEach { card ->
-        HorizontalDivider(color = colors.outlineVariant)
-        MonitorRow(card.title, card.subtitle.ifEmpty { "打开扩展控制面板" }) {
-            RowActionButton(label = "管理", onClick = { activeCard = card })
-        }
-    }
+    LaunchedEffect(connection) { loadList() }
 
-    val current = activeCard
-    if (current != null) {
-        ExtensionCardDialog(connection = connection, summary = current) {
-            activeCard = null
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "功能中心",
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = colors.onSurface,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    "实时查看与快捷控制服务端挂载的扩展功能。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            if (connection != null) {
+                RowActionButton(
+                    label = "刷新",
+                    onClick = {
+                        refreshEpoch++
+                        scope.launch { loadList() }
+                    },
+                )
+            }
+        }
+
+        when (listState) {
+            "unpaired" -> CompanionSection("尚未连接") {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "请先完成设备配对，配对后服务端挂载的扩展控制卡片会自动显示在这里。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                    FormActionButton(
+                        label = "前往连接设置",
+                        onClick = openSettings,
+                        primary = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            "loading" -> CompanionSection("加载中") {
+                Row(
+                    Modifier.padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text("正在拉取服务端扩展卡片…", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            "denied" -> CompanionSection("无访问权限") {
+                Text(
+                    "当前设备授权已失效或非拥有者设备，请重新配对。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.error,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+            "error" -> CompanionSection("暂时无法获取扩展列表") {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "网络连接异常或服务端暂时不可达，请稍后重试。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                    FormActionButton(
+                        label = "重试",
+                        onClick = { scope.launch { loadList() } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            "empty" -> CompanionSection("暂无已挂载扩展") {
+                Text(
+                    "服务端当前未启用任何扩展卡片；配置好扩展后点右上角「刷新」即可自动出现。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+            else -> {
+                if (connection != null) {
+                    cards.forEach { summary ->
+                        InlineExtensionCard(
+                            connection = connection,
+                            summary = summary,
+                            refreshEpoch = refreshEpoch,
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ExtensionCardDialog(
+private fun InlineExtensionCard(
     connection: ChatConnection,
     summary: ExtensionCardSummary,
-    dismiss: () -> Unit,
+    refreshEpoch: Int,
 ) {
-    var view by remember(summary.id) { mutableStateOf(ExtensionCardDetail("loading")) }
-    var actionBusy by remember(summary.id) { mutableStateOf(false) }
-    var refreshing by remember(summary.id) { mutableStateOf(false) }
-    var reqSeq by remember(summary.id) { mutableIntStateOf(0) }
-    var actionNotice by remember(summary.id) { mutableStateOf("") }
-    var pendingConfirm by remember(summary.id) { mutableStateOf<ExtensionActionButton?>(null) }
+    var view by remember(connection, summary.id) { mutableStateOf(ExtensionCardDetail("loading")) }
+    var actionBusy by remember(connection, summary.id) { mutableStateOf(false) }
+    var refreshing by remember(connection, summary.id) { mutableStateOf(false) }
+    var reqSeq by remember(connection, summary.id) { mutableIntStateOf(0) }
+    var actionNotice by remember(connection, summary.id) { mutableStateOf("") }
+    var pendingConfirm by remember(connection, summary.id) { mutableStateOf<ExtensionActionButton?>(null) }
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -281,7 +395,6 @@ private fun ExtensionCardDialog(
             throw error
         } catch (error: ChatConnection.Failure) {
             if (seq == reqSeq) {
-                // 401/403 即使在静默轮询中也立刻退回 denied 并中止轮询，避免撤权后残留可操作界面
                 if (error.code == 401 || error.code == 403) {
                     view = ExtensionCardDetail("denied")
                 } else if (!silent || view.state == "loading") {
@@ -307,7 +420,6 @@ private fun ExtensionCardDialog(
                 sendExtensionAction(connection, summary.id, actionId, payload)
             }
             actionNotice = deliveredNotice
-            // 独立刷新：即便刷新网络抖动也保留已送达的动作结果提示
             refresh(silent = false)
         } catch (error: CancellationException) {
             throw error
@@ -333,9 +445,9 @@ private fun ExtensionCardDialog(
         }
     }
 
-    LaunchedEffect(connection, summary.id) { refresh() }
+    LaunchedEffect(connection, summary.id, refreshEpoch) { refresh() }
 
-    // 仅在弹窗打开、应用处于前台且存在运行中任务时每 5 秒静默刷新，后台自动暂停、回前台立即刷新
+    // 仅在页面可见、应用处于前台且存在运行中任务时每 5 秒静默刷新，后台自动暂停
     LaunchedEffect(lifecycleOwner, view.reachable, view.activeRunning) {
         if (!view.reachable || !view.activeRunning) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -347,179 +459,189 @@ private fun ExtensionCardDialog(
     }
 
     val controlsEnabled = !actionBusy && view.reachable && view.state == "ready"
+    val colors = MaterialTheme.colorScheme
 
-    AlertDialog(
-        onDismissRequest = { if (!actionBusy) dismiss() },
-        title = {
+    CompanionSection(summary.title) {
+        Column(
+            Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(summary.title, style = MaterialTheme.typography.titleMedium)
-                if (refreshing || actionBusy) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Text(
+                    summary.subtitle.ifEmpty { summary.id },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (refreshing || actionBusy) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    }
+                    TextButton(
+                        onClick = { scope.launch { refresh() } },
+                        enabled = !actionBusy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text("刷新")
+                    }
                 }
             }
-        },
-        text = {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                when (view.state) {
-                    "loading" -> Text("正在读取状态…")
-                    "denied" -> Text("此设备无权访问该扩展功能。")
-                    "unconfigured" -> Text("该扩展尚未配置或服务未启用。")
-                    "offline" -> Text(view.error.ifEmpty { "暂时无法连接扩展服务，请稍后重试。" })
-                    else -> {
-                        if (view.summaryLines.isNotEmpty()) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    view.summaryLines.forEachIndexed { idx, line ->
-                                        Text(
-                                            line,
-                                            style = if (idx == 0) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
-                                            fontWeight = if (idx == 0) FontWeight.Medium else FontWeight.Normal,
-                                            color = if (idx == 0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                        }
 
-                        if (view.bannerLines.isNotEmpty()) {
-                            val bg = when (view.bannerTone) {
-                                "success" -> MaterialTheme.colorScheme.tertiaryContainer
-                                "failed" -> MaterialTheme.colorScheme.errorContainer
-                                else -> MaterialTheme.colorScheme.secondaryContainer
-                            }
-                            val fg = when (view.bannerTone) {
-                                "success" -> MaterialTheme.colorScheme.onTertiaryContainer
-                                "failed" -> MaterialTheme.colorScheme.onErrorContainer
-                                else -> MaterialTheme.colorScheme.onSecondaryContainer
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = bg,
-                                modifier = Modifier.fillMaxWidth(),
+            when (view.state) {
+                "loading" -> Text("正在读取状态…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                "denied" -> Text("此设备无权访问该扩展功能。", style = MaterialTheme.typography.bodySmall, color = colors.error)
+                "unconfigured" -> Text("该扩展尚未配置或服务未启用。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                "offline" -> Text(
+                    view.error.ifEmpty { "暂时无法连接扩展服务，请稍后重试。" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                else -> {
+                    if (view.summaryLines.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Column(
-                                    Modifier.padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    view.bannerLines.forEach { line ->
-                                        Text(line, style = MaterialTheme.typography.bodySmall, color = fg)
-                                    }
-                                }
-                            }
-                        }
-
-                        view.chipGroups.forEach { group ->
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (group.title.isNotEmpty()) {
+                                view.summaryLines.forEachIndexed { idx, line ->
                                     Text(
-                                        group.title,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        line,
+                                        style = if (idx == 0) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (idx == 0) FontWeight.Medium else FontWeight.Normal,
+                                        color = if (idx == 0) colors.onSurface else colors.onSurfaceVariant,
                                     )
                                 }
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    contentPadding = PaddingValues(vertical = 2.dp),
-                                ) {
-                                    items(group.items, key = { "${group.action}:${it.value}" }) { item ->
-                                        FilterChip(
-                                            selected = item.value == group.selected,
-                                            enabled = controlsEnabled && group.enabled,
-                                            onClick = {
-                                                scope.launch {
-                                                    trigger(group.action, JSONObject().put(group.paramKey, item.value))
-                                                }
-                                            },
-                                            label = {
-                                                Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            },
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
-                }
 
-                if (actionNotice.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            actionNotice,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                }
-
-                if (view.reachable) {
-                    view.actionRows.forEach { row ->
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    if (view.bannerLines.isNotEmpty()) {
+                        val bg = when (view.bannerTone) {
+                            "success" -> colors.tertiaryContainer
+                            "failed" -> colors.errorContainer
+                            else -> colors.secondaryContainer
+                        }
+                        val fg = when (view.bannerTone) {
+                            "success" -> colors.onTertiaryContainer
+                            "failed" -> colors.onErrorContainer
+                            else -> colors.onSecondaryContainer
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = bg,
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            row.forEach { btn ->
-                                val enabled = controlsEnabled && btn.enabled
-                                val onPress: () -> Unit = {
-                                    if (btn.confirm != null) {
-                                        pendingConfirm = btn
-                                    } else {
-                                        scope.launch { trigger(btn.id, btn.payload) }
-                                    }
+                            Column(
+                                Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                view.bannerLines.forEach { line ->
+                                    Text(line, style = MaterialTheme.typography.bodySmall, color = fg)
                                 }
-                                if (btn.style == "primary") {
-                                    Button(
-                                        onClick = onPress,
-                                        enabled = enabled,
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                    ) {
-                                        Text(btn.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = onPress,
-                                        enabled = enabled,
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                    ) {
-                                        Text(btn.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
+                            }
+                        }
+                    }
+
+                    view.chipGroups.forEach { group ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (group.title.isNotEmpty()) {
+                                Text(
+                                    group.title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                contentPadding = PaddingValues(vertical = 2.dp),
+                            ) {
+                                items(group.items, key = { "${group.action}:${it.value}" }) { item ->
+                                    FilterChip(
+                                        selected = item.value == group.selected,
+                                        enabled = controlsEnabled && group.enabled,
+                                        onClick = {
+                                            scope.launch {
+                                                trigger(group.action, JSONObject().put(group.paramKey, item.value))
+                                            }
+                                        },
+                                        label = {
+                                            Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        },
+                                    )
                                 }
                             }
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { scope.launch { refresh() } }, enabled = !actionBusy) {
-                Text("刷新")
+
+            if (actionNotice.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        actionNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = dismiss, enabled = !actionBusy) {
-                Text("关闭")
+
+            if (view.actionRows.isNotEmpty() && (view.reachable || view.state == "offline")) {
+                view.actionRows.forEach { row ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        row.forEach { btn ->
+                            val enabled = !actionBusy && btn.enabled && (view.reachable || view.state == "offline")
+                            val onPress: () -> Unit = {
+                                if (btn.confirm != null) {
+                                    pendingConfirm = btn
+                                } else {
+                                    scope.launch { trigger(btn.id, btn.payload) }
+                                }
+                            }
+                            if (btn.style == "primary") {
+                                Button(
+                                    onClick = onPress,
+                                    enabled = enabled,
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Text(btn.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onPress,
+                                    enabled = enabled,
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Text(btn.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        },
-    )
+        }
+    }
 
     val confirmBtn = pendingConfirm
     if (confirmBtn != null && confirmBtn.confirm != null) {

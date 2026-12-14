@@ -610,6 +610,10 @@ class ComposeActivity : ComponentActivity() {
                                                 ::openUsage, ::openNotifications,
                                             )
                                         }
+                                        Destination.Extensions -> CompanionExtensionsPage(
+                                            connection = chat.connection,
+                                            openSettings = openSettings,
+                                        )
                                         Destination.Settings -> CompanionSettingsPage(
                                             state = chat,
                                             origin = origin,
@@ -684,6 +688,7 @@ private enum class Destination(val label: String, val symbol: CompanionSymbol, v
     Study("专注", CompanionSymbol.Study),
     Reminders("提醒", CompanionSymbol.Bell),
     UsageReports("用机报告", CompanionSymbol.Study),
+    Extensions("功能中心", CompanionSymbol.Pulse),
     Settings("连接设置", CompanionSymbol.Settings),
     Bedtime("睡觉提醒", CompanionSymbol.Bedtime, inDrawer = false),
     MailAlerts("163 新邮件", CompanionSymbol.Bell, inDrawer = false),
