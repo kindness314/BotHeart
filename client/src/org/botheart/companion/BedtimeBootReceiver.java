@@ -12,6 +12,7 @@ public final class BedtimeBootReceiver extends BroadcastReceiver {
             FocusService.channels(context);
             FocusService.restoreBedtime(context, false);
             FocusService.restoreStudy(context, false);
+            FocusService.restoreKeepAlive(context, false);
             MonitorWatchdogJob.update(context);
             MailAlertJob.restore(context);
         }

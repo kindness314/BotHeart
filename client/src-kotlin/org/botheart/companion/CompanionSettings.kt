@@ -43,6 +43,10 @@ internal data class CompanionPermissions(
     val usage: Boolean = false,
     val studyNotifications: Boolean = false,
     val bedtimeNotifications: Boolean = false,
+    val batteryUnrestricted: Boolean = false,
+    val keepAliveEnabled: Boolean = false,
+    val keepAliveLive: Boolean = false,
+    val keepAliveStatus: String = FocusStore.IDLE,
 )
 
 @Composable
@@ -53,6 +57,8 @@ internal fun CompanionSettingsPage(
     saveOrigin: (String) -> Boolean,
     openUsage: () -> Unit,
     openNotifications: () -> Unit,
+    toggleKeepAlive: (Boolean) -> Unit,
+    openBatteryOptimization: () -> Unit,
     revoke: () -> Unit,
     endCheck: () -> Unit,
     goToChat: () -> Unit,
@@ -110,6 +116,29 @@ internal fun CompanionSettingsPage(
                     )
                 }
             }
+        }
+        CompanionSection("后台守护") {
+            val keepAliveDetail = when {
+                permissions.keepAliveEnabled && permissions.keepAliveLive -> "前台服务运行中 · 看门狗与开机自愈已联动"
+                permissions.keepAliveEnabled && permissions.keepAliveStatus == FocusStore.PERMISSION -> "缺少通知权限，请先开启通知后自动恢复"
+                permissions.keepAliveEnabled -> "已开启 · 等待前台服务就绪"
+                else -> "已关闭 · 开启后常驻前台防杀后台"
+            }
+            SettingsRow(
+                title = "常驻后台守护",
+                detail = keepAliveDetail,
+                symbol = CompanionSymbol.Pulse,
+                actionLabel = if (permissions.keepAliveEnabled) "关闭" else "开启",
+                action = { toggleKeepAlive(!permissions.keepAliveEnabled) },
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "电池优化白名单",
+                detail = if (permissions.batteryUnrestricted) "已放行（后台运行无限制）" else "未放行（建议放行防系统杀后台）",
+                symbol = CompanionSymbol.Lock,
+                actionLabel = if (permissions.batteryUnrestricted) "查看" else "放行",
+                action = openBatteryOptimization,
+            )
         }
         CompanionSection("本机权限") {
             SettingsRow(

@@ -683,11 +683,20 @@ class AgentOrchestrator:
                     await receipt.record('accepted')
             _, _, emo_key = await self._resolve_owner_private_channels(msg, person)
             await self.emotion.observe(text, is_user=True, channel_key=emo_key)
-            result = (
-            await self._generate_reply(msg, person, on_chunk=on_chunk)
-            if on_chunk is not None
-            else await self._generate_reply(msg, person)
-        )
+            cmd_handled = False
+            cmd_reply = ""
+            if text.strip().startswith("/") and hasattr(self.plugins, "dispatch_companion_command"):
+                cmd_handled, cmd_reply = await self.plugins.dispatch_companion_command(msg)
+            if cmd_handled:
+                if on_chunk is not None and cmd_reply:
+                    await on_chunk("replace", cmd_reply)
+                result = AgentResult(text=cmd_reply)
+            else:
+                result = (
+                    await self._generate_reply(msg, person, on_chunk=on_chunk)
+                    if on_chunk is not None
+                    else await self._generate_reply(msg, person)
+                )
             if result.text and not isinstance(result, _SystemNotice):
                 reply_msg = ChatMessage(
                     platform=Platform.COMPANION, channel=channel, sender_id="self",
@@ -699,7 +708,9 @@ class AgentOrchestrator:
                         if receipt is not None:
                             await receipt.record('completed')
                         return ''
-                    await self._save_history(reply_msg, "assistant", plugin_derived=bool(result.tool_calls))
+                    await self._save_history(
+                        reply_msg, "assistant", plugin_derived=bool(cmd_handled or result.tool_calls),
+                    )
                     if receipt is not None:
                         await receipt.record('completed')
             elif not await self._reply_current(msg):

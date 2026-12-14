@@ -685,11 +685,6 @@ public final class ChatSession {
             changed();
             return;
         }
-        if (text.startsWith("/")) {
-            status = "请输入私聊正文。App 不执行 QQ 斜杠命令。";
-            changed();
-            return;
-        }
         var current = connection;
         final int gen = sessionGeneration;
         String owner = scope;

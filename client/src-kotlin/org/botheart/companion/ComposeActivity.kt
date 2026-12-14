@@ -124,6 +124,7 @@ class ComposeActivity : ComponentActivity() {
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         FocusService.reconcile(this)
         readPermissions()
+        window.decorView.postDelayed({ readPermissions() }, 350L)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -172,6 +173,7 @@ class ComposeActivity : ComponentActivity() {
         session.refreshIfStale(15_000L)
         FocusService.reconcile(this)
         readPermissions()
+        window.decorView.postDelayed({ readPermissions() }, 350L)
     }
 
     override fun onPause() {
@@ -442,11 +444,48 @@ class ComposeActivity : ComponentActivity() {
     }
 
     private fun readPermissions() {
+        val store = FocusStore(this)
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        val batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(packageName) == true
         permissions = CompanionPermissions(
             usage = AndroidUsage(this).allowed(),
             studyNotifications = FocusService.notificationsAllowed(this),
             bedtimeNotifications = FocusService.notificationsAllowed(this, true),
+            batteryUnrestricted = batteryUnrestricted,
+            keepAliveEnabled = store.keepAliveEnabled(),
+            keepAliveLive = FocusService.isKeepAliveLive(),
+            keepAliveStatus = store.keepAliveStatus(),
         )
+    }
+
+    private fun toggleKeepAlive(enable: Boolean) {
+        if (enable) {
+            if (!FocusService.keepAliveReady(this)) {
+                openNotifications()
+                attachmentNotice("请先允许 BotHeart 通知权限，再开启后台守护。")
+                readPermissions()
+                return
+            }
+            if (!FocusService.enableKeepAlive(this)) {
+                attachmentNotice("系统暂时阻止了后台守护启动，请重试。")
+            }
+        } else {
+            FocusService.disableKeepAlive(this)
+        }
+        readPermissions()
+        window.decorView.postDelayed({ readPermissions() }, 350L)
+    }
+
+    private fun openBatteryOptimization() {
+        val pkgUri = android.net.Uri.parse("package:$packageName")
+        val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri)
+        val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (pm?.isIgnoringBatteryOptimizations(packageName) == true) {
+            openPermissionSettings(this, fallbackIntent, Intent(Settings.ACTION_SETTINGS))
+        } else {
+            openPermissionSettings(this, requestIntent, fallbackIntent)
+        }
     }
 
     private fun openUsage() {
@@ -621,6 +660,8 @@ class ComposeActivity : ComponentActivity() {
                                             saveOrigin = ::saveOrigin,
                                             openUsage = ::openUsage,
                                             openNotifications = ::openNotifications,
+                                            toggleKeepAlive = ::toggleKeepAlive,
+                                            openBatteryOptimization = ::openBatteryOptimization,
                                             revoke = { confirmation = DestructiveAction.Revoke },
                                             endCheck = { confirmation = DestructiveAction.EndCheck },
                                             goToChat = { navigate(Destination.Chat) },

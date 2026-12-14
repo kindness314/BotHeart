@@ -22,7 +22,7 @@ from botheart.core.bus import EVENT_PLUGIN_LOADED, EVENT_PLUGIN_UNLOADED, EventB
 from botheart.core.tool_policy import parse_tool_arguments
 from botheart.logging import get_logger
 from botheart.guardrails import GuardrailBlocked
-from botheart.schemas.message import ChannelType, ChatMessage, Platform
+from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
 
 from botheart.plugins.base import BotPlugin, Command, PluginContext, Rule, StopProcessing
 from botheart.plugins.session_policy import PluginSessionPolicy
@@ -474,6 +474,56 @@ class PluginLoader:
         if await self._run_rules(msg):
             return True
         return await self._run_commands(msg)
+
+    async def dispatch_companion_command(self, msg: ChatMessage) -> tuple[bool, str]:
+        """在伴侣 App 私聊中执行已注册的斜杠命令并捕获回复正文。
+
+        未命中任何已知命令时返回 (False, "")，让诸如路径文本 /etc/hosts 继续作为普通私聊交由模型处理。
+        命中命令但无权限/被禁用时明确消费并返回提示文案，不落回模型。
+        """
+        text = msg.raw_text.strip()
+        if not text.startswith("/"):
+            return False, ""
+        parts = text[1:].split(maxsplit=1)
+        if not parts:
+            return False, ""
+        token, args = parts[0], (parts[1] if len(parts) > 1 else "")
+        found = self._find_command(token)
+        if found is None:
+            return False, ""
+        plugin_name, cmd, prefix_args = found
+        if not self.is_allowed(plugin_name, msg.channel.key()):
+            return True, f"插件 {plugin_name} 在当前会话不可用。"
+        if prefix_args:
+            args = f"{prefix_args} {args}".strip()
+        if cmd.permission == "owner" and not await self._is_owner(msg):
+            return True, "这条命令仅拥有者（管理员）可执行。"
+        ctx = self._build_ctx(plugin_name, msg)
+        captured: list[str] = []
+        if ctx is not None:
+            orig_send_text = ctx.send_text
+
+            async def _companion_send_text(channel: ChatChannel, reply_text: str, *, record_history: bool = True) -> None:
+                if channel.key() == msg.channel.key() or channel.platform == Platform.COMPANION:
+                    if reply_text:
+                        captured.append(str(reply_text))
+                    return
+                await orig_send_text(channel, reply_text, record_history=record_history)
+
+            ctx.send_text = _companion_send_text
+        try:
+            result = await cmd.fn(ctx, msg, args)
+            if isinstance(result, str) and result.strip():
+                captured.append(result.strip())
+        except StopProcessing:
+            pass
+        except GuardrailBlocked:
+            raise
+        except Exception:
+            log.exception("伴侣端插件命令执行异常: /%s", cmd.name)
+            captured.append(f"命令 /{cmd.name} 执行失败，请稍后重试。")
+        reply_text = "\n\n".join(part for part in captured if part).strip()
+        return True, (reply_text or f"命令 /{cmd.name} 已执行。")
 
     async def _run_rules(self, msg: ChatMessage) -> bool:
         """按 priority 从高到低执行规则；返回 str 则发送并停止。"""

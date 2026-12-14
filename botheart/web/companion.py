@@ -1029,7 +1029,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         if len(body.text) > limit:
             raise HTTPException(422, f'消息不得超过 {limit} 个字符。')
         ids = body.attachments
-        if (not text and not ids) or text.startswith('/'):
+        if not text and not ids:
             raise HTTPException(422, '请输入私聊正文或添加附件。')
         if ids and (body.request_id is None or len(set(ids)) != len(ids)):
             raise HTTPException(422, '附件消息需要请求编号和不重复的附件。')

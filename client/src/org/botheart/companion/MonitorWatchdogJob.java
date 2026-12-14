@@ -22,7 +22,7 @@ public final class MonitorWatchdogJob extends JobService {
         if (!unlocked(context)) return;
         var store = new FocusStore(context);
         var scheduler = context.getSystemService(JobScheduler.class);
-        if (!store.bedtimeEnabled() && !studyInProgress(store)) {
+        if (!store.bedtimeEnabled() && !studyInProgress(store) && !store.keepAliveEnabled()) {
             if (scheduler.getPendingJob(JOB) != null) scheduler.cancel(JOB);
             clearNotice(context, store);
         } else if (scheduler.getPendingJob(JOB) == null) {
@@ -50,8 +50,9 @@ public final class MonitorWatchdogJob extends JobService {
         if (!unlocked(this)) return false;
         FocusService.restoreBedtime(this, false);
         FocusService.restoreStudy(this, false);
+        FocusService.restoreKeepAlive(this, false);
         var store = new FocusStore(this);
-        if (!store.bedtimeEnabled() && !studyInProgress(store)) {
+        if (!store.bedtimeEnabled() && !studyInProgress(store) && !store.keepAliveEnabled()) {
             update(this);
             return false;
         }

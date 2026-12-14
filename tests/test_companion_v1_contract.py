@@ -212,3 +212,28 @@ async def test_companion_v1_core_endpoints_contract_frozen(companion_v1_app):
         bedtime = await client.get("/companion/v1/bedtime-presence", headers=hdr)
         assert bedtime.status_code == 200 and isinstance(bedtime.json(), dict)
         assert bedtime.headers.get("cache-control") == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_companion_v1_slash_command_dispatch_and_fallback(companion_v1_app, monkeypatch):
+    """App 端允许发送 / 开头消息：命中插件命令则执行并回显结果，未命中则作为普通私聊交给模型。"""
+    monkeypatch.setattr(settings, "rate_cool_down_s", 0.0)
+    db = companion_v1_app.state.ctx.db
+    async with AsyncClient(transport=ASGITransport(app=companion_v1_app), base_url="http://test") as client:
+        tok, _ = await _pair_device(client, db, "qq", "owner-001", "OwnerSlash")
+        hdr = {"Authorization": f"Bearer {tok}"}
+
+        # 1. 空消息无附件仍返回 422
+        empty = await client.post("/companion/v1/chat", headers=hdr, json={"text": "   "})
+        assert empty.status_code == 422
+
+        # 2. 命中内置 /help 命令（通过插件命令分发并直接返回帮助内容）
+        help_resp = await client.post("/companion/v1/chat", headers=hdr, json={"text": "/help"})
+        assert help_resp.status_code == 200
+        help_reply = help_resp.json().get("reply") or ""
+        assert help_reply and ("/" in help_reply or "命令" in help_reply or "帮助" in help_reply)
+
+        # 3. 未命中任何命令的 / 开头普通文本（例如路径）回落到正常聊天而不报 422
+        path_resp = await client.post("/companion/v1/chat", headers=hdr, json={"text": "/etc/hosts 里有什么"})
+        assert path_resp.status_code == 200
+        assert isinstance(path_resp.json().get("reply"), str) and path_resp.json()["reply"]

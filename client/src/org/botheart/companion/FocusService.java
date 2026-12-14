@@ -37,17 +37,18 @@ public final class FocusService extends Service {
     private static final String MONITOR = "focus_monitor";
     static final String ALERT = "focus_alert";
     private static final String START = "start_focus";
-    private static final String STOP_MANUAL = "stop_focus", STOP_STUDY = "stop_study", STOP_BEDTIME = "stop_bedtime";
+    private static final String STOP_MANUAL = "stop_focus", STOP_STUDY = "stop_study",
+            STOP_BEDTIME = "stop_bedtime", STOP_KEEP_ALIVE = "stop_keep_alive";
     private static final String ACK_BEDTIME = "ack_bedtime";
     private static final String CONFIRM_BEDTIME_IDLE = "confirm_bedtime_idle";
     private static final int IDLE_CONFIRM_REQ = 741;
     private static final String BEDTIME_TITLE = "该休息了";
     private static final long BEDTIME_REPEAT_MILLIS = 60_000L;
     private static final int RUNNING_ID = 1, ALERT_ID = 2, STUDY_ALERT_ID = 3, BEDTIME_ALERT_ID = 4;
-    private static final int MANUAL = 1, STUDY = 2, BEDTIME = 4;
+    private static final int MANUAL = 1, STUDY = 2, BEDTIME = 4, KEEP_ALIVE = 8;
     private static final long POLL_MILLIS = 10_000, USAGE_EVENT_DELAY = 2_000;
     // These flags belong to the app main thread and exist only until Android delivers onStartCommand.
-    private static boolean manualQueued, studyQueued, bedtimeQueued;
+    private static boolean manualQueued, studyQueued, bedtimeQueued, keepAliveQueued;
     private static FocusService live;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -270,18 +271,60 @@ public final class FocusService extends Service {
         MonitorWatchdogJob.update(context);
     }
 
+    static boolean keepAliveReady(Context context) {
+        channels(context);
+        var manager = context.getSystemService(NotificationManager.class);
+        return manager.areNotificationsEnabled() && channelEnabled(manager, MONITOR);
+    }
+
+    static boolean isKeepAliveLive() {
+        return live != null && live.hasMode(KEEP_ALIVE);
+    }
+
+    static boolean enableKeepAlive(Context context) {
+        if (!keepAliveReady(context) || !submit(context)) return false;
+        keepAliveQueued = true;
+        new FocusStore(context).setKeepAliveEnabled(true);
+        MonitorWatchdogJob.update(context);
+        return true;
+    }
+
+    static void disableKeepAlive(Context context) {
+        keepAliveQueued = false;
+        new FocusStore(context).setKeepAliveEnabled(false);
+        if (live != null) live.poll();
+        MonitorWatchdogJob.update(context);
+    }
+
+    static void restoreKeepAlive(Context context, boolean foreground) {
+        if (!context.getSystemService(UserManager.class).isUserUnlocked()) return;
+        var store = new FocusStore(context);
+        if (!store.keepAliveEnabled() || keepAliveQueued || (live != null && live.hasMode(KEEP_ALIVE))) return;
+        if (!keepAliveReady(context)) {
+            store.keepAliveStatus(FocusStore.PERMISSION);
+        } else if (submit(context)) {
+            keepAliveQueued = true;
+            store.keepAliveStatus(FocusStore.PENDING);
+        } else if (foreground) {
+            store.keepAliveStatus(FocusStore.INTERRUPTED);
+        }
+    }
+
     static void reconcile(Context context) {
         var store = new FocusStore(context);
         reconcileInactive(context, store, System.currentTimeMillis());
         if (live != null) live.poll();
         restoreBedtime(context, true);
         restoreStudy(context, true);
+        restoreKeepAlive(context, true);
         MonitorWatchdogJob.update(context);
     }
 
     static String recoverySection(FocusStore store, boolean alreadyNotified) {
-        return MonitorRecovery.noticeSection(store.bedtimeEnabled(), MonitorWatchdogJob.studyInProgress(store),
-                live != null && live.hasMode(BEDTIME), live != null && live.hasMode(STUDY), alreadyNotified);
+        return MonitorRecovery.noticeSection(
+                store.bedtimeEnabled(), MonitorWatchdogJob.studyInProgress(store), store.keepAliveEnabled(),
+                live != null && live.hasMode(BEDTIME), live != null && live.hasMode(STUDY),
+                live != null && live.hasMode(KEEP_ALIVE), alreadyNotified);
     }
 
     private static void markStudyEndedWithSync(Context context, FocusStore store) {
@@ -338,6 +381,10 @@ public final class FocusService extends Service {
                 cancelIdleConfirmation();
                 BedtimePresenceReporter.reportDisabled(this, store.bedtimeStart(), store.bedtimeEnd());
                 MonitorWatchdogJob.update(this);
+            } else if (STOP_KEEP_ALIVE.equals(action)) {
+                keepAliveQueued = false;
+                store.setKeepAliveEnabled(false);
+                MonitorWatchdogJob.update(this);
             } else if (CONFIRM_BEDTIME_IDLE.equals(action)) {
                 reportBedtimePresence(System.currentTimeMillis(), true);
             } else if (ACK_BEDTIME.equals(action) && pendingBedtimeId != null
@@ -346,7 +393,7 @@ public final class FocusService extends Service {
             }
         }
         poll();
-        return hasMode(BEDTIME) || hasMode(STUDY) ? START_STICKY : START_NOT_STICKY;
+        return hasMode(BEDTIME) || hasMode(STUDY) || hasMode(KEEP_ALIVE) ? START_STICKY : START_NOT_STICKY;
     }
 
     private boolean hasMode(int mode) { return (foregroundModes & mode) != 0; }
@@ -383,10 +430,16 @@ public final class FocusService extends Service {
         }
         boolean bedtimeEnabled = store.bedtimeEnabled();
         if (bedtimeEnabled && !bedtimeReady) store.bedtimeStatus(FocusStore.PERMISSION);
+        boolean keepAliveEnabled = store.keepAliveEnabled();
+        boolean keepAliveReady = notifications;
+        if (keepAliveEnabled && !keepAliveReady) store.keepAliveStatus(FocusStore.PERMISSION);
 
-        int modes = (manual == null ? 0 : MANUAL) | (study == null ? 0 : STUDY) | (bedtimeEnabled && bedtimeReady ? BEDTIME : 0);
+        int modes = (manual == null ? 0 : MANUAL)
+                | (study == null ? 0 : STUDY)
+                | (bedtimeEnabled && bedtimeReady ? BEDTIME : 0)
+                | (keepAliveEnabled && keepAliveReady ? KEEP_ALIVE : 0);
         boolean studyChanged = studyQueued && study != null;
-        manualQueued = studyQueued = bedtimeQueued = false;
+        manualQueued = studyQueued = bedtimeQueued = keepAliveQueued = false;
         if (modes == 0) {
             shutdown();
             return;
@@ -398,6 +451,7 @@ public final class FocusService extends Service {
                 if (manual != null) finishManual(FocusStore.INTERRUPTED);
                 if (study != null && FocusStore.PENDING.equals(store.studyStatus())) finishStudy(FocusStore.INTERRUPTED);
                 if (hasMode(BEDTIME) || (modes & BEDTIME) != 0) store.bedtimeStatus(FocusStore.INTERRUPTED);
+                if (hasMode(KEEP_ALIVE) || (modes & KEEP_ALIVE) != 0) store.keepAliveStatus(FocusStore.INTERRUPTED);
                 shutdown();
                 return;
             }
@@ -407,6 +461,7 @@ public final class FocusService extends Service {
         live = this;
         if (manual != null && FocusStore.PENDING.equals(store.status())) store.finish(FocusStore.ACTIVE);
         if (study != null && FocusStore.PENDING.equals(store.studyStatus())) store.finishStudy(FocusStore.ACTIVE);
+        if (hasMode(KEEP_ALIVE)) store.keepAliveStatus(FocusStore.ACTIVE);
         if (hasMode(BEDTIME)) {
             var period = store.bedtimeWindow(now);
             String status = now < period.start() ? FocusStore.WAITING : FocusStore.ACTIVE;
@@ -421,16 +476,19 @@ public final class FocusService extends Service {
     }
 
     private Notification runningNotification(int modes) {
-        var labels = new ArrayList<String>(3);
+        var labels = new ArrayList<String>(4);
         if ((modes & STUDY) != 0) labels.add("复习监测至 " + formatDate(store.studyEnd()));
         if ((modes & BEDTIME) != 0) labels.add("睡前提醒已开启");
         if ((modes & MANUAL) != 0) labels.add("考前提醒至 " + formatDate(store.exam()));
+        if ((modes & KEEP_ALIVE) != 0) labels.add("后台守护已开启");
         String text = String.join(" · ", labels);
-        var notice = notification(MONITOR, "BotHeart 正在本机监测", text, "").setOngoing(true)
+        String title = modes == KEEP_ALIVE ? "BotHeart 后台守护运行中" : "BotHeart 正在本机监测";
+        var notice = notification(MONITOR, title, text, modes == KEEP_ALIVE ? "settings" : "").setOngoing(true)
                 .setStyle(new Notification.BigTextStyle().bigText(text));
         if ((modes & STUDY) != 0) notice.addAction(stopAction(STOP_STUDY, "停止复习"));
         if ((modes & BEDTIME) != 0) notice.addAction(stopAction(STOP_BEDTIME, "关闭睡前提醒"));
         if ((modes & MANUAL) != 0) notice.addAction(stopAction(STOP_MANUAL, "停止考前模式"));
+        if ((modes & KEEP_ALIVE) != 0 && modes == KEEP_ALIVE) notice.addAction(stopAction(STOP_KEEP_ALIVE, "关闭后台守护"));
         return notice.build();
     }
 
@@ -800,6 +858,7 @@ public final class FocusService extends Service {
             live = null;
             if (manual != null && inProgress(store.status())) finishManual(FocusStore.INTERRUPTED);
             if (hasMode(BEDTIME) && store.bedtimeEnabled()) store.bedtimeStatus(FocusStore.INTERRUPTED);
+            if (hasMode(KEEP_ALIVE) && store.keepAliveEnabled()) store.keepAliveStatus(FocusStore.INTERRUPTED);
         }
         unregisterReceiver(clockChanges);
         main.removeCallbacksAndMessages(null);

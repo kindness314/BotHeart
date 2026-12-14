@@ -189,6 +189,17 @@ public final class FocusStore {
         prefs.edit().putLong("bedtime_presence_last_sync", epochMs).apply();
     }
 
+    boolean keepAliveEnabled() { return prefs.getBoolean("keep_alive_enabled", false); }
+
+    void setKeepAliveEnabled(boolean enabled) {
+        prefs.edit().putBoolean("keep_alive_enabled", enabled)
+                .putString("keep_alive_status", enabled ? PENDING : STOPPED).apply();
+    }
+
+    String keepAliveStatus() { return prefs.getString("keep_alive_status", IDLE); }
+
+    void keepAliveStatus(String status) { prefs.edit().putString("keep_alive_status", status).apply(); }
+
     /** #28：本地快捷动作深链鉴权令牌（小爱捷径 / NFC 携带 ?token= 可免确认直达）。 */
     synchronized String quickActionToken() {
         String existing = prefs.getString("quick_action_token", "");
