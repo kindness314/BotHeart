@@ -806,7 +806,8 @@ h3 {
 
 .card {
   position: relative;
-  padding: 1px;
+  box-sizing: border-box;
+  padding: var(--s4) var(--s5);
   margin-bottom: var(--s4);
   background:
     linear-gradient(-135deg, var(--card-edge) 0 10.6px, transparent 10.6px),
@@ -840,30 +841,12 @@ h3 {
     rgba(22, 26, 32, .72);
 }
 
-/* 卡片内边距：用内层撑开（.card 自身只做 1px 描边） */
-.card > :first-child { margin-top: var(--s4); }
-.card > :last-child { margin-bottom: var(--s4); }
-.card > *:not(h3):not(.grid-2):not(.grid-3):not(.row):not(.filters):not(.table):not(.chips):not(.list-container):not(.chat-messages):not(.log-view) { margin-left: var(--s4); margin-right: var(--s4); }
-.card > h3,
-.card > .grid-2,
-.card > .grid-3,
-.card > .row,
-.card > .filters,
-.card > .chips,
-.card > .hint,
-.card > p,
-.card > .steps,
-.card > .summary,
-.card > .result,
-.card > .bind-row,
-.card > .example-row,
-.card > .profile-summary,
-.card > .table,
-.card > .list-container,
-.card > .plugin-list,
-.card > .chat-box { margin-left: var(--s4); margin-right: var(--s4); }
-
-.card > h3 { margin-top: var(--s4); }
+/* 结构优先盒模型契约：卡片容器独占真实内边距，禁止靠子元素外边距凑留白 */
+.card > :first-child { margin-top: 0; }
+.card > :last-child { margin-bottom: 0; }
+.card > h3:not(:first-child) { margin-top: var(--s4); }
+.card-stack { display: grid; gap: var(--s3); }
+.card-stack > * { margin: 0; }
 
 .card-grid {
   display: grid;
@@ -1076,12 +1059,24 @@ input[type="checkbox"] { width: 15px; height: 15px; margin: 0; flex: 0 0 15px; a
   flex-wrap: wrap;
   margin: var(--s3) 0;
 }
+/* 标题栏、工具条与无堆叠标签行统一垂直居中，防止按钮/输入/复选框错位 */
+.row:not(:has(> label:not(.inline))),
+.row.row-bar,
+.row.row-center {
+  align-items: center;
+}
+.row:not(:has(> label:not(.inline))) > label.inline,
+.row.row-bar > label.inline,
+.row.row-center > label.inline {
+  align-self: center;
+}
+.row:has(> h3) > h3 {
+  margin: 0 auto 0 0;
+}
 
 .row > label { flex: 1; min-width: 160px; margin-top: 0; }
-.row > label.inline { flex: 0 0 auto; }
-.row > label.inline { align-self: flex-end; }
+.row > label.inline { flex: 0 0 auto; align-self: flex-end; }
 #sandboxSettingsFields > label.inline { align-self: end; margin-top: var(--s3); }
-#page-sandbox .card > .row > h3 { margin: 0 auto 0 0; }
 #sandboxRuntime p { margin: var(--s1) 0 var(--s3); overflow-wrap: anywhere; }
 .row > select { width: auto; flex: 1 1 220px; min-width: 0; margin-top: 0; }
 .row > input:not([type="checkbox"]):not([type="file"]) { width: auto; flex: 1 1 80px; min-width: 0; margin-top: 0; }
@@ -1095,18 +1090,17 @@ label > .row > input { width: 0; flex: 1 1 0; }
 
 .filters { display: flex; align-items: flex-end; gap: var(--s3); flex-wrap: wrap; margin: var(--s3) 0; }
 .filters label { flex: 1; min-width: 140px; margin-top: 0; }
-/* 容器本身同时是 .card 与横向/网格布局时，统一由内边距留白，禁止 :first-child/:last-child 边距错位碰框 */
+/* 容器本身同时是 .card 与横向/网格布局时，延续真实内边距并用 gap 统一管理子项间距 */
 .card.filters,
 .card.grid-2,
 .card.grid-3 {
-  padding: calc(var(--s4) + 1px);
   gap: var(--s3) var(--s4);
   margin: 0 0 var(--s4);
 }
 .card.filters > *,
 .card.grid-2 > *,
 .card.grid-3 > * {
-  margin: 0 !important;
+  margin: 0;
 }
 
 /* ---------- 按钮 ---------- */
@@ -1450,6 +1444,8 @@ table.kv td:last-child { font-family: var(--mono); font-size: 12.5px; color: var
   overflow: hidden;
   margin-bottom: var(--s4);
 }
+.card.chat-box > .row { margin: var(--s2) var(--s4); }
+.card.chat-box > .row:has(> .hidden:only-child) { display: none; }
 
 .chat-messages { flex: 1; overflow-y: auto; padding: var(--s4); scrollbar-width: thin; }
 
@@ -1538,6 +1534,8 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 /* ---------- 日志 ---------- */
 
 .log-card { padding: 0; }
+.log-card > .hint { margin: 0; padding: var(--s2) var(--s4); }
+.log-card > .hint:empty { display: none; }
 .log-card > .log-view { border: none; margin: 0; }
 
 .log-view {
@@ -2066,13 +2064,11 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 
 /* ---------- 功能中心与扩展工作台对齐规范 ---------- */
 
-/* 容器真实内边距防线：彻底替代脆弱的 .card > * 伪边距，确保内部任意扩展内容永不顶边或错位 */
+/* 功能中心卡片继承全局 .card 真实内边距，额外开启纵向网格堆叠（父级管 gap，子项无外缘边距） */
 .fc-card,
 .fc-menu-card,
 #fcStage .card,
 #extPanelsHost .card {
-  padding: var(--s4) var(--s5);
-  box-sizing: border-box;
   display: grid;
   gap: var(--s3);
 }
@@ -2080,20 +2076,8 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 .fc-menu-card > *,
 #fcStage .card > *,
 #extPanelsHost .card > * {
-  margin-left: 0 !important;
-  margin-right: 0 !important;
-}
-.fc-card > :first-child,
-.fc-menu-card > :first-child,
-#fcStage .card > :first-child,
-#extPanelsHost .card > :first-child {
-  margin-top: 0 !important;
-}
-.fc-card > :last-child,
-.fc-menu-card > :last-child,
-#fcStage .card > :last-child,
-#extPanelsHost .card > :last-child {
-  margin-bottom: 0 !important;
+  margin-left: 0;
+  margin-right: 0;
 }
 
 .fc-dot {
@@ -2234,17 +2218,20 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 #fcStage .row > select {
   flex: 0 1 auto;
   min-width: 210px;
-  height: 34px;
+  min-height: 36px;
+  height: 36px;
   margin: 0;
 }
 #fcStage input[type="text"],
 #fcStage input[type="password"] {
   min-width: 210px;
-  height: 34px;
+  min-height: 36px;
+  height: 36px;
   margin: 0;
 }
 #fcStage select {
-  height: 34px;
+  min-height: 36px;
+  height: 36px;
   margin: 0;
 }
 #fcStage h3 { margin: 0; }

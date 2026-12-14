@@ -16,8 +16,8 @@
 
   var SCENES = ["status", "session", "memory", "config"];
   var SCENE_SLOT = { status: 0, session: 1, memory: 2, config: 3 };
-  /* 16 屏页键：与 app.js TAB_ORDER 顺序完全对齐，只用于世界构图。 */
-  var PAGES = ["status", "sandbox", "logs", "chat", "history", "tasks", "memories", "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"];
+  /* 17 屏页键：与 app.js TAB_ORDER 顺序完全对齐，只用于世界构图。 */
+  var PAGES = ["status", "sandbox", "logs", "chat", "history", "tasks", "memories", "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals", "features"];
   /* 跨组镜头与 navigation.js 的 DURATION_CROSS_GROUP 同步（360ms）。 */
   var WORLD_MOVE_MS = 360;
   /* 边缘短动作 360ms 一次：只由页键变化触发，不参与世界轴与时间层。 */

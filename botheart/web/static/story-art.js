@@ -83,11 +83,11 @@
   var CORE_RING = 0.03;
   var CORE_DOT = 0.011;
   var CORE_GLOW = 0.05;
-  /* 16 屏页面光点层：红蓝两点是每一屏背景的主体，不再只属于 03 段。
-     四个大栏目四种动作类型，16 个小栏目各有自己的几何路径。 */
+  /* 17 屏页面光点层：红蓝两点是每一屏背景的主体，不再只属于 03 段。
+     五个大栏目各有自己的几何路径。 */
   var PAGE_KEYS = [
     "status", "sandbox", "logs", "chat", "history", "tasks", "memories",
-    "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals",
+    "persons", "reading", "settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals", "features",
   ];
   var TAU = Math.PI * 2;
   /* 抽象标记的盒子只有绘制时才知道绝对像素（高度按 H 换算），由每帧回写；
@@ -513,12 +513,21 @@
         return { bx: -0.16, by: -sep, wx: 0.16, wy: sep };
       },
     },
+    features: {
+      kind: "hub", period: 8400, still: 0.4,
+      at: function (u) {
+        /* 枢纽：一点稳居中轴，另一点沿缓弧外扩回落，映射扩展接入与回收。 */
+        var a = TAU * u;
+        return { bx: -0.18 + 0.14 * Math.cos(a), by: 0.08 * Math.sin(a), wx: 0.42 * Math.cos(a), wy: 0.62 * Math.sin(a) };
+      },
+    },
   };
   var PAGE_GROUPS = {
     telemetry: ["status", "sandbox", "logs"],
     exchange: ["chat", "history", "tasks"],
     relation: ["memories", "persons", "reading"],
     config: ["settings", "persona", "qq", "qqadmin", "plugins", "guardrails", "approvals"],
+    features: ["features"],
   };
   var PAGE_PERIODS = (function () {
     var out = {};
@@ -1842,6 +1851,14 @@
       var line = edgeGrow(p, 0.3 + i * 0.14, 0.65 + i * 0.14);
       edgeH(ctx, rt, edgeGate(line), 62, 62 + (88 - i * 18) * line, 18 + i * 8);
     }
+  };
+  /* 功能中心：中心枢纽连接左右两个扩展模块槽位。 */
+  EDGE_GLYPHS.features = function (ctx, rt, p) {
+    edgeCircle(ctx, rt, edgeGrow(p, 0, 0.45), 110, 24, 7);
+    edgeH(ctx, rt, edgeGrow(p, 0.25, 0.7), 62, 102, 24);
+    edgeH(ctx, rt, edgeGrow(p, 0.25, 0.7), 118, 158, 24);
+    edgeBox(ctx, rt, edgeGrow(p, 0.55, 1), 40, 16, 20, 16);
+    edgeBox(ctx, rt, edgeGrow(p, 0.55, 1), 160, 16, 20, 16);
   };
 
   /* 边缘动作的落笔区：右侧视觉带上缘、回应构图之上的留白。
