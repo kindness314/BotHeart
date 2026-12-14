@@ -1,0 +1,161 @@
+"""自然语言插件命令桥接：让助手发现并代用户直接执行已授权插件的斜杠命令，用户无需死记指令。
+
+安全边界：
+1. 永久禁止桥接审批、配对、身份绑定与高危外部邀请命令，彻底杜绝模型自批或越权提权；
+2. 每次执行均按当前真实会话与发送者复核 is_allowed 与 owner 权限；
+3. 命令执行结果直接回传给模型，由模型整理成自然语言交付给用户。
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from botheart.plugins.base import BotPlugin, PluginContext
+from botheart.schemas.message import ChannelType
+
+plugin = BotPlugin(
+    name="plugin_bridge",
+    description="发现并代用户直接调用当前会话可用的插件命令，减少记忆斜杠指令的负担",
+    version="1.0",
+    author="BotHeart",
+)
+
+# 永久禁止通过 LLM 桥接调用的管理/安全命令（防止自批、绕过配对或修改身份归属）
+_BLOCKED_PLUGINS = frozenset({"approval", "identity_link", "github_invite"})
+_BLOCKED_COMMANDS = frozenset({
+    "允许", "approve", "拒绝", "reject", "审批", "pending",
+    "配对手机", "撤销手机配对", "关联身份", "确认关联", "解除关联",
+    "加入开发部",
+})
+
+
+def _loader_from_ctx(ctx: PluginContext):
+    orch = getattr(ctx, "orchestrator", None)
+    return getattr(orch, "plugins", None) if orch is not None else None
+
+
+def _is_bridge_blocked(plugin_name: str, cmd_name: str, aliases: tuple[str, ...] = ()) -> bool:
+    if plugin_name in _BLOCKED_PLUGINS:
+        return True
+    names = {cmd_name.lower(), *(a.lower() for a in aliases)}
+    return any(n in _BLOCKED_COMMANDS for n in names)
+
+
+@plugin.tool(
+    "plugin_commands_catalog",
+    description=(
+        "列出当前会话可直接代用户执行的全部插件命令目录（含内置插件、外置扩展与用户自建插件的命令名、别名和说明）。"
+        "当用户用自然语言提出需求、且你不确定的插件命令名或参数用法时，先调用本工具查询，再用 run_plugin_command 执行。"
+    ),
+    parameters={
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "可选关键词过滤（如 收藏 / 笔记 / 邮箱 / 抖音 / 签到 / 托管）；留空返回全部可用命令",
+            },
+        },
+    },
+)
+async def plugin_commands_catalog(ctx: PluginContext, query: str = "") -> str:
+    loader = _loader_from_ctx(ctx)
+    if loader is None:
+        return json.dumps({"ok": False, "error": "插件系统未就绪"}, ensure_ascii=False)
+    msg = getattr(ctx, "msg", None)
+    channel_key = msg.channel.key() if msg is not None else None
+    is_owner = await ctx.is_owner(msg) if msg is not None else False
+    kw = (query or "").strip().lower()
+
+    entries: list[dict[str, Any]] = []
+    for pname, p in getattr(loader, "_plugins", {}).items():
+        if not loader.is_allowed(pname, channel_key):
+            continue
+        if pname in _BLOCKED_PLUGINS:
+            continue
+        for cmd in getattr(p, "commands", ()):
+            if _is_bridge_blocked(pname, cmd.name, cmd.aliases):
+                continue
+            if cmd.permission == "owner" and not is_owner:
+                continue
+            haystack = " ".join([pname, p.description or "", cmd.name, *cmd.aliases, cmd.description or ""]).lower()
+            if kw and kw not in haystack:
+                continue
+            entries.append({
+                "plugin": pname,
+                "command": cmd.name,
+                "aliases": list(cmd.aliases),
+                "description": cmd.description or p.description or "",
+                "permission": cmd.permission,
+            })
+
+    return json.dumps({
+        "ok": True,
+        "count": len(entries),
+        "commands": entries,
+        "hint": "可直接调用 run_plugin_command(command=..., args=...) 替用户执行上述命令。",
+    }, ensure_ascii=False)
+
+
+@plugin.tool(
+    "run_plugin_command",
+    description=(
+        "直接替用户执行当前会话允许的插件斜杠命令并返回结果（支持所有内置、外置及用户自建插件命令，"
+        "如 收藏/收藏列表/收藏删除/notes/邮箱/douyin/anyrouter/time/roll 等）。"
+        "用户说自然语言时由你自动匹配并调用，不必让用户手敲 /命令。"
+    ),
+    parameters={
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": "命令名或别名（不含或含前导 / 均可，例如 收藏列表、notes、anyrouter）",
+            },
+            "args": {
+                "type": "string",
+                "description": "命令参数字符串（无参数时留空）",
+            },
+        },
+        "required": ["command"],
+    },
+)
+async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -> str:
+    loader = _loader_from_ctx(ctx)
+    msg = getattr(ctx, "msg", None)
+    if loader is None or msg is None:
+        return json.dumps({"ok": False, "error": "缺少插件加载器或当前会话上下文"}, ensure_ascii=False)
+
+    token = (command or "").strip().lstrip("/")
+    if not token:
+        return json.dumps({"ok": False, "error": "命令名不能为空"}, ensure_ascii=False)
+    if token.lower() in _BLOCKED_COMMANDS:
+        return json.dumps({"ok": False, "error": f"安全限制：命令 /{token} 必须由本人手动触发，禁止代理执行。"}, ensure_ascii=False)
+
+    found = loader._find_command(token)
+    if found is None:
+        return json.dumps({
+            "ok": False,
+            "error": f"未找到命令 /{token}，请先调用 plugin_commands_catalog 查看可用命令名。",
+        }, ensure_ascii=False)
+
+    plugin_name, cmd, _prefix = found
+    if _is_bridge_blocked(plugin_name, cmd.name, cmd.aliases):
+        return json.dumps({
+            "ok": False,
+            "error": f"安全限制：命令 /{cmd.name} 涉及审批、配对或外部授权，禁止代理执行。",
+        }, ensure_ascii=False)
+    if cmd.permission == "owner" and msg.channel.channel_type != ChannelType.PRIVATE:
+        return json.dumps({
+            "ok": False,
+            "error": f"命令 /{cmd.name} 仅支持在拥有者私聊中代理执行。",
+        }, ensure_ascii=False)
+
+    ok, output = await loader.execute_command_captured(msg, token, args or "")
+    return json.dumps({
+        "ok": ok,
+        "plugin": plugin_name,
+        "command": f"/{cmd.name}",
+        "args": (args or "").strip(),
+        "output": output,
+    }, ensure_ascii=False)

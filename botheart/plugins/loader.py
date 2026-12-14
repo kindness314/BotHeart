@@ -700,7 +700,7 @@ class PluginLoader:
         """当前启用的插件实例列表。"""
         return [p for name, p in self._plugins.items() if self._enabled.get(name, True)]
 
-    _OWNER_ONLY_TOOL_PLUGINS = frozenset({"agenda", "github_watch", "ysu", "plugin_studio"})
+    _OWNER_ONLY_TOOL_PLUGINS = frozenset({"agenda", "github_watch", "ysu", "plugin_studio", "agentmeter", "life_plan"})
 
     def get_tools(
         self, channel_key: str | None = None, *, is_owner: bool | None = None
@@ -729,24 +729,75 @@ class PluginLoader:
                 )
         return tools
 
-    def requires_approval(self, name: str) -> bool:
-        """仅为已登记且来自内置模块的工具免审批。"""
+    def requires_approval(self, name: str, *, is_owner_private: bool = False) -> bool:
+        """分层审批判定：
+        1. 内置插件按 tool_policy.classify_tool 判定；
+        2. 经主人审批安装的 data/plugins 用户插件中，显式非敏感工具在拥有者私聊免重复审批；
+        3. 任何 sensitive=True 工具、未登记外部插件、以及非拥有者/群聊中的用户插件工具均须人工审批。
+        """
         from botheart.core.tool_policy import classify_tool
         import botheart.plugins.builtin as builtin_pkg
 
         builtin_dir = Path(builtin_pkg.__file__).resolve().parent
+        user_dir = (settings.data_dir / "plugins").resolve()
         for plugin in self._enabled_plugins():
             for tool in plugin.tools:
                 if tool.name != name:
                     continue
+                if bool(tool.sensitive):
+                    return True
                 source = self._paths.get(plugin.name)
                 if not source:
                     return True
                 module, path = source
-                if module != f"botheart.plugins.builtin.{path.stem}" or path.resolve().parent != builtin_dir:
-                    return True
-                return classify_tool(plugin.name, name, bool(tool.sensitive)) != "auto"
+                resolved = path.resolve()
+                if module == f"botheart.plugins.builtin.{path.stem}" and resolved.parent == builtin_dir:
+                    return classify_tool(plugin.name, name, False) != "auto"
+                if is_owner_private and resolved.parent == user_dir and module.startswith("botheart_user_plugins."):
+                    return False
+                return True
         return True
+
+    async def execute_command_captured(self, msg: ChatMessage, command_name: str, args: str = "") -> tuple[bool, str]:
+        """按命令名执行指定插件命令并捕获所有回复文本（不经外部适配器直发），供自然语言桥接调用。"""
+        token = (command_name or "").strip().lstrip("/")
+        if not token:
+            return False, "请提供要执行的命令名。"
+        found = self._find_command(token)
+        if found is None:
+            return False, f"未找到命令 /{token}。"
+        plugin_name, cmd, prefix_args = found
+        if not self.is_allowed(plugin_name, msg.channel.key()):
+            return False, f"插件 {plugin_name} 在当前会话不可用。"
+        if cmd.permission == "owner" and not await self._is_owner(msg):
+            return False, "这条命令仅拥有者（管理员）可执行。"
+        full_args = f"{prefix_args} {args}".strip() if prefix_args else (args or "").strip()
+        ctx = self._build_ctx(plugin_name, msg)
+        captured: list[str] = []
+        if ctx is not None:
+            orig_send_text = ctx.send_text
+
+            async def _capture_send_text(channel: ChatChannel, reply_text: str, *, record_history: bool = True) -> None:
+                if channel.key() == msg.channel.key():
+                    if reply_text:
+                        captured.append(str(reply_text))
+                    return
+                await orig_send_text(channel, reply_text, record_history=record_history)
+
+            ctx.send_text = _capture_send_text
+        try:
+            result = await cmd.fn(ctx, msg, full_args)
+            if isinstance(result, str) and result.strip():
+                captured.append(result.strip())
+        except StopProcessing:
+            pass
+        except GuardrailBlocked:
+            raise
+        except Exception:
+            log.exception("桥接执行插件命令异常: /%s", cmd.name)
+            return False, f"命令 /{cmd.name} 执行失败，请稍后重试。"
+        reply_text = "\n\n".join(part for part in captured if part).strip()
+        return True, (reply_text or f"命令 /{cmd.name} 已执行。")
 
     async def invoke_tool(
         self, name: str, arguments_json: str, msg: ChatMessage | None = None,

@@ -8,19 +8,22 @@ _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _AUTO = {
     "calc": frozenset({"calculate"}),
     "github_read": frozenset({"github_repository", "github_latest_release", "github_recent_releases"}),
-    "github_watch": frozenset({"github_monitor_status", "github_discover"}),
+    "github_watch": frozenset({"github_monitor_status", "github_discover", "github_to_task"}),
     "public_reader": frozenset({"public_fetch"}),
     "web_search": frozenset({"web_search"}),
     "autonomous_reading": frozenset({"autonomous_reading"}),
     "self_memory": frozenset({"self_memory"}),
     "person_profile": frozenset({"person_profile"}),
     "self_state": frozenset({"self_state"}),
-    "workbench": frozenset({"workbench", "work_skills"}),
+    "workbench": frozenset({"workbench", "work_skills", "care_thread"}),
     "reminder": frozenset({"schedule_reminder", "list_reminders", "cancel_reminder", "manage_reminder", "reminder_history"}),
     "agenda": frozenset({"agenda"}),
-    "ysu": frozenset({"ysu_course_reminder", "ysu_schedule", "ysu_agenda_sync"}),
+    "ysu": frozenset({"ysu_course_reminder", "ysu_schedule", "ysu_agenda_sync", "ysu_campus_info", "ysu_empty_rooms"}),
     "tasks": frozenset({"task_create", "task_list", "task_claim", "task_update_status", "task_detail", "task_assign", "task_release"}),
+    "agentmeter": frozenset({"agentmeter_status", "agentmeter_set_alerts"}),
+    "life_plan": frozenset({"life_daily_brief"}),
     "plugin_studio": frozenset({"plugin_studio_inspect"}),
+    "plugin_bridge": frozenset({"plugin_commands_catalog", "run_plugin_command"}),
 }
 
 

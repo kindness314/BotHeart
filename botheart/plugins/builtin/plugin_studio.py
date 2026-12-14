@@ -58,8 +58,9 @@ _PLUGIN_GUIDE = """# BotHeart 用户插件开发规范（data/plugins/<name>.py�
   - `await ctx.db.kv_get(key)` / `await ctx.db.kv_set(key, value)`（轻量键值）
   - 也可用 `await ctx.memory_add(person_id, content, kind="fact", source_channel=msg.channel.key())` 写入记忆。
 - **用户交互入口设计建议**：
-  - 优先注册 **`@plugin.command("中文名", aliases=("en",), description="...", permission="owner")`** —— 在 QQ 私聊与手机 App 中输入 `/命令` 都能**直接执行、无需审批**。
-  - 若需要自然语言调用，也可注册 `@plugin.tool(...)`（注意：用户插件的 LLM 工具默认需主人审批确认，因此常用读写操作建议同时提供顺手的 `/命令`）。
+  - 同时提供简洁的 **`@plugin.command("中文名", aliases=("en",), description="...", permission="owner")`** 和配套的 **`@plugin.tool("english_snake_name", description="...", parameters={...})`**（例如增/查/删一套补全）。
+  - 经主人审批安装的 `data/plugins/` 用户插件中，显式非敏感（`sensitive=False`）工具在**拥有者私聊**里**免重复审批**；涉及外部发信/高危变更的才标 `sensitive=True`。
+  - 工具函数务必声明规范的 `parameters` JSON Schema（`type: "object"`）并在函数开头校验 `if ctx.msg is not None and not await ctx.is_owner(ctx.msg): ...`；插入 SQLite 后直接用 `rid = await ctx.db.execute(...)` 获取自增 ID。
 
 ## 3. 可直接套用的标准模板
 ```python

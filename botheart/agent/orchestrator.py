@@ -2102,7 +2102,16 @@ class AgentOrchestrator:
             sensitive = (name == 'sandbox_download' or (name == 'sandbox_shell' and readonly_plan is None)
                          or settings.sandbox_requires_approval)
         else:
-            sensitive = self.plugins.requires_approval(name)
+            is_owner_private = False
+            if msg is not None and msg.channel.channel_type == ChannelType.PRIVATE and hasattr(self.plugins, "_is_owner"):
+                try:
+                    is_owner_private = bool(await self.plugins._is_owner(msg))
+                except Exception:
+                    is_owner_private = False
+            try:
+                sensitive = self.plugins.requires_approval(name, is_owner_private=is_owner_private)
+            except TypeError:
+                sensitive = self.plugins.requires_approval(name)
         if readonly_plan is not None:
             urls = [value for kind, value, _ in readonly_plan if kind == 'fetch']
         elif name == 'public_fetch' and not sensitive:
