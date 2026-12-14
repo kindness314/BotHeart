@@ -20,6 +20,7 @@ _AUTO = {
     "agenda": frozenset({"agenda"}),
     "ysu": frozenset({"ysu_course_reminder", "ysu_schedule", "ysu_agenda_sync"}),
     "tasks": frozenset({"task_create", "task_list", "task_claim", "task_update_status", "task_detail", "task_assign", "task_release"}),
+    "plugin_studio": frozenset({"plugin_studio_inspect"}),
 }
 
 

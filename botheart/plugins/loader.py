@@ -269,7 +269,7 @@ class PluginLoader:
             await self._emit(EVENT_PLUGIN_UNLOADED, name)
             log.info("插件已禁用: %s", name)
 
-    async def reload(self, name: str) -> None:
+    async def reload(self, name: str, *, raise_on_setup_error: bool = False) -> None:
         """重新加载插件（源码热更新后调用，串行加锁且 setup 失败自动回滚）。"""
         async with self._reload_lock:
             if name not in self._plugins:
@@ -292,15 +292,86 @@ class PluginLoader:
             self._plugins[name] = new_plugin
             self._modules[name] = module
             if enabled and not await self._setup_plugin(new_plugin):
+                err = self._setup_errors.get(name, "setup failed")
                 # 回滚旧插件实例，避免热重载失败让原插件永久失联
                 self._plugins[name] = old_plugin
                 self._modules[name] = old_module
                 sys.modules[import_name] = old_module
                 if not had_setup_error:
                     await self._setup_plugin(old_plugin)
+                if raise_on_setup_error:
+                    raise RuntimeError(f"插件初始化失败: {err}")
                 return
             await self._emit(EVENT_PLUGIN_LOADED, name)
             log.info("插件已重载: %s", name)
+
+    async def load_or_reload_user_plugin(self, path: Path) -> str:
+        """热安装或热重载 data/plugins 下的单文件用户插件，失败时抛异常并保持旧状态干净。"""
+        resolved = path.resolve()
+        user_dir = (settings.data_dir / "plugins").resolve()
+        if resolved.parent != user_dir or resolved.suffix != ".py" or resolved.name.startswith("_"):
+            raise ValueError(f"非法用户插件路径: {path}")
+        import_name = f"botheart_user_plugins.{resolved.stem}"
+        for existing_name, (_imp, mod_path) in list(self._paths.items()):
+            if Path(mod_path).resolve() == resolved:
+                await self.reload(existing_name, raise_on_setup_error=True)
+                return existing_name
+
+        async with self._reload_lock:
+            module = self._import_module(import_name, resolved)
+            plugin = getattr(module, "plugin", None)
+            if not isinstance(plugin, BotPlugin):
+                sys.modules.pop(import_name, None)
+                raise ValueError("模块顶层缺少 plugin = BotPlugin(...) 实例")
+            if plugin.name in self._builtin_names:
+                sys.modules.pop(import_name, None)
+                raise ValueError(f"不允许覆盖内置插件名 '{plugin.name}'")
+            if plugin.name in self._plugins:
+                sys.modules.pop(import_name, None)
+                raise ValueError(f"插件名 '{plugin.name}' 已被其他文件占用")
+            if dup := self._conflicting_tool_name(plugin, ignore_plugin=plugin.name):
+                sys.modules.pop(import_name, None)
+                raise ValueError(f"工具名 '{dup}' 与已加载插件冲突")
+            await self.db.execute(
+                "INSERT OR IGNORE INTO plugin_state(plugin, enabled) VALUES(?, 1)",
+                (plugin.name,),
+            )
+            enabled = await self._is_enabled(plugin.name)
+            self._plugins[plugin.name] = plugin
+            self._modules[plugin.name] = module
+            self._paths[plugin.name] = (import_name, resolved)
+            self._enabled[plugin.name] = enabled
+            if enabled and not await self._setup_plugin(plugin):
+                err = self._setup_errors.pop(plugin.name, "setup failed")
+                self._plugins.pop(plugin.name, None)
+                self._modules.pop(plugin.name, None)
+                self._paths.pop(plugin.name, None)
+                self._enabled.pop(plugin.name, None)
+                sys.modules.pop(import_name, None)
+                raise RuntimeError(f"插件初始化失败: {err}")
+            await self._emit(EVENT_PLUGIN_LOADED, plugin.name)
+            log.info("用户插件已热安装: %s v%s（启用=%s）", plugin.name, plugin.version, enabled)
+            return plugin.name
+
+    async def unload_user_plugin(self, name: str) -> bool:
+        """热卸载一个已加载的用户插件（拒绝内置插件）。"""
+        if name in self._builtin_names:
+            raise ValueError(f"不允许卸载内置插件 '{name}'")
+        async with self._reload_lock:
+            plugin = self._plugins.pop(name, None)
+            if plugin is None:
+                return False
+            was_enabled = self._enabled.pop(name, True)
+            had_err = self._setup_errors.pop(name, None) is not None
+            if was_enabled and not had_err:
+                await self._teardown_plugin(plugin)
+            self._modules.pop(name, None)
+            imp_path = self._paths.pop(name, None)
+            if imp_path is not None:
+                sys.modules.pop(imp_path[0], None)
+            await self._emit(EVENT_PLUGIN_UNLOADED, name)
+            log.info("用户插件已卸载: %s", name)
+            return True
 
     async def watch(self) -> None:
         """监听用户插件目录，文件变更自动重载对应插件（watchfiles，可选）。"""
@@ -321,8 +392,10 @@ class PluginLoader:
                         p = Path(path).resolve()
                         if p.suffix != ".py":
                             continue
-                        for name, (_import_name, mod_path) in self._paths.items():
+                        matched = False
+                        for name, (_import_name, mod_path) in list(self._paths.items()):
                             if Path(mod_path).resolve() == p:
+                                matched = True
                                 try:
                                     await self.reload(name)
                                 except GuardrailBlocked:
@@ -330,6 +403,13 @@ class PluginLoader:
                                 except Exception:
                                     log.exception("插件热重载失败: %s", p)
                                 break
+                        if not matched and p.is_file() and p.parent == user_dir.resolve() and not p.name.startswith("_"):
+                            try:
+                                await self.load_or_reload_user_plugin(p)
+                            except GuardrailBlocked:
+                                raise
+                            except Exception:
+                                log.exception("新用户插件热加载失败: %s", p)
             except asyncio.CancelledError:
                 raise
             except GuardrailBlocked:
@@ -620,7 +700,7 @@ class PluginLoader:
         """当前启用的插件实例列表。"""
         return [p for name, p in self._plugins.items() if self._enabled.get(name, True)]
 
-    _OWNER_ONLY_TOOL_PLUGINS = frozenset({"agenda", "github_watch", "ysu"})
+    _OWNER_ONLY_TOOL_PLUGINS = frozenset({"agenda", "github_watch", "ysu", "plugin_studio"})
 
     def get_tools(
         self, channel_key: str | None = None, *, is_owner: bool | None = None
