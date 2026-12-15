@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
+from ctypes import wintypes
 from difflib import SequenceMatcher
+import json
 import os
 from pathlib import Path
 import re
@@ -78,6 +80,169 @@ _OCR_NOISE_PATTERNS = (
     re.compile(r"^\[?(?:图片|表情|动画表情|语音|视频|视频通话|语音通话|文件|转账|红包|位置|名片)\]?$"),
     re.compile(r"^\d+[\"'”’]$"),  # 语音秒数如 5"
 )
+
+
+_LAST_REGION_FILE = Path.home() / ".botheart_wechat_capture_region.json"
+
+
+def save_last_region(region: tuple[int, int, int, int]) -> None:
+    """仅保存上次框选的 4 个屏幕坐标整数，不含任何隐私内容。"""
+    try:
+        _LAST_REGION_FILE.write_text(json.dumps({"region": list(region)}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_last_region() -> tuple[int, int, int, int] | None:
+    try:
+        if not _LAST_REGION_FILE.is_file():
+            return None
+        data = json.loads(_LAST_REGION_FILE.read_text(encoding="utf-8"))
+        vals = data.get("region")
+        if isinstance(vals, list) and len(vals) == 4:
+            r = tuple(int(v) for v in vals)
+            if (r[2] - r[0]) >= 160 and (r[3] - r[1]) >= 160:
+                return (r[0], r[1], r[2], r[3])
+    except Exception:
+        return None
+    return None
+
+
+def find_visible_weixin_window_rect() -> tuple[int, int, int, int] | None:
+    """仅通过 Win32 进程与几何 API 获取当前可见微信主窗口矩形（不读取标题、不截屏）。"""
+    if sys.platform != "win32":
+        return None
+    enable_dpi_awareness()
+    pids: set[int] = set()
+    for img_name in ("Weixin.exe", "WeChat.exe"):
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/FI", f"IMAGENAME eq {img_name}", "/FO", "CSV", "/NH"],
+                stderr=subprocess.DEVNULL,
+            ).decode("gbk", errors="ignore")
+            for line in out.splitlines():
+                parts = [p.strip('"') for p in line.split(",")]
+                if len(parts) >= 2 and parts[1].isdigit():
+                    pids.add(int(parts[1]))
+        except Exception:
+            continue
+    if not pids:
+        return None
+
+    user32 = ctypes.windll.user32
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    best: tuple[int, int, int, int, int] | None = None  # (area, l, t, r, b)
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        nonlocal best
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value not in pids:
+            return True
+        rc = _RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rc))
+        w = rc.right - rc.left
+        h = rc.bottom - rc.top
+        if w >= 420 and h >= 320:
+            area = w * h
+            if best is None or area > best[0]:
+                best = (area, int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    if best is None:
+        return None
+    return (best[1], best[2], best[3], best[4])
+
+
+def detect_weixin_chat_pane_in_window(win_rgb: np.ndarray) -> tuple[int, int, int, int]:
+    """纯内存识别微信窗口内部【聊天消息区】相对坐标 (x1, y1, x2, y2)，自动避开左侧会话栏、顶栏与底部输入框。"""
+    h, w = win_rgb.shape[:2]
+    gray = win_rgb.mean(axis=2).astype(np.float32)
+
+    # 1) 寻找左侧会话列表与聊天消息区之间的竖直分隔线（仅在宽主窗口中存在；独立聊天小窗无左侧栏）
+    x_div = 12
+    if w >= 780:
+        y_a, y_b = int(h * 0.14), int(h * 0.86)
+        x_lo, x_hi = int(w * 0.18), int(w * 0.48)
+        best_x = None
+        best_score = 0.0
+        for x in range(x_lo, x_hi):
+            col = gray[y_a:y_b, x]
+            col_std = float(np.std(col))
+            if col_std > 7.0:
+                continue
+            left_m = float(np.mean(gray[y_a:y_b, max(0, x - 4) : x]))
+            right_m = float(np.mean(gray[y_a:y_b, x + 1 : min(w, x + 5)]))
+            cur_m = float(np.mean(col))
+            edge = abs(cur_m - left_m) + abs(cur_m - right_m) + abs(left_m - right_m) * 0.8
+            if edge >= 5.0:
+                score = edge / (1.0 + col_std)
+                if score > best_score:
+                    best_score = score
+                    best_x = x
+        x_div = best_x if best_x is not None else int(w * 0.28)
+
+    # 2) 在聊天区列范围内寻找顶部标题栏分隔线
+    cx_a = min(w - 20, x_div + 24)
+    cx_b = max(cx_a + 20, w - 24)
+    y_top = int(h * 0.085)
+    best_yt = None
+    best_yt_score = 0.0
+    for y in range(int(h * 0.04), int(h * 0.15)):
+        row = gray[y, cx_a:cx_b]
+        r_std = float(np.std(row))
+        if r_std > 7.0:
+            continue
+        up_m = float(np.mean(gray[max(0, y - 4) : y, cx_a:cx_b]))
+        dn_m = float(np.mean(gray[y + 1 : min(h, y + 5), cx_a:cx_b]))
+        cur_m = float(np.mean(row))
+        edge = abs(cur_m - up_m) + abs(cur_m - dn_m) + abs(up_m - dn_m) * 0.8
+        if edge >= 4.0:
+            score = edge / (1.0 + r_std)
+            if score > best_yt_score:
+                best_yt_score = score
+                best_yt = y
+    if best_yt is not None:
+        y_top = best_yt
+
+    # 3) 在聊天区列范围内寻找底部输入框上方分隔线
+    y_bot = int(h * 0.75)
+    best_yb = None
+    best_yb_score = 0.0
+    for y in range(int(h * 0.56), int(h * 0.88)):
+        row = gray[y, cx_a:cx_b]
+        r_std = float(np.std(row))
+        if r_std > 7.0:
+            continue
+        up_m = float(np.mean(gray[max(0, y - 4) : y, cx_a:cx_b]))
+        dn_m = float(np.mean(gray[y + 1 : min(h, y + 5), cx_a:cx_b]))
+        cur_m = float(np.mean(row))
+        edge = abs(cur_m - up_m) + abs(cur_m - dn_m) + abs(up_m - dn_m) * 0.8
+        if edge >= 4.0:
+            score = edge / (1.0 + r_std)
+            if score > best_yb_score:
+                best_yb_score = score
+                best_yb = y
+    if best_yb is not None:
+        y_bot = best_yb
+
+    rx1 = max(0, min(w - 180, x_div + 8))
+    ry1 = max(0, min(h - 180, y_top + 6))
+    rx2 = max(rx1 + 160, w - 18)
+    ry2 = max(ry1 + 160, y_bot - 6)
+    return (rx1, ry1, rx2, ry2)
 
 
 def enable_dpi_awareness() -> None:
@@ -973,6 +1138,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--chunk-chars", type=int, default=DEFAULT_CHUNK_CHARS, help=f"每段切片字数（默认 {DEFAULT_CHUNK_CHARS}）")
     ap.add_argument("--merge-report", default="", help="可选：把本次抓取结果与已有分析报告（.md）合并去重，便于分时段续抓")
     ap.add_argument("--no-privacy-screen", action="store_true", help="关闭全屏防窥黑幕（默认开启：屏幕变黑防旁人偷看，截屏与滚轮自动穿透）")
+    ap.add_argument("--auto-weixin-window", action="store_true", help="免框选：自动识别当前可见微信主窗口内的聊天消息区并直接开始（先开黑幕再定位）")
+    ap.add_argument("--use-last-region", action="store_true", help="免框选：直接复用上次保存的屏幕选区坐标")
     ap.add_argument("--region", default="", help="可选：手动指定选区 x1,y1,x2,y2（留空则弹出鼠标框选）")
     ap.add_argument("--capture-only", default="", help="可选：只抓文字保存到指定 .txt，暂不调用模型分析")
     args = ap.parse_args(argv)
@@ -1010,11 +1177,30 @@ def main(argv: list[str] | None = None) -> int:
                 args.merge_report = str(default_out)
         print()
 
+    region: tuple[int, int, int, int] | None = None
+    auto_detect_win_rect: tuple[int, int, int, int] | None = None
+
     if args.region:
         parts = [int(p.strip()) for p in args.region.split(",")]
         if len(parts) != 4:
             raise ValueError("--region 必须是 x1,y1,x2,y2 四个整数")
         region = (parts[0], parts[1], parts[2], parts[3])
+    elif args.use_last_region:
+        region = load_last_region()
+        if region is None:
+            print("[错误] 尚未保存过上次选区，请先手动框选一次或使用 --auto-weixin-window。")
+            return 1
+        print(f"[免框选] 已载入上次选区：{region[2] - region[0]}x{region[3] - region[1]} px", flush=True)
+    elif args.auto_weixin_window:
+        auto_detect_win_rect = find_visible_weixin_window_rect()
+        if auto_detect_win_rect is None:
+            print("[错误] 未检测到可见且未最小化的微信窗口，请先把微信主窗口打开并停留在目标聊天页。")
+            return 1
+        print(
+            f"[自动定位] 已检测到微信窗口（{auto_detect_win_rect[2] - auto_detect_win_rect[0]}x"
+            f"{auto_detect_win_rect[3] - auto_detect_win_rect[1]} px），将先开启防窥黑幕再在内存中定位消息区…",
+            flush=True,
+        )
     else:
         print("[步骤 1/3] 请先确保微信已打开目标聊天窗口并停留在起始位置。")
         print("           即将弹出半透明框选蒙版，请用鼠标框选中间的【聊天消息区】…", flush=True)
@@ -1023,6 +1209,7 @@ def main(argv: list[str] | None = None) -> int:
         if not region:
             print("[已取消] 未框选有效区域，退出。")
             return 1
+        save_last_region(region)
 
     curtain: PrivacyCurtain | None = None
     if not args.no_privacy_screen and sys.platform == "win32":
@@ -1034,6 +1221,19 @@ def main(argv: list[str] | None = None) -> int:
             curtain = None
 
     try:
+        if region is None and auto_detect_win_rect is not None:
+            enable_dpi_awareness()
+            shot = ImageGrab.grab(bbox=auto_detect_win_rect, all_screens=True)
+            win_rgb = np.asarray(shot.convert("RGB"))
+            del shot
+            rx1, ry1, rx2, ry2 = detect_weixin_chat_pane_in_window(win_rgb)
+            del win_rgb
+            wl, wt = auto_detect_win_rect[0], auto_detect_win_rect[1]
+            region = (wl + rx1, wt + ry1, wl + rx2, wt + ry2)
+            save_last_region(region)
+            print(f"[自动定位] 聊天消息区已锁定：{region[2] - region[0]}x{region[3] - region[1]} px", flush=True)
+
+        assert region is not None
         print("[步骤 2/3] 开始纯离线自动翻页 OCR 抓取…", flush=True)
         if curtain is not None:
             curtain.set_status("正在初始化离线 OCR 并准备翻页…")

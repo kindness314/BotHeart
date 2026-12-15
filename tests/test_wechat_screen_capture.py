@@ -266,3 +266,38 @@ def test_privacy_curtain_excludes_from_capture_on_windows():
         under.destroy()
 
 
+@pytest.mark.parametrize("dark_mode", [False, True])
+def test_detect_weixin_chat_pane_in_synthetic_window(dark_mode: bool):
+    """验证纯内存自动识别微信主窗口聊天区（避开左侧会话列表、顶栏和底部输入框）。"""
+    w, h = 1600, 1000
+    x_nav = 84
+    x_list_end = 460
+    y_header = 82
+    y_input = 740
+
+    if dark_mode:
+        c_nav, c_list, c_chat, c_input, c_div = (28, 28, 28), (34, 34, 34), (25, 25, 25), (30, 30, 30), (54, 54, 54)
+    else:
+        c_nav, c_list, c_chat, c_input, c_div = (46, 46, 46), (235, 235, 235), (245, 245, 245), (248, 248, 248), (214, 214, 214)
+
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[:, :x_nav] = c_nav
+    img[:, x_nav:x_list_end] = c_list
+    img[:, x_list_end:] = c_chat
+    img[y_input:, x_list_end:] = c_input
+    # 绘制标准 1px 分隔线
+    img[:, x_list_end] = c_div
+    img[y_header, x_list_end:] = c_div
+    img[y_input, x_list_end:] = c_div
+    # 在聊天区放几个模拟气泡，验证气泡不会干扰分隔线检测
+    img[180:240, 560:920] = (149, 236, 105)
+    img[320:420, 980:1480] = (255, 255, 255) if not dark_mode else (44, 44, 44)
+
+    rx1, ry1, rx2, ry2 = wsc.detect_weixin_chat_pane_in_window(img)
+    assert abs(rx1 - (x_list_end + 8)) <= 4, f"左侧定位偏差: rx1={rx1}, expected={x_list_end + 8}"
+    assert abs(ry1 - (y_header + 6)) <= 4, f"顶部定位偏差: ry1={ry1}, expected={y_header + 6}"
+    assert abs(ry2 - (y_input - 6)) <= 4, f"底部定位偏差: ry2={ry2}, expected={y_input - 6}"
+    assert rx2 >= w - 24
+
+
+
