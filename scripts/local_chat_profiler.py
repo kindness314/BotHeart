@@ -469,12 +469,18 @@ def run_profile_pipeline(
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(
         description="100% 离线本机聊天记录喜好与性格分析（仅连本机 Ollama，跑完自动粉碎原始记录）"
     )
-    ap.add_argument("--input", "-i", required=True, help="导出的聊天记录文件（.txt/.csv/.json/.html）或包含多个导出文件的文件夹")
-    ap.add_argument("--output", "-o", required=True, help="输出分析报告路径（.md）")
-    ap.add_argument("--target", "-t", required=True, help="对方在聊天记录中的昵称（多个曾用名用英文逗号隔开）")
+    ap.add_argument("--interactive", action="store_true", help="交互式向导模式（由 .bat 双击启动器调用）")
+    ap.add_argument("--input", "-i", default="", help="导出的聊天记录文件（.txt/.csv/.json/.html）或包含多个导出文件的文件夹")
+    ap.add_argument("--output", "-o", default="", help="输出分析报告路径（.md）")
+    ap.add_argument("--target", "-t", default="", help="对方在聊天记录中的昵称（多个曾用名用英文逗号隔开）")
     ap.add_argument("--self-name", "-s", default="我", help="你自己在聊天记录中的昵称（多个用逗号隔开，默认「我」）")
     ap.add_argument("--model", "-m", default=DEFAULT_MODEL, help=f"本机 Ollama 模型名（默认 {DEFAULT_MODEL}）")
     ap.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL, help="本机 Ollama 地址（仅允许 127.0.0.1 / localhost）")
@@ -482,9 +488,32 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep-input", action="store_true", help="调试用：保留输入文件不粉碎（默认跑完自动覆写删除）")
     args = ap.parse_args(argv)
 
+    if args.interactive:
+        print("=" * 64)
+        print("  100% 离线本机聊天记录喜好与性格分析（跑完自动粉碎原件）")
+        print("=" * 64)
+        print()
+        args.input = input("1. 请把导出的聊天记录文件或文件夹拖到这里再回车: ").strip().strip('"')
+        args.target = input("2. 请输入对方在聊天记录中的昵称（多个曾用名用英文逗号隔开）: ").strip()
+        self_in = input("3. 请输入你自己的昵称（直接回车默认「我」）: ").strip()
+        if self_in:
+            args.self_name = self_in
+        model_in = input(f"4. 本地模型名（直接回车默认 {DEFAULT_MODEL}，也可选 qwen3.5:35b-a3b）: ").strip()
+        if model_in:
+            args.model = model_in
+        if not args.output:
+            args.output = str(Path.home() / "Desktop" / f"人物喜好与性格分析_{args.target or 'TA'}.md")
+        print()
+
+    if not args.input or not args.target:
+        ap.error("请提供 --input 与 --target，或使用 --interactive 交互模式。")
+    out_path = Path(args.output) if args.output else (
+        Path.home() / "Desktop" / f"人物喜好与性格分析_{args.target}.md"
+    )
+
     summary = run_profile_pipeline(
         Path(args.input),
-        Path(args.output),
+        out_path,
         target_name=args.target,
         self_name=args.self_name,
         model=args.model,

@@ -641,10 +641,20 @@ def save_messages_as_txt(messages: list[dict[str, str]], path: Path, *, target_n
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _configure_console_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_console_utf8()
     ap = argparse.ArgumentParser(
         description="100% 离线微信聊天窗口自动翻页 OCR 抓取 + 本机 Ollama 喜好与性格分析（零截图落盘、零原件落盘）"
     )
+    ap.add_argument("--interactive", action="store_true", help="交互式向导模式（由 .bat 双击启动器调用）")
     ap.add_argument("--name", "-n", default="TA", help="报告文件名标识（如对方昵称，默认 TA）")
     ap.add_argument("--output", "-o", default="", help="输出分析报告路径（.md），默认写到桌面")
     ap.add_argument("--model", "-m", default=DEFAULT_MODEL, help=f"本机 Ollama 模型名（默认 {DEFAULT_MODEL}）")
@@ -656,6 +666,31 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--region", default="", help="可选：手动指定选区 x1,y1,x2,y2（留空则弹出鼠标框选）")
     ap.add_argument("--capture-only", default="", help="可选：只抓文字保存到指定 .txt，暂不调用模型分析")
     args = ap.parse_args(argv)
+
+    if args.interactive:
+        print("=" * 64)
+        print("  微信聊天窗口 100% 离线自动翻页抓取 + 本机 Ollama 隐私画像")
+        print("  - 不破解数据库 / 不联网 / 零截图落盘 / 零聊天原件落盘")
+        print("  - 仅识别屏幕框选气泡文字，跑完只在桌面生成脱敏分析报告")
+        print("=" * 64)
+        print()
+        print("使用前请先做两步：")
+        print("  1. 打开电脑微信，点进目标联系人聊天窗口，滑到最底部（最新消息）")
+        print("  2. 建议把微信窗口拉宽一点（聊天文字更清晰，识别更快）")
+        print()
+        name_in = input("1. 给这份报告起个称呼（例如对方昵称，直接回车默认 TA）: ").strip()
+        if name_in:
+            args.name = name_in
+        pages_in = input("2. 最多向上翻多少页（直接回车默认 120 页，约 1500 条；随时按 Esc 停止并分析）: ").strip()
+        if pages_in:
+            try:
+                args.max_pages = max(1, int(pages_in))
+            except ValueError:
+                print(f"[提示] 页数输入无效，继续使用默认值 {args.max_pages}。")
+        model_in = input(f"3. 本机 Ollama 模型名（直接回车默认 {DEFAULT_MODEL}）: ").strip()
+        if model_in:
+            args.model = model_in
+        print()
 
     if args.region:
         parts = [int(p.strip()) for p in args.region.split(",")]
