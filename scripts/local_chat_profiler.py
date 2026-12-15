@@ -355,22 +355,21 @@ def shred_files(files: list[Path]) -> int:
     return shredded
 
 
-def run_profile_pipeline(
-    input_path: Path,
+def run_profile_messages(
+    messages: list[dict[str, str]],
     output_path: Path,
     *,
-    target_name: str,
-    self_name: str = "我",
     model: str = DEFAULT_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     chunk_chars: int = DEFAULT_CHUNK_CHARS,
-    shred_input: bool = True,
+    source_files: list[Path] | None = None,
+    shred_input: bool = False,
 ) -> dict[str, Any]:
+    """直接对内存中的消息列表执行 100% 离线本机分析，零临时文件落盘。"""
     validate_loopback_ollama_url(ollama_url)
     started = time.time()
-    messages, source_files = load_messages(input_path, target_name=target_name, self_name=self_name)
     if not messages:
-        raise ValueError("未解析出有效聊天内容，请检查导出格式与 --target 参数。")
+        raise ValueError("未解析出有效聊天内容，请检查输入数据。")
 
     chunks = build_chunks(messages, max_chars=chunk_chars)
     print(f"[离线分析] 共解析 {len(messages)} 条有效消息，切分为 {len(chunks)} 段（本机模型：{model}，全程零联网）")
@@ -426,11 +425,13 @@ def run_profile_pipeline(
     output_path.write_text(report_md.strip() + "\n", encoding="utf-8")
 
     shredded = 0
-    if shred_input:
+    if shred_input and source_files:
         shredded = shred_files(source_files)
         print(f"[安全清理] 报告已保存；已覆写清零并彻底删除 {shredded} 个原始聊天记录文件。")
-    else:
+    elif source_files:
         print("[完成] 报告已保存（按 --keep-input 参数保留了源文件）。")
+    else:
+        print("[完成] 报告已保存（原始聊天全程仅驻留内存，未在硬盘留存任何原件或截图）。")
 
     return {
         "messages_count": len(messages),
@@ -439,6 +440,32 @@ def run_profile_pipeline(
         "shredded_files": shredded,
         "elapsed_sec": round(time.time() - started, 1),
     }
+
+
+def run_profile_pipeline(
+    input_path: Path,
+    output_path: Path,
+    *,
+    target_name: str,
+    self_name: str = "我",
+    model: str = DEFAULT_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    chunk_chars: int = DEFAULT_CHUNK_CHARS,
+    shred_input: bool = True,
+) -> dict[str, Any]:
+    validate_loopback_ollama_url(ollama_url)
+    messages, source_files = load_messages(input_path, target_name=target_name, self_name=self_name)
+    if not messages:
+        raise ValueError("未解析出有效聊天内容，请检查导出格式与 --target 参数。")
+    return run_profile_messages(
+        messages,
+        output_path,
+        model=model,
+        ollama_url=ollama_url,
+        chunk_chars=chunk_chars,
+        source_files=source_files,
+        shred_input=shred_input,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
