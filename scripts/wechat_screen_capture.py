@@ -257,6 +257,40 @@ def set_prevent_sleep(enabled: bool) -> None:
         pass
 
 
+def is_desktop_unlocked() -> bool:
+    """检查 Windows 交互桌面是否处于解锁状态（锁屏/RDP 断开时系统会禁止截屏）。"""
+    if sys.platform != "win32":
+        return True
+    try:
+        user32 = ctypes.windll.user32
+        hdesk = user32.OpenInputDesktop(0, False, 0x0001)
+        if hdesk:
+            user32.CloseDesktop(hdesk)
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def _grab_region_rgb(region: tuple[int, int, int, int]) -> np.ndarray:
+    """带瞬态重试的安全截屏；若桌面已锁屏给出明确中文提示而非裸堆栈。"""
+    last_err: Exception | None = None
+    for _ in range(3):
+        try:
+            shot = ImageGrab.grab(bbox=region, all_screens=True)
+            img_rgb = np.asarray(shot.convert("RGB"))
+            del shot
+            return img_rgb
+        except OSError as exc:
+            last_err = exc
+            if not is_desktop_unlocked():
+                raise RuntimeError(
+                    "检测到 Windows 已锁屏（或远程软件断开时自动锁屏），系统会禁止截屏与滚轮；请解锁桌面并关闭远程断开自动锁屏后重试。"
+                ) from exc
+            time.sleep(0.2)
+    raise RuntimeError(f"屏幕抓取失败：{last_err}") from last_err
+
+
 def enable_dpi_awareness() -> None:
     """开启 Per-Monitor DPI 感知，保证 tkinter 框选、截图坐标与鼠标滚动像素 1:1 对齐。"""
     if sys.platform != "win32":
@@ -641,8 +675,9 @@ def extract_messages_from_frame(
             continue
         if drop_bottom_edge and y2 >= h - 3:
             continue
-        # 过滤左右最外侧头像区（避免带文字的头像图片被误识别成消息）
-        if x2 <= w * 0.105 or x1 >= w * 0.895:
+        # 过滤左右最外侧固定像素头像区（宽屏最大化窗口头像仍是 ~50-65px，绝不能按 10% 误杀短气泡！）
+        avatar_px = min(w * 0.10, 88.0)
+        if x2 <= avatar_px or x1 >= (w - avatar_px):
             continue
         parsed_boxes.append({
             "x1": x1, "y1": y1, "x2": x2, "y2": y2,
@@ -943,7 +978,8 @@ def capture_region_upward(
     scroll_notches: int = 0,
     scroll_wait_s: float = 0.24,
     top_retries: int = 3,
-    max_ocr_width: int = 920,
+    max_ocr_width: int = 0,
+    ignore_mouse_abort: bool = False,
     ocr_fn: Callable[[np.ndarray], list[tuple[Any, str, float]]] | None = None,
     curtain: PrivacyCurtain | None = None,
 ) -> list[dict[str, str]]:
@@ -1030,9 +1066,7 @@ def capture_region_upward(
                 print(f"\n[手动停止] 检测到 Esc，在第 {page_idx} 页停止翻页，准备分析已抓内容。", flush=True)
                 break
 
-            shot = ImageGrab.grab(bbox=region, all_screens=True)
-            img_rgb = np.asarray(shot.convert("RGB"))
-            del shot  # 立刻释放 PIL 图像对象，永不落盘
+            img_rgb = _grab_region_rgb(region)
 
             if prev_rgb is not None:
                 mae = frame_diff_mae(prev_rgb, img_rgb)
@@ -1047,16 +1081,16 @@ def capture_region_upward(
                     continue
                 same_count = 0
 
-                # 第 2 帧自动校准滚轮步长，使每次翻页稳定移动 ~68% 屏高（既不漏消息又提速 2~3 倍）
+                # 第 2 帧自动校准滚轮步长，使每次翻页稳定移动 ~60% 屏高（兼顾速度与充足重叠不漏消息）
                 if not calibrated:
                     dy = estimate_scroll_shift_px(prev_rgb, img_rgb)
                     if dy is not None and dy > 20:
-                        target_dy = box_h * 0.68
-                        new_notches = max(4, min(24, int(round(cur_notches * target_dy / float(dy)))))
+                        target_dy = box_h * 0.60
+                        new_notches = max(4, min(18, int(round(cur_notches * target_dy / float(dy)))))
                         if new_notches != cur_notches:
                             cur_notches = new_notches
                             print(
-                                f"\n[自动校准] 实测单次位移 {dy}/{box_h}px，滚轮自动调至 {cur_notches} 格（目标 ~68% 屏高）",
+                                f"\n[自动校准] 实测单次位移 {dy}/{box_h}px，滚轮自动调至 {cur_notches} 格（目标 ~60% 屏高）",
                                 flush=True,
                             )
                         calibrated = True
@@ -1088,11 +1122,12 @@ def capture_region_upward(
                     print(f"\n[手动停止] 检测到 Esc，在第 {page_idx} 页停止翻页，准备分析已抓内容。", flush=True)
                     aborted = True
                     break
-                mx, my = get_cursor_pos()
-                if not (x1 - 80 <= mx <= x2 + 80 and y1 - 80 <= my <= y2 + 80):
-                    print(f"\n[安全停止] 检测到鼠标移出聊天区，在第 {page_idx} 页停止翻页，准备分析已抓内容。", flush=True)
-                    aborted = True
-                    break
+                if not ignore_mouse_abort:
+                    mx, my = get_cursor_pos()
+                    if not (x1 - 80 <= mx <= x2 + 80 and y1 - 80 <= my <= y2 + 80):
+                        print(f"\n[安全停止] 检测到鼠标移出聊天区，在第 {page_idx} 页停止翻页，准备分析已抓内容。", flush=True)
+                        aborted = True
+                        break
                 time.sleep(0.05)
             if aborted:
                 break
@@ -1236,9 +1271,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if region is None and auto_detect_win_rect is not None:
             enable_dpi_awareness()
-            shot = ImageGrab.grab(bbox=auto_detect_win_rect, all_screens=True)
-            win_rgb = np.asarray(shot.convert("RGB"))
-            del shot
+            win_rgb = _grab_region_rgb(auto_detect_win_rect)
             rx1, ry1, rx2, ry2 = detect_weixin_chat_pane_in_window(win_rgb)
             del win_rgb
             wl, wt = auto_detect_win_rect[0], auto_detect_win_rect[1]
@@ -1255,6 +1288,7 @@ def main(argv: list[str] | None = None) -> int:
             max_pages=args.max_pages,
             scroll_notches=args.scroll_notches,
             scroll_wait_s=args.scroll_wait,
+            ignore_mouse_abort=bool(args.auto_weixin_window),
             curtain=curtain,
         )
         if not messages:
