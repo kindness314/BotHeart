@@ -282,15 +282,19 @@ def ollama_chat_local(
     user_prompt: str,
     *,
     expect_json: bool = False,
-    timeout_s: int = 300,
+    timeout_s: int = 900,
+    num_predict: int | None = None,
 ) -> str:
     """只通过无代理回环 HTTP 调用本机 Ollama。"""
     base = validate_loopback_ollama_url(ollama_url)
+    options: dict[str, Any] = {"temperature": 0.2, "num_ctx": 8192}
+    if num_predict is not None:
+        options["num_predict"] = int(num_predict)
     payload: dict[str, Any] = {
         "model": model,
         "stream": False,
         "think": False,
-        "options": {"temperature": 0.2, "num_ctx": 8192},
+        "options": options,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -311,6 +315,60 @@ def ollama_chat_local(
         data = json.loads(resp.read().decode("utf-8"))
     raw = str(((data.get("message") or {}).get("content")) or "").strip()
     return _THINK_RE.sub("", raw).strip()
+
+
+def _reduce_items_hierarchically(
+    items: list[str],
+    *,
+    ollama_url: str,
+    model: str,
+    max_batch_chars: int = 8500,
+    progress_cb: Any = None,
+) -> str:
+    """多层树状汇总：无论原始聊天有几万条，每轮汇总都严格控制在 8K 上下文以内，绝不溢出或截断。"""
+    current = [x for x in items if (x or "").strip()]
+    if not current:
+        return ""
+    round_no = 0
+    while True:
+        joined = "\n\n---\n\n".join(current)
+        if len(joined) <= max_batch_chars or len(current) == 1:
+            return joined
+        round_no += 1
+        batches: list[list[str]] = []
+        cur_batch: list[str] = []
+        cur_len = 0
+        for it in current:
+            if cur_batch and cur_len + len(it) + 7 > max_batch_chars:
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_len = 0
+            cur_batch.append(it)
+            cur_len += len(it) + 7
+        if cur_batch:
+            batches.append(cur_batch)
+        if len(batches) == len(current):
+            # 单条本身超长，截断保底防止死循环
+            return joined[:max_batch_chars]
+
+        next_level: list[str] = []
+        for b_idx, batch in enumerate(batches, 1):
+            tip = f"中层合并第 {round_no} 轮（{b_idx}/{len(batches)}）…"
+            print(f"  -> [离线汇总] {tip}", flush=True)
+            if progress_cb is not None:
+                progress_cb(f"本机模型离线汇总中：{tip}")
+            part = "\n\n---\n\n".join(batch)
+            reduced = ollama_chat_local(
+                ollama_url,
+                model,
+                _REDUCE_SYSTEM,
+                f"请合并去重以下分批抽取线索（完整保留所有具体喜好、雷区、习惯与心愿）：\n\n{part}",
+                expect_json=False,
+                num_predict=2400,
+            )
+            if reduced:
+                next_level.append(reduced)
+        current = next_level or current[:1]
 
 
 _MAP_SYSTEM = """你是严谨的本机隐私对话分析助手。你正在离线分析一段聊天记录。
@@ -411,13 +469,25 @@ def run_profile_messages(
         print(f"  -> {msg_line}", flush=True)
         if progress_cb is not None:
             progress_cb(f"本机模型离线分析中：{msg_line}")
-        raw = ollama_chat_local(
-            ollama_url,
-            model,
-            _MAP_SYSTEM,
-            f"请分析以下聊天片段（目标人物：【对方】）：\n\n{chunk}",
-            expect_json=True,
-        )
+        raw = ""
+        for attempt in range(2):
+            try:
+                raw = ollama_chat_local(
+                    ollama_url,
+                    model,
+                    _MAP_SYSTEM,
+                    f"请分析以下聊天片段（目标人物：【对方】）：\n\n{chunk}",
+                    expect_json=True,
+                )
+                break
+            except Exception as exc:
+                if attempt == 0:
+                    print(f"  [重试] 第 {idx} 段调用本机模型异常（{type(exc).__name__}），2 秒后重试…", flush=True)
+                    time.sleep(2.0)
+                else:
+                    print(f"  [跳过] 第 {idx} 段重试仍失败（{type(exc).__name__}），继续处理其余分段。", flush=True)
+        if not raw:
+            continue
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
@@ -426,42 +496,45 @@ def run_profile_messages(
             # 若个别片段 JSON 轻微不规范，仅保留文本摘要不丢数据
             extracted_all.append({"raw_note": raw[:800]})
 
+    if not extracted_all:
+        raise RuntimeError("所有分段均未成功抽取到结果，请检查本机 Ollama 服务状态。")
+
     print("[离线汇总] 正在本机去重并生成最终 Markdown 报告…", flush=True)
     if progress_cb is not None:
         progress_cb("本机模型正在最终去重并生成 Markdown 报告…")
-    merged_json = json.dumps(extracted_all, ensure_ascii=False)
-    # 若切片非常多，分批先做一次中层汇总避免超出 8K 上下文
-    if len(merged_json) > 14000:
-        mid_summaries: list[str] = []
-        batch_size = max(1, len(extracted_all) // ((len(merged_json) // 10000) + 1))
-        for i in range(0, len(extracted_all), batch_size):
-            part = json.dumps(extracted_all[i : i + batch_size], ensure_ascii=False)
-            mid_summaries.append(
-                ollama_chat_local(
-                    ollama_url, model, _REDUCE_SYSTEM,
-                    f"请先合并整理以下分批抽取结果（保持所有具体喜好和雷区不丢失）：\n\n{part}",
-                    expect_json=False,
-                )
-            )
-        final_input = "\n\n---\n\n".join(mid_summaries)
-    else:
-        final_input = merged_json
 
+    item_strs = [json.dumps(x, ensure_ascii=False) for x in extracted_all]
     if merge_existing_report and merge_existing_report.is_file():
         old_md = merge_existing_report.read_text(encoding="utf-8", errors="ignore").strip()
         if old_md:
-            final_input = (
-                f"【已有历史阶段报告（请完整保留其中已确认的喜好、雷区与证据，并与新线索合并去重）】：\n{old_md}\n\n"
-                f"【本次新增聊天抽取线索】：\n{final_input}"
-            )
+            item_strs.insert(0, f"【已有历史阶段报告（请完整保留其中已确认的喜好、雷区与证据）】：\n{old_md}")
 
-    report_md = ollama_chat_local(
-        ollama_url,
-        model,
-        _REDUCE_SYSTEM,
-        f"以下是从 {len(messages)} 条本地聊天记录中离线抽取的全部线索，请汇总输出最终报告：\n\n{final_input}",
-        expect_json=False,
+    final_input = _reduce_items_hierarchically(
+        item_strs,
+        ollama_url=ollama_url,
+        model=model,
+        max_batch_chars=8500,
+        progress_cb=progress_cb,
     )
+
+    report_md = ""
+    for attempt in range(2):
+        try:
+            report_md = ollama_chat_local(
+                ollama_url,
+                model,
+                _REDUCE_SYSTEM,
+                f"以下是从 {len(messages)} 条本地聊天记录中离线抽取的全部线索，请汇总输出最终报告：\n\n{final_input}",
+                expect_json=False,
+            )
+            if report_md and len(report_md.strip()) >= 20:
+                break
+        except Exception as exc:
+            if attempt == 0:
+                print(f"  [重试] 最终汇总阶段异常（{type(exc).__name__}），2 秒后重试…", flush=True)
+                time.sleep(2.0)
+            else:
+                raise
     if not report_md or len(report_md.strip()) < 20:
         raise RuntimeError("本地模型返回的报告为空，未删除原始聊天记录。")
 

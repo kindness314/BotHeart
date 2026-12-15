@@ -245,6 +245,18 @@ def detect_weixin_chat_pane_in_window(win_rgb: np.ndarray) -> tuple[int, int, in
     return (rx1, ry1, rx2, ry2)
 
 
+def set_prevent_sleep(enabled: bool) -> None:
+    """无人值守抓取与分析期间阻止 Windows 自动息屏/锁屏休眠（退出时恢复默认电源策略）。"""
+    if sys.platform != "win32":
+        return
+    try:
+        # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED = 0x80000003
+        flags = 0x80000003 if enabled else 0x80000000
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
 def enable_dpi_awareness() -> None:
     """开启 Per-Monitor DPI 感知，保证 tkinter 框选、截图坐标与鼠标滚动像素 1:1 对齐。"""
     if sys.platform != "win32":
@@ -1220,6 +1232,7 @@ def main(argv: list[str] | None = None) -> int:
             print("[提示] 当前系统环境不支持穿透防窥黑幕，已自动退回常规模式继续抓取。", flush=True)
             curtain = None
 
+    set_prevent_sleep(True)
     try:
         if region is None and auto_detect_win_rect is not None:
             enable_dpi_awareness()
@@ -1293,6 +1306,7 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.08)
         return 0
     finally:
+        set_prevent_sleep(False)
         if curtain is not None:
             curtain.close()
 

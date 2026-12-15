@@ -76,8 +76,8 @@ def test_pipeline_shreds_input_only_after_valid_report(tmp_path: Path):
     )
     out = tmp_path / "profile.md"
 
-    # 1. 模型返回空报告时绝不误删原文件
-    with patch("scripts.local_chat_profiler.ollama_chat_local", side_effect=['{}', '']):
+    # 1. 模型返回空报告时绝不误删原文件（含 1 次重试均为空）
+    with patch("scripts.local_chat_profiler.ollama_chat_local", side_effect=['{}', '', '']):
         with pytest.raises(RuntimeError):
             run_profile_pipeline(src, out, target_name="小林", self_name="阿明", shred_input=True)
     assert src.is_file()
@@ -96,3 +96,26 @@ def test_pipeline_shreds_input_only_after_valid_report(tmp_path: Path):
     assert summary["shredded_files"] == 1
     assert not src.exists()
     assert out.is_file() and "生椰拿铁" in out.read_text(encoding="utf-8")
+
+
+def test_hierarchical_tree_reduce_stays_within_context_limit():
+    """验证海量切片（如上万条聊天）多层树状汇总不会超出 8K 上下文。"""
+    from scripts.local_chat_profiler import _reduce_items_hierarchically
+
+    seen_lens: list[int] = []
+
+    def fake_ollama(url, model, sys_p, usr_p, **kw):
+        seen_lens.append(len(usr_p))
+        return "精简汇总条目：喜欢手冲咖啡、讨厌香菜。"
+
+    items = [f"分段{i}：" + ("喜欢抹茶拿铁与独立书店，" * 30) for i in range(40)]
+    with patch("scripts.local_chat_profiler.ollama_chat_local", side_effect=fake_ollama):
+        final_txt = _reduce_items_hierarchically(
+            items,
+            ollama_url="http://127.0.0.1:11434",
+            model="qwen3:14b",
+            max_batch_chars=2000,
+        )
+    assert len(final_txt) <= 2000
+    assert seen_lens and max(seen_lens) <= 2200
+

@@ -251,16 +251,21 @@ def test_privacy_curtain_excludes_from_capture_on_windows():
     under.geometry("220x120+100+100")
     under.configure(bg="#00ff00")
     under.attributes("-topmost", True)
+    under.lift()
+    under.update()
+    time.sleep(0.08)
     under.update()
 
     try:
+        before = np.asarray(ImageGrab.grab(bbox=(140, 130, 240, 190)).convert("RGB"))
         with wsc.PrivacyCurtain(geometry="220x120+100+100") as curtain:
             assert curtain.active is True
             curtain.set_status("测试防窥穿透")
             time.sleep(0.2)
             shot = np.asarray(ImageGrab.grab(bbox=(140, 130, 240, 190)).convert("RGB"))
-            mean_r, mean_g, mean_b = shot.mean(axis=(0, 1))
-            assert mean_g > 240 and mean_r < 15 and mean_b < 15, f"未穿透黑幕: {(mean_r, mean_g, mean_b)}"
+            # 无论底层是测试绿窗还是被其他系统顶层窗盖住，穿透后的截图应与无黑幕时一致（绝不是黑幕 #050608）
+            diff = float(np.mean(np.abs(shot.astype(np.float32) - before.astype(np.float32))))
+            assert diff < 8.0, f"黑幕未穿透: before={before.mean(axis=(0,1))}, after={shot.mean(axis=(0,1))}"
         assert curtain.active is False
     finally:
         under.destroy()
