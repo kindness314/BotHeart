@@ -167,78 +167,96 @@ def find_visible_weixin_window_rect() -> tuple[int, int, int, int] | None:
 
 
 def detect_weixin_chat_pane_in_window(win_rgb: np.ndarray) -> tuple[int, int, int, int]:
-    """纯内存识别微信窗口内部【聊天消息区】相对坐标 (x1, y1, x2, y2)，自动避开左侧会话栏、顶栏与底部输入框。"""
+    """纯内存识别微信窗口内部【聊天消息区】相对坐标 (x1, y1, x2, y2)，自动避开左侧会话栏、顶栏与底部输入框。
+
+    关键约束：
+    - 真正的会话栏竖直分隔线会贯通顶栏（0.02..0.07H）到底部输入区（0.84..0.96H），
+      绝不会是聊天区内部的某条气泡或图片边缘；
+    - 真正的顶栏/输入区水平分隔线横跨 >=75% 的聊天区宽度。
+    """
     h, w = win_rgb.shape[:2]
     gray = win_rgb.mean(axis=2).astype(np.float32)
 
-    # 1) 寻找左侧会话列表与聊天消息区之间的竖直分隔线（仅在宽主窗口中存在；独立聊天小窗无左侧栏）
+    # 1) 寻找左侧会话列表与聊天消息区之间的贯通竖直分隔线（宽主窗口；独立聊天小窗无左侧栏）
     x_div = 12
     if w >= 780:
-        y_a, y_b = int(h * 0.14), int(h * 0.86)
-        x_lo, x_hi = int(w * 0.18), int(w * 0.48)
+        x_lo, x_hi = int(w * 0.10), int(w * 0.40)
+        y_top_a, y_top_b = max(2, int(h * 0.02)), max(6, int(h * 0.065))
+        y_bot_a, y_bot_b = int(h * 0.84), min(h - 2, int(h * 0.96))
+        y_full_a, y_full_b = y_top_a, y_bot_b
+
         best_x = None
         best_score = 0.0
         for x in range(x_lo, x_hi):
-            col = gray[y_a:y_b, x]
-            col_std = float(np.std(col))
-            if col_std > 7.0:
+            if x < 4 or x + 4 >= w:
                 continue
-            left_m = float(np.mean(gray[y_a:y_b, max(0, x - 4) : x]))
-            right_m = float(np.mean(gray[y_a:y_b, x + 1 : min(w, x + 5)]))
-            cur_m = float(np.mean(col))
-            edge = abs(cur_m - left_m) + abs(cur_m - right_m) + abs(left_m - right_m) * 0.8
-            if edge >= 5.0:
-                score = edge / (1.0 + col_std)
-                if score > best_score:
-                    best_score = score
-                    best_x = x
-        x_div = best_x if best_x is not None else int(w * 0.28)
+            # 必须同时在顶部标题栏带和底部输入区带都存在边缘/色差（彻底排除聊天气泡和图片）
+            top_diff = float(np.mean(np.abs(gray[y_top_a:y_top_b, x - 3] - gray[y_top_a:y_top_b, x + 3])))
+            top_line = float(np.mean(np.abs(gray[y_top_a:y_top_b, x] - gray[y_top_a:y_top_b, x + 2])))
+            bot_diff = float(np.mean(np.abs(gray[y_bot_a:y_bot_b, x - 3] - gray[y_bot_a:y_bot_b, x + 3])))
+            bot_line = float(np.mean(np.abs(gray[y_bot_a:y_bot_b, x] - gray[y_bot_a:y_bot_b, x + 2])))
+            if max(top_diff, top_line) < 2.5 or max(bot_diff, bot_line) < 2.5:
+                continue
 
-    # 2) 在聊天区列范围内寻找顶部标题栏分隔线
-    cx_a = min(w - 20, x_div + 24)
+            col = gray[y_full_a:y_full_b, x]
+            left_col = gray[y_full_a:y_full_b, x - 3]
+            right_col = gray[y_full_a:y_full_b, x + 3]
+            edge_vec = np.maximum(np.abs(left_col - right_col), np.maximum(np.abs(col - left_col), np.abs(col - right_col)))
+            coverage = float(np.mean(edge_vec >= 2.5))
+            if coverage < 0.72:
+                continue
+            col_std = float(np.std(col))
+            score = (coverage * 100.0 + float(np.mean(edge_vec))) / (1.0 + col_std * 0.25)
+            # 若存在两条贯通线（最左导航图标栏 ~70px 与会话列表栏 ~450px），x_lo=0.10W 已避开导航栏；
+            # 若仍有轻微双线，优先最清晰的那条
+            if score > best_score:
+                best_score = score
+                best_x = x
+        x_div = best_x if best_x is not None else int(w * 0.22)
+
+    # 2) 在聊天区列范围内寻找横跨 >=75% 宽度的顶部标题栏分隔线
+    cx_a = min(w - 24, x_div + 24)
     cx_b = max(cx_a + 20, w - 24)
-    y_top = int(h * 0.085)
+    y_top = int(h * 0.065)
     best_yt = None
     best_yt_score = 0.0
-    for y in range(int(h * 0.04), int(h * 0.15)):
+    for y in range(max(4, int(h * 0.03)), int(h * 0.12)):
         row = gray[y, cx_a:cx_b]
-        r_std = float(np.std(row))
-        if r_std > 7.0:
+        up = gray[y - 3, cx_a:cx_b]
+        dn = gray[y + 3, cx_a:cx_b]
+        edge_vec = np.maximum(np.abs(up - dn), np.maximum(np.abs(row - up), np.abs(row - dn)))
+        cov = float(np.mean(edge_vec >= 2.5))
+        if cov < 0.75:
             continue
-        up_m = float(np.mean(gray[max(0, y - 4) : y, cx_a:cx_b]))
-        dn_m = float(np.mean(gray[y + 1 : min(h, y + 5), cx_a:cx_b]))
-        cur_m = float(np.mean(row))
-        edge = abs(cur_m - up_m) + abs(cur_m - dn_m) + abs(up_m - dn_m) * 0.8
-        if edge >= 4.0:
-            score = edge / (1.0 + r_std)
-            if score > best_yt_score:
-                best_yt_score = score
-                best_yt = y
+        r_std = float(np.std(row))
+        score = (cov * 100.0 + float(np.mean(edge_vec))) / (1.0 + r_std * 0.25)
+        if score > best_yt_score:
+            best_yt_score = score
+            best_yt = y
     if best_yt is not None:
         y_top = best_yt
 
-    # 3) 在聊天区列范围内寻找底部输入框上方分隔线
-    y_bot = int(h * 0.75)
+    # 3) 在聊天区列范围内寻找横跨 >=75% 宽度的底部输入框上方分隔线
+    y_bot = int(h * 0.78)
     best_yb = None
     best_yb_score = 0.0
-    for y in range(int(h * 0.56), int(h * 0.88)):
+    for y in range(int(h * 0.62), min(h - 4, int(h * 0.89))):
         row = gray[y, cx_a:cx_b]
-        r_std = float(np.std(row))
-        if r_std > 7.0:
+        up = gray[y - 3, cx_a:cx_b]
+        dn = gray[y + 3, cx_a:cx_b]
+        edge_vec = np.maximum(np.abs(up - dn), np.maximum(np.abs(row - up), np.abs(row - dn)))
+        cov = float(np.mean(edge_vec >= 2.5))
+        if cov < 0.75:
             continue
-        up_m = float(np.mean(gray[max(0, y - 4) : y, cx_a:cx_b]))
-        dn_m = float(np.mean(gray[y + 1 : min(h, y + 5), cx_a:cx_b]))
-        cur_m = float(np.mean(row))
-        edge = abs(cur_m - up_m) + abs(cur_m - dn_m) + abs(up_m - dn_m) * 0.8
-        if edge >= 4.0:
-            score = edge / (1.0 + r_std)
-            if score > best_yb_score:
-                best_yb_score = score
-                best_yb = y
+        r_std = float(np.std(row))
+        score = (cov * 100.0 + float(np.mean(edge_vec))) / (1.0 + r_std * 0.25)
+        if score > best_yb_score:
+            best_yb_score = score
+            best_yb = y
     if best_yb is not None:
         y_bot = best_yb
 
-    rx1 = max(0, min(w - 180, x_div + 8))
+    rx1 = max(0, min(w - 180, x_div + 6))
     ry1 = max(0, min(h - 180, y_top + 6))
     rx2 = max(rx1 + 160, w - 18)
     ry2 = max(ry1 + 160, y_bot - 6)
@@ -504,6 +522,33 @@ def get_cursor_pos() -> tuple[int, int]:
     return int(pt.x), int(pt.y)
 
 
+def scroll_down_to_bottom(region: tuple[int, int, int, int], *, max_bursts: int = 80) -> None:
+    """快速向下滚轮回到底部（最新消息），在防窥黑幕掩护下执行，用于中断后干净重跑。"""
+    x1, y1, x2, y2 = region
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    focus_pos = (max(x1 + 8, x2 - 14), min(y2 - 8, y1 + 14))
+    user32 = ctypes.windll.user32
+    scroll_up_at(cx, cy, notches=0, focus_click_pos=focus_pos)
+    prev = _grab_region_rgb(region)
+    same = 0
+    for _ in range(max_bursts):
+        if is_escape_pressed():
+            break
+        user32.SetCursorPos(int(cx), int(cy))
+        for _ in range(12):
+            user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, -_WHEEL_DELTA * 8, 0)
+            time.sleep(0.015)
+        time.sleep(0.18)
+        curr = _grab_region_rgb(region)
+        if frame_diff_mae(prev, curr) < 1.2:
+            same += 1
+            if same >= 2:
+                break
+        else:
+            same = 0
+        prev = curr
+
+
 def scroll_up_at(x: int, y: int, *, notches: int = 8, focus_click_pos: tuple[int, int] | None = None) -> None:
     """向指定坐标发送平滑向上滚轮事件（分批发送大格数，兼顾速度与 Qt/Weixin 渲染稳定）。"""
     user32 = ctypes.windll.user32
@@ -731,7 +776,12 @@ def extract_messages_from_frame(
         left_margin = x1 / w
         right_margin = (w - x2) / w
 
-        if green_ratio >= 0.12:
+        # 宽屏下左右气泡物理隔离：先看明显靠左/靠右位置（防绿色背景壁纸误判左气泡为【我】），再看绿色气泡特征
+        if left_margin < 0.14 and right_margin > 0.25:
+            speaker = target_label
+        elif right_margin < 0.14 and left_margin > 0.25:
+            speaker = self_label
+        elif green_ratio >= 0.12:
             speaker = self_label
         elif right_margin < 0.24 and left_margin > 0.22:
             speaker = self_label
@@ -1186,6 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--merge-report", default="", help="可选：把本次抓取结果与已有分析报告（.md）合并去重，便于分时段续抓")
     ap.add_argument("--no-privacy-screen", action="store_true", help="关闭全屏防窥黑幕（默认开启：屏幕变黑防旁人偷看，截屏与滚轮自动穿透）")
     ap.add_argument("--auto-weixin-window", action="store_true", help="免框选：自动识别当前可见微信主窗口内的聊天消息区并直接开始（先开黑幕再定位）")
+    ap.add_argument("--scroll-to-bottom-first", action="store_true", help="在防窥黑幕掩护下先快速滚回最新消息底部再向上全量抓取")
     ap.add_argument("--use-last-region", action="store_true", help="免框选：直接复用上次保存的屏幕选区坐标")
     ap.add_argument("--region", default="", help="可选：手动指定选区 x1,y1,x2,y2（留空则弹出鼠标框选）")
     ap.add_argument("--capture-only", default="", help="可选：只抓文字保存到指定 .txt，暂不调用模型分析")
@@ -1280,6 +1331,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[自动定位] 聊天消息区已锁定：{region[2] - region[0]}x{region[3] - region[1]} px", flush=True)
 
         assert region is not None
+        if args.scroll_to_bottom_first:
+            print("[回到底部] 正在防窥黑幕掩护下快速回到底部最新消息…", flush=True)
+            if curtain is not None:
+                curtain.set_status("正在快速回到聊天底部最新消息…")
+            scroll_down_to_bottom(region)
         print("[步骤 2/3] 开始纯离线自动翻页 OCR 抓取…", flush=True)
         if curtain is not None:
             curtain.set_status("正在初始化离线 OCR 并准备翻页…")
