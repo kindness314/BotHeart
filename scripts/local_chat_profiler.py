@@ -26,8 +26,13 @@ import urllib.request
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen3:14b"
-DEFAULT_CHUNK_CHARS = 3200
+DEFAULT_CHUNK_CHARS = 5200
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
+
+_LOW_INFO_FILLER = re.compile(
+    r"^(?:嗯+|哦+|噢+|啊+|哈+|嘿+|嘻+|哇+|行|行吧|好的|好滴|好哒|好嘞|好呀|好哦|可以|没问题|收到|明白|了解|知道啦?|ok|okay|yes|no|早安|晚安|拜拜|在吗|到了|没事|谢谢|谢啦|辛苦了|加油|6+|牛+|赞)+[。！!？?~～…\.]*$",
+    re.I,
+)
 
 _NOISE_PATTERNS = (
     re.compile(r"^\[(?:图片|动画表情|表情|语音|视频|视频通话|语音通话|文件|链接|位置|名片|转账|红包|拍一拍)\]$"),
@@ -355,6 +360,14 @@ def shred_files(files: list[Path]) -> int:
     return shredded
 
 
+def is_low_info_filler(text: str) -> bool:
+    """海量聊天记录（>200 条）时剔除纯寒暄/语气词，减少无效切片耗时，不影响喜好与性格线索。"""
+    s = (text or "").strip()
+    if len(s) > 10:
+        return False
+    return bool(_LOW_INFO_FILLER.match(s))
+
+
 def run_profile_messages(
     messages: list[dict[str, str]],
     output_path: Path,
@@ -364,6 +377,7 @@ def run_profile_messages(
     chunk_chars: int = DEFAULT_CHUNK_CHARS,
     source_files: list[Path] | None = None,
     shred_input: bool = False,
+    merge_existing_report: Path | None = None,
 ) -> dict[str, Any]:
     """直接对内存中的消息列表执行 100% 离线本机分析，零临时文件落盘。"""
     validate_loopback_ollama_url(ollama_url)
@@ -371,12 +385,28 @@ def run_profile_messages(
     if not messages:
         raise ValueError("未解析出有效聊天内容，请检查输入数据。")
 
-    chunks = build_chunks(messages, max_chars=chunk_chars)
-    print(f"[离线分析] 共解析 {len(messages)} 条有效消息，切分为 {len(chunks)} 段（本机模型：{model}，全程零联网）")
+    filtered_msgs = messages
+    pruned = 0
+    if len(messages) > 200:
+        filtered_msgs = [m for m in messages if not is_low_info_filler(m.get("text", ""))]
+        pruned = len(messages) - len(filtered_msgs)
+        if not filtered_msgs:
+            filtered_msgs = messages
+            pruned = 0
+
+    chunks = build_chunks(filtered_msgs, max_chars=chunk_chars)
+    prune_note = f"（已自动跳过 {pruned} 条纯语气/寒暄短句）" if pruned else ""
+    print(f"[离线分析] 共解析 {len(messages)} 条消息{prune_note}，切分为 {len(chunks)} 段（本机模型：{model}，全程零联网）")
 
     extracted_all: list[dict[str, Any]] = []
+    map_started = time.time()
     for idx, chunk in enumerate(chunks, 1):
-        print(f"  -> 正在离线抽取第 {idx}/{len(chunks)} 段…", flush=True)
+        eta_str = ""
+        if idx > 1:
+            avg_s = (time.time() - map_started) / (idx - 1)
+            rem_s = int(avg_s * (len(chunks) - idx + 1))
+            eta_str = f"（预计剩余 {rem_s // 60}分{rem_s % 60:02d}秒）" if rem_s >= 60 else f"（预计剩余 {rem_s}秒）"
+        print(f"  -> 正在离线抽取第 {idx}/{len(chunks)} 段{eta_str}…", flush=True)
         raw = ollama_chat_local(
             ollama_url,
             model,
@@ -410,6 +440,14 @@ def run_profile_messages(
         final_input = "\n\n---\n\n".join(mid_summaries)
     else:
         final_input = merged_json
+
+    if merge_existing_report and merge_existing_report.is_file():
+        old_md = merge_existing_report.read_text(encoding="utf-8", errors="ignore").strip()
+        if old_md:
+            final_input = (
+                f"【已有历史阶段报告（请完整保留其中已确认的喜好、雷区与证据，并与新线索合并去重）】：\n{old_md}\n\n"
+                f"【本次新增聊天抽取线索】：\n{final_input}"
+            )
 
     report_md = ollama_chat_local(
         ollama_url,

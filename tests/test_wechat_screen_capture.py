@@ -156,3 +156,83 @@ def test_ram_only_profile_pipeline_writes_only_report(tmp_path: Path, monkeypatc
     assert summary["messages_count"] == 1
     assert summary["shredded_files"] == 0
     assert list(tmp_path.iterdir()) == [out_md]
+
+
+def test_estimate_scroll_shift_px_and_hidpi_downscale():
+    """验证自动滚轮校准能准确测出向上滚动的像素位移，以及高分屏缩放不破坏 OCR。"""
+    img1 = _render_fake_wechat_page(
+        [
+            ("ts", ["2026年8月1日 19:00"]),
+            ("other", ["我最近在看悬疑推理小说，东野圭吾的都挺喜欢。"]),
+            ("self", ["我也喜欢看悬疑！"]),
+            ("other", ["周末打算去安静的独立书店待一下午。"]),
+            ("self", ["听起来很舒服"]),
+        ],
+        width=1380,
+        height=760,
+    )
+    # 模拟向上滚轮导致画面整体向下平移 180px
+    shift = 180
+    img2 = np.full_like(img1, 245)
+    img2[shift:, :] = img1[:-shift, :]
+
+    est = wsc.estimate_scroll_shift_px(img1, img2)
+    assert est is not None and abs(est - shift) <= 8, f"预期位移约 {shift}px，实测={est}"
+
+    small = wsc.maybe_downscale_for_ocr(img1, max_width=920)
+    assert small.shape[1] == 920
+    ocr_fn = wsc.build_rapidocr_engine()
+    msgs = wsc.extract_messages_from_frame(small, ocr_fn(small))
+    joined = " ".join(m["text"] for m in msgs)
+    assert "悬疑推理小说" in joined and "独立书店" in joined
+
+
+def test_incremental_stitch_and_merge_report_and_filler_filter(tmp_path: Path, monkeypatch):
+    """验证海量页数 O(1) 增量拼接性能、寒暄过滤、以及与已有报告合并续抓。"""
+    import time
+
+    t0 = time.time()
+    chron: list[dict[str, str]] = []
+    topics = ("抹茶拿铁", "牛肉火锅", "独立书店", "印象派画展", "科幻电影", "手冲咖啡", "水彩风景", "公园慢跑")
+    for p in range(600):
+        t_a = topics[p % len(topics)]
+        t_b = topics[(p + 3) % len(topics)]
+        page = [
+            {"time": "", "speaker": "【对方】", "text": f"记录编号{p:04d}今天特别想去体验{t_a}和{t_b}"},
+            {"time": "", "speaker": "【我】", "text": f"回复编号{p:04d}听起来挺适合周末安排"},
+        ]
+        if p > 0:
+            # 模拟真实翻页：本页底部与上一页顶部存在 1 条重叠消息
+            t_prev_a = topics[(p - 1) % len(topics)]
+            t_prev_b = topics[(p + 2) % len(topics)]
+            page.append({"time": "", "speaker": "【对方】", "text": f"记录编号{p - 1:04d}今天特别想去体验{t_prev_a}和{t_prev_b}"})
+        chron = wsc.stitch_older_page_into(chron, page)
+    elapsed = time.time() - t0
+    assert len(chron) == 1200
+    assert elapsed < 1.0, f"600 页增量拼接应 <1s，实际 {elapsed:.2f}s"
+
+    assert lcp.is_low_info_filler("嗯嗯")
+    assert lcp.is_low_info_filler("哈哈哈！")
+    assert not lcp.is_low_info_filler("我喜欢吃潮汕牛肉火锅")
+
+    existing = tmp_path / "old_report.md"
+    existing.write_text("# 旧报告\n- 明确喜欢：无糖热美式\n", encoding="utf-8")
+    seen_prompts: list[str] = []
+
+    def fake_ollama(url, model, system_prompt, user_prompt, *, expect_json=False, timeout_s=300):
+        seen_prompts.append(user_prompt)
+        if expect_json:
+            return '{"likes":[{"category":"饮食","item":"潮汕牛肉火锅","evidence":"爱吃"}]}'
+        return "# 合并后的完整报告\n- 无糖热美式\n- 潮汕牛肉火锅\n"
+
+    monkeypatch.setattr(lcp, "ollama_chat_local", fake_ollama)
+    out_md = tmp_path / "merged_report.md"
+    lcp.run_profile_messages(
+        [{"time": "20:00", "speaker": "【对方】", "text": "超爱潮汕牛肉火锅"}],
+        out_md,
+        model="qwen3:14b",
+        merge_existing_report=existing,
+    )
+    assert any("旧报告" in p and "无糖热美式" in p for p in seen_prompts)
+    assert "潮汕牛肉火锅" in out_md.read_text(encoding="utf-8")
+
