@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 import urllib.request
@@ -45,6 +46,14 @@ _MOUSEEVENTF_LEFTUP = 0x0004
 _MOUSEEVENTF_WHEEL = 0x0800
 _WHEEL_DELTA = 120
 _VK_ESCAPE = 0x1B
+_VK_F8 = 0x77
+_GWL_EXSTYLE = -20
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_NOACTIVATE = 0x08000000
+_LWA_ALPHA = 0x00000002
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_GA_ROOT = 2
 
 _TIMESTAMP_PATTERNS = (
     re.compile(r"^\d{1,2}:\d{2}$"),
@@ -91,6 +100,188 @@ def is_escape_pressed() -> bool:
         return bool(ctypes.windll.user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
     except Exception:
         return False
+
+
+def is_f8_pressed() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(_VK_F8) & 0x8000)
+    except Exception:
+        return False
+
+
+class PrivacyCurtain:
+    """全屏隐私防窥黑幕（Windows WDA_EXCLUDEFROMCAPTURE + 点击/滚轮穿透）。
+
+    物理屏幕上呈现 100% 不透明纯黑防窥幕，旁人完全看不到微信内容；
+    同时 Windows DWM 截屏自动穿透黑幕清晰读取底层微信，滚轮事件也直接穿透到底层窗口。
+    随时按 F8 可切换黑幕显示/隐藏；关闭或异常退出时自动彻底销毁，绝不卡黑屏。
+    """
+
+    def __init__(self, *, geometry: str | None = None) -> None:
+        self._geometry = geometry
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._status_text = "正在初始化隐私防窥模式…"
+        self._hint_text = "抓取中按 [Esc] 停止翻页并开始分析  |  随时按 [F8] 切换黑幕开关"
+        self._visible = True
+        self.active = False
+
+    def set_status(self, status: str, *, hint: str | None = None) -> None:
+        with self._lock:
+            self._status_text = status
+            if hint is not None:
+                self._hint_text = hint
+
+    @property
+    def is_visible(self) -> bool:
+        with self._lock:
+            return self._visible and self.active
+
+    def start(self, timeout_s: float = 4.0) -> bool:
+        if sys.platform != "win32":
+            return False
+        self._thread = threading.Thread(target=self._run_loop, name="PrivacyCurtain", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=timeout_s)
+        return self.active
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self.active = False
+
+    def __enter__(self) -> "PrivacyCurtain":
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def _apply_win32_styles(self, root: Any) -> bool:
+        user32 = ctypes.windll.user32
+        raw_hwnd = root.winfo_id()
+        top_hwnd = user32.GetAncestor(raw_hwnd, _GA_ROOT) or raw_hwnd
+        ex = user32.GetWindowLongW(top_hwnd, _GWL_EXSTYLE)
+        user32.SetWindowLongW(
+            top_hwnd,
+            _GWL_EXSTYLE,
+            ex | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE,
+        )
+        user32.SetLayeredWindowAttributes(top_hwnd, 0, 255, _LWA_ALPHA)
+        ok = bool(user32.SetWindowDisplayAffinity(top_hwnd, _WDA_EXCLUDEFROMCAPTURE))
+        return ok
+
+    def _run_loop(self) -> None:
+        import tkinter as tk
+
+        enable_dpi_awareness()
+        root = None
+        try:
+            user32 = ctypes.windll.user32
+            if self._geometry:
+                geom = self._geometry
+            else:
+                vx = int(user32.GetSystemMetrics(76))
+                vy = int(user32.GetSystemMetrics(77))
+                vw = int(user32.GetSystemMetrics(78))
+                vh = int(user32.GetSystemMetrics(79))
+                geom = f"{vw}x{vh}+{vx}+{vy}"
+
+            root = tk.Tk()
+            root.overrideredirect(True)
+            root.geometry(geom)
+            root.configure(bg="#050608")
+            root.attributes("-topmost", True)
+
+            container = tk.Frame(root, bg="#050608")
+            container.place(relx=0.5, rely=0.5, anchor="center")
+
+            tk.Label(
+                container,
+                text="● 隐私防窥模式已开启（屏幕已遮挡，仅本机离线处理）",
+                fg="#7dd3fc",
+                bg="#050608",
+                font=("Microsoft YaHei UI", 16, "bold"),
+            ).pack(pady=(0, 14))
+
+            status_lbl = tk.Label(
+                container,
+                text=self._status_text,
+                fg="#d1d5db",
+                bg="#050608",
+                font=("Microsoft YaHei UI", 13),
+            )
+            status_lbl.pack(pady=(0, 18))
+
+            hint_lbl = tk.Label(
+                container,
+                text=self._hint_text,
+                fg="#6b7280",
+                bg="#050608",
+                font=("Microsoft YaHei UI", 11),
+            )
+            hint_lbl.pack()
+
+            root.update()
+            if not self._apply_win32_styles(root):
+                self.active = False
+                self._ready.set()
+                root.destroy()
+                return
+
+            self.active = True
+            self._ready.set()
+
+            prev_f8 = False
+            shown = True
+
+            def _tick() -> None:
+                nonlocal prev_f8, shown
+                if self._stop.is_set():
+                    root.destroy()
+                    return
+                # 边沿检测 F8 键：随时切换防窥黑幕显示/隐藏
+                cur_f8 = is_f8_pressed()
+                if cur_f8 and not prev_f8:
+                    shown = not shown
+                    with self._lock:
+                        self._visible = shown
+                    if shown:
+                        root.deiconify()
+                        root.attributes("-topmost", True)
+                        root.update()
+                        self._apply_win32_styles(root)
+                    else:
+                        root.withdraw()
+                prev_f8 = cur_f8
+
+                if shown:
+                    with self._lock:
+                        st = self._status_text
+                        ht = self._hint_text
+                    status_lbl.configure(text=st)
+                    hint_lbl.configure(text=ht)
+                root.after(80, _tick)
+
+            root.after(80, _tick)
+            root.mainloop()
+        except Exception:
+            self.active = False
+            self._ready.set()
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+        finally:
+            import gc
+            root = None
+            gc.collect()
 
 
 def get_cursor_pos() -> tuple[int, int]:
@@ -577,6 +768,7 @@ def capture_region_upward(
     top_retries: int = 3,
     max_ocr_width: int = 920,
     ocr_fn: Callable[[np.ndarray], list[tuple[Any, str, float]]] | None = None,
+    curtain: PrivacyCurtain | None = None,
 ) -> list[dict[str, str]]:
     """对指定屏幕区域自动向上翻页、流水线纯内存 OCR 并 O(1) 增量拼接去重。
 
@@ -647,12 +839,13 @@ def capture_region_upward(
         t_cnt = sum(1 for m in chronological if m["speaker"] == "【对方】")
         s_cnt = len(chronological) - t_cnt
         cap_txt = f"/{max_pages}" if max_pages > 0 else ""
-        print(
-            f"\r[离线抓取] 第 {pending_page_no}{cap_txt} 页 | 已去重 {len(chronological)} 条"
-            f"（对方 {t_cnt} / 我 {s_cnt}）| {pending_page_no / elapsed:.1f} 页/秒 | 耗时 {elapsed:.0f}s  ",
-            end="",
-            flush=True,
+        progress_txt = (
+            f"第 {pending_page_no}{cap_txt} 页 | 已去重 {len(chronological)} 条"
+            f"（对方 {t_cnt} / 我 {s_cnt}）| {pending_page_no / elapsed:.1f} 页/秒 | 耗时 {elapsed:.0f}s"
         )
+        print(f"\r[离线抓取] {progress_txt}  ", end="", flush=True)
+        if curtain is not None:
+            curtain.set_status(f"离线抓取中：{progress_txt}")
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         while max_pages <= 0 or page_idx < max_pages:
@@ -779,6 +972,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scroll-wait", type=float, default=0.24, help="每次翻页等待渲染秒数（默认 0.24s）")
     ap.add_argument("--chunk-chars", type=int, default=DEFAULT_CHUNK_CHARS, help=f"每段切片字数（默认 {DEFAULT_CHUNK_CHARS}）")
     ap.add_argument("--merge-report", default="", help="可选：把本次抓取结果与已有分析报告（.md）合并去重，便于分时段续抓")
+    ap.add_argument("--no-privacy-screen", action="store_true", help="关闭全屏防窥黑幕（默认开启：屏幕变黑防旁人偷看，截屏与滚轮自动穿透）")
     ap.add_argument("--region", default="", help="可选：手动指定选区 x1,y1,x2,y2（留空则弹出鼠标框选）")
     ap.add_argument("--capture-only", default="", help="可选：只抓文字保存到指定 .txt，暂不调用模型分析")
     args = ap.parse_args(argv)
@@ -787,7 +981,7 @@ def main(argv: list[str] | None = None) -> int:
         print("=" * 64)
         print("  微信聊天窗口 100% 离线高速自动翻页抓取 + 本机 Ollama 隐私画像")
         print("  - 不破解数据库 / 不联网 / 零截图落盘 / 零聊天原件落盘")
-        print("  - 自动校准大步长翻页 + 流水线并行 OCR（支持上万条长记录）")
+        print("  - 默认开启【防窥黑幕】：旁人只见黑屏，截屏与滚轮自动穿透")
         print("=" * 64)
         print()
         print("使用前请先做两步：")
@@ -806,9 +1000,12 @@ def main(argv: list[str] | None = None) -> int:
         model_in = input(f"3. 本机 Ollama 模型名（直接回车默认 {DEFAULT_MODEL}）: ").strip()
         if model_in:
             args.model = model_in
+        priv_in = input("4. 是否开启【全屏防窥黑幕】（旁人看是黑屏，抓取照常穿透；按 F8 可随时开关）？(Y/n，默认 Y): ").strip().lower()
+        if priv_in == "n":
+            args.no_privacy_screen = True
         default_out = Path.home() / "Desktop" / f"人物喜好与性格分析_{args.name}.md"
         if default_out.is_file():
-            merge_in = input(f"4. 桌面已存在同名报告，是否把本次抓到的更早记录【合并补充】进旧报告？(Y/n，默认 Y): ").strip().lower()
+            merge_in = input("5. 桌面已存在同名报告，是否把本次抓到的更早记录【合并补充】进旧报告？(Y/n，默认 Y): ").strip().lower()
             if merge_in != "n":
                 args.merge_report = str(default_out)
         print()
@@ -819,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--region 必须是 x1,y1,x2,y2 四个整数")
         region = (parts[0], parts[1], parts[2], parts[3])
     else:
-        print("[步骤 1/3] 请先确保微信已打开目标聊天窗口并停留在最新消息底部。")
+        print("[步骤 1/3] 请先确保微信已打开目标聊天窗口并停留在起始位置。")
         print("           即将弹出半透明框选蒙版，请用鼠标框选中间的【聊天消息区】…", flush=True)
         time.sleep(0.5)
         region = select_screen_region_gui()
@@ -827,43 +1024,77 @@ def main(argv: list[str] | None = None) -> int:
             print("[已取消] 未框选有效区域，退出。")
             return 1
 
-    print("[步骤 2/3] 开始纯离线自动翻页 OCR 抓取…", flush=True)
-    messages = capture_region_upward(
-        region,
-        max_pages=args.max_pages,
-        scroll_notches=args.scroll_notches,
-        scroll_wait_s=args.scroll_wait,
-    )
-    if not messages:
-        print("[提示] 未识别到有效聊天文字，未生成报告。")
-        return 1
+    curtain: PrivacyCurtain | None = None
+    if not args.no_privacy_screen and sys.platform == "win32":
+        curtain = PrivacyCurtain()
+        if curtain.start():
+            print("[隐私防窥] 全屏防窥黑幕已开启（旁人不可见屏幕内容；随时按 F8 可开关黑幕）。", flush=True)
+        else:
+            print("[提示] 当前系统环境不支持穿透防窥黑幕，已自动退回常规模式继续抓取。", flush=True)
+            curtain = None
 
-    target_cnt = sum(1 for m in messages if m["speaker"] == "【对方】")
-    self_cnt = sum(1 for m in messages if m["speaker"] == "【我】")
-    print(f"[抓取完成] 共获得去重消息 {len(messages)} 条（对方 {target_cnt} 条 / 我 {self_cnt} 条）。", flush=True)
+    try:
+        print("[步骤 2/3] 开始纯离线自动翻页 OCR 抓取…", flush=True)
+        if curtain is not None:
+            curtain.set_status("正在初始化离线 OCR 并准备翻页…")
+        messages = capture_region_upward(
+            region,
+            max_pages=args.max_pages,
+            scroll_notches=args.scroll_notches,
+            scroll_wait_s=args.scroll_wait,
+            curtain=curtain,
+        )
+        if not messages:
+            print("[提示] 未识别到有效聊天文字，未生成报告。")
+            return 1
 
-    if args.capture_only:
-        out_txt = Path(args.capture_only)
-        save_messages_as_txt(messages, out_txt, target_name=args.name)
-        print(f"[已保存纯文本] {out_txt}（提示：分析完后可用 local_chat_profiler.py 自动粉碎）")
+        target_cnt = sum(1 for m in messages if m["speaker"] == "【对方】")
+        self_cnt = sum(1 for m in messages if m["speaker"] == "【我】")
+        print(f"[抓取完成] 共获得去重消息 {len(messages)} 条（对方 {target_cnt} 条 / 我 {self_cnt} 条）。", flush=True)
+
+        if args.capture_only:
+            out_txt = Path(args.capture_only)
+            save_messages_as_txt(messages, out_txt, target_name=args.name)
+            print(f"[已保存纯文本] {out_txt}（提示：分析完后可用 local_chat_profiler.py 自动粉碎）")
+            return 0
+
+        out_md = Path(args.output) if args.output else (
+            Path.home() / "Desktop" / f"人物喜好与性格分析_{args.name}.md"
+        )
+        print(f"[步骤 3/3] 启动本机离线模型（{args.model}）分析，原始聊天全程仅驻留内存不落盘…", flush=True)
+        if curtain is not None:
+            curtain.set_status(
+                f"抓取完成（{len(messages)} 条），正在启动本机模型 {args.model} 离线分析…",
+                hint="此时微信已无需前台显示 | 按 [F8] 可关闭黑幕去做其他事，或保持黑屏防窥",
+            )
+        ensure_local_ollama_running(args.ollama_url)
+        merge_path = Path(args.merge_report) if args.merge_report else None
+        summary = run_profile_messages(
+            messages,
+            out_md,
+            model=args.model,
+            ollama_url=args.ollama_url,
+            chunk_chars=args.chunk_chars,
+            merge_existing_report=merge_path,
+            progress_cb=(lambda s: curtain.set_status(s)) if curtain is not None else None,
+        )
+        print(f"[全部完成] 耗时 {summary['elapsed_sec']}s | 报告已生成：{summary['output_path']}")
+
+        # 若全程处于无人值守防窥状态，完成后继续保持黑屏防旁人偷看，直到你回来按 Esc / F8 揭幕
+        if curtain is not None and curtain.is_visible:
+            curtain.set_status(
+                f"✓ 全部完成！共分析 {summary['messages_count']} 条，报告已保存至桌面",
+                hint="按 [Esc] 或 [F8] 解除防窥黑幕（防止无人时露出底层微信窗口）",
+            )
+            # 先等待之前的 Esc 释放，避免误触秒关
+            while is_escape_pressed():
+                time.sleep(0.05)
+            while curtain.is_visible and not is_escape_pressed():
+                time.sleep(0.08)
         return 0
-
-    out_md = Path(args.output) if args.output else (
-        Path.home() / "Desktop" / f"人物喜好与性格分析_{args.name}.md"
-    )
-    print(f"[步骤 3/3] 启动本机离线模型（{args.model}）分析，原始聊天全程仅驻留内存不落盘…", flush=True)
-    ensure_local_ollama_running(args.ollama_url)
-    merge_path = Path(args.merge_report) if args.merge_report else None
-    summary = run_profile_messages(
-        messages,
-        out_md,
-        model=args.model,
-        ollama_url=args.ollama_url,
-        chunk_chars=args.chunk_chars,
-        merge_existing_report=merge_path,
-    )
-    print(f"[全部完成] 耗时 {summary['elapsed_sec']}s | 报告已生成：{summary['output_path']}")
-    return 0
+    finally:
+        if curtain is not None:
+            curtain.close()
 
 
 if __name__ == "__main__":

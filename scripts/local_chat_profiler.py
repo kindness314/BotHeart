@@ -378,6 +378,7 @@ def run_profile_messages(
     source_files: list[Path] | None = None,
     shred_input: bool = False,
     merge_existing_report: Path | None = None,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
     """直接对内存中的消息列表执行 100% 离线本机分析，零临时文件落盘。"""
     validate_loopback_ollama_url(ollama_url)
@@ -406,7 +407,10 @@ def run_profile_messages(
             avg_s = (time.time() - map_started) / (idx - 1)
             rem_s = int(avg_s * (len(chunks) - idx + 1))
             eta_str = f"（预计剩余 {rem_s // 60}分{rem_s % 60:02d}秒）" if rem_s >= 60 else f"（预计剩余 {rem_s}秒）"
-        print(f"  -> 正在离线抽取第 {idx}/{len(chunks)} 段{eta_str}…", flush=True)
+        msg_line = f"正在离线抽取第 {idx}/{len(chunks)} 段{eta_str}…"
+        print(f"  -> {msg_line}", flush=True)
+        if progress_cb is not None:
+            progress_cb(f"本机模型离线分析中：{msg_line}")
         raw = ollama_chat_local(
             ollama_url,
             model,
@@ -423,6 +427,8 @@ def run_profile_messages(
             extracted_all.append({"raw_note": raw[:800]})
 
     print("[离线汇总] 正在本机去重并生成最终 Markdown 报告…", flush=True)
+    if progress_cb is not None:
+        progress_cb("本机模型正在最终去重并生成 Markdown 报告…")
     merged_json = json.dumps(extracted_all, ensure_ascii=False)
     # 若切片非常多，分批先做一次中层汇总避免超出 8K 上下文
     if len(merged_json) > 14000:

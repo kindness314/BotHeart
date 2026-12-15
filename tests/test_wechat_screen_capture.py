@@ -236,3 +236,33 @@ def test_incremental_stitch_and_merge_report_and_filler_filter(tmp_path: Path, m
     assert any("旧报告" in p and "无糖热美式" in p for p in seen_prompts)
     assert "潮汕牛肉火锅" in out_md.read_text(encoding="utf-8")
 
+
+def test_privacy_curtain_excludes_from_capture_on_windows():
+    """验证 PrivacyCurtain 物理不透明黑幕覆盖下，ImageGrab 仍能 100% 穿透读取底层测试窗口像素。"""
+    if sys.platform != "win32":
+        pytest.skip("仅 Windows 支持 WDA_EXCLUDEFROMCAPTURE")
+    import time
+    import tkinter as tk
+    from PIL import ImageGrab
+
+    wsc.enable_dpi_awareness()
+    under = tk.Tk()
+    under.overrideredirect(True)
+    under.geometry("220x120+100+100")
+    under.configure(bg="#00ff00")
+    under.attributes("-topmost", True)
+    under.update()
+
+    try:
+        with wsc.PrivacyCurtain(geometry="220x120+100+100") as curtain:
+            assert curtain.active is True
+            curtain.set_status("测试防窥穿透")
+            time.sleep(0.2)
+            shot = np.asarray(ImageGrab.grab(bbox=(140, 130, 240, 190)).convert("RGB"))
+            mean_r, mean_g, mean_b = shot.mean(axis=(0, 1))
+            assert mean_g > 240 and mean_r < 15 and mean_b < 15, f"未穿透黑幕: {(mean_r, mean_g, mean_b)}"
+        assert curtain.active is False
+    finally:
+        under.destroy()
+
+
