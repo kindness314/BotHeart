@@ -309,6 +309,10 @@ class MidnightCrossedBeforePublish(RuntimeError):
     """Raised when Asia/Shanghai calendar date rolls over before actual publish click."""
 
 
+class PreSendAbortedError(RuntimeError):
+    """Raised when send aborts strictly BEFORE typing or publishing (guaranteed zero side effects)."""
+
+
 class AiohttpCDPClient:
     """Minimal loopback-only Chrome DevTools Protocol client over aiohttp."""
 
@@ -581,7 +585,7 @@ class AiohttpCDPClient:
                 f"(() => {{ {panel_guard_fn} const u = findUniqueVisibleEditor(); if (u.err) return u.err; return verifyEditorConv(u.ed, {expected_conv_json}); }})()",
             )
             if pre_check != 'ok':
-                raise RuntimeError(f'Active conversation guard failed before typing: {pre_check}')
+                raise PreSendAbortedError(f'Active conversation guard failed before typing: {pre_check}')
         _check_sh_date()
         # 聚焦并实时校验编辑器身份、空白、无遮挡（对最终实际点击坐标做 elementFromPoint）与焦点归属；绝不提前 .click()，失败即零副作用中止（R5-02 / R6-01）
         focus_and_locate_js = (
@@ -604,9 +608,14 @@ class AiohttpCDPClient:
             f" }};"
             f" const p0 = checkPt(r0);"
             f" if (!p0.owned) return {{ ok: false, reason: 'editor_obscured' }};"
-            f" u.ed.focus();"
+            f" const focusEl = (u.ed.querySelector && u.ed.querySelector('[contenteditable=\"true\"]')) || u.ed;"
+            f" if (typeof focusEl.focus === 'function') focusEl.focus();"
             f" if (!u.ed.isConnected) return {{ ok: false, reason: 'editor_detached' }};"
-            f" const ae = document.activeElement;"
+            f" let ae = document.activeElement;"
+            f" if (!ae || (ae !== u.ed && !u.ed.contains(ae))) {{"
+            f"   if (focusEl !== u.ed && typeof u.ed.focus === 'function') u.ed.focus();"
+            f"   ae = document.activeElement;"
+            f" }}"
             f" if (!ae || (ae !== u.ed && !u.ed.contains(ae))) return {{ ok: false, reason: 'focus_failed' }};"
             f" const r1 = u.ed.getBoundingClientRect();"
             f" if (!r1 || r1.width <= 0 || r1.height <= 0) return {{ ok: false, reason: 'editor_hidden' }};"
@@ -626,7 +635,7 @@ class AiohttpCDPClient:
             or not _math.isfinite(float(focus_res['y']))
         ):
             reason = focus_res.get('reason') if isinstance(focus_res, dict) else focus_res
-            raise RuntimeError(f'Editor focus/readiness check failed before typing: {reason}')
+            raise PreSendAbortedError(f'Editor focus/readiness check failed before typing: {reason}')
         fx = float(focus_res['x'])
         fy = float(focus_res['y'])
         _check_sh_date()
@@ -639,32 +648,37 @@ class AiohttpCDPClient:
         _check_sh_date()
         expected_json = json.dumps(text)
         expected_date_json = json.dumps(expected_date)
-        # 在同一次浏览器 JS 执行中对同一可见编辑器面板原子完成：面板身份核验 + 正文核验 + 按钮唯一性 + 最终 UTC+8 日期核验（失败关闭）+ 发布点击（R4-03 / R5-07）
+        # 在同一次浏览器异步 JS 执行中轮询等待 React 渲染正文与发布按钮（最多 ~960ms），再原子完成身份/正文/按钮/UTC+8日期核验与发布点击（R4-03 / R5-07）
         publish_js = (
-            f"(() => {{"
+            f"(async () => {{"
             f" {panel_guard_fn}"
-            f" const u = findUniqueVisibleEditor();"
-            f" if (u.err) return u.err;"
-            f" const guard = verifyEditorConv(u.ed, {expected_conv_json});"
-            f" if (guard !== 'ok') return guard;"
-            f" const raw = String(u.ed.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
-            f" if (raw !== {expected_json}) return 'text_mismatch';"
-            f" const btns = Array.from(u.panel.querySelectorAll('[class*=\"messageMsgInputpublishBtn\"]'));"
-            f" if (btns.length !== 1) return 'no_btn';"
-            f" const expDate = {expected_date_json};"
-            f" if (expDate) {{"
-            f"   try {{"
-            f"     const nowMs = Date.now();"
-            f"     if (!Number.isFinite(nowMs)) return 'date_check_failed';"
-            f"     const d = new Date(nowMs + 8 * 3600 * 1000);"
-            f"     const shNow = d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');"
-            f"     if (shNow !== expDate) return 'midnight_crossed';"
-            f"   }} catch (_e) {{"
-            f"     return 'date_check_failed';"
+            f" const wait = ms => new Promise(r => setTimeout(r, ms));"
+            f" let lastErr = 'no_btn';"
+            f" for (let attempt = 0; attempt < 8; attempt++) {{"
+            f"   const u = findUniqueVisibleEditor();"
+            f"   if (u.err) return u.err;"
+            f"   const guard = verifyEditorConv(u.ed, {expected_conv_json});"
+            f"   if (guard !== 'ok') return guard;"
+            f"   const raw = String(u.ed.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
+            f"   if (raw !== {expected_json}) {{ lastErr = 'text_mismatch'; await wait(120); continue; }}"
+            f"   const btns = Array.from(u.panel.querySelectorAll('[class*=\"messageMsgInputpublishBtn\"]'));"
+            f"   if (btns.length !== 1) {{ lastErr = 'no_btn'; await wait(120); continue; }}"
+            f"   const expDate = {expected_date_json};"
+            f"   if (expDate) {{"
+            f"     try {{"
+            f"       const nowMs = Date.now();"
+            f"       if (!Number.isFinite(nowMs)) return 'date_check_failed';"
+            f"       const d = new Date(nowMs + 8 * 3600 * 1000);"
+            f"       const shNow = d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');"
+            f"       if (shNow !== expDate) return 'midnight_crossed';"
+            f"     }} catch (_e) {{"
+            f"       return 'date_check_failed';"
+            f"     }}"
             f"   }}"
+            f"   btns[0].dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));"
+            f"   return 'clicked_btn';"
             f" }}"
-            f" btns[0].dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));"
-            f" return 'clicked_btn';"
+            f" return lastErr;"
             f"}})()"
         )
         res = await self.evaluate(target, publish_js)

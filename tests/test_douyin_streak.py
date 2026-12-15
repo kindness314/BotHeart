@@ -449,3 +449,183 @@ async def test_renamed_friend_still_renews_when_unforgeable_ids_match_and_heal_c
     h2 = await svc.health_check()
     assert h2['chat_tabs'] == 1
     assert len(h2['unreplied_targets']) == 1
+
+
+def test_evaluate_streak_data_recognizes_special_flame_levels_and_expired_schedule():
+    """特殊皮肤/高等级火花（如 purple/gold/super）state=1 必须识别为已续；全过期计划识别为 broken_to_recover。"""
+    purple_lit = json.dumps({
+        'flame_infos': [{'days': 188, 'start': 1796832000, 'end': 1796918400, 'level': 'purple|super', 'state': 1}],
+        'update_time_ms': 1796864400000,
+    })
+    due_dim = json.dumps({
+        'flame_infos': [{'days': 188, 'start': 1796832000, 'end': 1796918400, 'level': 'dim|purple', 'state': 2}],
+        'update_time_ms': 1796832000000,
+    })
+    assert evaluate_streak_data(purple_lit, now=_TS_DEC10)['status'] == 'already_renewed'
+    assert evaluate_streak_data(due_dim, now=_TS_DEC10)['status'] == 'due'
+    # 全部时段已过期（如断火数天后）不再落入模糊 unknown，明确归类为 broken_to_recover
+    assert evaluate_streak_data(_SAMPLE_CHAT_DATA, now=_TS_DEC11 + 86400 * 3)['status'] == 'broken_to_recover'
+
+
+async def test_broken_streak_continues_after_owner_confirmation_and_clears_when_lit(tmp_path):
+    """火花断了未确认前不发；主人确认后立刻续并持续跨日重建，直到重新点亮后自动清除授权。"""
+    broken_dec11 = json.dumps({
+        'flame_infos': [{'days': 414, 'start': 1796918400, 'end': 1797004800, 'level': 'to_recover|normal', 'state': 3}],
+        'update_time_ms': 1796831835991,
+    })
+    lit_dec11 = json.dumps({
+        'flame_infos': [{'days': 415, 'start': 1796918400, 'end': 1797004800, 'level': 'normal|normal', 'state': 1}],
+        'update_time_ms': 1796920000000,
+    })
+
+    class BrokenThenRebuildCDP(FakeMultiStreakCDP):
+        def __init__(self, convs):
+            super().__init__(convs)
+            self.flip_on_send = False
+
+        async def click_and_send_text(
+            self, target, x: float, y: float, text: str, *, expected_conv_id: str = '', expected_date: str = ''
+        ):
+            self.sends.append((self.selected, text))
+            cur = self.convs[self.selected]
+            cur['sortOrder'] = str(int(cur['sortOrder']) + 100)
+            if self.flip_on_send:
+                cur['consecutiveChatData'] = lit_dec11
+
+    convs = {
+        _CONV_1: {
+            'title': '好友甲', 'creatorUid': _OWNER_UID,
+            'peerSecUid': 'peer_1', 'sortOrder': '100', 'consecutiveChatData': lit_dec11, 'editorEmpty': True,
+        },
+        _CONV_2: {
+            'title': '好友乙', 'creatorUid': _OWNER_UID,
+            'peerSecUid': 'peer_2', 'sortOrder': '200', 'consecutiveChatData': broken_dec11, 'editorEmpty': True,
+        },
+    }
+    state_file = tmp_path / 'broken_confirm_state.json'
+    targets = [
+        StreakTargetConfig(
+            conv_id=_CONV_1, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_1', display_title='好友甲', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+        StreakTargetConfig(
+            conv_id=_CONV_2, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_2', display_title='好友乙', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+    ]
+    cdp = BrokenThenRebuildCDP(convs)
+    svc = MultiDouyinStreakService(cdp, targets, state_file=state_file, auto_send_enabled=True, between_targets_s=0, wall=lambda: _TS_DEC11)
+
+    # 1) 未确认前：绝不发送，明确报告 broken_targets
+    r_before = await svc.renew_once()
+    assert r_before['status'] == 'broken_to_recover'
+    assert r_before['broken_targets'] == ['好友乙']
+    assert cdp.sends == []
+
+    # 2) 主人确认后：立即给好友乙发送「1」尝试重燃/重建
+    r_confirm = await svc.confirm_recover(target_query='好友乙')
+    assert r_confirm['status'] == 'sent_confirmed'
+    assert r_confirm['confirmed_recover_targets'] == ['好友乙']
+    assert cdp.sends == [(_CONV_2, '1')]
+
+    # 3) 次日即使抖音尚未恢复 flame_infos（空数据），因已确认重续仍会继续每日续火
+    convs[_CONV_2]['consecutiveChatData'] = ''
+    cdp.flip_on_send = True
+    svc_day2 = MultiDouyinStreakService(
+        cdp, targets, state_file=state_file, auto_send_enabled=True, between_targets_s=0,
+        wall=lambda: _TS_DEC11 + 86400,
+    )
+    # 构造次日 lit 数据
+    lit_dec12 = json.dumps({
+        'flame_infos': [{'days': 1, 'start': 1797004800, 'end': 1797091200, 'level': 'normal|normal', 'state': 1}],
+        'update_time_ms': 1797010000000,
+    })
+    convs[_CONV_1]['consecutiveChatData'] = lit_dec12
+    orig_send = cdp.click_and_send_text
+
+    async def send_day2(target, x, y, text, *, expected_conv_id='', expected_date=''):
+        await orig_send(target, x, y, text, expected_conv_id=expected_conv_id, expected_date=expected_date)
+        convs[_CONV_2]['consecutiveChatData'] = lit_dec12
+
+    cdp.click_and_send_text = send_day2
+    r_day2 = await svc_day2.renew_once()
+    assert r_day2['status'] == 'renewed_confirmed'
+    assert cdp.sends == [(_CONV_2, '1'), (_CONV_2, '1')]
+    # 重新点亮后自动清除 recover_approved
+    assert _CONV_2 not in (load_streak_state(state_file).get('recover_approved') or {})
+
+
+async def test_pinned_chat_confirms_via_last_msg_id_and_presend_abort_retries_first_run(tmp_path):
+    """验证置顶会话 sortOrder 不变时通过 lastMsgId/msgDomCount 确认发出，且 PreSendAbortedError 不锁 uncertain 而是同轮重试成功。"""
+    from botheart.douyin_recovery_chrome import PreSendAbortedError
+
+    due_dec11 = json.dumps({
+        'flame_infos': [{'days': 200, 'start': 1796918400, 'end': 1797004800, 'level': 'gray|normal', 'state': 2}],
+        'update_time_ms': 1796831835991,
+    })
+
+    class PinnedAndFlakyFocusCDP(FakeMultiStreakCDP):
+        def __init__(self, convs):
+            super().__init__(convs)
+            self.focus_failed_once = False
+            self.msg_ids = {_CONV_1: 'm-100', _CONV_2: 'm-200'}
+            self.dom_counts = {_CONV_1: 10, _CONV_2: 10}
+
+        async def evaluate(self, target, expression: str):
+            res = await super().evaluate(target, expression)
+            if isinstance(res, dict) and 'convId' in res:
+                res['lastMsgId'] = self.msg_ids[self.selected]
+                res['msgDomCount'] = self.dom_counts[self.selected]
+            return res
+
+        async def click_and_send_text(
+            self, target, x: float, y: float, text: str, *, expected_conv_id: str = '', expected_date: str = ''
+        ):
+            if self.selected == _CONV_2 and not self.focus_failed_once:
+                self.focus_failed_once = True
+                raise PreSendAbortedError('Editor focus/readiness check failed before typing: focus_failed')
+            self.sends.append((self.selected, text))
+            # 模拟置顶会话：sortOrder 和 consecutiveChatData 都不变，但新消息 ID 与 DOM 计数增加
+            self.msg_ids[self.selected] = f'm-new-{len(self.sends)}'
+            self.dom_counts[self.selected] += 1
+
+    convs = {
+        _CONV_1: {
+            'title': '置顶好友', 'creatorUid': _OWNER_UID,
+            'peerSecUid': 'peer_1', 'sortOrder': '9999999999999', 'consecutiveChatData': due_dec11, 'editorEmpty': True,
+        },
+        _CONV_2: {
+            'title': '首轮失焦好友', 'creatorUid': _OWNER_UID,
+            'peerSecUid': 'peer_2', 'sortOrder': '200', 'consecutiveChatData': due_dec11, 'editorEmpty': True,
+        },
+    }
+    state_file = tmp_path / 'pinned_retry_state.json'
+    targets = [
+        StreakTargetConfig(
+            conv_id=_CONV_1, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_1', display_title='置顶好友', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+        StreakTargetConfig(
+            conv_id=_CONV_2, owner_uid=_OWNER_UID, owner_sec_uid='owner_sec_me',
+            peer_sec_uid='peer_2', display_title='首轮失焦好友', state_file=state_file,
+            auto_send_enabled=True, verify_timeout_s=0.02, verify_interval_s=0.01,
+        ),
+    ]
+    cdp = PinnedAndFlakyFocusCDP(convs)
+    svc = MultiDouyinStreakService(
+        cdp, targets, state_file=state_file, auto_send_enabled=True, between_targets_s=0, wall=lambda: _TS_DEC11,
+    )
+    res = await svc.renew_once()
+    assert res['status'] == 'sent_confirmed', f"两会话应全部首轮成功确认，实际={res}"
+    assert cdp.sends == [(_CONV_1, '1'), (_CONV_2, '1')]
+
+    # 同时验证 inspect_status：若某会话账本已是 renewed_confirmed 而左栏缓存仍滞后为 due，不得误判为待回复
+    st_data = load_streak_state(state_file)
+    st_data['by_conv'][_CONV_1]['status'] = 'renewed_confirmed'
+    state_file.write_text(json.dumps(st_data, ensure_ascii=False), encoding='utf-8')
+    insp = await svc.inspect_status()
+    assert insp['unreplied_targets'] == ['首轮失焦好友(200天)']
+    assert '已续 1' in insp['message']

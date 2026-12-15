@@ -318,3 +318,43 @@ async def test_evening_redline_and_gray_streak_reminders_and_check_command(tmp_p
         assert "Chrome /chat 标签页：1 个" in adapter.sent[-1][1]
     finally:
         await db.close()
+
+
+async def test_douyin_confirm_recover_command_forwards_target_and_updates_ledger(tmp_path, monkeypatch):
+    adapter = FakeAdapter()
+    db, ctx = await _make_ctx(tmp_path, adapter)
+    monkeypatch.setattr(settings, "douyin_recovery_owner_channel", "qqbot:private:10001")
+    monkeypatch.setattr(settings, "douyin_recovery_socket", "/tmp/douyin.sock")
+    monkeypatch.setattr(settings, "douyin_recovery_token", "t" * 40)
+    monkeypatch.setattr(settings, "douyin_streak_enabled", True)
+
+    captured: list[tuple[str, str]] = []
+
+    async def fake_streak(socket_path, token, op, *, target=""):
+        captured.append((op, target))
+        return {
+            "date": "2026-12-16",
+            "target": "8 个火花会话",
+            "status": "sent_confirmed",
+            "days": 0,
+            "confirmed_recover_targets": ["好友乙"],
+            "message": "共 8 个会话：已发「1」待回复 1（好友乙）；原已续 7",
+        }
+
+    monkeypatch.setattr(douyin_watch, "request_streak", fake_streak)
+    try:
+        owner_msg = ChatMessage(
+            platform=Platform.QQBOT,
+            channel=ChatChannel(platform=Platform.QQBOT, channel_type=ChannelType.PRIVATE, channel_id="10001"),
+            sender_id="10001",
+            sender_name="owner",
+            segments=[text_segment("/douyin 确认续火花 好友乙")],
+        )
+        ctx.msg = owner_msg
+        ctx.is_owner_fn = lambda m: _true()
+        await douyin_watch.cmd_douyin(ctx, owner_msg, "确认续火花 好友乙")
+        assert captured == [("confirm_recover", "好友乙")]
+        assert "已确认断火继续续（好友乙）" in adapter.sent[-1][1]
+    finally:
+        await db.close()
+

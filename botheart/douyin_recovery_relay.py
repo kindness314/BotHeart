@@ -26,7 +26,7 @@ from botheart.douyin_streak import (
 
 
 _OPS = ('status', 'start', 'poll', 'cancel')
-_STREAK_OPS = ('status', 'renew', 'manual_renew', 'health', 'heal', 'heal_reload')
+_STREAK_OPS = ('status', 'renew', 'manual_renew', 'health', 'heal', 'heal_reload', 'confirm_recover')
 _NO_STORE = {'Cache-Control': 'no-store'}
 _log = logging.getLogger('botheart.douyin_recovery_relay')
 
@@ -65,9 +65,17 @@ def create_app(token, session, *, streak_service=None) -> web.Application:
             payload = await request.json()
         except ValueError:
             raise web.HTTPBadRequest(headers=_NO_STORE) from None
-        if not isinstance(payload, dict) or set(payload) != {'op'} or payload['op'] not in _STREAK_OPS:
+        if (not isinstance(payload, dict)
+                or 'op' not in payload
+                or not set(payload).issubset({'op', 'target'})
+                or payload['op'] not in _STREAK_OPS):
             raise web.HTTPBadRequest(headers=_NO_STORE)
         op = payload['op']
+        raw_target = payload.get('target', '')
+        if raw_target is not None and (not isinstance(raw_target, str) or len(raw_target) > 64):
+            raise web.HTTPBadRequest(headers=_NO_STORE)
+        if op != 'confirm_recover' and 'target' in payload:
+            raise web.HTTPBadRequest(headers=_NO_STORE)
         if op == 'status':
             result = await streak_service.inspect_status()
         elif op == 'health':
@@ -76,12 +84,14 @@ def create_app(token, session, *, streak_service=None) -> web.Application:
             result = await streak_service.heal_browser(force_reload=False)
         elif op == 'heal_reload':
             result = await streak_service.heal_browser(force_reload=True)
+        elif op == 'confirm_recover':
+            result = await streak_service.confirm_recover(target_query=str(raw_target or '').strip())
         elif op == 'manual_renew':
             result = await streak_service.renew_once(manual=True)
         else:
             result = await streak_service.renew_once(manual=False)
         view = streak_view(result)
-        if op in ('renew', 'manual_renew', 'heal', 'heal_reload'):
+        if op in ('renew', 'manual_renew', 'heal', 'heal_reload', 'confirm_recover'):
             _log.warning('douyin streak op=%s status=%s message=%s', op, view.get('status'), view.get('message'))
         return web.json_response(view, headers=_NO_STORE)
 

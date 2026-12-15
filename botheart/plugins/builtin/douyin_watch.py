@@ -126,7 +126,9 @@ def format_streak_notice(result: dict[str, Any]) -> str:
     if status == "editor_obscured":
         return f"⚠️ 抖音续火花暂停（{target}）：{msg or '检测到输入框被弹窗遮挡，已停止发送'}"
     if status == "broken_to_recover":
-        return f"⚠️ 抖音火花已中断（{target}）：{msg or '已进入待重燃，不跨日自动补发'}"
+        broken_list = result.get("broken_targets") or []
+        hint = f"（回复 /douyin 确认续火花 {broken_list[0]} 或 /douyin 确认续火花 全部 后将继续自动续火）" if broken_list else "（回复 /douyin 确认续火花 后将继续自动续火）"
+        return f"⚠️ 抖音火花已中断（{target}）：{msg or '已进入待重燃' + hint}"
     if status == "uncertain":
         return f"⚠️ 抖音续火花结果不明（{target}）：{msg or '页面确认超时，同日不自动补发，请人工核对'}"
     if status == "disabled":
@@ -445,8 +447,14 @@ async def _format_health_report(ctx: PluginContext) -> str:
     lines.append(f"- 火花总览：{format_streak_notice(st)}")
     due_targets = st.get("due_targets") or []
     unreplied = st.get("unreplied_targets") or []
+    broken_targets = st.get("broken_targets") or []
+    confirmed_recover = st.get("confirmed_recover_targets") or []
     if due_targets:
         lines.append(f"- 待续会话：{'、'.join(due_targets)}")
+    if broken_targets:
+        lines.append(f"- 已断待确认：{'、'.join(broken_targets)}（回复 /douyin 确认续火花 可继续续）")
+    if confirmed_recover:
+        lines.append(f"- 已确认断火重续：{'、'.join(confirmed_recover)}")
     if unreplied:
         lines.append(f"- 已发待对方回复：{'、'.join(unreplied)}")
     lines.append(f"- 通知通道：{channel.platform.value if channel else '未配'}={qq_online}（失败自动同步伴侣 App 提醒条）")
@@ -471,7 +479,7 @@ async def _loop(ctx: PluginContext) -> None:
 @plugin.command(
     "douyin",
     aliases=("抖音",),
-    description="查看抖音状态：/douyin check 全链路体检，/douyin renew 受控续火花，/douyin heal 浏览器自愈",
+    description="查看抖音状态：/douyin check 全链路体检，/douyin renew 受控续火花，/douyin 确认续火花 [昵称|全部] 确认断火继续续，/douyin heal 浏览器自愈",
     permission="owner",
 )
 async def cmd_douyin(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
@@ -480,8 +488,11 @@ async def cmd_douyin(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
     if not _is_configured():
         reply = "抖音恢复与火花服务未配置。"
     else:
-        arg = (args or "").strip().lower()
-        if arg in ("renew", "续火花", "发火花"):
+        raw_arg = (args or "").strip()
+        parts = raw_arg.split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in ("renew", "续火花", "发火花"):
             async with _streak_lock:
                 res = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "manual_renew")
             today, _ = _streak_due_today()
@@ -489,9 +500,24 @@ async def cmd_douyin(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
                 await ctx.db.kv_set(_KV_STREAK_NOTIFIED_DATE, today)
                 await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, "")
             reply = format_streak_notice(res)
-        elif arg in ("check", "health", "自检", "体检"):
+        elif sub in ("confirm", "确认续火花", "继续续", "重燃", "确认"):
+            async with _streak_lock:
+                res = await request_streak(
+                    settings.douyin_recovery_socket,
+                    settings.douyin_recovery_token,
+                    "confirm_recover",
+                    target=rest,
+                )
+            today, _ = _streak_due_today()
+            if str(res.get("status") or "") in _STREAK_DONE_STATUSES and str(res.get("date") or "") == today:
+                await ctx.db.kv_set(_KV_STREAK_NOTIFIED_DATE, today)
+                await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, "")
+            confirmed = res.get("confirmed_recover_targets") or []
+            prefix = f"✅ 已确认断火继续续（{'、'.join(confirmed)}），后续也会持续按日续火。\n" if confirmed else ""
+            reply = prefix + format_streak_notice(res)
+        elif sub in ("check", "health", "自检", "体检"):
             reply = await _format_health_report(ctx)
-        elif arg in ("heal", "自愈", "刷新"):
+        elif sub in ("heal", "自愈", "刷新"):
             async with _streak_lock:
                 res = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "heal_reload")
             reply = f"🔧 {res.get('message') or res.get('status')}"

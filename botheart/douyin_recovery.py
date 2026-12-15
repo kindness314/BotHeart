@@ -118,23 +118,31 @@ def streak_view(data) -> dict:
         view['due_targets'] = _clean_short_list(data.get('due_targets'))
     if 'unreplied_targets' in data:
         view['unreplied_targets'] = _clean_short_list(data.get('unreplied_targets'))
+    if 'broken_targets' in data:
+        view['broken_targets'] = _clean_short_list(data.get('broken_targets'))
+    if 'confirmed_recover_targets' in data:
+        view['confirmed_recover_targets'] = _clean_short_list(data.get('confirmed_recover_targets'))
     return view
 
 
-async def request_streak(socket_path: str, token: str, op: str = 'status') -> dict:
-    if op not in ('status', 'renew', 'manual_renew', 'health', 'heal', 'heal_reload'):
+async def request_streak(socket_path: str, token: str, op: str = 'status', *, target: str = '') -> dict:
+    if op not in ('status', 'renew', 'manual_renew', 'health', 'heal', 'heal_reload', 'confirm_recover'):
         raise ValueError(f'Unsupported streak op: {op}')
     if not socket_path or not Path(socket_path).is_absolute() or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', token):
         return {'status': 'unconfigured', 'message': '抖音火花服务未配置'}
     try:
-        req_timeout = 180 if op in ('renew', 'manual_renew') else 30
+        req_timeout = 180 if op in ('renew', 'manual_renew', 'confirm_recover') else 30
+        req_payload: dict[str, str] = {'op': op}
+        cleaned_target = (target or '').strip()[:64]
+        if op == 'confirm_recover' and cleaned_target:
+            req_payload['target'] = cleaned_target
         async with aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=socket_path), timeout=aiohttp.ClientTimeout(total=req_timeout),
             trust_env=False, auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
             async with session.post(
                 'http://localhost/douyin/streak',
-                json={'op': op},
+                json=req_payload,
                 allow_redirects=False,
                 headers={'Authorization': f'Bearer {token}', 'Accept-Encoding': 'identity'},
             ) as response:
