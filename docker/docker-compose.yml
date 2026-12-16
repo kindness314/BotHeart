@@ -22,8 +22,8 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
       args:
-        NAPCAT_IMAGE: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
-        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        NAPCAT_IMAGE: ${NAPCAT_IMAGE:-docker.m.daocloud.io/mlikiowa/napcat-docker@sha256:02ddf329894887552bc6207a41e471bcf51ef0f04751804905aeb8cf1f737d4f}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
         GITHUB_MIRROR: ${GITHUB_MIRROR:-https://github.com}
         APT_MIRROR: ${APT_MIRROR:-}
         QDRANT_MIRROR: ${QDRANT_MIRROR:-https://github.com}
@@ -61,6 +61,12 @@ services:
     ports:
       # 管理面板仅绑定本机回环，避免 LAN/公网直接暴露；如需远程访问请自行设为强 token 后改回 0.0.0.0
       - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/api/panel/meta >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     restart: unless-stopped
 
 volumes:

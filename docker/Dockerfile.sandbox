@@ -10,8 +10,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
-# 常用数据/绘图库；无网络环境下 pip 不可用，依赖必须在镜像里备好
-RUN pip install --no-cache-dir numpy pandas matplotlib
+# 常用数据/绘图/文档库（与 docker/task-requirements.txt 保持一致，无网络环境下须全部内置）
+COPY docker/task-requirements.txt /tmp/task-requirements.txt
+RUN pip install --no-cache-dir -r /tmp/task-requirements.txt \
+    && rm /tmp/task-requirements.txt \
+    && mkdir -p /etc/matplotlib \
+    && printf 'font.sans-serif: Noto Sans CJK SC, DejaVu Sans\naxes.unicode_minus: False\n' > /etc/matplotlib/matplotlibrc
 
 WORKDIR /app
 

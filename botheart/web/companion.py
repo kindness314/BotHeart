@@ -1333,7 +1333,16 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             revoked_midstream = False
             try:
                 while True:
-                    item = await queue.get()
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        # 长思考/工具调用期间周期发送轻量保活帧，防反代超时断流（R10-07）
+                        if await devices.authenticate(token) != device:
+                            revoked_midstream = True
+                            yield _ndjson({'type': 'error', 'code': 401, 'detail': '设备授权已撤销。'})
+                            break
+                        yield _ndjson({'type': 'ping'})
+                        continue
                     if item is None:
                         break
                     # 每次吐块前复核设备授权：撤销设备后立刻中断流，防止泄出撤销后的新正文

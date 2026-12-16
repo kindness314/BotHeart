@@ -7,8 +7,10 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY docker/install-debian-packages.sh /tmp/install-debian-packages.sh
 RUN sh /tmp/install-debian-packages.sh fonts-noto-cjk && rm /tmp/install-debian-packages.sh
 COPY docker/task-requirements.txt /tmp/task-requirements.txt
-RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r /tmp/task-requirements.txt \
-    && rm /tmp/task-requirements.txt
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL:-https://pypi.org/simple}" -r /tmp/task-requirements.txt \
+    && rm /tmp/task-requirements.txt \
+    && mkdir -p /etc/matplotlib \
+    && printf 'font.sans-serif: Noto Sans CJK SC, DejaVu Sans\naxes.unicode_minus: False\n' > /etc/matplotlib/matplotlibrc
 WORKDIR /app
 COPY botheart/sandbox/runner.py /app/runner.py
 CMD ["python", "/app/runner.py"]

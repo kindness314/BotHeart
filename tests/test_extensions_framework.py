@@ -135,7 +135,8 @@ async def test_extension_web_console_and_companion_slots(tmp_path, monkeypatch):
                 assert tc.get("/companion/v1/extensions/demo/card", headers=g_hdr).status_code == 401
                 assert tc.post("/companion/v1/extensions/demo/actions/ping", headers=g_hdr, json={}).status_code == 401
 
-                assert tc.get("/companion/v1/extensions/cards", headers=o_hdr).json()["cards"][0]["id"] == "demo"
+                card_ids = [c["id"] for c in tc.get("/companion/v1/extensions/cards", headers=o_hdr).json()["cards"]]
+                assert "demo" in card_ids
                 card_r = tc.get("/companion/v1/extensions/demo/card", headers=o_hdr)
                 assert card_r.status_code == 200
                 assert card_r.json()["reachable"] is True

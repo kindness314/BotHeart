@@ -32,6 +32,8 @@ frontend botheart_tls_in
     default_backend botheart_companion
 
 backend botheart_companion
+    # 伴侣流式回复与长工具调用客户端读超时为 180s，服务端超时须覆盖防 60s 提前断流（R10-07）
+    timeout server 210s
     server hub {{UPSTREAM_ADDR}} check
 
 backend botheart_node_ws

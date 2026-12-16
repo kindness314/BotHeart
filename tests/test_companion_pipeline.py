@@ -714,7 +714,8 @@ async def test_tool_budget_extends_only_while_work_progresses(pipeline, monkeypa
                                           sender_name='本人', raw_text='核对数据'))
     if repeating:
         assert len(executed) == 1 and rounds < 4
-        assert '没有新进展' in str(qq.sent)
+        assert '自然回复' in str(qq.sent)
+        assert '工具调用没有新进展' not in str(qq.sent)
     else:
         assert len(executed) == 3 and rounds == 4
         assert '数据核对完毕' in str(qq.sent)

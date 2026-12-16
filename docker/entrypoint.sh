@@ -61,10 +61,14 @@ for i in $(seq 1 30); do
 done
 if docker info >/dev/null 2>&1; then
     log "dockerd 就绪"
-    # 沙箱镜像:命名卷跨容器重建保留,无需重复导入
-    if ! docker image inspect botheart-sandbox:latest >/dev/null 2>&1; then
-        log "导入沙箱镜像(rootfs 首启约数十秒)..."
+    # 沙箱镜像：按 /opt/sandbox-rootfs.tar 的 SHA-256 决定是否重新导入，防止升级主镜像后沙箱永久停留在旧版（R10-08）
+    ROOTFS_HASH="$(sha256sum /opt/sandbox-rootfs.tar 2>/dev/null | awk '{print $1}')"
+    STAMP_FILE="/var/lib/docker/.sandbox-rootfs.sha256"
+    OLD_HASH="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+    if ! docker image inspect botheart-sandbox:latest >/dev/null 2>&1 || [ -n "$ROOTFS_HASH" -a "$ROOTFS_HASH" != "$OLD_HASH" ]; then
+        log "导入/更新沙箱镜像(rootfs 约数十秒)..."
         if docker import --change 'WORKDIR /app' /opt/sandbox-rootfs.tar botheart-sandbox:latest >/dev/null; then
+            printf '%s\n' "$ROOTFS_HASH" > "$STAMP_FILE" 2>/dev/null || true
             log "沙箱镜像就绪"
         else
             log "警告: 沙箱镜像导入失败,沙箱将不可用"
