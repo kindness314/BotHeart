@@ -538,7 +538,7 @@ async def _detect_pr_updates(
 
 
 async def _bg_channel_enabled(ctx: PluginContext, channel: ChatChannel) -> bool:
-    """后台主动推送前复核通道私聊约束、拥有者归属与全局开关（R9-09）。"""
+    """后台主动推送前 fail-closed 复核通道私聊约束、拥有者归属与全局开关（R9-09）。"""
     if channel.channel_type != ChannelType.PRIVATE:
         return False
     db = getattr(ctx, "db", None)
@@ -549,13 +549,34 @@ async def _bg_channel_enabled(ctx: PluginContext, channel: ChatChannel) -> bool:
             "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
             (channel.platform.value, channel.channel_id),
         )
-        if binding is not None and not binding.get("is_owner"):
+        is_bound_owner = binding is not None and bool(binding.get("is_owner"))
+        if not (is_bound_owner or settings.matches_owner(channel.platform.value, channel.channel_id)):
             return False
     val = await db.kv_get(channel.key())
     # 显式关闭（非空且非 "0"）时拒绝后台推送；未登记过开关的测试/旧环境兼容放行
     if val is not None and val != "0":
         return False
+    perm = getattr(ctx, "send_permission", None)
+    if callable(perm):
+        try:
+            if not await perm(channel):
+                return False
+        except Exception:
+            return False
     return True
+
+
+async def _is_owner_private_msg(ctx: PluginContext, msg: Any) -> bool:
+    if (
+        msg is None
+        or getattr(msg, "is_self", False)
+        or getattr(msg, "trigger", "message") != "message"
+        or msg.channel.channel_type != ChannelType.PRIVATE
+        or msg.platform != msg.channel.platform
+        or (msg.platform.value != "console" and msg.sender_id != msg.channel.channel_id)
+    ):
+        return False
+    return bool(await ctx.is_owner(msg))
 
 
 async def _notify_and_record(
@@ -1275,7 +1296,7 @@ async def _status_lines(ctx: PluginContext) -> list[str]:
     },
 )
 async def monitor_status(ctx: PluginContext, repo: str = "") -> str:
-    if ctx.msg is None or getattr(ctx.msg, "is_self", False) or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+    if not await _is_owner_private_msg(ctx, ctx.msg):
         return json.dumps({"error": "仅拥有者私聊可查看 GitHub 监控状态。"}, ensure_ascii=False)
     configured = await _active_repos(ctx)
     requested = repo.strip().casefold()
@@ -1330,7 +1351,7 @@ async def monitor_status(ctx: PluginContext, repo: str = "") -> str:
     },
 )
 async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> str:
-    if ctx.msg is None or getattr(ctx.msg, "is_self", False) or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+    if not await _is_owner_private_msg(ctx, ctx.msg):
         return json.dumps({"error": "仅拥有者私聊可使用项目推荐雷达。"}, ensure_ascii=False)
     res = await discover_projects(ctx, topic=topic, limit=limit, mark_seen=True)
     return json.dumps(res, ensure_ascii=False)
@@ -1357,7 +1378,7 @@ async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> 
 async def tool_github_to_task(
     ctx: PluginContext, repo: str, number: int, priority: str = "normal", note: str = ""
 ) -> str:
-    if ctx.msg is None or getattr(ctx.msg, "is_self", False) or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+    if not await _is_owner_private_msg(ctx, ctx.msg):
         return json.dumps({"error": "仅拥有者私聊可将 GitHub 条目转入任务板。"}, ensure_ascii=False)
     res = await _create_task_from_github(ctx, repo, number, priority=priority, note=note)
     return json.dumps(res, ensure_ascii=False)
@@ -1365,7 +1386,7 @@ async def tool_github_to_task(
 
 @plugin.command("github", aliases=("gh",), description="GitHub 监控状态 / 立即检查 / 同步仓库 / 推荐项目 / 转任务板", permission="owner")
 async def cmd_github(ctx: PluginContext, msg, args: str):
-    if getattr(msg, "is_self", False) or msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
+    if not await _is_owner_private_msg(ctx, msg):
         return "只有主人在私聊中可操作 GitHub 监控"
     raw = (args or "").strip()
     parts = raw.split(None, 1)

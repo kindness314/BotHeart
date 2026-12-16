@@ -182,7 +182,7 @@ class Autobiography:
             raise ValueError("最近原话回看仅限当前私聊")
         await self._scope(person_id, channel_key)
         rows = await self.db.query(
-            "SELECT id, role, plugin_derived FROM messages WHERE channel_key=? AND ts>=? AND COALESCE(recalled_at,0)=0 "
+            "SELECT id, role, plugin_derived FROM messages WHERE channel_key=? AND ts>=? AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 "
             "AND role IN ('user','assistant') ORDER BY ts DESC,rowid DESC LIMIT ?",
             (channel_key, time.time() - 7 * 86400, limit),
         )
@@ -208,7 +208,7 @@ class Autobiography:
         sql = (
             "SELECT * FROM ("
             f"SELECT 'message:'||id AS record_id,content,ts AS occurred_at FROM messages WHERE channel_key IN ({cm}) "
-            "AND COALESCE(recalled_at,0)=0 UNION ALL "
+            "AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 UNION ALL "
             f"SELECT 'experience:'||id,COALESCE(content,'')||' '||COALESCE(outcome,''),occurred_at FROM experiences WHERE channel_key IN ({cm}) "
             "AND COALESCE(invalidated_at,0)=0 UNION ALL "
             f"SELECT 'note:'||id,content,updated_at FROM self_notes WHERE channel_key IN ({cm}) AND person_id IN ({pm})"
@@ -265,7 +265,7 @@ class Autobiography:
         # 同一原始通道内按时间和 id 定位，不把跨端或其他群当相邻消息。
         for key, comparison, order in (("before", "<", "DESC"), ("after", ">", "ASC")):
             rows = await self.db.query(
-                "SELECT id FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 "
+                "SELECT id FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 "
                 f"AND (COALESCE(ts,0),id) {comparison} (?,?) ORDER BY COALESCE(ts,0) {order},id {order} LIMIT ?",
                 (source["channel_key"], source["occurred_at"] or 0, source["id"], neighbors))
             records = []

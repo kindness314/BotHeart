@@ -85,6 +85,8 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
             if request.method == 'GET':
                 result = await login.status()
             else:
+                if request.content_type != 'application/json':
+                    raise web.HTTPUnsupportedMediaType()
                 try:
                     data = await request.json()
                     if data == {'action': 'start'}:
@@ -140,6 +142,42 @@ async def query_remote(args: str, socket_path: str, token: str) -> str:
         return _UNAVAILABLE
 
 
+_LOGIN_STATES = frozenset({
+    'idle', 'processing', 'captcha', 'mfa', 'ready', 'failed',
+    'expired', 'ip_frozen', 'stale', 'unconfigured', 'unavailable',
+})
+_LOGIN_METHODS = frozenset({'sms', 'cpdaily'})
+_LOGIN_ID = re.compile(r'^[a-f0-9]{32}$')
+_PNG_B64 = re.compile(r'^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$')
+
+
+def _sanitize_login_view(view: object) -> dict:
+    if not isinstance(view, dict):
+        return {'state': 'unavailable'}
+    state = view.get('state')
+    if not isinstance(state, str) or state not in _LOGIN_STATES:
+        return {'state': 'unavailable'}
+    clean: dict[str, str] = {'state': state}
+    if state in {'captcha', 'mfa'}:
+        challenge_id = view.get('id')
+        if not isinstance(challenge_id, str) or not _LOGIN_ID.fullmatch(challenge_id):
+            return {'state': 'unavailable'}
+        clean['id'] = challenge_id
+    if state == 'captcha':
+        image = view.get('image')
+        if (not isinstance(image, str) or len(image) > 132 * 1024
+                or len(image) % 4 != 0 or not _PNG_B64.fullmatch(image)):
+            return {'state': 'unavailable'}
+        clean['image'] = image
+    elif state == 'mfa':
+        method = view.get('method')
+        if isinstance(method, str):
+            if method not in _LOGIN_METHODS:
+                return {'state': 'unavailable'}
+            clean['method'] = method
+    return clean
+
+
 async def login_remote(socket_path: str, token: str, submission: dict | None = None) -> dict:
     if not socket_path or not Path(socket_path).is_absolute() or not _TOKEN.fullmatch(token):
         return {'state': 'unconfigured'}
@@ -153,7 +191,8 @@ async def login_remote(socket_path: str, token: str, submission: dict | None = N
                                        headers={'Authorization': f'Bearer {token}', 'Accept-Encoding': 'identity'}) as response:
                 if response.status == 404:
                     return {'state': 'unconfigured'}
-                if response.status != 200 or response.content_type != 'application/json':
+                if (response.status != 200 or response.content_type != 'application/json'
+                        or response.headers.get('Content-Encoding', 'identity') != 'identity'):
                     return {'state': 'unavailable'}
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(8192):
@@ -161,9 +200,7 @@ async def login_remote(socket_path: str, token: str, submission: dict | None = N
                         return {'state': 'unavailable'}
                     body.extend(chunk)
                 view = json.loads(body)
-                if not isinstance(view, dict) or not isinstance(view.get('state'), str):
-                    return {'state': 'unavailable'}
-                return {name: view[name] for name in ('state', 'id', 'image', 'method') if isinstance(view.get(name), str)}
+                return _sanitize_login_view(view)
     except (aiohttp.ClientError, OSError, ValueError, TimeoutError):
         return {'state': 'unavailable'}
 

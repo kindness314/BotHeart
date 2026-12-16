@@ -79,6 +79,7 @@ private fun ImagePreview(file: File, name: String) {
             runCatching {
                 val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.path, options)
+                check(options.outWidth in 1..16_384 && options.outHeight in 1..16_384)
                 var sample = 1
                 while (maxOf(options.outWidth, options.outHeight) / sample > 2048) sample *= 2
                 options.inSampleSize = sample

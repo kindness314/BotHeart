@@ -144,6 +144,12 @@ async def _run_reading_action(
                              "kind": w.kind, "tags": w.tags, "text_policy": w.text}
                             for w in works])
     if action == "reflections":
+        if not trusted_internal and ctx.msg is not None and (
+            getattr(ctx.msg, "is_self", False)
+            or getattr(getattr(ctx.msg, "channel", None), "channel_type", None) != ChannelType.PRIVATE
+            or not await ctx.is_owner(ctx.msg)
+        ):
+            return _json(error="仅拥有者私聊可查询往期阅读回应")
         q = (question or "").strip()
         if hasattr(service, "search_adopted_reflections"):
             rows = await service.search_adopted_reflections(q, limit=5)
@@ -253,6 +259,17 @@ async def _run_reading_action(
     if not isinstance(question, str) or len(question) > 600:
         return _json(error="question 必须是 600 字以内的文本")
     work = service.catalog[work_id]
+    if (
+        getattr(work, "text", "") == "user_provided"
+        and not trusted_internal
+        and (
+            ctx.msg is None
+            or getattr(ctx.msg, "is_self", False)
+            or getattr(getattr(ctx.msg, "channel", None), "channel_type", None) != ChannelType.PRIVATE
+            or not await ctx.is_owner(ctx.msg)
+        )
+    ):
+        return _json(error="仅拥有者私聊可读取自备本地材料相关观点")
     try:
         material = await _material(service, work, source, offset)
         if action == "read":

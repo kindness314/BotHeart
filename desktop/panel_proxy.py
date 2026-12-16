@@ -88,7 +88,7 @@ def normalize_api_url(api_url: str) -> str:
         raise ValueError(f"api_url 只支持 http/https，收到 {api_url!r}")
     if not parts.hostname:
         raise ValueError(f"api_url 缺少主机名：{api_url!r}")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         raise ValueError("api_url 不得包含用户名或密码（token 只放在 Authorization 头）")
     if parts.query or parts.fragment:
         raise ValueError("api_url 不得包含查询串或片段")
@@ -99,6 +99,15 @@ def normalize_api_url(api_url: str) -> str:
     except ValueError as exc:  # 端口非数字 / 越界
         raise ValueError(f"api_url 端口非法：{api_url!r}") from exc
     host = parts.hostname
+    if parts.scheme == "http":
+        is_loopback = host.lower() == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            raise ValueError("非本机回环 api_url 必须使用 https（禁止明文 HTTP 传输管理员令牌）")
     if ":" in host:  # IPv6 字面量
         host = f"[{host}]"
     return f"{parts.scheme}://{host}:{port}" if port is not None else f"{parts.scheme}://{host}"

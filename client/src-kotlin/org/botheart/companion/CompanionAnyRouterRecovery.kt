@@ -120,7 +120,10 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
     AlertDialog(
         onDismissRequest = { password = ""; dismiss() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text("AnyRouter 登录与签到") },
+        title = {
+            HideDialogOverlays()
+            Text("AnyRouter 登录与签到")
+        },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),

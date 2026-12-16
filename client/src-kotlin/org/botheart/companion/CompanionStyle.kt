@@ -437,3 +437,12 @@ internal fun CompanionIcon(symbol: CompanionSymbol, color: Color, modifier: Modi
         }
     }
 }
+
+@Composable
+internal fun HideDialogOverlays() {
+    val view = androidx.compose.ui.platform.LocalView.current
+    androidx.compose.runtime.SideEffect {
+        val window = (view.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+        runCatching { window?.setHideOverlayWindows(true) }
+    }
+}

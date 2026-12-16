@@ -121,6 +121,14 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
             var replyAction = new Notification.Action.Builder(null, "回复", replyPending)
                     .addRemoteInput(remoteInput)
                     .setAllowGeneratedReplies(true)
+                    .setAuthenticationRequired(true)
+                    .build();
+
+            var publicNotice = new Notification.Builder(context, CHANNEL)
+                    .setSmallIcon(R.drawable.heartbeat)
+                    .setContentTitle("BotHeart")
+                    .setContentText("收到一条新消息")
+                    .setCategory(Notification.CATEGORY_MESSAGE)
                     .build();
 
             var builder = new Notification.Builder(context, CHANNEL)
@@ -130,6 +138,8 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
                     .setAutoCancel(true)
                     .setOnlyAlertOnce(silent)
                     .setCategory(Notification.CATEGORY_MESSAGE)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setPublicVersion(publicNotice)
                     .addAction(replyAction);
             try {
                 manager.notify(NOTICE_ID, builder.build());

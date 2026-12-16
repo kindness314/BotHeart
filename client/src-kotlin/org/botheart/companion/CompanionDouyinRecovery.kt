@@ -126,7 +126,10 @@ private fun DouyinRecoveryDialog(connection: ChatConnection, dismiss: () -> Unit
             dismiss()
         },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text("抖音登录") },
+        title = {
+            HideDialogOverlays()
+            Text("抖音登录")
+        },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),

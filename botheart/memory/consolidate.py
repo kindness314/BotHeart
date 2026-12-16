@@ -836,7 +836,7 @@ class MemoryConsolidator:
                 channels.add(f"{platform}:private:{external}")
                 groups = await self.db.query(
                     "SELECT DISTINCT channel_key FROM messages WHERE sender_id=? AND channel_key LIKE ? "
-                    "AND role IN ('user','human') AND COALESCE(recalled_at,0)=0",
+                    "AND role IN ('user','human') AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
                     (external, f"{platform}:group:%"))
                 channels.update(row["channel_key"] for row in groups)
             if channel_key is not None:

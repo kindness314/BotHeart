@@ -53,7 +53,7 @@ async def resolve_sources(db: DB, person_id: str, channel_key: str, source_ids: 
         marks = ",".join("?" for _ in msg_ids)
         for row in await db.query(
             f"SELECT id,channel_key,role AS actor,content,ts AS occurred_at "
-            f"FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0",
+            f"FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
             tuple(msg_ids),
         ):
             msg_map[row["id"]] = row
@@ -64,7 +64,7 @@ async def resolve_sources(db: DB, person_id: str, channel_key: str, source_ids: 
             f"SELECT id,channel_key,actor,content,outcome,occurred_at FROM experiences e "
             f"WHERE id IN ({marks}) AND COALESCE(invalidated_at,0)=0 AND NOT EXISTS "
             f"(SELECT 1 FROM experience_sources s LEFT JOIN messages m ON m.id=s.message_id "
-            f"WHERE s.experience_id=e.id AND (m.id IS NULL OR COALESCE(m.recalled_at,0)>0))",
+            f"WHERE s.experience_id=e.id AND (m.id IS NULL OR COALESCE(m.recalled_at,0)>0 OR COALESCE(m.restored_at,0)>0))",
             tuple(exp_ids),
         ):
             exp_map[row["id"]] = row

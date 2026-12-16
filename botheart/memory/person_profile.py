@@ -288,7 +288,7 @@ class PersonProfile:
         """最近原话/经历，压缩归档仍可用，撤回失效不可用（批量预取替代 120 次 N+1 查询）。"""
         self._scope(person_id, channel_key)
         rows = await self.db.query(
-            "SELECT 'message:'||id AS source_id,ts AS occurred_at FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 "
+            "SELECT 'message:'||id AS source_id,ts AS occurred_at FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 "
             "UNION ALL SELECT 'experience:'||id,occurred_at FROM experiences WHERE channel_key=? AND person_id=? "
             "AND COALESCE(invalidated_at,0)=0 ORDER BY occurred_at DESC,source_id DESC LIMIT 120",
             (channel_key, channel_key, person_id))
@@ -306,7 +306,7 @@ class PersonProfile:
             marks = ','.join('?' * len(msg_ids))
             for r in await self.db.query(
                 f'SELECT id, channel_key, role AS actor, content, ts AS occurred_at, sender_id, plugin_derived '
-                f'FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0',
+                f'FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0',
                 tuple(msg_ids),
             ):
                 msg_rows[r['id']] = r
@@ -318,7 +318,7 @@ class PersonProfile:
                 f'SELECT id, channel_key, actor, content, outcome, occurred_at, person_id FROM experiences e '
                 f'WHERE id IN ({marks}) AND COALESCE(invalidated_at,0)=0 AND NOT EXISTS '
                 f'(SELECT 1 FROM experience_sources s LEFT JOIN messages m ON m.id=s.message_id '
-                f'WHERE s.experience_id=e.id AND (m.id IS NULL OR COALESCE(m.recalled_at,0)>0))',
+                f'WHERE s.experience_id=e.id AND (m.id IS NULL OR COALESCE(m.recalled_at,0)>0 OR COALESCE(m.restored_at,0)>0))',
                 tuple(exp_ids),
             ):
                 exp_rows[r['id']] = r

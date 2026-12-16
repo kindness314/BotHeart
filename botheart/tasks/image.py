@@ -24,15 +24,22 @@ _ACCENT = "#2463a5"
 _SECTION_COLORS = ("#2463a5", "#28776a", "#7855a1", "#98651d", "#a14f65", "#526b83")
 
 
-def _section_order(value: str) -> list:
-    return [int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", value)]
+def _section_order(value: str) -> list[tuple[int, int | str]]:
+    out: list[tuple[int, int | str]] = []
+    for part in re.split(r"(\d+)", value):
+        if part.isdecimal() and len(part) <= 18:
+            out.append((0, int(part)))
+        else:
+            out.append((1, part))
+    return out
 
 
 def _task_sections(tasks: list[dict], project: str) -> dict[str, dict[str, list[dict]]]:
     sections: dict[str, dict[str, list[dict]]] = {}
     for task in tasks:
         tags = [tag for tag in task.get("tags", []) if isinstance(tag, str)]
-        module = next((tag for tag in tags if tag.startswith("模块") and tag[2:].strip()), "其他任务")
+        raw_module = next((tag for tag in tags if tag.startswith("模块") and tag[2:].strip()), "其他任务")
+        module = " ".join(raw_module.split())[:40] or "其他任务"
         group = ""
         for tag in tags:
             if tag.startswith(project + ":"):

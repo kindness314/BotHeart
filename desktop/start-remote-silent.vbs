@@ -74,8 +74,13 @@ If Not hasExePath Then
     psArgs = " -ExePath " & CmdQuote(exePath) & psArgs
 End If
 
-Dim cmd, rc
-cmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " & CmdQuote(psScript) & psArgs
+Dim psExe, cmd, rc
+psExe = shell.ExpandEnvironmentStrings("%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe")
+If Not fso.FileExists(psExe) Then
+    MsgBox "Windows PowerShell not found: " & psExe, vbCritical, "BotHeart"
+    WScript.Quit 1
+End If
+cmd = CmdQuote(psExe) & " -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " & CmdQuote(psScript) & psArgs
 
 rc = shell.Run(cmd, 0, True)
 

@@ -554,7 +554,7 @@ async def _claim(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     if task is None or not _is_task_visible_in_context(task, msg, reader):
         return f"找不到任务 {tid}"
     pid, name = await _actor(ctx, msg)
-    ok, result = await store.claim(tid, pid, name)
+    ok, result = await store.claim(tid, pid, name, redact_assignee=reader is not None)
     return result
 
 
@@ -763,7 +763,7 @@ async def tool_create(
             source="对话登记",
             source_channel=msg.channel.key() if msg else "",
             source_message_id=msg.msg_id if msg else "",
-            tags=[t for t in tags.replace("，", ",").split(",") if t.strip()],
+            tags=[t.strip()[:32] for t in tags.replace("，", ",").split(",") if t.strip()][:12],
             due_at=due_ts,
             open_task_limit=None if is_owner else MAX_OPEN_TASKS_PER_MEMBER,
         )

@@ -642,7 +642,7 @@ async def confirm_message(ctx: PluginContext, msg: ChatMessage) -> str | None:
 
 
 _REMINDER_COMMAND = re.compile(
-    r'^\s*(?:完成日程\s+(.+?)|(.+?)(?:已经)?(?:交了|做完了)|延后提醒\s+(.+?)\s+(30分钟|明天))[。！!]?\s*$'
+    r'\A\s*(?:完成日程\s+(\S.{0,200}?)|(\S.{0,200}?)(?:已经)?(?:交了|做完了)|延后提醒\s+(\S.{0,200}?\S|\S)\s+(30分钟|明天))[。！!]?\s*\Z'
 )
 
 

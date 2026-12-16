@@ -250,7 +250,10 @@ internal fun CalendarBusySection(connection: ChatConnection) {
         }
     }
     if (confirmingClear) {
-        AlertDialog(onDismissRequest = { confirmingClear = false }, title = { Text("清除已上传的忙碌时段？") },
+        AlertDialog(onDismissRequest = { confirmingClear = false }, title = {
+            HideDialogOverlays()
+            Text("清除已上传的忙碌时段？")
+        },
             text = { Text("BotHeart 日程服务将移除这份系统日历忙闲快照。") },
             confirmButton = { TextButton(enabled = !working, onClick = {
                 confirmingClear = false

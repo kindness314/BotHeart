@@ -358,7 +358,7 @@ def is_allowed_external_url(url: str) -> bool:
     ):
         return False
     parts = urllib.parse.urlsplit(text)
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         return False
     host = (parts.hostname or "").lower()
     if not host or host.startswith(".") or ".." in host:

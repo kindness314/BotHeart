@@ -923,7 +923,10 @@ private fun InlineExtensionCard(
     if (confirmBtn != null && confirmBtn.confirm != null) {
         AlertDialog(
             onDismissRequest = { pendingConfirm = null },
-            title = { Text(confirmBtn.confirm.title) },
+            title = {
+                HideDialogOverlays()
+                Text(confirmBtn.confirm.title)
+            },
             text = { Text(confirmBtn.confirm.message) },
             confirmButton = {
                 Button(

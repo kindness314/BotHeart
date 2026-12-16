@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -65,13 +67,32 @@ def _persist(path: Any, values: dict[str, str]) -> None:
         for key, val in safe.items():
             if key not in seen:
                 out.append(f"{key}={val}")
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+        payload = "\n".join(out) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
         try:
-            tmp.replace(path)
-        except OSError:
-            # bind mount 不支持原子替换（Device busy）→ 直接覆盖
-            path.write_text("\n".join(out) + "\n", encoding="utf-8")
+            if os.name != "nt":
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            try:
+                tmp.replace(path)
+            except OSError:
+                # bind mount 不支持原子替换（Device busy）→ 直接覆盖并保持最小权限
+                path.write_text(payload, encoding="utf-8")
+                if os.name != "nt":
+                    try:
+                        os.chmod(path, 0o600)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         log.info("模型自检结果已写回 %s: %s", path, safe)
     except Exception:
         log.warning("模型自检结果写回配置失败（运行期已生效）", exc_info=True)

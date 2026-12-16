@@ -6,6 +6,7 @@ document.documentElement.classList.add("js");
 
 const TOKEN_KEY = "botheart_admin_token";
 let token = localStorage.getItem(TOKEN_KEY) || "";
+let tokenFromStorage = Boolean(token);
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -5332,8 +5333,10 @@ function hideLogin() {
 
 document.addEventListener("bh:desktop-mode", () => {
   try {
-    const persisted = localStorage.getItem(TOKEN_KEY) || "";
-    if (persisted && token === persisted) token = "";
+    if (tokenFromStorage) {
+      token = "";
+      tokenFromStorage = false;
+    }
     localStorage.removeItem(TOKEN_KEY);
   } catch (_) {}
 });
@@ -5343,9 +5346,14 @@ $("#btnLoginOk").addEventListener("click", () => {
   const isDesktop = Boolean(window.__BH_DESKTOP_MODE__ || (window.pywebview && window.pywebview.api));
   // 桌面端允许未绑定设备在会话内存内手动输入令牌认证，但绝不明文落盘到 localStorage（已绑定设备由 PanelProxy 强制覆盖 Authorization）
   token = t;
+  tokenFromStorage = false;
   if (!isDesktop) {
-    if (t) localStorage.setItem(TOKEN_KEY, t);
-    else localStorage.removeItem(TOKEN_KEY);
+    if (t) {
+      localStorage.setItem(TOKEN_KEY, t);
+      tokenFromStorage = true;
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+    }
   } else {
     try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
   }

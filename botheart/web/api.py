@@ -19,6 +19,7 @@ import os
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -3028,6 +3029,20 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 f'AND id IN ({placeholders})', (channel_key, *ids),
             )
             memory_ids = await _memory_ids_by_source_messages(deps.db, scoped) if scoped else []
+            if scoped:
+                # 同步失效本通道的累积压缩摘要记忆与压缩尝试来源，防止已删消息借 compaction 记忆复活
+                comp_rows = await deps.db.query(
+                    "SELECT id FROM memories WHERE source_type='compaction' AND source_channel=?",
+                    (channel_key,),
+                )
+                for row in comp_rows:
+                    mid = row["id"]
+                    if mid not in memory_ids:
+                        memory_ids.append(mid)
+                await deps.db.execute(
+                    "DELETE FROM compaction_attempt_sources WHERE channel_key=?",
+                    (channel_key,),
+                )
             memory_count = await deps.memory.delete_rows(memory_ids)
             store = deps.experience or ExperienceStore(deps.db)
             experience_ids = await store.forget_messages(scoped) if scoped else []

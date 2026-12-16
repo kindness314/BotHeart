@@ -570,7 +570,9 @@ public final class FocusService extends Service {
         var command = new Intent(this, FocusService.class).setAction(action);
         if (STOP_STUDY.equals(action)) command.setIdentifier(studyId);
         var stop = PendingIntent.getService(this, 0, command, PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Action.Builder(null, label, stop).build();
+        return new Notification.Action.Builder(null, label, stop)
+                .setAuthenticationRequired(true)
+                .build();
     }
 
     private static String formatDate(long millis) {

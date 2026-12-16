@@ -30,8 +30,8 @@ android {
         applicationId 'org.botheart.companion'
         minSdk 34
         targetSdk 35
-        versionCode 75
-        versionName '0.4.67'
+        versionCode 76
+        versionName '0.4.68'
     }
 
     signingConfigs {

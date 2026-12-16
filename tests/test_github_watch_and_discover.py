@@ -96,6 +96,8 @@ async def test_token_file_and_all_repo_sync_with_interest_profile(tmp_path, monk
     db = DB(str(tmp_path / "botheart.db"))
     await db.init()
     await db.conn.executescript(github_watch._SCHEMA)
+    await db.execute("INSERT INTO persons(id, name, created_at) VALUES(?,?,1)", ("p_owner", "Owner"))
+    await db.execute("INSERT INTO bindings(person_id, platform, external_id, is_owner) VALUES(?,?,?,1)", ("p_owner", "qqbot", "owner1"))
     await db.conn.commit()
     try:
         ctx = _make_ctx(db, [])
@@ -170,6 +172,8 @@ async def test_pr_lifecycle_tracking_notifies_new_pr_comments_and_merge(tmp_path
     db = DB(str(tmp_path / "botheart.db"))
     await db.init()
     await db.conn.executescript(github_watch._SCHEMA)
+    await db.execute("INSERT INTO persons(id, name, created_at) VALUES(?,?,1)", ("p_owner", "Owner"))
+    await db.execute("INSERT INTO bindings(person_id, platform, external_id, is_owner) VALUES(?,?,?,1)", ("p_owner", "qqbot", "owner1"))
     await db.conn.commit()
     try:
         sent: list[tuple[str, str]] = []
@@ -237,6 +241,8 @@ async def test_discover_projects_filters_own_repos_and_deduplicates(tmp_path, mo
     db = DB(str(tmp_path / "botheart.db"))
     await db.init()
     await db.conn.executescript(github_watch._SCHEMA)
+    await db.execute("INSERT INTO persons(id, name, created_at) VALUES(?,?,1)", ("p_owner", "Owner"))
+    await db.execute("INSERT INTO bindings(person_id, platform, external_id, is_owner) VALUES(?,?,?,1)", ("p_owner", "qqbot", "owner1"))
     await db.conn.commit()
     try:
         ctx = _make_ctx(db, [])

@@ -1,5 +1,8 @@
 package org.botheart.companion
 
+import android.app.Activity
+import android.content.ContextWrapper
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -43,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -64,6 +68,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -228,6 +233,17 @@ private fun CompanionPairingPage(
     retryCredential: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val hostContext = LocalContext.current
+    DisposableEffect(hostContext) {
+        val window = generateSequence(hostContext) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+            ?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
     var revealCode by remember { mutableStateOf(false) }
     val canPair = !state.busy && code.isNotBlank()
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -529,7 +545,10 @@ private fun CompanionConversation(
     deleting?.let { attachment ->
         AlertDialog(
             onDismissRequest = { deleting = null },
-            title = { Text("删除附件原件？") },
+            title = {
+                HideDialogOverlays()
+                Text("删除附件原件？")
+            },
             text = { Text("将从当前对话的服务端存储删除「${attachment.name()}」，其他配对设备也将无法下载。") },
             confirmButton = {
                 TextButton(enabled = !state.busy, onClick = {
@@ -666,7 +685,10 @@ internal fun ChatAttachmentStorageDialog(
 ) {
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text(if (confirming) "清理已发送的附件？" else "附件存储") },
+        title = {
+            HideDialogOverlays()
+            Text(if (confirming) "清理已发送的附件？" else "附件存储")
+        },
         text = {
             if (confirming) {
                 Text("将删除当前对话中已发送的附件原件，释放服务端空间。消息文字会保留。")

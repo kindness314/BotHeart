@@ -145,10 +145,12 @@ function Test-BotHeartTunnelOwner {
         [string]$TargetHost,
         [string]$ConnectHost = "",
         [string]$HostKeyAlias = "",
-        [int]$ExpectedPid = 0
+        [int]$ExpectedPid = 0,
+        [string]$SshExecutablePath = ""
     )
-    # Fail-closed：任何异常、空监听、多监听者或 0.0.0.0 监听均返回 $false
+    # Fail-closed：任何异常、空监听、多监听者、0.0.0.0 监听、非可信 ssh.exe 路径或危险 OpenSSH 覆盖项均返回 $false
     try {
+        if ([string]::IsNullOrWhiteSpace($SshExecutablePath)) { return $false }
         $conns = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object {
             $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::", "::1")
         })
@@ -158,27 +160,32 @@ function Test-BotHeartTunnelOwner {
         if ($ownerPids.Count -ne 1) { return $false }
         $opid = $ownerPids[0]
         if (-not $opid) { return $false }
-        if ($ExpectedPid -gt 0) {
-            return ($opid -eq $ExpectedPid)
-        }
+        if ($ExpectedPid -gt 0 -and $opid -ne $ExpectedPid) { return $false }
         $pinfo = Get-CimInstance Win32_Process -Filter "ProcessId=$opid" -ErrorAction SilentlyContinue
         if ($null -eq $pinfo -or $pinfo.Name -ne "ssh.exe") { return $false }
+        if ([string]::IsNullOrWhiteSpace($pinfo.ExecutablePath) -or ($pinfo.ExecutablePath -ine $SshExecutablePath)) {
+            return $false
+        }
         $cmd = [string]$pinfo.CommandLine
         $escFwd = [regex]::Escape("127.0.0.1:${Port}:127.0.0.1:${RemotePort}")
         $escHost = [regex]::Escape($TargetHost)
         if ($cmd -notmatch "(?i)(?:^|\s)-L\s+`"?$escFwd`"?" ) { return $false }
         if ($cmd -notmatch "(?i)(?:^|\s)--\s+`"?$escHost`"?\s*$") { return $false }
+        if ($cmd -notmatch "(?i)(?:^|\s)-o\s+StrictHostKeyChecking=yes(?:\s|$)") { return $false }
+        if ($cmd -match "(?i)(?:^|\s)(?:-F\b|-o\s*(?:ProxyCommand|ProxyJump|LocalCommand|RemoteCommand|UserKnownHostsFile|Include)\b|(?:ProxyCommand|ProxyJump|LocalCommand|RemoteCommand|UserKnownHostsFile|Include)\s*=|-o\s*StrictHostKeyChecking=(?!yes\b)|StrictHostKeyChecking=(?!yes\b)|-oHostName=|-oHostKeyAlias=)") {
+            return $false
+        }
         if ([string]::IsNullOrWhiteSpace($ConnectHost)) {
             if ($cmd -match "(?i)(?:^|\s)HostName=") { return $false }
         } else {
             $escConn = [regex]::Escape($ConnectHost)
-            if ($cmd -notmatch "(?i)(?:^|\s)HostName=$escConn(?:\s|$)") { return $false }
+            if ($cmd -notmatch "(?i)(?:^|\s)-o\s+HostName=$escConn(?:\s|$)") { return $false }
         }
         if ([string]::IsNullOrWhiteSpace($HostKeyAlias)) {
             if ($cmd -match "(?i)(?:^|\s)HostKeyAlias=") { return $false }
         } else {
             $escAlias = [regex]::Escape($HostKeyAlias)
-            if ($cmd -notmatch "(?i)(?:^|\s)HostKeyAlias=$escAlias(?:\s|$)") { return $false }
+            if ($cmd -notmatch "(?i)(?:^|\s)-o\s+HostKeyAlias=$escAlias(?:\s|$)") { return $false }
         }
         return $true
     } catch {
@@ -295,7 +302,7 @@ try {
         }
     }
     if (Test-ApiReachable -Status $existingStatus) {
-        if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
+        if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -SshExecutablePath $sshPath) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
             Write-Host "[1/3] 复用已有隧道：$apiBase（已核验属主 ssh.exe 与 BotHeart 身份，/api/status 返回 $existingStatus）" -ForegroundColor Green
         } else {
             Write-Host "[错误] 端口 $LocalPort 可达，但未能确认属于发往 $SshHost 的 BotHeart SSH 隧道；请换端口重试（-LocalPort 18081）。" -ForegroundColor Red
@@ -319,14 +326,20 @@ try {
 
         $deadline = (Get-Date).AddSeconds($ReadyTimeoutSec)
         $tunnelStatus = 0
+        $tunnelVerified = $false
         while ((Get-Date) -lt $deadline) {
             if ($sshProcess.HasExited) { break }
             $tunnelStatus = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 2000
-            if (Test-ApiReachable -Status $tunnelStatus) { break }
+            if (Test-ApiReachable -Status $tunnelStatus) {
+                if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -ExpectedPid $sshProcess.Id -SshExecutablePath $sshPath) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
+                    $tunnelVerified = $true
+                    break
+                }
+            }
             Start-Sleep -Milliseconds 500
         }
 
-        if (-not (Test-ApiReachable -Status $tunnelStatus)) {
+        if (-not $tunnelVerified) {
             $detail = ""
             if (Test-Path $sshErrorLog) {
                 $detail = (Get-Content $sshErrorLog -Raw -ErrorAction SilentlyContinue)

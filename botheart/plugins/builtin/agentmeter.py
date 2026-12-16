@@ -132,7 +132,13 @@ async def _authorized(ctx: PluginContext, msg: ChatMessage | None = None) -> tup
     target = msg or getattr(ctx, "msg", None)
     if target is None:
         return False, "缺少消息上下文，拒绝执行。"
-    if target.channel.channel_type != ChannelType.PRIVATE:
+    if (
+        getattr(target, "is_self", False)
+        or getattr(target, "trigger", "message") != "message"
+        or target.channel.channel_type != ChannelType.PRIVATE
+        or target.platform != target.channel.platform
+        or (target.platform != Platform.CONSOLE and target.sender_id != target.channel.channel_id)
+    ):
         return False, "AgentMeter 监控仅支持在主人私聊中查看或配置。"
     owner_key = (settings.agentmeter_owner_channel or "").strip()
     if owner_key and target.channel.key() != owner_key:
@@ -467,21 +473,42 @@ def unregister_extensions(registry: ExtensionRegistry) -> None:
     registry.unregister("agentmeter")
 
 
+async def _bg_channel_allowed(ctx: PluginContext, db: Any, ch: ChatChannel) -> bool:
+    """后台主动推送前 fail-closed 复核私聊约束、拥有者归属、通道开关与发送权限。"""
+    if db is None or ch.channel_type != ChannelType.PRIVATE:
+        return False
+    if ch.platform != Platform.CONSOLE:
+        binding = await db.query_one(
+            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
+            (ch.platform.value, ch.channel_id),
+        )
+        is_bound_owner = binding is not None and bool(binding.get("is_owner"))
+        if not (is_bound_owner or settings.matches_owner(ch.platform.value, ch.channel_id)):
+            return False
+    ch_flag = await db.kv_get(ch.key())
+    if ch_flag is not None and ch_flag != "0":
+        return False
+    perm = getattr(ctx, "send_permission", None)
+    if callable(perm):
+        try:
+            if not await perm(ch):
+                return False
+        except Exception:
+            return False
+    return True
+
+
 async def poll_once(ctx: PluginContext) -> None:
     """可选异常/等待提醒轮询：仅在开启提醒且检测到新 waiting / failed 增量时推送主人私聊。"""
     global _prev_waiting, _prev_failed
     if not _is_configured():
         return
     db = getattr(ctx, "db", None)
-    if not await is_alerts_enabled(db):
+    if db is None or not await is_alerts_enabled(db):
         return
     ch = _owner_channel_obj()
-    if ch is None or ch.channel_type != ChannelType.PRIVATE:
+    if ch is None or not await _bg_channel_allowed(ctx, db, ch):
         return
-    if db is not None:
-        ch_flag = await db.kv_get(ch.key())
-        if ch_flag is not None and ch_flag != "0":
-            return
     async with _poll_lock:
         try:
             raw = await _get_client(timeout_s=8.0).status()
@@ -500,19 +527,17 @@ async def poll_once(ctx: PluginContext) -> None:
             sig = hashlib.sha256(f"{cur_f}|{cur_w}|{t.get('requests')}".encode("utf-8")).hexdigest()[:16]
             now = time.time()
             should_send = True
-            if db is not None:
-                last_ts = await db.kv_get(_KV_LAST_ALERT_TS)
-                last_sig = await db.kv_get(_KV_LAST_ALERT_SIG)
-                if last_ts:
-                    with contextlib.suppress(ValueError):
-                        if now - float(last_ts) < _ALERT_COOLDOWN_S and last_sig == sig:
-                            should_send = False
-            if should_send:
+            last_ts = await db.kv_get(_KV_LAST_ALERT_TS)
+            last_sig = await db.kv_get(_KV_LAST_ALERT_SIG)
+            if last_ts:
+                with contextlib.suppress(ValueError):
+                    if now - float(last_ts) < _ALERT_COOLDOWN_S and last_sig == sig:
+                        should_send = False
+            if should_send and await is_alerts_enabled(db) and await _bg_channel_allowed(ctx, db, ch):
                 text = "🔔 本机 AgentMeter 状态提醒：\n- " + "\n- ".join(reasons) + "\n\n" + format_agentmeter_summary(view, alerts_enabled=True)
                 await ctx.send_text(ch, text)
-                if db is not None:
-                    await db.kv_set(_KV_LAST_ALERT_TS, str(now))
-                    await db.kv_set(_KV_LAST_ALERT_SIG, sig)
+                await db.kv_set(_KV_LAST_ALERT_TS, str(now))
+                await db.kv_set(_KV_LAST_ALERT_SIG, sig)
         _prev_waiting = cur_w
         _prev_failed = cur_f
 

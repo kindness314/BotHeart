@@ -52,7 +52,7 @@ def resume_auth() -> bool:
 _REPLY_LIMIT = 4500
 _SCHEDULE_PERIODS = {"今天": "today", "明天": "tomorrow", "这周": "week", "本周": "week", "下周": "next"}
 _PHRASE_PATTERN = (
-    r"\A\s*(?:你?帮我(?:查(?:一下)?|看(?:一下|看)?)|请(?:查(?:一下)?|看(?:一下|看)?))?\s*"
+    r"\A\s*(?:(?:你?帮我(?:查(?:一下)?|看(?:一下|看)?)|请(?:查(?:一下)?|看(?:一下|看)?))\s*)?"
     r"(?P<period>今天|明天|这周|本周|下周)?(?:我)?"
     r"(?:课表|有什么(?:课|安排)|有哪些课|(?:要|需要)上什么课|上什么课)[？?。]?\s*\Z"
 )
@@ -536,7 +536,7 @@ async def _sync_agenda(ctx: PluginContext, channel: str) -> dict:
         return {'error': str(exc)}
 
 
-_AGENDA_SYNC_REQUEST = (r'\A\s*(?:(?:请|帮我|请帮我)?\s*(?:同步|刷新|启用)燕大日程'
+_AGENDA_SYNC_REQUEST = (r'\A\s*(?:(?:(?:请|帮我|请帮我)\s*)?(?:同步|刷新|启用)燕大日程'
                         r'|严格按照课表建(?:提醒)?|(?:你)?(?:帮我)?看一下最新的课表然后整体更新一遍)[。！!]?\s*\Z')
 
 

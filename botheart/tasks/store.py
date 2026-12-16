@@ -35,6 +35,28 @@ from .models import (
 
 log = get_logger(__name__)
 
+_MAX_TAGS_PER_TASK = 12
+_MAX_TAG_CHARS = 32
+
+
+def _normalize_tags(tags: list[str] | None) -> list[str]:
+    """清理并限制任务标签数量与长度，避免超大标签撑爆任务板 PNG 渲染或存储。"""
+    if not tags:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        if not isinstance(raw, str):
+            continue
+        cleaned = " ".join(raw.split()).strip()[:_MAX_TAG_CHARS]
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+        if len(out) >= _MAX_TAGS_PER_TASK:
+            break
+    return out
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -394,7 +416,7 @@ class TaskStore:
                     source,
                     source_message_id,
                     source_channel,
-                    dumps_json(tags or []),
+                    dumps_json(_normalize_tags(tags)),
                     float(due_at or 0),
                     external_url or "",
                     now,
@@ -466,7 +488,7 @@ class TaskStore:
                         source,
                         source_message_id,
                         source_channel,
-                        dumps_json(tags or []),
+                        dumps_json(_normalize_tags(tags)),
                         0.0,
                         clean_url,
                         now,
@@ -491,7 +513,9 @@ class TaskStore:
             raise RuntimeError("已存在任务读取失败")
         return existing, False
 
-    async def claim(self, task_id: str, person_id: str, person_name: str) -> tuple[bool, str]:
+    async def claim(
+        self, task_id: str, person_id: str, person_name: str, *, redact_assignee: bool = False
+    ) -> tuple[bool, str]:
         task = await self.get(task_id)
         if task is None:
             return False, f"找不到任务 {task_id}"
@@ -502,9 +526,11 @@ class TaskStore:
         if task["assignee_person_id"] == person_id:
             return True, f"任务 {task['id']} 已经在你名下（{label_status(task['status'])}）"
         if task["assignee_person_id"]:
-            return False, f"任务 {task['id']} 已被 {task['assignee_name'] or task['assignee_person_id']} 认领"
+            who = "他人" if redact_assignee else (task["assignee_name"] or task["assignee_person_id"])
+            return False, f"任务 {task['id']} 已被 {who} 认领"
         if task["assignee_name"]:
-            return False, f"任务 {task['id']} 已指派给 {task['assignee_name']}，不能重复认领"
+            who = "他人" if redact_assignee else task["assignee_name"]
+            return False, f"任务 {task['id']} 已指派给 {who}，不能重复认领"
         now = time.time()
         async with self.db.transaction():
             changed = await self.db.execute_mod(
@@ -522,6 +548,8 @@ class TaskStore:
             current = await self.get(task["id"])
             if current and current["status"] in (STATUS_DONE, STATUS_CANCELLED):
                 return False, f"任务 {task['id']} 已{label_status(current['status'])}，不能认领"
+            if redact_assignee:
+                return False, f"任务 {task['id']} 已变化，未认领"
             who = (current.get("assignee_name") or current.get("assignee_person_id")) if current else ""
             return False, f"任务 {task['id']} 已变化，未认领{f'：{who}' if who else ''}"
         await self._refresh()
@@ -671,7 +699,7 @@ class TaskStore:
                 tags = [str(tag).strip() for tag in tags_value if str(tag).strip()][:12]
             else:
                 tags = _split_tags(str(tags_value or ""))
-            updates["tags_json"] = dumps_json(tags)
+            updates["tags_json"] = dumps_json(_normalize_tags(tags))
         if "external_url" in fields:
             updates["external_url"] = str(fields["external_url"] or "")
         if "due_at" in fields:

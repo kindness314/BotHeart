@@ -36,6 +36,8 @@ async def test_only_a_normal_query_with_confirmed_cas_loss_starts_a_challenge():
         login.submit.assert_not_awaited()
         login.submit.return_value = {'state': 'ready'}
         async with client.post('/login', data=body, headers=headers) as response:
+            assert response.status == 415
+        async with client.post('/login', data=body, headers={**headers, 'Content-Type': 'application/json'}) as response:
             assert await response.json() == {'state': 'ready'}
         login.submit.assert_awaited_once_with('123456789012345678901234567890ab', '123456')
 

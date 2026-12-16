@@ -561,8 +561,26 @@ public final class ChatSession {
 
     void pickAttachment(String owner, Uri uri) {
         if (!canStageAttachment() || !owner.equals(scope)) return;
-        perform("正在读取附件…", () -> ChatAttachment.pick(context, owner, uri), item -> stageAttachment(owner, item),
-                error -> status = error instanceof ChatAttachment.Invalid invalid ? invalid.getMessage() : "无法读取此附件。");
+        final int gen = sessionGeneration;
+        perform("正在读取附件…", () -> {
+            ChatAttachment item = ChatAttachment.pick(context, owner, uri);
+            synchronized (ChatConnection.PAIRING_NOTIFY_LOCK) {
+                if (gen != sessionGeneration) {
+                    item.deleteLocal(context, owner);
+                    throw new CancelledBeforeSend();
+                }
+            }
+            return item;
+        }, item -> {
+            if (gen != sessionGeneration) {
+                item.deleteLocal(context, owner);
+                return;
+            }
+            stageAttachment(owner, item);
+        }, error -> {
+            if (error instanceof CancelledBeforeSend) return;
+            status = error instanceof ChatAttachment.Invalid invalid ? invalid.getMessage() : "无法读取此附件。";
+        });
     }
 
     void stageAttachment(String owner, ChatAttachment attachment) {
@@ -611,17 +629,30 @@ public final class ChatSession {
         }
         var current = connection;
         String owner = scope;
+        final int gen = sessionGeneration;
         openingAttachment = true;
         changed();
         attachmentWorker.execute(() -> {
             try {
                 File file = attachment.viewerFile(context, owner, current);
+                synchronized (ChatConnection.PAIRING_NOTIFY_LOCK) {
+                    if (gen != sessionGeneration) {
+                        deleteTree(file);
+                        main.post(() -> {
+                            openingAttachment = false;
+                            if (onError != null) onError.run();
+                            changed();
+                        });
+                        return;
+                    }
+                }
                 main.post(() -> {
                     openingAttachment = false;
-                    if (connection == current) {
+                    if (gen == sessionGeneration && connection == current) {
                         open.accept(file);
-                    } else if (onError != null) {
-                        onError.run();
+                    } else {
+                        deleteTree(file);
+                        if (onError != null) onError.run();
                     }
                     changed();
                 });
@@ -875,11 +906,13 @@ public final class ChatSession {
 
     private void savePending(SharedPreferences targetConv, int expectedGen, Pending sent, boolean postStarted) throws Exception {
         // Save the draft and request ID before any transmission. Record entry into POST separately from uploads.
-        if (targetConv == null || expectedGen != sessionGeneration) throw new CancelledBeforeSend();
-        if (!targetConv.edit().putString("request_id", sent.id()).putString("request_draft", sent.draft())
-                .putString("request_attachments", ChatAttachment.serialize(sent.attachments()).toString())
-                .putBoolean("request_post_started", postStarted).remove("staged_attachments").remove("draft").commit()) {
-            throw new TrackingNotSaved();
+        synchronized (ChatConnection.PAIRING_NOTIFY_LOCK) {
+            if (targetConv == null || expectedGen != sessionGeneration) throw new CancelledBeforeSend();
+            if (!targetConv.edit().putString("request_id", sent.id()).putString("request_draft", sent.draft())
+                    .putString("request_attachments", ChatAttachment.serialize(sent.attachments()).toString())
+                    .putBoolean("request_post_started", postStarted).remove("staged_attachments").remove("draft").commit()) {
+                throw new TrackingNotSaved();
+            }
         }
     }
 
@@ -1006,8 +1039,20 @@ public final class ChatSession {
     }
 
     private void unpair() {
-        sessionGeneration++;
-        performSeq++;
+        String previousScope = scope;
+        SharedPreferences previousConv = conversation;
+        synchronized (ChatConnection.PAIRING_NOTIFY_LOCK) {
+            sessionGeneration++;
+            performSeq++;
+            if (previousConv != null) {
+                previousConv.edit().clear().commit();
+            } else if (previousScope != null && !previousScope.isEmpty()) {
+                context.getSharedPreferences("chat_conversation_" + previousScope, Context.MODE_PRIVATE).edit().clear().commit();
+            }
+            deleteTree(new java.io.File(context.getCacheDir(), "chat-viewers"));
+            deleteTree(new java.io.File(context.getFilesDir(), "chat-drafts"));
+            ChatConnection.clear(context);
+        }
         busy = false;
         sending = false;
         silentRefreshing = false;
@@ -1022,12 +1067,6 @@ public final class ChatSession {
             killer.setDaemon(true);
             killer.start();
         }
-        String previousScope = scope;
-        if (conversation != null) {
-            conversation.edit().clear().apply();
-        } else if (previousScope != null && !previousScope.isEmpty()) {
-            context.getSharedPreferences("chat_conversation_" + previousScope, Context.MODE_PRIVATE).edit().clear().apply();
-        }
         settings.edit()
                 .remove("widget_emotion")
                 .remove("widget_notice")
@@ -1039,9 +1078,6 @@ public final class ChatSession {
         context.getSharedPreferences("study_panel", Context.MODE_PRIVATE).edit().clear().apply();
         StudyInboxJob.enable(context, false);
         BedtimePresenceReporter.clear();
-        deleteTree(new java.io.File(context.getCacheDir(), "chat-viewers"));
-        deleteTree(new java.io.File(context.getFilesDir(), "chat-drafts"));
-        ChatConnection.clear(context);
         connection = null;
         conversation = null;
         scope = null;

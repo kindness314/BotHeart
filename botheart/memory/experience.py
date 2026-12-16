@@ -38,7 +38,7 @@ _ACTOR_BY_ROLE = {
 
 # 一条 messages 行可能带多个平台消息 id（回复被拆成多条时以逗号分隔），
 # 撤回任一平台消息都要能命中该行。
-PLATFORM_ID_MATCH = "instr(',' || {column} || ',', ',' || ? || ',') > 0"
+PLATFORM_ID_MATCH = "(COALESCE({column}, '') <> '' AND instr(',' || {column} || ',', ',' || ? || ',') > 0)"
 
 # 凭据边界：行动记录会带工具参数与返回内容，落库前抹掉认证头与密钥字面量。
 _SECRET_PATTERNS = (
@@ -326,6 +326,9 @@ class ExperienceStore:
         消息的 platform_msg_id 可能是逗号分隔的多个平台 id（拆条回复），撤回其中
         任一条都要命中整行；该行内容是实际发出的合并文本。
         """
+        platform_message_id = (platform_message_id or "").strip()
+        if not platform_message_id or "," in platform_message_id:
+            return 0
         now = time.time()
         match = PLATFORM_ID_MATCH.format(column="platform_msg_id")
         affected = await self.db.execute_mod(

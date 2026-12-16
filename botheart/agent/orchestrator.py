@@ -2741,34 +2741,51 @@ class AgentOrchestrator:
         content = summary
         if key_msgs:
             content += "\n重要的话：\n" + "\n".join(f"- 「{m}」" for m in key_msgs)
-        # 同一通道的旧压缩摘要标记 superseded（版本链新代旧）
-        old_rows = await self.db.query(
-            "SELECT id FROM memories WHERE source_type='compaction' AND source_channel=?"
-            " AND status='active' ORDER BY created_at DESC",
-            (channel_key,),
-        )
-        supersedes_id = ""
-        if old_rows:
-            ids = [r["id"] for r in old_rows]
-            placeholders = ",".join("?" for _ in ids)
-            await self.db.execute(
-                f"UPDATE memories SET status='superseded' WHERE id IN ({placeholders})",
-                tuple(ids),
+        clean_sources = [str(s) for s in (source_ids or []) if str(s)]
+        entry: MemoryEntry | None = None
+        async with self.db.transaction():
+            # 落库前在事务内复核压缩状态未被撤回/删原话清空，且全部来源消息仍未被删除/撤回/恢复
+            if not await self._get_compacted(channel_key):
+                return
+            if clean_sources:
+                src_ph = ",".join("?" for _ in clean_sources)
+                src_row = await self.db.query_one(
+                    f"SELECT COUNT(*) AS n FROM messages WHERE channel_key=? AND id IN ({src_ph}) "
+                    "AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
+                    (channel_key, *clean_sources),
+                )
+                if not src_row or int(src_row["n"] or 0) != len(clean_sources):
+                    return
+            # 同一通道的旧压缩摘要标记 superseded（版本链新代旧）
+            old_rows = await self.db.query(
+                "SELECT id FROM memories WHERE source_type='compaction' AND source_channel=?"
+                " AND status='active' ORDER BY created_at DESC",
+                (channel_key,),
             )
-            supersedes_id = ids[0]
-        entry = MemoryEntry(
-            person_id=row["person_id"],
-            kind=MemoryKind.SEMANTIC,
-            importance=0.6,
-            tags=["compacted"],
-            source_type="compaction",
-            source_channel=channel_key,
-            source_message_id=",".join(source_ids or []),
-            content=content[:4000],
-            confidence=0.7,
-            supersedes_id=supersedes_id,
-        )
-        await self.memory_store.add(entry)
+            supersedes_id = ""
+            if old_rows:
+                ids = [r["id"] for r in old_rows]
+                placeholders = ",".join("?" for _ in ids)
+                await self.db.execute(
+                    f"UPDATE memories SET status='superseded' WHERE id IN ({placeholders})",
+                    tuple(ids),
+                )
+                supersedes_id = ids[0]
+            entry = MemoryEntry(
+                person_id=row["person_id"],
+                kind=MemoryKind.SEMANTIC,
+                importance=0.6,
+                tags=["compacted"],
+                source_type="compaction",
+                source_channel=channel_key,
+                source_message_id=",".join(clean_sources),
+                content=content[:4000],
+                confidence=0.7,
+                supersedes_id=supersedes_id,
+            )
+            await self.memory_store.add(entry)
+        if entry is not None:
+            await self.memory_store._embed_and_upsert(entry)
 
     def _parse_compaction(self, raw: str) -> tuple[str, list[str], bool]:
         """解析压缩结果 JSON（容忍 markdown 代码围栏与多余文本）。"""
@@ -3260,7 +3277,9 @@ class AgentOrchestrator:
         msg_id = payload.get("message_id") if isinstance(payload, dict) else None
         if not msg_id:
             return
-        platform_id = str(msg_id)
+        platform_id = str(msg_id).strip()
+        if not platform_id or "," in platform_id:
+            return
         self._pending_recalls[platform_id] = None
         if len(self._pending_recalls) > 2048:
             del self._pending_recalls[next(iter(self._pending_recalls))]
@@ -3662,7 +3681,7 @@ class AgentOrchestrator:
             peer_rows = await self.db.query(
                 f"SELECT id, channel_key, role, content, ts FROM messages "
                 f"WHERE channel_key IN ({ph}) AND role IN ('user','assistant') "
-                f"AND COALESCE(recalled_at,0)=0 AND COALESCE(origin,'')='' AND COALESCE(plugin_derived,0)=0 "
+                f"AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 AND COALESCE(origin,'')='' AND COALESCE(plugin_derived,0)=0 "
                 f"AND ts>=?{excl_sql} ORDER BY ts DESC, rowid DESC LIMIT 6",
                 (*other_channels, now - 6 * 3600, *excl_params),
             )
@@ -3690,7 +3709,7 @@ class AgentOrchestrator:
         notice_rows = await self.db.query(
             f"SELECT id, channel_key, origin, content, ts FROM messages "
             f"WHERE channel_key IN ({ph_all}) AND role='assistant' "
-            f"AND COALESCE(recalled_at,0)=0 AND origin IN ('plugin','reminder','proactive') "
+            f"AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 AND origin IN ('plugin','reminder','proactive') "
             f"AND ts>=? ORDER BY ts DESC, rowid DESC LIMIT 16",
             (*owner_channels, now - 24 * 3600),
         )

@@ -287,7 +287,10 @@ internal fun CompanionDestructiveDialog(
 ) {
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text(action.title) },
+        title = {
+            HideDialogOverlays()
+            Text(action.title)
+        },
         text = { Text(action.detail) },
         dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
         confirmButton = {

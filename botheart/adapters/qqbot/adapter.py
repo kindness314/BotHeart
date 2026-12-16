@@ -467,7 +467,7 @@ class QQBotAdapter(Adapter):
         message_id = self._reference_messages.get((channel.key(), index))
         if message_id is None:
             message_id = await db.kv_get(self._outbound_reference_key(self.client.app_id, channel, index))
-        if message_id is not None:
+        if message_id:
             platform_match = PLATFORM_ID_MATCH.format(column='platform_msg_id')
             row = await db.query_one(
                 f"SELECT content, sender_id, sender_name, segments_json FROM messages "
