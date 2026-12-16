@@ -14,12 +14,15 @@
 # （cap_add: SYS_ADMIN），默认部署不启用——官方镜像在非特权下亦跳过这些步骤。
 # ============================================================
 set -e
+umask 077
 trap "" SIGPIPE
 
 log() { echo "[entrypoint] $*"; }
 
 # ---------- 1. 数据目录与权限 ----------
 mkdir -p /app/data /app/.config/QQ /app/data/qdrant /app/data/fastembed_cache
+chmod 700 /app/data /app/data/qdrant 2>/dev/null || true
+chmod 600 /app/.env /app/docker/.env /app/data/admin_token.txt /app/data/nodes.json 2>/dev/null || true
 chown -R napcat:napcat /app/.config 2>/dev/null || true
 # /app/napcat 由 NapCatManager 首次解压 zip 创建；已存在则归 napcat
 [ -d /app/napcat ] && chown -R napcat:napcat /app/napcat 2>/dev/null || true

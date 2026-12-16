@@ -98,6 +98,7 @@
   // Phase 2 安全收口：桌面薄壳模式下管理员令牌改由本地安全网关独占托管，自动清理历史残留的 localStorage 令牌
   getInfo().then((info) => {
     if (info && info.mode === "desktop" && info.desktop_version !== "legacy") {
+      window.__BH_DESKTOP_MODE__ = true;
       try { localStorage.removeItem("botheart_admin_token"); } catch (_) {}
     }
   }).catch(() => {});

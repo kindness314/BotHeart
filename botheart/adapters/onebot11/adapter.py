@@ -30,7 +30,39 @@ from botheart.schemas.message import (
 
 log = logging.getLogger(__name__)
 
-# OneBot v11 消息类型 → 内部 SegmentType
+_MAX_INBOUND_SEGMENTS = 64
+_MAX_VOICE_SEGMENTS_PER_MSG = 3
+
+
+def _sanitize_onebot_image_ref(raw: str) -> str:
+    """校验入站 OneBot 图片引用：拦截 file://、base64://、本地绝对/穿越路径及明显内网地址。"""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    low = val.lower()
+    if low.startswith(("file:", "base64:", "data:", "ftp:", "gopher:")):
+        return ""
+    if low.startswith(("http://", "https://")):
+        from urllib.parse import urlsplit
+        import ipaddress
+        parsed = urlsplit(val)
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"):
+            return ""
+        try:
+            ip = ipaddress.ip_address(host.split("%", 1)[0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if mapped is not None:
+                ip = mapped
+            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local:
+                return ""
+        except ValueError:
+            pass
+        return val
+    # 非 URL 的 QQ 文件名/缓存键禁止包含路径分隔符或驱动器前缀
+    if "/" in val or "\\" in val or ".." in val or ":" in val:
+        return ""
+    return val
 _TYPE_MAP = {
     "text": SegmentType.TEXT,
     "face": SegmentType.FACE,
@@ -180,14 +212,19 @@ class OneBot11Adapter(Adapter):
         await self._dispatch(msg)
 
     async def _transcribe_voice_segments(self, segments: list[Segment]) -> list[Segment]:
-        """语音段 → ASR 转写文本段；失败保留原段（extract_text 输出 [语音] 占位）。"""
+        """语音段 → ASR 转写文本段（单条消息最多转写 3 段防费用放大）；失败保留原段。"""
         from botheart.core.asr import transcribe_voice
 
         out: list[Segment] = []
+        transcribed = 0
         for s in segments:
             if s.type != SegmentType.VOICE:
                 out.append(s)
                 continue
+            if transcribed >= _MAX_VOICE_SEGMENTS_PER_MSG:
+                out.append(s)
+                continue
+            transcribed += 1
             text = await transcribe_voice(self.client, str(s.data.get("file") or ""))
             if text:
                 out.append(Segment(type=SegmentType.TEXT, data={"text": f"[语音] {text}"}))
@@ -379,9 +416,13 @@ class OneBot11Adapter(Adapter):
         return out
 
     async def ocr_image(self, image_ref: str) -> str:
-        """NapCat OCR：识别图中文字；失败/无文字返回空串。"""
+        """NapCat OCR：识别图中文字；仅接受已校验的图片引用，失败/无文字返回空串。"""
+        safe_ref = _sanitize_onebot_image_ref(image_ref)
+        if not safe_ref:
+            log.warning("拒绝向 NapCat OCR 传递不安全图片引用")
+            return ""
         try:
-            resp = await self.client.call_action("ocr_image", {"image": image_ref})
+            resp = await self.client.call_action("ocr_image", {"image": safe_ref})
             if not resp or resp.get("status") != "ok":
                 return ""
             texts = (resp.get("data") or {}).get("texts") or []
@@ -392,13 +433,25 @@ class OneBot11Adapter(Adapter):
 
     def _to_segments(self, raw: list) -> list[Segment]:
         out: list[Segment] = []
-        for item in raw:
+        if not isinstance(raw, list):
+            return out
+        for item in raw[:_MAX_INBOUND_SEGMENTS]:
+            if not isinstance(item, dict):
+                continue
             t = item.get("type", "text")
             # NapCat 部分字段给 int（如 image 的 sub_type=0），Segment.data 是 dict[str,str]，统一转 str
             data = {k: str(v) for k, v in (item.get("data") or {}).items()}
             seg_type = _TYPE_MAP.get(t)
             if seg_type is None:
                 continue
+            if seg_type == SegmentType.IMAGE:
+                for key in ("url", "file"):
+                    if key in data:
+                        cleaned = _sanitize_onebot_image_ref(data[key])
+                        if cleaned:
+                            data[key] = cleaned
+                        else:
+                            data.pop(key, None)
             out.append(Segment(type=seg_type, data=data))
         return out
 

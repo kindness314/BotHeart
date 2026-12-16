@@ -290,6 +290,8 @@ class DockerBackend:
         """
         payload = {"id": task_id, "code": code, "timeout": timeout}
         payload_json = json.dumps(payload, ensure_ascii=False)
+        if len(payload_json.encode("utf-8")) > 120 * 1024:
+            return SandboxResult(False, error="Docker 沙箱任务负载超过单参数长度限制（120 KiB）")
         cmd = [
             "sh", "-c",
             f'python /app/runner.py "$1" 2>&1 | head -c {self.MAX_EXEC_OUTPUT}',
@@ -471,6 +473,7 @@ class DockerBackend:
                 ulimits=[
                     Ulimit(name="nofile", soft=4096, hard=4096),
                     Ulimit(name="data", soft=1024**3, hard=1024**3),
+                    Ulimit(name="as", soft=2 * 1024**3, hard=2 * 1024**3),
                     Ulimit(name="cpu", soft=90, hard=90),
                     Ulimit(name="nproc", soft=256, hard=256),
                 ],

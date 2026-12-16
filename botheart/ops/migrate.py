@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import gzip
 import hashlib
 import io
 import json
@@ -21,6 +22,7 @@ import shutil
 import tarfile
 import tempfile
 import time
+import unicodedata
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -39,6 +41,32 @@ _NONCE_LEN = 12
 _PBKDF2_ITERS = 600_000
 _FORMAT_VERSION = 1
 _MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB 解压上限防炸弹
+_MAX_EXTRACT_MEMBERS = 20_000
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+class _LimitedReadStream:
+    """有界解压流包装：防止 gzip 炸弹在 tar 扫描阶段耗尽内存或磁盘。"""
+
+    def __init__(self, stream: Any, max_bytes: int) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._read_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._stream.read(size)
+        if chunk:
+            self._read_bytes += len(chunk)
+            if self._read_bytes > self._max_bytes:
+                raise ValueError("迁移包解压流超出安全上限")
+        return chunk
+
+    def close(self) -> None:
+        self._stream.close()
 
 
 def _derive_key(passphrase: str, salt: bytes) -> bytes:
@@ -298,12 +326,20 @@ def export_bundle(
 
 
 def _validate_tar_member_name(name: str) -> str:
+    if not isinstance(name, str) or not name or ":" in name:
+        raise ValueError(f"非法归档成员路径：{name!r}")
+    if any(unicodedata.category(c).startswith("C") for c in name):
+        raise ValueError(f"归档成员包含控制字符：{name!r}")
     clean = name.replace("\\", "/")
     if not clean or clean.startswith("/") or clean.startswith(".."):
         raise ValueError(f"非法归档成员路径：{name!r}")
     parts = [p for p in clean.split("/") if p]
-    if any(p in (".", "..") for p in parts):
+    if not parts or any(p in (".", "..") for p in parts):
         raise ValueError(f"归档成员包含路径穿越段：{name!r}")
+    for part in parts:
+        stem = part.rstrip(" .").split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"归档成员包含系统保留设备名：{name!r}")
     return "/".join(parts)
 
 
@@ -312,36 +348,49 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
     raw = bundle_path.resolve().read_bytes()
     tar_gz_bytes = decrypt_bundle_bytes(raw, passphrase)
 
-    total_bytes = 0
+    total_written = 0
+    member_count = 0
     extracted: dict[str, Path] = {}
-    with tarfile.open(fileobj=io.BytesIO(tar_gz_bytes), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                raise ValueError(f"拒绝不安全的归档成员类型：{member.name!r}")
-            if member.isdir():
-                continue
-            if not member.isfile():
-                raise ValueError(f"拒绝非普通文件成员：{member.name!r}")
-            rel = _validate_tar_member_name(member.name)
-            if rel in extracted:
-                raise ValueError(f"迁移包包含重复归档成员：{rel!r}")
-            total_bytes += max(0, int(member.size))
-            if total_bytes > _MAX_EXTRACT_BYTES:
-                raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
-            out_path = (dest_dir / rel).resolve()
-            try:
-                out_path.relative_to(dest_dir.resolve())
-            except ValueError:
-                raise ValueError(f"检测到越界解包目标：{member.name!r}") from None
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            fobj = tf.extractfile(member)
-            if fobj is None:
-                continue
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(out_path), flags, 0o600)
-            with fobj, os.fdopen(fd, "wb") as wf:
-                shutil.copyfileobj(fobj, wf)
-            extracted[rel] = out_path
+    dest_resolved = dest_dir.resolve()
+    with gzip.GzipFile(fileobj=io.BytesIO(tar_gz_bytes), mode="rb") as gz_raw:
+        limited_gz = _LimitedReadStream(gz_raw, _MAX_EXTRACT_BYTES + 32 * 1024 * 1024)
+        with tarfile.open(fileobj=limited_gz, mode="r|") as tf:
+            for member in tf:
+                member_count += 1
+                if member_count > _MAX_EXTRACT_MEMBERS:
+                    raise ValueError("迁移包归档条目数超出安全上限")
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo() or member.issparse():
+                    raise ValueError(f"拒绝不安全的归档成员类型：{member.name!r}")
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"拒绝非普通文件成员：{member.name!r}")
+                rel = _validate_tar_member_name(member.name)
+                if rel in extracted:
+                    raise ValueError(f"迁移包包含重复归档成员：{rel!r}")
+                if member.size < 0 or total_written + int(member.size) > _MAX_EXTRACT_BYTES:
+                    raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
+                out_path = (dest_dir / rel).resolve()
+                try:
+                    out_path.relative_to(dest_resolved)
+                except ValueError:
+                    raise ValueError(f"检测到越界解包目标：{member.name!r}") from None
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(out_path), flags, 0o600)
+                with fobj, os.fdopen(fd, "wb") as wf:
+                    while True:
+                        chunk = fobj.read(65536)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > _MAX_EXTRACT_BYTES:
+                            raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
+                        wf.write(chunk)
+                extracted[rel] = out_path
 
     if "manifest.json" not in extracted or "checksums.sha256" not in extracted:
         raise ValueError("迁移包缺少 manifest.json 或 checksums.sha256")
@@ -407,16 +456,9 @@ def import_bundle(
         manifest = _unpack_and_verify_to_temp(bundle_path, passphrase, stage)
 
         data_dst = target / "data"
+        if data_dst.is_symlink():
+            raise ValueError(f"拒绝覆盖符号链接数据目录：{data_dst}")
         data_dst.mkdir(parents=True, exist_ok=True)
-        db_dst = data_dst / "botheart.db"
-        # 覆盖恢复前必须清理旧 WAL/SHM/Journal，防止 SQLite 把旧帧重放到新恢复的库造成损坏（R9-05）
-        for suffix in ("-wal", "-shm", "-journal"):
-            sidecar = data_dst / f"botheart.db{suffix}"
-            if sidecar.exists() or sidecar.is_symlink():
-                sidecar.unlink(missing_ok=True)
-        tmp_db = data_dst / f".botheart.db.import.{os.getpid()}.tmp"
-        shutil.copy2(stage / "databases" / "botheart.sqlite3", tmp_db)
-        os.replace(tmp_db, db_dst)
 
         def _safe_copy_file(src: Path, dst: Path, *, mode: int | None = None) -> None:
             if dst.is_symlink():
@@ -435,6 +477,14 @@ def import_bundle(
             except BaseException:
                 tmp_p.unlink(missing_ok=True)
                 raise
+
+        db_dst = data_dst / "botheart.db"
+        # 覆盖恢复前必须清理旧 WAL/SHM/Journal，防止 SQLite 把旧帧重放到新恢复的库造成损坏（R9-05）
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = data_dst / f"botheart.db{suffix}"
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink(missing_ok=True)
+        _safe_copy_file(stage / "databases" / "botheart.sqlite3", db_dst, mode=0o600)
 
         def _safe_copy_tree(src_root: Path, dst_root: Path, *, private_mode: bool = False) -> None:
             if dst_root.is_symlink():

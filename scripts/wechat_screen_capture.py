@@ -988,18 +988,25 @@ def ensure_local_ollama_running(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
     if _alive():
         return
 
-    candidates = [
-        Path(r"D:\Ollama\ollama.exe"),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",
-    ]
+    candidates = []
+    which_ollama = shutil.which("ollama")
+    if which_ollama:
+        candidates.append(Path(which_ollama))
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe")
     exe = next((p for p in candidates if p.is_file()), None)
     if exe is None:
         raise RuntimeError("本机 Ollama 服务未运行且未找到 ollama.exe，请先启动 Ollama。")
 
+    from urllib.parse import urlsplit as _urlsplit
+    parsed_base = _urlsplit(base)
+    loopback_host = f"{parsed_base.hostname or '127.0.0.1'}:{parsed_base.port or 11434}"
     env = os.environ.copy()
     if Path(r"D:\Ollama\models").exists():
         env.setdefault("OLLAMA_MODELS", r"D:\Ollama\models")
-    env.setdefault("OLLAMA_HOST", "127.0.0.1:11434")
+    # 强制绑定经校验的本机回环地址，防止预先污染的 OLLAMA_HOST=0.0.0.0 暴露模型服务
+    env["OLLAMA_HOST"] = loopback_host
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     print(f"[本机模型] 检测到 Ollama 未启动，正在拉起 {exe} serve …", flush=True)

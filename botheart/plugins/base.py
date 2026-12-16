@@ -135,7 +135,14 @@ class PluginContext:
         await self.send_text(msg.channel, text, record_history=record_history)
 
     async def memory_add(
-        self, person_id: str, content: str, kind: str = "core", source_channel: str = ""
+        self,
+        person_id: str,
+        content: str,
+        kind: str = "core",
+        source_channel: str = "",
+        *,
+        source_message_id: str = "",
+        source_type: str = "",
     ) -> bool:
         """写入一条记忆（经由 MemoryStore，返回是否写入成功；GuardrailBlocked 照常上抛）。
 
@@ -149,6 +156,8 @@ class PluginContext:
             kind=MemoryKind(kind) if isinstance(kind, str) else kind,
             content=content,
             source_channel=source_channel,
+            source_message_id=source_message_id,
+            source_type=source_type,
         )
         try:
             await self.memory_store.add(entry)

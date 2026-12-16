@@ -40,7 +40,12 @@ class GuardrailBlocked(ValueError):
 
 
 def is_pro_model(name: str) -> bool:
-    return bool(name) and "pro" in re.split(r"[-._/:\s]+", name.lower())
+    if not name:
+        return False
+    import unicodedata
+    norm = unicodedata.normalize("NFKC", str(name)).lower()
+    parts = [p for p in re.split(r"[^a-z0-9]+", norm) if p]
+    return any(p == "pro" or bool(re.fullmatch(r"[a-z]*\d+pro", p)) for p in parts)
 
 
 def _now() -> str:
@@ -151,15 +156,16 @@ class UsageCall:
         if usage is None:
             return
         self.usage_received = True
-        # 每次收到新分片先清空旧估算/上报费用，防止首片 cost=0 残留绕过末片熔断（R7-09）
-        self.reported_cost = None
-        self.reported_basis = None
-        self.usage = None
         try:
             if hasattr(usage, "model_dump"):
                 usage = usage.model_dump()
             if not isinstance(usage, dict):
                 raise ValueError("usage must be a mapping")
+            # 若兼容网关末片回传空 dict {}，不覆盖此前已采集的有效用量/费用，防静默绕过熔断
+            if not usage and (self.usage is not None or self.reported_cost is not None):
+                return
+            new_reported_cost: Decimal | None = None
+            new_reported_basis: str | None = None
             # 仅准确匹配已核验供应商端点；第三方同名字段不能绕过费用检查。
             opencode_bases = {"https://opencode.ai/zen/v1", "https://opencode.ai/zen/go/v1", "https://opencode.ai/inference/openai/v1"}
             if self.price and self.price["currency"] == "USD" and self.provider in opencode_bases | {"https://openrouter.ai/api/v1"}:
@@ -173,8 +179,8 @@ class UsageCall:
                     elif details.get("billing_source") not in {"balance", "free"} or details.get("estimated"):
                         reported = None
                 if reported is not None:
-                    self.reported_cost = _decimal(reported, "供应商费用") * Decimal(self.price["cny_per_unit"])
-                    self.reported_basis = basis
+                    new_reported_cost = _decimal(reported, "供应商费用") * Decimal(self.price["cny_per_unit"])
+                    new_reported_basis = basis
                     counts_report = {"cost_usd": str(_decimal(reported, "供应商费用")), "basis": basis}
                 else:
                     counts_report = None
@@ -191,8 +197,14 @@ class UsageCall:
                 details = usage.get(name)
                 if isinstance(details, dict) and details.get("cached_tokens") is not None:
                     counts["cached_tokens"] = _count(details["cached_tokens"])
+            if not counts and new_reported_cost is None and (self.usage is not None or self.reported_cost is not None):
+                return
+            self.reported_cost = new_reported_cost
+            self.reported_basis = new_reported_basis
             self.usage = counts
         except (TypeError, ValueError, InvalidOperation, OverflowError):
+            self.reported_cost = None
+            self.reported_basis = None
             self.usage = None
 
     def audit(self, status: str, cost: Decimal | None = None, basis: str = "unknown") -> dict:

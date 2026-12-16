@@ -37,6 +37,8 @@ async def _note(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     ok = await ctx.memory_add(
         person_id=person_id, content=content, kind="core",
         source_channel=msg.channel.key(),
+        source_message_id=msg.id,
+        source_type="manual",
     )
     if not ok:
         return "保存便签失败了，稍后再试吧~"

@@ -434,40 +434,55 @@ class ComposeActivity : ComponentActivity() {
             }
             val rawMime = attachment.mime().substringBefore(';').trim().lowercase(java.util.Locale.ROOT)
             val normalizedMime = if (rawMime.matches(Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$"))) rawMime else "application/octet-stream"
-            val lowerName = attachment.name().trim().lowercase(java.util.Locale.ROOT)
             val safeDisplayName = attachment.name()
                 .replace(Regex("[/\\\\\\u0000-\\u001F\\u007F]+"), "_")
                 .replace("..", "_")
                 .trim()
                 .ifEmpty { file.name }
                 .take(120)
-            val blockedMimes = setOf(
-                "application/vnd.android.package-archive",
-                "text/html",
-                "application/xhtml+xml",
-                "image/svg+xml",
-                "multipart/related",
-                "text/xml",
-                "application/xml",
-                "text/javascript",
-                "application/javascript",
+            // 严格安全白名单（替换黑名单）：阻断证书安装(.crt/.cer/.p12/.pfx)、邮件/归档(.eml/.webarchive)、脚本(.mjs)与安装包(.apk)
+            val allowedImageMimes = setOf("image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/bmp")
+            val allowedExternalMimes = setOf(
+                "application/pdf",
+                "text/plain",
+                "text/csv",
+                "text/markdown",
+                "application/msword",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.ms-excel",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.ms-powerpoint",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "audio/mpeg",
+                "audio/mp4",
+                "audio/wav",
+                "audio/x-wav",
+                "audio/ogg",
+                "audio/aac",
+                "audio/amr",
+                "audio/flac",
+                "audio/webm",
             )
-            val blockedExts = listOf(
-                ".apk", ".apks", ".xapk", ".apkm", ".aab", ".apex",
-                ".html", ".htm", ".xhtml", ".mhtml", ".mht", ".svg", ".svgz", ".xml", ".js",
+            val allowedExts = setOf(
+                "png", "jpg", "jpeg", "webp", "gif", "bmp",
+                "pdf", "txt", "csv", "md", "markdown",
+                "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+                "mp3", "m4a", "wav", "ogg", "opus", "aac", "amr", "flac", "webm",
             )
-            val candidateNames = listOf(
-                lowerName,
-                safeDisplayName.lowercase(java.util.Locale.ROOT),
-                file.name.lowercase(java.util.Locale.ROOT),
-            )
-            if (normalizedMime in blockedMimes
-                || candidateNames.any { candidate -> blockedExts.any { candidate.endsWith(it) } }
-            ) {
+            fun extractExt(name: String): String {
+                val stripped = name.trim().trimEnd { it == '.' || it.isWhitespace() }
+                val dot = stripped.lastIndexOf('.')
+                return if (dot in 0 until stripped.lastIndex) stripped.substring(dot + 1).lowercase(java.util.Locale.ROOT) else ""
+            }
+            val exts = listOf(attachment.name(), safeDisplayName, file.name)
+                .map(::extractExt)
+                .filter { it.isNotEmpty() }
+            val extAllowed = exts.isEmpty() || exts.all { it in allowedExts }
+            if (!extAllowed || (normalizedMime !in allowedImageMimes && normalizedMime !in allowedExternalMimes)) {
                 attachmentNotice("出于安全限制，暂不支持直接打开该类型附件。")
                 return@openAttachment
             }
-            if (normalizedMime.startsWith("image/")) {
+            if (normalizedMime in allowedImageMimes) {
                 attachmentPreview = attachment to file
                 return@openAttachment
             }

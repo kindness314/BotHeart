@@ -26,15 +26,18 @@ _BLOCKED_COMMANDS = frozenset({
     "允许", "approve", "拒绝", "reject", "审批", "pending",
     "配对手机", "撤销手机配对", "关联身份", "确认关联", "解除关联",
     "加入开发部", "邮箱",
+    "记住", "记得", "note", "记一下",
     "忘了", "forget", "补发提醒", "dream", "梦境", "整理记忆", "任务删除",
 })
 # 按插件限制高副作用/破坏性子命令：对默认触发外部动作的插件采用严格只读白名单，其余使用黑名单
 _READONLY_SUBCOMMAND_ALLOWLIST: dict[str, frozenset[str]] = {
     "douyin_watch": frozenset({"check", "health", "自检", "体检"}),
     "anyrouter_checkin": frozenset({"", "status", "状态"}),
+    "github_watch": frozenset({"", "status", "状态"}),
 }
 _BLOCKED_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "tasks": frozenset({"删除", "delete"}),
+    "ysu": frozenset({"patrol", "巡检"}),
     "life_plan": frozenset({
         "登记出门", "添加待办", "简报开启", "简报关闭", "开启简报", "关闭简报",
         "晨报开启", "晨报关闭", "删除", "取消",

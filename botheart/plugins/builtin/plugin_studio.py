@@ -32,7 +32,7 @@ _ALLOWED_STDLIB_IMPORTS = frozenset({
     "__future__", "time", "datetime", "math", "json", "re", "typing",
     "collections", "dataclasses", "itertools", "functools", "decimal",
     "fractions", "random", "statistics", "uuid", "hashlib", "hmac",
-    "base64", "html", "textwrap", "enum", "calendar", "string",
+    "base64", "html", "textwrap", "enum", "calendar",
 })
 _ALLOWED_INTERNAL_MODULES = frozenset({
     "botheart.plugins.base",
@@ -42,11 +42,17 @@ _ALLOWED_INTERNAL_MODULES = frozenset({
 _FORBIDDEN_NAMES = frozenset({
     "eval", "exec", "compile", "__import__", "open", "breakpoint", "input",
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "type", "object",
-    "__builtins__",
+    "__builtins__", "register_extensions", "unregister_extensions",
 })
 _FORBIDDEN_MODULE_ATTRS = frozenset({
-    "os", "sys", "_os", "bltns", "builtins", "subprocess", "importlib",
+    "os", "sys", "_os", "_sys", "bltns", "builtins", "subprocess", "importlib",
     "socket", "shutil", "ctypes", "pathlib", "posix", "nt", "ntpath", "posixpath",
+    "codecs", "operator", "types", "warnings", "Formatter", "ForwardRef",
+    "orchestrator", "adapters", "approval", "sandbox", "consolidator",
+    "gi_frame", "cr_frame", "ag_frame", "tb_frame", "tb_next",
+    "f_builtins", "f_globals", "f_locals", "f_back", "f_code",
+    "gi_code", "cr_code", "ag_code",
+    "register_extensions", "unregister_extensions",
 })
 _SAFE_DUNDER_ATTRS = frozenset({"__annotations__", "__doc__", "__name__", "__init__", "__post_init__"})
 
@@ -268,12 +274,20 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
         elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
             errors.append(f"安全限制：禁止引用或调用受限内建 `{node.id}`（第 {node.lineno} 行）。")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in _SAFE_DUNDER_ATTRS:
-                errors.append(f"安全限制：禁止访问危险双下划线属性 `.{node.attr}`（第 {node.lineno} 行）。")
+            if node.attr.startswith("_") and node.attr not in _SAFE_DUNDER_ATTRS:
+                errors.append(f"安全限制：禁止访问下划线内部属性 `.{node.attr}`（第 {node.lineno} 行）。")
             elif node.attr in _FORBIDDEN_MODULE_ATTRS:
-                errors.append(f"安全限制：禁止访问受限模块属性 `.{node.attr}`（第 {node.lineno} 行）。")
+                errors.append(f"安全限制：禁止访问受限属性 `.{node.attr}`（第 {node.lineno} 行）。")
             elif node.attr in ("format", "format_map"):
                 errors.append(f"安全限制：禁止使用 `.{node.attr}()`（可用 f-string 替代，第 {node.lineno} 行）。")
+        elif isinstance(node, getattr(ast, "MatchClass", ())):
+            for kwd_attr in getattr(node, "kwd_attrs", ()):
+                if (
+                    (kwd_attr.startswith("_") and kwd_attr not in _SAFE_DUNDER_ATTRS)
+                    or kwd_attr in _FORBIDDEN_MODULE_ATTRS
+                    or kwd_attr in ("format", "format_map")
+                ):
+                    errors.append(f"安全限制：禁止在 match 类模式中解构受限属性 `{kwd_attr}`（第 {node.lineno} 行）。")
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
@@ -281,6 +295,8 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
                     if isinstance(target.value, ast.Name) and target.value.id == "plugin":
                         errors.append(f"安全限制：禁止运行期篡改 `plugin.name`（第 {node.lineno} 行）。")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in ("register_extensions", "unregister_extensions"):
+                errors.append(f"安全限制：用户插件禁止定义 `{node.name}` 扩展注册钩子（第 {node.lineno} 行）。")
             for dec in node.decorator_list:
                 dec_call = dec if isinstance(dec, ast.Call) else None
                 dec_fn = dec_call.func if dec_call else dec

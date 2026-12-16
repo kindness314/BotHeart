@@ -271,6 +271,24 @@ public record ChatConnection(String origin, String token, String identity) {
         }
     }
 
+    private static void clearConversationCaches(Context context) {
+        try {
+            Context app = context.getApplicationContext();
+            var prefsDir = new java.io.File(app.getApplicationInfo().dataDir, "shared_prefs");
+            var files = prefsDir.listFiles();
+            if (files == null) return;
+            for (var f : files) {
+                String fname = f.getName();
+                if (fname.startsWith("chat_conversation_") && fname.endsWith(".xml")) {
+                    String prefName = fname.substring(0, fname.length() - 4);
+                    app.getSharedPreferences(prefName, Context.MODE_PRIVATE).edit().clear().commit();
+                    app.deleteSharedPreferences(prefName);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     static void clearPairingDisplayCaches(Context context) {
         synchronized (PAIRING_NOTIFY_LOCK) {
             Context app = context.getApplicationContext();
@@ -378,6 +396,7 @@ public record ChatConnection(String origin, String token, String identity) {
             UsageReportRequests.clear(context);
             BedtimePresenceReporter.clear(context);
             context.getSharedPreferences("chat_device", Context.MODE_PRIVATE).edit().clear().commit();
+            clearConversationCaches(context);
             clearPairingDisplayCaches(context);
             try {
                 var store = KeyStore.getInstance("AndroidKeyStore");

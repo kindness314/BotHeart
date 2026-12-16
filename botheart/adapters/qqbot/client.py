@@ -118,7 +118,8 @@ class QQBotClient:
             connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False)
             async with aiohttp.ClientSession(
                 connector=connector, timeout=_DOWNLOAD_TIMEOUT, trust_env=False,
-                auto_decompress=False, headers={"Accept-Encoding": "identity"},
+                auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(),
+                headers={"Accept-Encoding": "identity"},
             ) as session:
                 async with session.get(approved_url, allow_redirects=False) as response:
                     if response.status != 200 or response.headers.get("Content-Encoding", "identity").lower() != "identity":
@@ -197,7 +198,10 @@ class QQBotClient:
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = aiohttp.ClientSession(
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
             self._owns_session = True
         return self._session
 
@@ -213,8 +217,14 @@ class QQBotClient:
             async with self._ensure_session().request(
                 method, url, json=body, headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout),
+                allow_redirects=False,
             ) as resp:
-                text = await resp.text()
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    buf.extend(chunk)
+                    if len(buf) > 4 * 1024 * 1024:
+                        raise QQBotError(f"请求 {path} 响应体超过 4 MiB 上限", status=resp.status)
+                text = buf.decode("utf-8", errors="replace")
                 status = resp.status
         except asyncio.TimeoutError as exc:
             raise QQBotError(f"请求 {path} 超时") from exc

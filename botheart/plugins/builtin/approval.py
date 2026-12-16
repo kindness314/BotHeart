@@ -127,15 +127,23 @@ async def approve_by_message(ctx, msg) -> str | None:
     else:
         items = await ctx.approval.list(status='pending', limit=2)
     if not exact_consent:
-        # 语义同意仅允许在消息中明确指明审批号 ap_xxxxxxxxxx 时触发，
-        # 避免主人普通私聊被误判为批准群内他人发起的待审高危操作。
-        if not aid or not items or not await _explicit_consent(ctx, text) or not await ctx.is_owner(msg):
+        # 语义同意仅允许在简短、单行且明确指明审批号 ap_xxxxxxxxxx 的消息中触发，
+        # 避免复制粘贴/多段消息或群内他人发起的待审高危操作被提示词注入误批。
+        if (
+            not aid
+            or not items
+            or len(text) > 120
+            or "\n" in text
+            or "\r" in text
+            or not await _explicit_consent(ctx, text)
+            or not await ctx.is_owner(msg)
+        ):
             return None
     if not items:
         return f'审批单 {aid} 不存在或已处理' if aid else '目前没有待审批的操作。'
     if len(items) > 1 or len(ids) > 1:
         return '有多项待审批操作，请用「审核通过 审批号」指定一项。发送 /审批 可查看列表。'
-    if aid is None and int(items[0]['created_at']) > int(msg.timestamp):
+    if aid is None and float(items[0]['created_at']) > float(msg.timestamp):
         return '这条回复早于当前待审操作，请用「审核通过 审批号」确认。'
     return await _approve(ctx, msg, items[0]['id'], only_pending=aid is None)
 

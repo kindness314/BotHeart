@@ -17,7 +17,7 @@ const (
 )
 
 var (
-	ambiguousEncodedRe = regexp.MustCompile(`(?i)%(?:2e|2f|5c|00)`)
+	ambiguousEncodedRe = regexp.MustCompile(`(?i)%(?:2e|2f|5c|00|25)`)
 	ErrInvalidPath     = errors.New("INVALID_PATH")
 )
 
@@ -115,13 +115,14 @@ func ValidateServicePath(p string) error {
 	}
 	if strings.Contains(p, "://") ||
 		strings.Contains(p, "\\") ||
+		strings.Contains(p, ";") ||
 		strings.Contains(p, "?") ||
 		strings.Contains(p, "#") ||
 		strings.Contains(p, "//") {
 		return ErrInvalidPath
 	}
 	for i := 0; i < len(p); i++ {
-		if p[i] < 0x20 || p[i] == 0x7f {
+		if p[i] <= 0x20 || p[i] >= 0x7f {
 			return ErrInvalidPath
 		}
 	}

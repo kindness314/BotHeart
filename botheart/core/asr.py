@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import socket
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,26 +24,72 @@ log = get_logger(__name__)
 _MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 与 whisper 类接口的常见上限对齐
 
 
+def _is_public_ip(raw_addr: str) -> bool:
+    """严格判定 IP 属于公网地址，拦截内网、回环、链路本地、NAT64/6to4/Teredo 及 DENY 网段。"""
+    if "%" in raw_addr:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw_addr)
+    except ValueError:
+        return False
+    nat64_wk = ipaddress.IPv6Network("64:ff9b::/96")
+    nat64_local = ipaddress.IPv6Network("64:ff9b:1::/48")
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id is not None or addr.sixtofour or addr.teredo or addr in nat64_wk or addr in nat64_local:
+            return False
+        if addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+    if (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    denied = os.environ.get("SANDBOX_DENY_IPV4", "").strip()
+    if denied and isinstance(addr, ipaddress.IPv4Address):
+        for item in denied.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                if addr in ipaddress.IPv4Network(item, strict=False):
+                    return False
+            except ValueError:
+                continue
+    return True
+
+
 def _is_public_http_url(raw_url: str) -> bool:
-    """仅允许指向公网 IP 的 http/https URL，阻断内网/回环/元数据 SSRF。"""
-    parsed = urlsplit(raw_url.strip())
+    """仅允许指向公网 IP 的 http/https URL，阻断内网/回环/元数据/NAT64 SSRF。"""
+    try:
+        parsed = urlsplit((raw_url or "").strip())
+    except ValueError:
+        return False
     if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False
+    if parsed.username is not None or parsed.password is not None:
         return False
     host = (parsed.hostname or "").strip()
     if not host:
         return False
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
+    if not (1 <= port <= 65535):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
         return False
     if not infos:
         return False
     for info in infos:
-        addr = info[4][0].split("%", 1)[0]
-        try:
-            if not ipaddress.ip_address(addr).is_global:
-                return False
-        except ValueError:
+        if not _is_public_ip(str(info[4][0])):
             return False
     return True
 

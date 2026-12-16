@@ -141,7 +141,7 @@ def _attachment_metadata(data: dict[str, str]) -> dict[str, str]:
 
 def _thumbnail(data: bytes) -> str:
     try:
-        with Image.open(BytesIO(data)) as source:
+        with Image.open(BytesIO(data), formats=['PNG', 'JPEG', 'WEBP', 'GIF', 'BMP']) as source:
             if source.width * source.height > 20_000_000:
                 return ''
             source.thumbnail((128, 128))
@@ -320,7 +320,10 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
     @router.post('/pair')
     async def pair(body: Pairing, request: Request, response: Response):
         now = time.monotonic()
-        origin = request.client.host if request.client is not None else ''
+        peer = request.client.host if request.client is not None else ''
+        real_ip = (request.headers.get('x-real-ip') or '').strip()[:64]
+        # 仅当直连来自本机反代回环且存在反代注入的 X-Real-IP 时，按真实客户端 IP 细分单源配对桶（不用于任何鉴权）
+        origin = f'proxy:{real_ip}' if (peer in {'127.0.0.1', '::1'} and real_ip) else peer
         while pairing_attempts and pairing_attempts[0][0] <= now - 60:
             pairing_attempts.popleft()
         source = [at for at, host, _ in pairing_attempts if host == origin]
@@ -944,55 +947,70 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers['Cache-Control'] = 'no-store'
         return result
 
+    upload_sem = asyncio.Semaphore(2)
+
     @router.post('/attachments')
     async def upload_attachment(request: Request, response: Response, auth=Depends(current_device)):
         token, device = auth
-        raw = bytearray()
-        async for chunk in request.stream():
-            if len(raw) + len(chunk) > MAX_UPLOAD_BODY:
-                raise HTTPException(413, '附件不得超过 12 MiB。')
-            raw.extend(chunk)
-        try:
-            body = AttachmentUpload.model_validate_json(raw)
-            data = b64decode(body.data, validate=True)
-        except (ValidationError, Base64Error, ValueError):
-            raise HTTPException(422, '附件格式无效。') from None
-        if not data or len(data) > MAX_ATTACHMENT_BYTES:
-            raise HTTPException(413, '附件必须大于 0 且不超过 12 MiB。')
-        mime = body.mime.lower()
-        if mime.startswith('video/'):
-            raise HTTPException(415, '暂不支持发送视频。')
-        name = re.split(r'[/\\]', body.name)[-1].strip()
-        if name in ('', '.', '..') or re.search(r'[\x00-\x1f\x7f]', name):
-            raise HTTPException(422, '附件名称无效。')
-        key = channel_of(device).key()
-        item = {'id': uuid4().hex, 'name': name, 'mime': mime}
-        blob_written = False
-        stale_ids: list[str] = []
-        try:
-            await asyncio.to_thread(_write_attachment_blob, db, item['id'], data)
-            blob_written = True
-            async with db.transaction():
-                await require_authorized(token)
-                stale_ids = await prune_abandoned_uploads(key)
-                storage = await attachment_storage(key)
-                full = storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES
-                if not full:
-                    await db.execute(
-                        'INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
-                        (item['id'], key, name, mime, b'', len(data), time.time()),
-                    )
-        except BaseException:
-            if blob_written:
+        async with upload_sem:
+            raw = bytearray()
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > MAX_UPLOAD_BODY:
+                    raise HTTPException(413, '附件不得超过 12 MiB。')
+                raw.extend(chunk)
+            try:
+                body = AttachmentUpload.model_validate_json(raw)
+                del raw
+                data = b64decode(body.data, validate=True)
+            except (ValidationError, Base64Error, ValueError):
+                raise HTTPException(422, '附件格式无效。') from None
+            if not data or len(data) > MAX_ATTACHMENT_BYTES:
+                raise HTTPException(413, '附件必须大于 0 且不超过 12 MiB。')
+            mime = body.mime.lower()
+            if mime.startswith('video/'):
+                raise HTTPException(415, '暂不支持发送视频。')
+            name = re.split(r'[/\\]', body.name)[-1].strip()
+            if name in ('', '.', '..') or re.search(r'[\x00-\x1f\x7f]', name):
+                raise HTTPException(422, '附件名称无效。')
+            key = channel_of(device).key()
+            pre_storage = await attachment_storage(key)
+            if pre_storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES:
+                # 若暂存满先清理过期未发附件后再判断是否真满，避免无效大文件落盘 I/O 放大
+                async with db.transaction():
+                    await require_authorized(token)
+                    pre_stale = await prune_abandoned_uploads(key)
+                    pre_storage = await attachment_storage(key)
+                if pre_stale:
+                    await asyncio.to_thread(_unlink_attachment_blobs, db, pre_stale)
+                if pre_storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES:
+                    raise HTTPException(413, '附件存储已满。', headers={'X-BotHeart-Error': 'attachment_storage_full'})
+            item = {'id': uuid4().hex, 'name': name, 'mime': mime}
+            blob_written = False
+            stale_ids: list[str] = []
+            try:
+                await asyncio.to_thread(_write_attachment_blob, db, item['id'], data)
+                blob_written = True
+                async with db.transaction():
+                    await require_authorized(token)
+                    stale_ids = await prune_abandoned_uploads(key)
+                    storage = await attachment_storage(key)
+                    full = storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES
+                    if not full:
+                        await db.execute(
+                            'INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
+                            (item['id'], key, name, mime, b'', len(data), time.time()),
+                        )
+            except BaseException:
+                if blob_written:
+                    await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
+                raise
+            if stale_ids:
+                await asyncio.to_thread(_unlink_attachment_blobs, db, stale_ids)
+            if full:
                 await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
-            raise
-        if stale_ids:
-            await asyncio.to_thread(_unlink_attachment_blobs, db, stale_ids)
-        if full:
-            await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
-            raise HTTPException(413, '附件存储已满。', headers={'X-BotHeart-Error': 'attachment_storage_full'})
-        response.headers['Cache-Control'] = 'no-store'
-        return item
+                raise HTTPException(413, '附件存储已满。', headers={'X-BotHeart-Error': 'attachment_storage_full'})
+            response.headers['Cache-Control'] = 'no-store'
+            return item
 
     @router.get('/attachments/{attachment_id}')
     async def download_attachment(attachment_id: AttachmentID, response: Response, auth=Depends(current_device)):

@@ -13,9 +13,10 @@ import asyncio
 import base64
 import logging
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from urllib.request import url2pathname
 
+import aiohttp
 from openai import AsyncOpenAI
 
 from botheart.config import settings
@@ -46,12 +47,16 @@ def _sniff_image_mime(head: bytes) -> str:
 
 
 def _local_image_data_url(url: str) -> str:
-    """file:// 图片 → data URL。只读 data_dir 之下的文件；越界/过大/非图片返回空串。"""
+    """file:// 图片 → data URL。只读 data_dir 之下且非符号链接的文件；越界/过大/非图片返回空串。"""
     parsed = urlparse(url)
     if parsed.netloc not in ("", "localhost"):
         return ""
     try:
-        path = Path(url2pathname(parsed.path)).resolve()
+        raw_path = Path(url2pathname(parsed.path))
+        if raw_path.is_symlink():
+            log.warning("拒绝读取符号链接本地图片: %s", raw_path)
+            return ""
+        path = raw_path.resolve()
         root = Path(settings.data_dir).resolve()
         if not path.is_relative_to(root) or not path.is_file():
             log.warning("拒绝读取 data_dir 之外或不存在的本地图片: %s", path)
@@ -69,7 +74,83 @@ def _local_image_data_url(url: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
-async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT) -> str:
+_ALLOWED_DATA_IMAGE_PREFIXES = (
+    "data:image/png;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/gif;base64,",
+    "data:image/webp;base64,",
+)
+
+
+async def _fetch_public_image_data_url(raw_url: str) -> str:
+    """安全拉取公网图片并转为 data URL，阻断本地视觉后端 DNS 重绑定/302 SSRF。"""
+    from botheart.media.images import _PublicResolver
+
+    connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, force_close=True)
+    timeout = aiohttp.ClientTimeout(total=10, connect=4, sock_read=6)
+    try:
+        async with aiohttp.ClientSession(
+            connector=connector,
+            timeout=timeout,
+            trust_env=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
+        ) as session:
+            async with session.get(raw_url, allow_redirects=False) as resp:
+                if resp.status != 200:
+                    return ""
+                if resp.content_length is not None and resp.content_length > _LOCAL_IMAGE_MAX_BYTES:
+                    return ""
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    if len(buf) + len(chunk) > _LOCAL_IMAGE_MAX_BYTES:
+                        return ""
+                    buf.extend(chunk)
+                data = bytes(buf)
+    except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
+        return ""
+    mime = _sniff_image_mime(data[:12])
+    if not mime:
+        return ""
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _is_local_or_private_endpoint(raw_url: str) -> bool:
+    """判断视觉模型后端是否指向本机/内网地址（Ollama/vLLM 等）；无法解析的占位主机返回 False。"""
+    import ipaddress
+    import socket
+
+    parsed = urlsplit((raw_url or "").strip())
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith((".local", ".internal", ".ts.net")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        return not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if mapped is not None:
+                ip = mapped
+            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT, allow_local: bool = False) -> str:
     """视觉模型描述图片；未配置或失败返回空串（调用方走 OCR 兜底）。"""
     if not settings.vision_model:
         return ""
@@ -77,17 +158,38 @@ async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT) -> str:
     if not api_key:
         return ""
     base_url = settings.vision_base_url or settings.llm_base_url
-    if url.startswith("file://"):
-        url = await asyncio.to_thread(_local_image_data_url, url)
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    scheme = urlsplit(cleaned).scheme.lower()
+    if scheme == "data":
+        if not cleaned.lower().startswith(_ALLOWED_DATA_IMAGE_PREFIXES):
+            log.warning("拒绝非图片白名单 data URL 送入视觉模型")
+            return ""
+        url = cleaned
+    elif scheme == "file":
+        if not allow_local:
+            log.warning("拒绝未经内部授权的 file:// 图片送入视觉模型")
+            return ""
+        url = await asyncio.to_thread(_local_image_data_url, cleaned)
         if not url:
             return ""
-    elif url.lower().startswith(("http://", "https://")):
-        # 若视觉接口部署在本地/内网（如 Ollama/vLLM），拒绝把非公网入站 image_url 透传给后端防 SSRF
+    elif scheme in ("http", "https"):
+        # 若视觉接口部署在本地/内网（如 Ollama/vLLM），由本侧经公网解析器先拉取并转 data URL，防重定向/DNS 重绑定 SSRF
         from botheart.core.asr import _is_public_http_url
-        if not await asyncio.to_thread(_is_public_http_url, base_url):
-            if not await asyncio.to_thread(_is_public_http_url, url):
+        if await asyncio.to_thread(_is_local_or_private_endpoint, base_url):
+            if not await asyncio.to_thread(_is_public_http_url, cleaned):
                 log.warning("本地视觉接口拒绝访问非公网图片 URL")
                 return ""
+            url = await _fetch_public_image_data_url(cleaned)
+            if not url:
+                log.warning("本地视觉接口安全预拉取图片失败，已拒绝透传原始 URL")
+                return ""
+        else:
+            url = cleaned
+    else:
+        log.warning("拒绝不支持的图片 URL 协议: %s", scheme)
+        return ""
     client: AsyncOpenAI | None = None
     try:
         from botheart.core.llm import LLMClient

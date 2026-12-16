@@ -4934,6 +4934,28 @@ function taskDateInput(ts) {
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
 
+const _TRUSTED_CHAT_IMAGE_HOSTS = new Set([
+  "multimedia.nt.qq.com.cn",
+  "multimedia.nt.qq.com",
+  "gchat.qpic.cn",
+  "c2cpicdw.qpic.cn",
+  "qlogo.cn",
+  "q1.qlogo.cn",
+  "q2.qlogo.cn",
+  "q3.qlogo.cn",
+  "q4.qlogo.cn",
+]);
+
+function isTrustedChatImageUrl(href) {
+  try {
+    const parsed = new URL(href);
+    if (parsed.origin === window.location.origin) return true;
+    return parsed.protocol === "https:" && _TRUSTED_CHAT_IMAGE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function chatImage(raw) {
   const url = safeHttpUrl(raw);
   if (!url) return document.createTextNode("[图片]");
@@ -4941,8 +4963,8 @@ function chatImage(raw) {
   link.href = url;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  if (!url.startsWith("https:")) {
-    link.textContent = "[打开图片]";
+  if (!isTrustedChatImageUrl(url)) {
+    link.textContent = "[打开外部图片]";
     return link;
   }
   const image = document.createElement("img");
@@ -5311,8 +5333,12 @@ function hideLogin() {
 $("#btnLoginOk").addEventListener("click", () => {
   const t = $("#loginToken").value.trim();
   token = t;
-  if (t) localStorage.setItem(TOKEN_KEY, t);
-  else localStorage.removeItem(TOKEN_KEY);
+  if (!window.__BH_DESKTOP_MODE__) {
+    if (t) localStorage.setItem(TOKEN_KEY, t);
+    else localStorage.removeItem(TOKEN_KEY);
+  } else {
+    try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
+  }
   hideLogin();
   toast(token ? "已保存令牌" : "已清除令牌（免鉴权模式）");
   try {

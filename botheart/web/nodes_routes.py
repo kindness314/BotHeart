@@ -174,15 +174,20 @@ def register_node_routes(
 
             while True:
                 raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=70.0)
-                if len(raw_msg.encode("utf-8")) > (_MAX_RESPONSE_BYTES * 2):
+                raw_len = len(raw_msg.encode("utf-8"))
+                if raw_len > (_MAX_RESPONSE_BYTES * 2):
                     await sess.send_json({"v": 1, "type": "error", "code": "RESPONSE_TOO_LARGE", "message": "消息超出体积上限"})
                     continue
                 try:
                     data = json.loads(raw_msg)
                 except Exception:
                     continue
-                if isinstance(data, dict) and data.get("v") == 1:
-                    sess.handle_incoming(data)
+                if not isinstance(data, dict) or data.get("v") != 1:
+                    continue
+                if data.get("type") != "http_response" and raw_len > _MAX_CONTROL_BYTES:
+                    await sess.send_json({"v": 1, "type": "error", "code": "BAD_PROTOCOL", "message": "控制帧超过 64 KiB 上限"})
+                    continue
+                sess.handle_incoming(data)
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
         except Exception:

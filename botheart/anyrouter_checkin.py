@@ -1228,11 +1228,26 @@ async def _bidi_call(
     raise OSError(f'BiDi closed before response to {method}')
 
 
+def _sanitized_browser_env() -> dict[str, str]:
+    """清理传给无头浏览器的环境变量，防 BOTHEART_* 与模型密钥泄露。"""
+    secret_suffixes = ('_API_KEY', '_SECRET', '_SECRET_KEY', '_TOKEN', '_PASSWORD', '_PASSPHRASE')
+    clean: dict[str, str] = {}
+    for k, v in os.environ.items():
+        up = k.upper()
+        if up.startswith(('BOTHEART_', 'QDRANT__', 'OPENAI_', 'ANTHROPIC_', 'DEEPSEEK_', 'GITHUB_', 'GEMINI_')):
+            continue
+        if any(up.endswith(s) for s in secret_suffixes):
+            continue
+        clean[k] = v
+    return clean
+
+
 async def _execute_firefox_bidi(profile_dir: Path, dashboard_url: str, expression: str,
                                 *, firefox_bin: str = 'firefox', timeout: float = 35.0) -> Any:
     port = _pick_free_loopback_port()
     proc = subprocess.Popen(
         [firefox_bin, '--headless', '--profile', str(profile_dir), f'--remote-debugging-port={port}', 'about:blank'],
+        env=_sanitized_browser_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

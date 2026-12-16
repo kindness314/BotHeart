@@ -741,8 +741,9 @@ def create_app() -> FastAPI:
         """面板安全响应头:CSP 抬高存储型 XSS 利用门槛(纵深防御)；对内嵌同源 /ext-console/* 允许 SAMEORIGIN 渲染（R10-03）。"""
         resp = await call_next(request)
         if request.url.path.startswith("/ext-console/"):
-            resp.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'; object-src 'none'; base-uri 'self'")
-            resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+            # 强制覆写防上游控制台自发宽泛 frame-ancestors 覆盖点击劫持防护
+            resp.headers["Content-Security-Policy"] = "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+            resp.headers["X-Frame-Options"] = "SAMEORIGIN"
         else:
             resp.headers.setdefault("Content-Security-Policy",
                 "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; "

@@ -230,10 +230,12 @@ def load_messages(input_path: Path, *, target_name: str, self_name: str) -> tupl
     target_names = {x.strip().lower() for x in target_name.split(",") if x.strip()}
     self_names = {x.strip().lower() for x in self_name.split(",") if x.strip()} | {"我", "me", "self"}
 
+    if input_path.is_symlink():
+        raise ValueError(f"拒绝读取符号链接输入路径：{input_path}")
     if input_path.is_dir():
         files = sorted(
             p for p in input_path.iterdir()
-            if p.is_file() and p.suffix.lower() in {".txt", ".csv", ".json", ".html", ".htm"}
+            if not p.is_symlink() and p.is_file() and p.suffix.lower() in {".txt", ".csv", ".json", ".html", ".htm"}
         )
     elif input_path.is_file():
         files = [input_path]
@@ -410,21 +412,36 @@ _REDUCE_SYSTEM = """你是严谨的本机人物画像整理助手。请将多段
 
 
 def shred_files(files: list[Path]) -> int:
-    """安全粉碎：先覆写全零字节落盘，再彻底删除输入聊天记录文件（绝不跟随符号链接）。"""
+    """安全粉碎：绝不跟随符号链接；若存在硬链接（st_nlink>1）仅删除路径不覆写共享内容。"""
+    import stat as _stat
+
     shredded = 0
+    open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     for f in files:
         if f.is_symlink() or not f.is_file():
             continue
-        size = f.stat().st_size
-        with f.open("r+b") as fh:
-            remaining = size
-            zero_block = b"\x00" * 65536
-            while remaining > 0:
-                n = min(remaining, len(zero_block))
-                fh.write(zero_block[:n])
-                remaining -= n
-            fh.flush()
-            os.fsync(fh.fileno())
+        fd = os.open(str(f), open_flags)
+        try:
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_nlink <= 1 and st.st_size > 0:
+                with os.fdopen(fd, "r+b") as fh:
+                    fd = -1
+                    remaining = st.st_size
+                    zero_block = b"\x00" * 65536
+                    while remaining > 0:
+                        n = min(remaining, len(zero_block))
+                        fh.write(zero_block[:n])
+                        remaining -= n
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            else:
+                os.close(fd)
+                fd = -1
+        finally:
+            if fd >= 0:
+                os.close(fd)
         f.unlink()
         shredded += 1
     return shredded

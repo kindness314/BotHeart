@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable
 
@@ -30,13 +31,22 @@ def approval_args_text(args: dict) -> str:
     return json.dumps(args, ensure_ascii=False)
 
 
+def _sanitize_preview_text(text: str) -> str:
+    """剔除 Unicode 双向覆盖（如 RLO U+202E）与不可见控制字符，防止 QQ 审批预览视觉伪造。"""
+    return "".join(
+        ch for ch in text
+        if ch in ("\n", "\t") or unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
+    )
+
+
 def approval_args_preview(args: dict) -> tuple[str, bool]:
     args_text = approval_args_text(args)
     encoded = args_text.encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()[:12]
     limit = settings.approval_qq_max_args_chars
     oversized = len(args_text) > limit
-    preview = args_text[:limit] + f"\n…（{APPROVAL_PANEL_ONLY}）" if oversized else args_text
+    safe_text = _sanitize_preview_text(args_text)
+    preview = safe_text[:limit] + f"\n…（{APPROVAL_PANEL_ONLY}）" if oversized else safe_text
     return f"参数（{len(encoded)} 字节，SHA-256 {digest}）：\n{preview}", oversized
 
 

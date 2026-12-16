@@ -40,6 +40,7 @@ class PluginLoader:
         self._modules: dict[str, ModuleType] = {}  # 插件名 -> 模块
         self._paths: dict[str, tuple[str, Path]] = {}  # 插件名 -> (导入名, 文件路径)
         self._builtin_names: set[str] = set()  # 内置插件名（禁止用户插件同名劫持）
+        self._trusted_extension_plugins: set[str] = set()  # 允许调用 register_extensions 的内置与运维扩展插件
         self._reload_lock = asyncio.Lock()
         self._enabled: dict[str, bool] = {}  # 插件名 -> 是否启用（内存缓存）
         self._setup_errors: dict[str, str] = {}
@@ -167,6 +168,20 @@ class PluginLoader:
 
     async def _load_one(self, import_name: str, path: Path) -> None:
         """导入单个模块并注册其中的 plugin 实例。"""
+        is_builtin = import_name.startswith("botheart.plugins.builtin.")
+        is_extra_ext = import_name.startswith("botheart_ext_plugins.")
+        is_user_plugin = import_name.startswith("botheart_user_plugins.")
+        if is_user_plugin:
+            try:
+                from botheart.plugins.builtin.plugin_studio import validate_plugin_code
+                src = path.read_text(encoding="utf-8")
+                chk = validate_plugin_code(path.stem, src, loader=self)
+                if not chk["ok"]:
+                    log.error("拒绝加载未通过静态安全校验的用户插件 %s: %s", path, "; ".join(chk["errors"][:3]))
+                    return
+            except Exception:
+                log.exception("用户插件静态安全校验失败，拒绝加载: %s", path)
+                return
         try:
             module = self._import_module(import_name, path)
         except GuardrailBlocked:
@@ -178,7 +193,6 @@ class PluginLoader:
         if not isinstance(plugin, BotPlugin):
             log.warning("跳过 %s：未找到 plugin 全局变量", path)
             return
-        is_builtin = import_name.startswith("botheart.plugins.builtin.")
         if not is_builtin and plugin.name in self._builtin_names:
             log.error("拒绝加载用户插件 %s：不允许覆盖内置插件名 '%s'", path, plugin.name)
             sys.modules.pop(import_name, None)
@@ -203,6 +217,8 @@ class PluginLoader:
         enabled = await self._is_enabled(plugin.name)
         if is_builtin:
             self._builtin_names.add(plugin.name)
+        if is_builtin or is_extra_ext:
+            self._trusted_extension_plugins.add(plugin.name)
         self._plugins[plugin.name] = plugin
         self._modules[plugin.name] = module
         self._paths[plugin.name] = (import_name, path)
@@ -214,7 +230,7 @@ class PluginLoader:
 
     async def _setup_plugin(self, plugin: BotPlugin) -> bool:
         mod = self._modules.get(plugin.name)
-        if mod is not None:
+        if mod is not None and plugin.name in self._trusted_extension_plugins:
             reg_fn = getattr(mod, "register_extensions", None)
             if callable(reg_fn):
                 from botheart.core.extensions import extensions
@@ -238,7 +254,7 @@ class PluginLoader:
 
     async def _teardown_plugin(self, plugin: BotPlugin) -> None:
         mod = self._modules.get(plugin.name)
-        if mod is not None:
+        if mod is not None and plugin.name in self._trusted_extension_plugins:
             unreg_fn = getattr(mod, "unregister_extensions", None)
             if callable(unreg_fn):
                 from botheart.core.extensions import extensions
@@ -307,6 +323,11 @@ class PluginLoader:
         old_module = self._modules[name]
         import_name, path = self._paths[name]
         enabled = self._enabled.get(name, True)
+        if import_name.startswith("botheart_user_plugins."):
+            from botheart.plugins.builtin.plugin_studio import validate_plugin_code
+            chk = validate_plugin_code(name, path.read_text(encoding="utf-8"), loader=self)
+            if not chk["ok"]:
+                raise ValueError(f"用户插件 {name} 重载未通过安全校验：" + "；".join(chk["errors"][:3]))
         module = self._import_module(import_name, path)
         new_plugin = getattr(module, "plugin", None)
         if not isinstance(new_plugin, BotPlugin) or new_plugin.name != name:
@@ -361,6 +382,11 @@ class PluginLoader:
         if existing_to_reload is not None:
             await self._reload_unlocked(existing_to_reload, raise_on_setup_error=True)
             return existing_to_reload
+
+        from botheart.plugins.builtin.plugin_studio import validate_plugin_code
+        chk = validate_plugin_code(resolved.stem, resolved.read_text(encoding="utf-8"), loader=self)
+        if not chk["ok"]:
+            raise ValueError("用户插件未通过安全校验：" + "；".join(chk["errors"][:3]))
 
         prev_mod = sys.modules.get(import_name)
         module = self._import_module(import_name, resolved)
@@ -877,6 +903,35 @@ class PluginLoader:
                     }
                 )
         return tools
+
+    async def authorize_tool(
+        self,
+        name: str,
+        msg: ChatMessage | None,
+        channel_key: str | None = None,
+    ) -> str | None:
+        """在提交审批或执行前预校验工具是否存在、已启用及符合会话/拥有者权限；通过返回 None，否则返回拒绝原因。"""
+        effective_channel = channel_key or (msg.channel.key() if msg is not None else None)
+        is_group = (
+            msg is not None and msg.channel.channel_type == ChannelType.GROUP
+        ) or (":group:" in (effective_channel or ""))
+        for plugin in self._enabled_plugins():
+            for tool in plugin.tools:
+                if tool.name != name:
+                    continue
+                if effective_channel and not self.is_allowed(plugin.name, effective_channel):
+                    return f"工具 {name} 在当前会话不可用"
+                if plugin.name in self._OWNER_ONLY_TOOL_PLUGINS:
+                    if msg is None or not await self._is_owner(msg):
+                        return f"工具 {name} 仅拥有者可用"
+                if is_group and plugin.name in self._OWNER_PRIVATE_ONLY_TOOL_PLUGINS:
+                    return f"工具 {name} 仅允许在拥有者私聊使用"
+                if plugin.name == "ysu" and not self._ysu_channel_allowed(effective_channel, msg):
+                    return f"工具 {name} 在当前会话不可用"
+                if plugin.name == "autonomous_reading" and not settings.reading_enabled:
+                    return "阅读功能已关闭"
+                return None
+        return f"未知或未启用的工具: {name}"
 
     def requires_approval(self, name: str, *, is_owner_private: bool = False) -> bool:
         """分层审批判定：

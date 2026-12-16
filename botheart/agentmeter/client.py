@@ -240,7 +240,15 @@ def summarize_agentmeter_snapshot(data: dict[str, Any]) -> dict[str, Any]:
                 "errors": perr,
                 "sessions": psess,
             })
-        ptools.sort(key=lambda x: (-(x["total"] or 0), -x["requests"], x["tool"]))
+        def _num(val: Any) -> float:
+            if val is None or isinstance(val, bool):
+                return 0.0
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return 0.0
+
+        ptools.sort(key=lambda x: (-_num(x["total"]), -x["requests"], x["tool"]))
         periods[pk] = {
             "total": prow.get("total"),
             "total_fmt": format_tokens(prow.get("total")),

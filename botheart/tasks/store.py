@@ -187,19 +187,17 @@ class TaskStore:
             params.append(STATUS_CANCELLED)
         if visible_for is not None:
             channel_key, person_id = visible_for
-            if ":group:" in (channel_key or ""):
-                # 群聊视角严禁透出任何 :private: 私聊任务（即便由本人创建或认领，R9-08）
-                clauses.append("COALESCE(source_channel,'') NOT LIKE '%:private:%'")
-            else:
-                sub = ["COALESCE(source_channel,'') NOT LIKE '%:private:%'"]
-                if channel_key:
-                    sub.append("source_channel=?")
-                    params.append(channel_key)
-                if person_id:
-                    sub.append("(COALESCE(assignee_person_id,'')<>'' AND assignee_person_id=?)")
-                    sub.append("(COALESCE(created_by,'')<>'' AND created_by=?)")
-                    params.extend([person_id, person_id])
-                clauses.append("(" + " OR ".join(sub) + ")")
+            # 隔离一切私聊/控制台来源任务（*:private:*），仅允许本会话或任务创建者/负责人可见；
+            # 共享群看板任务与无私聊归属的任务仍由 _MemberRead 脱敏展示。
+            sub = ["COALESCE(source_channel,'') NOT LIKE '%:private:%'"]
+            if channel_key:
+                sub.append("source_channel=?")
+                params.append(channel_key)
+            if person_id:
+                sub.append("(COALESCE(assignee_person_id,'')<>'' AND assignee_person_id=?)")
+                sub.append("(COALESCE(created_by,'')<>'' AND created_by=?)")
+                params.extend([person_id, person_id])
+            clauses.append("(" + " OR ".join(sub) + ")")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 
@@ -792,6 +790,7 @@ class TaskStore:
                     created_by=actor_id,
                     created_by_name=actor_name,
                     source="管理者导入",
+                    source_channel="console:private:console",
                     tags=fields.get("tags") if isinstance(fields.get("tags"), list) else _split_tags(str(fields.get("tags") or "")),
                     due_at=float(fields.get("due_at") or 0),
                     external_url=str(fields.get("external_url") or ""),

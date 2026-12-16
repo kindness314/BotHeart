@@ -843,7 +843,10 @@ class PanelProxy:
             out[name] = value
         if cookie_parts:
             out["Cookie"] = "; ".join(cookie_parts)
-        if inject_auth and self._upstream_token and not has_auth:
+        if inject_auth and self._upstream_token:
+            # 桌面网关托管上游令牌时强制覆盖，避免前端残留旧 Authorization 头遮蔽正确令牌
+            for existing in [k for k in out if k.lower() == "authorization"]:
+                del out[existing]
             out["Authorization"] = f"Bearer {self._upstream_token}"
         return out
 

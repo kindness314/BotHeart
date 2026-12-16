@@ -123,7 +123,8 @@ try {
                     $qFRemoteTar = Quote-Sh $fRemoteTar
                     scp -q @sshOpts -- $ftPath "${FedoraHost}:${fRemoteTar}"
                     if ($LASTEXITCODE -ne 0) { throw "scp fedora tar failed" }
-                    ssh @sshOpts -- $FedoraHost "set -e; trap 'rm -f $fRemoteTar' EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
+                    $fedoraScript = "set -e; trap 'rm -f $qFRemoteTar' EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
+                    ssh @sshOpts -- $FedoraHost "sh -c $(Quote-Sh $fedoraScript)"
                     if ($LASTEXITCODE -ne 0) { throw "fedora unpack/restart failed" }
                 }
                 $fRemotePaths = ($fedoraFiles | ForEach-Object { Quote-Sh "$cleanFedoraDir/$_" }) -join " "

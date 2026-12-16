@@ -45,7 +45,7 @@ class OneBot11Client:
 
     async def start(self) -> None:
         self._stop = False
-        self._event_queue = asyncio.Queue()
+        self._event_queue = asyncio.Queue(maxsize=1024)
         self._event_task = asyncio.create_task(self._event_worker())
         self._connect_task = asyncio.create_task(self._run())
         log.info("OneBot11 客户端启动: %s", self.ws_url)
@@ -76,13 +76,18 @@ class OneBot11Client:
                             data = json.loads(raw)
                         except json.JSONDecodeError:
                             continue
+                        if not isinstance(data, dict):
+                            continue
                         if "echo" in data:
                             # action 响应
                             fut = self._pending.pop(str(data["echo"]), None)
                             if fut and not fut.done():
                                 fut.set_result(data)
                         elif self.on_event is not None and self._event_queue is not None:
-                            await self._event_queue.put(data)
+                            try:
+                                self._event_queue.put_nowait(data)
+                            except asyncio.QueueFull:
+                                log.warning("OneBot11 事件队列已满（1024），丢弃过载事件")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

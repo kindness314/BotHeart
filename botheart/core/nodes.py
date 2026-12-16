@@ -31,7 +31,8 @@ from botheart.core.sync_bus import sync_bus
 
 _NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-_AMBIGUOUS_ENCODED_RE = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
+_AMBIGUOUS_ENCODED_RE = re.compile(r"%(?:2e|2f|5c|00|25)", re.IGNORECASE)
+_ALLOWED_NODE_RESP_HEADERS = frozenset({"content-type", "cache-control", "etag"})
 
 _MAX_CONCURRENCY = 8
 _MAX_CONTROL_BYTES = 64 * 1024
@@ -77,12 +78,12 @@ def validate_service_path(path: str) -> str:
         raise NodeCallError("INVALID_PATH", "路径为空或超过 1024 字符上限")
     if not path.startswith("/"):
         raise NodeCallError("INVALID_PATH", "路径必须以 / 开头")
-    if "://" in path or "\\" in path or "?" in path or "#" in path or "//" in path:
-        raise NodeCallError("INVALID_PATH", "路径包含非法协议、反斜杠、重复斜杠、查询串或片段")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
-        raise NodeCallError("INVALID_PATH", "路径包含非法控制字符")
+    if "://" in path or "\\" in path or "?" in path or "#" in path or "//" in path or ";" in path:
+        raise NodeCallError("INVALID_PATH", "路径包含非法协议、反斜杠、分号、重复斜杠、查询串或片段")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in path):
+        raise NodeCallError("INVALID_PATH", "路径包含非法控制字符、空白或非 ASCII 字符")
     if _AMBIGUOUS_ENCODED_RE.search(path):
-        raise NodeCallError("INVALID_PATH", "路径包含有歧义的转义序列（%2e/%2f/%5c/%00）")
+        raise NodeCallError("INVALID_PATH", "路径包含有歧义的转义序列（%2e/%2f/%5c/%00/%25）")
     segments = path.split("/")[1:]
     if any(seg in (".", "..") for seg in segments):
         raise NodeCallError("INVALID_PATH", "路径禁止包含 . 或 .. 段")
@@ -336,8 +337,8 @@ class _ReverseWsSession:
             if isinstance(raw_ss, dict):
                 allowed_keys = set(self.declared_services.keys())
                 for k, v in list(raw_ss.items())[:32]:
-                    sk = str(k)
-                    if allowed_keys and sk not in allowed_keys:
+                    sk = str(k)[:64]
+                    if sk not in allowed_keys:
                         continue
                     self.service_statuses[sk] = str(v)[:64]
             return
@@ -351,20 +352,38 @@ class _ReverseWsSession:
             return
 
         if mtype == "http_response":
-            b64 = str(data.get("body_b64") or "")
+            b64 = data.get("body_b64")
+            if b64 is None:
+                b64 = ""
+            if not isinstance(b64, str) or len(b64) > (_MAX_RESPONSE_BYTES + 2) // 3 * 4:
+                fut.set_exception(NodeCallError("RESPONSE_TOO_LARGE", "节点响应编码体超过 8 MiB 上限"))
+                return
             try:
-                raw_body = base64.b64decode(b64.encode("ascii")) if b64 else b""
+                raw_body = base64.b64decode(b64.encode("ascii"), validate=True) if b64 else b""
             except Exception:
                 fut.set_exception(NodeCallError("BAD_PROTOCOL", "节点返回了无效的 Base64 响应体"))
                 return
             if len(raw_body) > _MAX_RESPONSE_BYTES:
                 fut.set_exception(NodeCallError("RESPONSE_TOO_LARGE", "节点响应超过 8 MiB 上限"))
                 return
+            raw_status = data.get("status", 502)
+            try:
+                status_int = int(raw_status)
+            except (TypeError, ValueError):
+                status_int = 502
+            if isinstance(raw_status, bool) or not (100 <= status_int <= 599):
+                fut.set_exception(NodeCallError("BAD_PROTOCOL", "节点返回了非法 HTTP 状态码"))
+                return
             raw_hdrs = data.get("headers") if isinstance(data.get("headers"), dict) else {}
-            clean_hdrs = {str(k).lower(): str(v) for k, v in raw_hdrs.items() if str(k).lower() not in _HOP_BY_HOP}
+            clean_hdrs: dict[str, str] = {}
+            for k, v in list(raw_hdrs.items())[:32]:
+                lk = str(k).strip().lower()
+                sv = str(v)
+                if lk in _ALLOWED_NODE_RESP_HEADERS and "\r" not in sv and "\n" not in sv:
+                    clean_hdrs[lk] = sv[:1024]
             fut.set_result(
                 NodeHttpResponse(
-                    status=int(data.get("status") or 502),
+                    status=status_int,
                     headers=clean_hdrs,
                     body=raw_body,
                     route_id=route_id,
@@ -430,16 +449,44 @@ def _validate_direct_url(raw_url: str) -> str:
     is_ts = host.endswith(".ts.net") and len(host) > len(".ts.net")
     if parts.scheme == "https":
         if not (is_loopback or is_ts):
-            try:
-                ip = ipaddress.ip_address(host.split("%", 1)[0])
+            # 拦截八进制/十六进制/纯整数 IP 字面量绕过，并对 IP 字面量执行严格 is_global 判定
+            if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9a-fx]+)*)", host):
+                try:
+                    ip = ipaddress.ip_address(host.split("%", 1)[0])
+                except ValueError:
+                    raise ValueError("direct_url 禁止使用非标准数字 IP 字面量") from None
                 mapped = getattr(ip, "ipv4_mapped", None)
                 if mapped is not None:
                     ip = mapped
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                if (
+                    not ip.is_global
+                    or ip.is_private
+                    or ip.is_loopback
+                    or ip.is_link_local
+                    or ip.is_multicast
+                    or ip.is_reserved
+                    or ip.is_unspecified
+                ):
                     raise ValueError("direct_url 禁止指向内网、链路本地、组播或元数据 IP")
-            except ValueError as exc:
-                if "direct_url" in str(exc):
-                    raise
+            else:
+                try:
+                    ip = ipaddress.ip_address(host.split("%", 1)[0])
+                    mapped = getattr(ip, "ipv4_mapped", None)
+                    if mapped is not None:
+                        ip = mapped
+                    if (
+                        not ip.is_global
+                        or ip.is_private
+                        or ip.is_loopback
+                        or ip.is_link_local
+                        or ip.is_multicast
+                        or ip.is_reserved
+                        or ip.is_unspecified
+                    ):
+                        raise ValueError("direct_url 禁止指向内网、链路本地、组播或元数据 IP")
+                except ValueError as exc:
+                    if "direct_url" in str(exc):
+                        raise
         return cleaned
     if parts.scheme == "http" and (is_loopback or is_ts):
         return cleaned
@@ -731,8 +778,10 @@ class NodeHub:
         path: str,
         sess: _ReverseWsSession | None,
     ) -> NodeRouteRule:
-        """执行中心策略 ∩ 节点声明能力的双向交集授权校验。"""
-        # 1. 若中心配置了 allowed_services 白名单，则必须在中心策略内
+        """执行中心策略 ∩ 节点声明能力的双向交集授权校验（受管节点默认 fail-closed）。"""
+        # 1. 受管节点必须显式配置中心 allowed_services 白名单，禁止空表放行
+        if rec.trust_tier != "legacy_http" and not rec.allowed_services:
+            raise NodeCallError("FORBIDDEN_ROUTE", f"受管节点 {rec.node_id} 未配置允许的服务路由白名单")
         hub_rules_raw = rec.allowed_services.get(service) if rec.allowed_services else None
         hub_matched: NodeRouteRule | None = None
         if rec.allowed_services:
@@ -844,7 +893,14 @@ class NodeHub:
             if not rec.direct_url:
                 raise NodeCallError("NODE_OFFLINE", f"节点 {nid} 未配置 direct_url")
             base_url = rec.direct_url
-            skw = {}
+            host = (urlsplit(base_url).hostname or "").lower()
+            is_loopback = host in ("127.0.0.1", "localhost", "::1")
+            is_ts = host.endswith(".ts.net") and len(host) > len(".ts.net")
+            if is_loopback or is_ts:
+                skw = {}
+            else:
+                from botheart.media.images import _PublicResolver
+                skw = {"connector": aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False)}
             transport_name = "direct"
 
         if rec.direct_token_env:

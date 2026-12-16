@@ -14,6 +14,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Lock
+import time
 from zipfile import ZipFile
 
 from PIL import Image, ImageOps
@@ -318,18 +319,28 @@ def _word_blocks(container, result: _Extraction) -> None:
 
 
 def _word_table(table, result: _Extraction, depth: int) -> None:
+    from docx.table import _Cell
+
     if depth > 8:
         result.note('嵌套过深的 Word 表格已省略。')
         return
-    for row in table.rows:
+    # 直接按底层 XML <w:tc> 读取，避免 python-docx row.cells 按恶意 gridSpan 展开触发 OOM
+    for row_idx, row in enumerate(islice(table.rows, _MAX_SHEET_ROWS + 1)):
+        if row_idx >= _MAX_SHEET_ROWS:
+            result.note(f'Word 表格仅显示前 {_MAX_SHEET_ROWS} 行。')
+            break
         if not result.remaining:
             result.note('内容超过长度限制，已截断。')
             break
-        cells = row.cells
+        tc_list = list(row._tr.tc_lst)
+        if len(tc_list) > _MAX_SHEET_COLUMNS:
+            result.note(f'Word 表格仅显示前 {_MAX_SHEET_COLUMNS} 列。')
+            tc_list = tc_list[:_MAX_SHEET_COLUMNS]
+        cells = [_Cell(tc, table) for tc in tc_list]
         values = [cell.text.replace('\n', ' / ') for cell in cells]
         if any(value.strip() for value in values):
             result.add(' | '.join(values))
-        for cell in {cell._tc: cell for cell in cells}.values():
+        for cell in cells:
             for paragraph in cell.paragraphs:
                 _word_visuals(paragraph, result)
             for nested in cell.tables:
@@ -355,14 +366,11 @@ def _read_docx(data: bytes, result: _Extraction) -> None:
 
 
 def _read_xlsx(data: bytes, result: _Extraction) -> None:
+    from defusedxml.ElementTree import fromstring
     from openpyxl import load_workbook
 
-    try:
-        workbook = load_workbook(BytesIO(data), keep_links=False)
-    except (LookupError, OSError, SyntaxError, TypeError, ValueError):
-        # openpyxl's streaming mode skips drawings. It can still recover intact cells.
-        workbook = load_workbook(BytesIO(data), read_only=True, keep_links=False)
-        result.note('无法完整读取工作簿绘图，已保留可读取的单元格。')
+    # 始终使用 read_only=True 流式读取，避免恶意超大行列跨度工作簿在内存中展开稀疏网格引发 OOM
+    workbook = load_workbook(BytesIO(data), read_only=True, keep_links=False)
     try:
         if len(workbook.sheetnames) > _MAX_SHEETS:
             result.note(f'仅显示前 {_MAX_SHEETS} 张工作表。')
@@ -380,23 +388,38 @@ def _read_xlsx(data: bytes, result: _Extraction) -> None:
                     if not result.remaining:
                         result.note('内容超过长度限制，已截断。')
                         break
-                    values = [f'{cell.coordinate}={cell.value}' for cell in row if cell.value is not None]
+                    values = [f'{cell.coordinate}={cell.value}' for cell in row if getattr(cell, 'value', None) is not None]
                     if values:
                         result.add(' | '.join(values))
-            for index, chart in enumerate(getattr(sheet, '_charts', ()), 1):
-                if not result.remaining:
-                    result.note('内容超过长度限制，已截断。')
-                    break
-                text = _chart_text(chart._write())
-                label = f'工作表 {sheet.title} 图表 {index}'
-                if text:
-                    result.add(f'【{label}】\n{text}')
-                else:
-                    result.note(f'{label}没有可读取的数据。')
-            for index, image in enumerate(getattr(sheet, '_images', ()), 1):
-                result.visual(f'工作表 {sheet.title} 图片 {index}', image._data)
     finally:
         workbook.close()
+
+    # read_only 模式不加载绘图对象，直接从已校验过的 ZIP 包安全读取图表 XML 与嵌入图片
+    with ZipFile(BytesIO(data)) as package:
+        names = sorted(package.namelist())
+        chart_names = [n for n in names if n.startswith('xl/charts/') and n.endswith('.xml')]
+        for index, name in enumerate(chart_names[:20], 1):
+            if not result.remaining:
+                result.note('内容超过长度限制，已截断。')
+                break
+            label = f'工作簿图表 {index}'
+            try:
+                text = _chart_text(fromstring(package.read(name)))
+            except Exception:
+                result.note('无法完整读取工作簿绘图，已保留可读取的单元格。')
+                continue
+            if text:
+                result.add(f'【{label}】\n{text}')
+            else:
+                result.note(f'{label}没有可读取的数据。')
+        media_names = [
+            n for n in names
+            if n.startswith('xl/media/') and not n.endswith('/')
+            and PurePath(n).suffix.lower().removeprefix('.') in _IMAGE_EXTENSIONS
+        ]
+        for index, name in enumerate(media_names, 1):
+            raw_bytes = package.read(name)
+            result.visual(f'工作簿图片 {index}', lambda b=raw_bytes: b)
 
 
 def _slide_shapes(shapes, result: _Extraction, slide_number: int, depth: int = 0) -> None:
@@ -412,8 +435,16 @@ def _slide_shapes(shapes, result: _Extraction, slide_number: int, depth: int = 0
         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
             _slide_shapes(shape.shapes, result, slide_number, depth + 1)
         elif shape.has_table:
-            for row in shape.table.rows:
-                values = [cell.text.replace('\n', ' / ') for cell in row.cells]
+            from pptx.table import _Cell
+            for row_idx, row in enumerate(islice(shape.table.rows, 201)):
+                if row_idx >= 200:
+                    result.note(f'第 {slide_number} 张幻灯片表格仅显示前 200 行。')
+                    break
+                if not result.remaining:
+                    result.note('内容超过长度限制，已截断。')
+                    break
+                tc_list = list(row._tr.tc_lst)[:_MAX_SHEET_COLUMNS]
+                values = [_Cell(tc, shape.table).text.replace('\n', ' / ') for tc in tc_list]
                 if any(value.strip() for value in values):
                     result.add(' | '.join(values))
         elif shape.has_chart:
@@ -472,7 +503,11 @@ def _read_pdf(data: bytes, result: _Extraction) -> None:
         with document:
             if len(document) > _MAX_PDF_PAGES:
                 result.note(f'仅显示前 {_MAX_PDF_PAGES} 页 PDF。')
+            deadline = time.monotonic() + 25.0
             for index in range(min(len(document), _MAX_PDF_PAGES)):
+                if time.monotonic() > deadline:
+                    result.note('PDF 解析耗时超出上限，已提前停止。')
+                    break
                 if not result.remaining:
                     result.note('内容超过长度限制，已截断。')
                     break
@@ -534,7 +569,7 @@ def _encode_image(image: Image.Image) -> bytes:
 
 def _prepare_image(data: bytes) -> tuple[bytes, bool]:
     try:
-        with Image.open(BytesIO(data)) as source:
+        with Image.open(BytesIO(data), formats=['PNG', 'JPEG', 'WEBP', 'GIF', 'BMP']) as source:
             if source.width * source.height > _MAX_PIXELS:
                 raise ValueError('图片像素超出读取限制。')
             multiple_frames = getattr(source, 'is_animated', False)

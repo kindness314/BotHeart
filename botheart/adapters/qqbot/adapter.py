@@ -18,7 +18,7 @@ import asyncio
 import base64
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -442,15 +442,23 @@ class QQBotAdapter(Adapter):
         if not index:
             return None
         result = {"id": index}
-        elements = data.get("msg_elements") or []
-        pending = [element for element in elements if isinstance(element, dict)]
+        elements = data.get("msg_elements")
+        if not isinstance(elements, list):
+            elements = []
+        pending = deque(element for element in elements[:64] if isinstance(element, dict))
         match = None
-        while pending:
-            element = pending.pop(0)
+        visited = 0
+        while pending and visited < 128:
+            element = pending.popleft()
+            visited += 1
             if element.get("msg_idx") == index:
                 match = element
                 break
-            pending.extend(child for child in element.get("msg_elements", []) if isinstance(child, dict))
+            children = element.get("msg_elements")
+            if isinstance(children, list):
+                for child in children[:32]:
+                    if isinstance(child, dict) and len(pending) < 128:
+                        pending.append(child)
         if match is None and data.get("message_type") == 103 and len(elements) == 1:
             element = elements[0]
             if isinstance(element, dict) and not element.get("msg_idx"):
@@ -498,7 +506,8 @@ class QQBotAdapter(Adapter):
         if not isinstance(attachments, list):
             return []
         segments = []
-        for item in attachments:
+        analyzed_count = 0
+        for item in attachments[:8]:
             if not isinstance(item, dict):
                 continue
             mime = str(item.get("content_type") or "").partition(";")[0].strip().lower()
@@ -527,12 +536,13 @@ class QQBotAdapter(Adapter):
                 SegmentType.IMAGE: "图片", SegmentType.VOICE: "语音", SegmentType.FILE: "文件",
             }[kind]
             metadata = {"name": name, "mime": mime}
-            if not analyze:
+            if not analyze or analyzed_count >= 4:
                 if kind == SegmentType.IMAGE and url:
                     metadata['url'] = url
                 if kind != SegmentType.IMAGE or url:
                     segments.append(Segment(type=kind, data=metadata))
                 continue
+            analyzed_count += 1
             approved_url = _attachment_url(url)
             size = item.get("size")
             size = size if type(size) is int else None

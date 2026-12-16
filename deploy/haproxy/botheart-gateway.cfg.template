@@ -25,28 +25,32 @@ frontend botheart_tls_in
     # 拒绝包含未规范化路径穿越或双斜杠的原始请求，防 /companion/v1/../../api/* 绕过 ACL
     acl bad_path_chars path_reg -i (\.\.|%2e|%2f|%5c|%00|\\|//)
     http-request deny if bad_path_chars
+    acl is_companion path_beg /companion/v1/
+    acl is_pair      path /companion/v1/pair
+    acl is_node_ws   path /api/nodes/ws
     http-request deny deny_status 413 if { req.hdr(content-length) -m int gt 25165824 }
+    http-request deny deny_status 411 if { method POST PUT PATCH } !{ req.hdr(content-length) -m found } !is_node_ws
     http-request normalize-uri path-merge-slashes
     http-request normalize-uri path-dotdot
 
-    # 清除客户端伪造的代理头后再追加真实源 IP，防 X-Forwarded-For 欺骗
+    # 清除客户端伪造的代理头后再注入真实源 IP，防 X-Forwarded-For / X-Real-IP 欺骗
     http-request del-header X-Forwarded-For
     http-request del-header X-Real-IP
+    http-request set-header X-Real-IP %[src]
     option forwardfor
 
-    # 基础单 IP 速率保护（10s 窗口最多 120 次请求）
-    stick-table type ipv6 size 10k expire 60s store http_req_rate(10s)
+    # 基础单 IP 速率保护（10s 窗口最多 120 次请求）+ 配对端点独立速率保护（60s 最多 5 次）
+    stick-table type ipv6 size 10k expire 60s store http_req_rate(10s),gpc0_rate(60s)
     http-request track-sc0 src
     http-request deny deny_status 429 if { sc_http_req_rate(0) gt 120 }
+    http-request sc-inc-gpc0(0) if is_pair
+    http-request deny deny_status 429 if is_pair { sc_gpc0_rate(0) gt 5 }
 
     # 通用安全响应头
     http-response del-header Server
     http-response set-header Strict-Transport-Security "max-age=31536000; includeSubDomains"
     http-response set-header X-Content-Type-Options "nosniff"
     http-response set-header X-Frame-Options "DENY"
-
-    acl is_companion path_beg /companion/v1/
-    acl is_node_ws   path /api/nodes/ws
 
     # 仅显式放行手机伴侣接口与分支节点 WS 隧道，管理面板仍走 SSH 隧道或 Tailscale 内网
     http-request deny unless is_companion or is_node_ws

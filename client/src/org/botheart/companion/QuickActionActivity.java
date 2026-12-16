@@ -63,6 +63,9 @@ public final class QuickActionActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getWindow() != null) {
+            getWindow().setHideOverlayWindows(true);
+        }
         handle(getIntent());
     }
 
@@ -102,6 +105,13 @@ public final class QuickActionActivity extends Activity {
         dialog.setCanceledOnTouchOutside(true);
         confirmDialog = dialog;
         dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setHideOverlayWindows(true);
+        }
+        var positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (positive != null) {
+            positive.setFilterTouchesWhenObscured(true);
+        }
     }
 
     @Override

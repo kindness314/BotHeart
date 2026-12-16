@@ -59,7 +59,7 @@ _RATE_LIMIT_CODES = {4008}
 
 @dataclass
 class _EventLane:
-    events: deque[tuple[str, dict, asyncio.Task | None]] = field(default_factory=deque)
+    events: deque[tuple[str, dict, asyncio.Task | None]] = field(default_factory=lambda: deque(maxlen=64))
     worker: asyncio.Task | None = None
 
 
@@ -117,6 +117,7 @@ class QQBotGateway:
         self._ws: Any = None
         self._run_task: asyncio.Task | None = None
         self._event_lanes: dict[tuple[str, str] | None, _EventLane] = {}
+        self._dispatch_sem = asyncio.Semaphore(32)
         self._send_lock = asyncio.Lock()
         self._ready_event = asyncio.Event()
         self._last_ack_at = 0.0
@@ -361,7 +362,8 @@ class QQBotGateway:
                 try:
                     if control is not None:
                         await asyncio.shield(control)
-                    await self._on_event(event_type, data)
+                    async with self._dispatch_sem:
+                        await self._on_event(event_type, data)
                 except Exception:
                     log.exception("QQ 网关事件处理失败: %s", event_type)
         finally:

@@ -2457,7 +2457,10 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         if body.online_status is not None:
             results["online_status"] = await qq.set_online_status(body.online_status)
         if body.avatar:
-            results["avatar"] = await qq.set_avatar(body.avatar.strip())
+            avatar_url = body.avatar.strip()
+            if not avatar_url.lower().startswith(("http://", "https://")):
+                raise HTTPException(status_code=400, detail="头像仅支持 http(s):// 图片链接，禁止使用本地文件路径")
+            results["avatar"] = await qq.set_avatar(avatar_url)
         if not results:
             raise HTTPException(status_code=400, detail="没有要修改的字段")
         return {"ok": all(results.values()), "results": results}
@@ -3645,6 +3648,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 created_by="web",
                 created_by_name="面板主人",
                 source="Web 面板",
+                source_channel="console:private:console",
                 tags=body.tags,
                 due_at=due_ts,
                 external_url=body.external_url,

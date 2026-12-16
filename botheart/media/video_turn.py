@@ -162,7 +162,8 @@ async def read_video(request: VideoRequest, sandbox, allowed) -> dict:
                 return {'source': '本机语音转写', 'duration_seconds': result['duration_seconds'],
                         'coverage_seconds': result['coverage_seconds'], 'text': result['transcript'][:10000]}
             description = await describe_image((directory / 'frames.jpg').as_uri(),
-                                               prompt='这是一组带视频时间戳的截图。描述各截图中可见的动作、物体和文字，保留时间戳，标明不确定处，不推断截图之间的事件。')
+                                               prompt='这是一组带视频时间戳的截图。描述各截图中可见的动作、物体和文字，保留时间戳，标明不确定处，不推断截图之间的事件。',
+                                               allow_local=True)
             if not description:
                 raise ValueError('没有取得视觉模型的画面描述')
             if not await allowed():

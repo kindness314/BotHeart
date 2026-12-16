@@ -165,12 +165,31 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 	defer cancel()
 
 	targetURL := svc.Upstream + req.Path
+	if len(req.Query) > 64 {
+		return nil, &protocol.ErrorMessage{
+			V:         protocol.Version,
+			Type:      "error",
+			RequestID: req.RequestID,
+			Code:      "BAD_PROTOCOL",
+			Message:   "query parameter count exceeds limit (64)",
+		}
+	}
 	if len(req.Query) > 0 {
 		qv := url.Values{}
 		for k, v := range req.Query {
 			qv.Set(k, v)
 		}
-		targetURL += "?" + qv.Encode()
+		encodedQuery := qv.Encode()
+		if len(encodedQuery) > 4096 {
+			return nil, &protocol.ErrorMessage{
+				V:         protocol.Version,
+				Type:      "error",
+				RequestID: req.RequestID,
+				Code:      "BAD_PROTOCOL",
+				Message:   "encoded query string exceeds 4096 bytes",
+			}
+		}
+		targetURL += "?" + encodedQuery
 	}
 
 	var reader io.Reader

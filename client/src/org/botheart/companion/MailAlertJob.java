@@ -120,7 +120,7 @@ public final class MailAlertJob extends JobService {
                 var response = connection.mailAlerts(cursor);
                 String next = response.getString("cursor");
                 boolean newMail = response.getBoolean("new_mail");
-                if (next.isEmpty() || next.length() > 128) throw new IllegalArgumentException("Invalid mail cursor");
+                if (next == null || !next.matches("[\\x21-\\x7E]{1,128}")) throw new IllegalArgumentException("Invalid mail cursor");
                 getMainExecutor().execute(() -> {
                     if (!finish(caller, activeRun, params, generation) || !notificationsAllowed(this)) return;
                     try {

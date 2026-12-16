@@ -65,6 +65,8 @@ def save_cas_file(path: Path, content: str | bytes, *, expected: bytes | None = 
         try:
             with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent, prefix='.ysu-cas-', delete=False) as stream:
                 temporary = Path(stream.name)
+                if os.name != 'nt':
+                    os.fchmod(stream.fileno(), 0o600)
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())

@@ -177,7 +177,8 @@ if (-not [string]::IsNullOrWhiteSpace($DirectUrl)) {
         exit 1
     }
     $env:BOTHEART_API_URL = $cleanDirect
-    $token = Get-BotHeartDeviceToken -Path $deviceTokenPath -SshHost $SshHost
+    $directBindingKey = "direct:" + $cleanDirect.ToLowerInvariant()
+    $token = Get-BotHeartDeviceToken -Path $deviceTokenPath -SshHost $directBindingKey
     try {
         if ([string]::IsNullOrWhiteSpace($token)) {
             Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
@@ -300,7 +301,11 @@ try {
 
     # ---------- 2. 本机绑定令牌与子进程环境 ----------
     $env:BOTHEART_API_URL = $apiBase
-    $token = Get-BotHeartDeviceToken -Path $deviceTokenPath -SshHost $SshHost
+    $tokenBindingKey = $SshHost
+    if ($SshConnectHost -or $SshHostKeyAlias) {
+        $tokenBindingKey = "${SshHost}|${SshConnectHost}|${SshHostKeyAlias}"
+    }
+    $token = Get-BotHeartDeviceToken -Path $deviceTokenPath -SshHost $tokenBindingKey
     if ([string]::IsNullOrWhiteSpace($token)) {
         # 未绑定设备保持手动认证，不继承其他电脑的明文环境令牌。
         Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
@@ -326,13 +331,39 @@ try {
         if ((Get-Date) -lt $nextTunnelCheck) { continue }
         $nextTunnelCheck = (Get-Date).AddSeconds(5)
         $status = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 5000
-        if (Test-ApiReachable -Status $status) {
-            $failedChecks = 0
-            if ($connectionLost) {
-                Write-Host "远程连接已恢复，可在面板刷新读取最新状态。" -ForegroundColor Green
-                $connectionLost = $false
+        $ownerMatches = $true
+        try {
+            $listenConns = @(Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue)
+            if ($listenConns.Count -gt 0) {
+                $ownerPids = @($listenConns | Select-Object -ExpandProperty OwningProcess -Unique)
+                if ($createdTunnel -and $null -ne $sshProcess -and -not $sshProcess.HasExited) {
+                    $ownerMatches = ($ownerPids -contains $sshProcess.Id)
+                } else {
+                    $forwardSpecCheck = "127.0.0.1:${LocalPort}:127.0.0.1:${RemoteApiPort}"
+                    $ownerMatches = $false
+                    foreach ($opid in $ownerPids) {
+                        $pinfo = Get-CimInstance Win32_Process -Filter "ProcessId=$opid" -ErrorAction SilentlyContinue
+                        if ($null -ne $pinfo -and $pinfo.Name -eq "ssh.exe" -and ([string]$pinfo.CommandLine).IndexOf($forwardSpecCheck, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                            $ownerMatches = $true
+                            break
+                        }
+                    }
+                }
             }
-            continue
+        } catch {
+            $ownerMatches = $true
+        }
+        if ((Test-ApiReachable -Status $status) -and $ownerMatches) {
+            if ($connectionLost -and -not (Test-BotHeartIdentity -BaseUrl $apiBase)) {
+                Write-Warning "重连探测端口未通过 BotHeart 身份校验，暂不标记恢复。"
+            } else {
+                $failedChecks = 0
+                if ($connectionLost) {
+                    Write-Host "远程连接已恢复，可在面板刷新读取最新状态。" -ForegroundColor Green
+                    $connectionLost = $false
+                }
+                continue
+            }
         }
         $failedChecks++
         if (-not $connectionLost) {

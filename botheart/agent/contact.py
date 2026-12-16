@@ -94,11 +94,16 @@ async def proactive_contact(orch, person, channel) -> bool:
     )
     if hasattr(orch.emotion, "_load"):
         await orch.emotion._load(channel.key())
+    is_owner_private = (
+        channel.channel_type == ChannelType.PRIVATE
+        and await orch.identity.is_owner(channel.platform, channel.channel_id)
+    )
     system = orch.persona.build_system_prompt(card, orch.emotion.get_state(channel.key()),
         now.isoformat(timespec='minutes'),
         memory_context + "\n" + notes + "\n" + await orch.workbench.context(person.id, channel.key()),
         growth_context=await orch._growth_context(channel.key(), person.id),
-        reading_context=await orch._reading_context(channel), reading_notes=await orch._reading_notes(channel))
+        reading_context=await orch._reading_context(channel) if is_owner_private else "",
+        reading_notes=await orch._reading_notes(channel) if is_owner_private else "")
     communication = communication_context()
     if communication:
         system += "\n\n" + communication

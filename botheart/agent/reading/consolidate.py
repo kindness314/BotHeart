@@ -36,8 +36,6 @@ import aiosqlite
 from botheart.core.db import DB
 
 _WHITESPACE = re.compile(r"\s+")
-# 尾部省略号：一个或多个 "…"，或两个以上连续的 "."（"..." 属省略号，单个 "." 是句读）
-_TRAILING_ELLIPSIS = re.compile(r"(?:…+|\.{2,})+$")
 
 _KIND_VIEWPOINT = "viewpoint"
 _KIND_TENSION = "tension"
@@ -94,13 +92,14 @@ def normalize_identity(text: str | None) -> str:
     因此「看起来差不多」的两行不会被当成重复行删掉。
     """
     squeezed = _WHITESPACE.sub(" ", (text or "").strip())
+    # 线性 O(n) 剥离尾部省略号（"…" 或 2+ 连续 "."）及暴露出的尾部空格，杜绝正则回溯 ReDoS
     while True:
-        match = _TRAILING_ELLIPSIS.search(squeezed)
-        if match is None:
+        if squeezed.endswith("…"):
+            squeezed = squeezed.rstrip("…").rstrip()
+        elif squeezed.endswith(".."):
+            squeezed = squeezed.rstrip(".").rstrip()
+        else:
             return squeezed
-        # 去掉尾部省略号后，原本夹在中间的空格变成尾部空格：一并收回，
-        # 否则 "同一句 …" 与 "同一句" 会得到不同的键。
-        squeezed = squeezed[: match.start()].rstrip()
 
 
 def _viewpoint_identity(row: dict[str, Any]) -> tuple[str, ...]:

@@ -33,7 +33,11 @@ def _check_frozen_page(response, *args, **kwargs):
     destination = urlsplit(response.url)
     if (destination.scheme == 'https' and destination.hostname == 'cer.ysu.edu.cn'
             and destination.path.startswith('/authserver/')):
-        if re.search(r'<title>\s*统一身份认证\s*IP\s*被\s*冻结\s*</title>', response.text, re.IGNORECASE):
+        raw_len = response.headers.get('Content-Length')
+        if raw_len and raw_len.isdigit() and int(raw_len) > 2 * 1024 * 1024:
+            raise ValueError('CAS response exceeds 2 MiB safety limit')
+        body_text = (response.text or '')[:65536]
+        if re.search(r'<title>\s*统一身份认证\s*IP\s*被\s*冻结\s*</title>', body_text, re.IGNORECASE):
             raise CASIPFrozen
 
 

@@ -528,17 +528,17 @@ def _is_task_visible_in_context(
     reader: _MemberRead | None,
 ) -> bool:
     src = task.get("source_channel") or ""
-    if ":private:" not in src:
-        return True
-    if msg is not None and msg.channel.channel_type == ChannelType.GROUP:
-        return False
     if reader is None:
         return True
+    if ":private:" not in src:
+        return True
+    if not reader.person_id and not reader.channel_key:
+        return False
     is_own = bool(reader.person_id) and reader.person_id in (
         task.get("assignee_person_id"),
         task.get("created_by"),
     )
-    return src == reader.channel_key or is_own
+    return (bool(src) and src == reader.channel_key) or is_own
 
 
 async def _claim(ctx: PluginContext, msg: ChatMessage, args: str) -> str:

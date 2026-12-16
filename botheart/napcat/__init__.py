@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -29,6 +30,57 @@ log = logging.getLogger(__name__)
 # 如果要自带 Node.js，用 NapCat.Shell.Windows.OneKey.zip
 NAPCAT_RELEASE_BASE = "https://github.com/NapNeko/NapCatQQ/releases/download"
 NAPCAT_SHELL_PACKAGE = "NapCat.Shell.Windows.Node.zip"
+_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_QQ_ACCOUNT_RE = re.compile(r"^\d{5,15}$")
+_MAX_NAPCAT_ZIP_BYTES = 200 * 1024 * 1024
+_MAX_NAPCAT_EXTRACT_BYTES = 400 * 1024 * 1024
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_SECRET_KEY", "_TOKEN", "_PASSWORD", "_PASSPHRASE", "_COOKIE")
+
+
+def _sanitized_napcat_env() -> dict[str, str]:
+    """裁剪子进程环境变量，阻断 BOTHEART_* 与 API 密钥泄露给 NapCat / QQ NT 进程。"""
+    clean: dict[str, str] = {}
+    for key, val in os.environ.items():
+        up = key.upper()
+        if up.startswith(("BOTHEART_", "QDRANT__", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "GITHUB_", "GEMINI_", "SILICONFLOW_")):
+            continue
+        if any(up.endswith(suf) for suf in _SECRET_ENV_SUFFIXES) and not up.startswith("NAPCAT_"):
+            continue
+        clean[key] = val
+    return clean
+
+
+def _safe_extract_zip(zip_path: Path, target_dir: Path) -> None:
+    """安全解压 ZIP：拦截路径穿越、符号链接、绝对路径与超限炸弹。"""
+    root = target_dir.resolve()
+    total = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"拒绝解压符号链接成员: {info.filename}")
+            rel = info.filename.replace("\\", "/")
+            if not rel or rel.startswith("/") or ":" in rel:
+                raise ValueError(f"拒绝非法 ZIP 路径: {info.filename}")
+            parts = [p for p in rel.split("/") if p]
+            if any(p in (".", "..") for p in parts):
+                raise ValueError(f"拒绝路径穿越 ZIP 成员: {info.filename}")
+            dest = (root / "/".join(parts)).resolve()
+            if not dest.is_relative_to(root):
+                raise ValueError(f"拒绝越界 ZIP 目标: {info.filename}")
+            if info.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_NAPCAT_EXTRACT_BYTES:
+                        raise ValueError("NapCat 解压体积超出安全上限")
+                    dst.write(chunk)
 
 
 @dataclass
@@ -170,39 +222,53 @@ class NapCatManager:
         self._config_dir.mkdir(parents=True, exist_ok=True)
 
         # 获取下载 URL
+        import aiohttp
+
         if version == "latest":
             # 从 GitHub API 获取最新 release tag
-            import aiohttp
-
-            async with get_guardrails().request("https://api.github.com", operation="release", billable=False), aiohttp.ClientSession() as session:
+            async with get_guardrails().request("https://api.github.com", operation="release", billable=False), aiohttp.ClientSession(
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as session:
                 async with session.get(
-                    "https://api.github.com/repos/NapNeko/NapCatQQ/releases/latest"
+                    "https://api.github.com/repos/NapNeko/NapCatQQ/releases/latest",
+                    allow_redirects=False,
                 ) as resp:
                     if resp.status != 200:
                         raise RuntimeError(f"获取最新版本失败: HTTP {resp.status}")
-                    data = await resp.json()
-                    tag = data.get("tag_name", "v4.18.28")
+                    raw_meta = await resp.content.read(1024 * 1024)
+                    data = json.loads(raw_meta.decode("utf-8"))
+                    tag = str(data.get("tag_name") or "v4.18.28")
                     version = tag.lstrip("v")
+
+        if not _VERSION_RE.fullmatch(str(version or "")):
+            raise ValueError(f"非法 NapCat 版本号: {version!r}")
 
         url = f"{NAPCAT_RELEASE_BASE}/v{version}/{NAPCAT_SHELL_PACKAGE}"
         zip_path = self._download_dir / NAPCAT_SHELL_PACKAGE
 
         log.info("下载 NapCat: %s", url)
-        # 下载
-        import aiohttp
-
-        async with get_guardrails().request("https://github.com", operation="download", billable=False), aiohttp.ClientSession() as session:
+        # 下载（禁用代理环境与 Cookie，限制最大 200 MiB）
+        async with get_guardrails().request("https://github.com", operation="download", billable=False), aiohttp.ClientSession(
+            trust_env=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=aiohttp.ClientTimeout(total=180),
+        ) as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"下载失败: HTTP {resp.status}")
+                downloaded = 0
                 with open(zip_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(8192):
+                    async for chunk in resp.content.iter_chunked(65536):
+                        downloaded += len(chunk)
+                        if downloaded > _MAX_NAPCAT_ZIP_BYTES:
+                            raise RuntimeError("NapCat 安装包超过 200 MiB 安全上限")
                         f.write(chunk)
 
-        # 解压
+        # 安全解压（拦截 ZipSlip / 符号链接 / 解压炸弹）
         log.info("解压到 %s", self._napcat_dir)
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(self._napcat_dir)
+        _safe_extract_zip(zip_path, self._napcat_dir)
 
         # 清理下载
         zip_path.unlink(missing_ok=True)
@@ -341,12 +407,15 @@ class NapCatManager:
 
         cmd = ["gosu", "napcat", qq_bin, "--no-sandbox"]
         account = os.environ.get("NAPCAT_QQ", "").strip()
+        if account and not _QQ_ACCOUNT_RE.fullmatch(account):
+            log.warning("忽略格式非法的 NAPCAT_QQ 环境变量")
+            account = ""
         logged_in = bool(account) and self._login_mark(account).exists()
         if logged_in:
             # 有登录历史：快速登录（-q），失败时 NapCat 自动密码回退
             cmd += ["-q", account]
 
-        env = os.environ.copy()
+        env = _sanitized_napcat_env()
         env["DISPLAY"] = ":1"
         env["FFMPEG_PATH"] = "/usr/bin/ffmpeg"
         # NapCat 工作目录：config/cache（含二维码 qrcode.png）均在 /app/napcat 下
@@ -406,7 +475,7 @@ class NapCatManager:
 
         # 启动进程（cwd 设为 napcat 目录，index.js 会加载 napcat/napcat.mjs）
         log.info("启动 NapCat: node %s", napcat_main)
-        env = os.environ.copy()
+        env = _sanitized_napcat_env()
         env["NAPCAT_CONFIG_PATH"] = str(config_path)
         env["NAPCAT_WORKDIR"] = str(self.install_dir)  # 缓存/日志/配置统一放这里
 
@@ -574,14 +643,19 @@ class NapCatManager:
             return None
         hash_hex = hashlib.sha256((token + ".napcat").encode()).hexdigest()
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            ) as session:
                 async with session.post(
                     f"{self.webui_url}/api/auth/login",
                     json={"hash": hash_hex},
                     timeout=aiohttp.ClientTimeout(total=5),
+                    allow_redirects=False,
                 ) as resp:
-                    data = await resp.json()
-                    if data.get("code") != 0:
+                    raw = await resp.content.read(1024 * 1024)
+                    data = json.loads(raw.decode("utf-8"))
+                    if not isinstance(data, dict) or data.get("code") != 0:
                         return None
                     return data["data"]["Credential"]
         except Exception:
@@ -595,15 +669,20 @@ class NapCatManager:
         if not cred:
             return None
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            ) as session:
                 async with session.post(
                     f"{self.webui_url}/api{path}",
                     headers={"Authorization": f"Bearer {cred}"},
                     json={},
                     timeout=aiohttp.ClientTimeout(total=8),
+                    allow_redirects=False,
                 ) as resp:
-                    data = await resp.json()
-                    return data if data.get("code") == 0 else None
+                    raw = await resp.content.read(1024 * 1024)
+                    data = json.loads(raw.decode("utf-8"))
+                    return data if isinstance(data, dict) and data.get("code") == 0 else None
         except Exception:
             return None
 
@@ -663,8 +742,10 @@ class NapCatManager:
 
     @staticmethod
     def _login_mark(account: str) -> Path:
-        """登录成功标记：随 QQ 数据卷持久化；存在则说明该账号在本环境登录过，可快速登录。"""
-        return Path(f"/app/.config/QQ/.logged_in_{account}")
+        """登录成功标记：随 QQ 数据卷持久化；仅接受纯数字 QQ 号防路径穿越。"""
+        if not _QQ_ACCOUNT_RE.fullmatch(account or ""):
+            raise ValueError(f"非法 QQ 账号格式: {account!r}")
+        return Path("/app/.config/QQ") / f".logged_in_{account}"
 
     async def check_login_status(self) -> dict[str, Any] | None:
         """检查登录状态（通过 WebSocket 调 OneBot get_login_info）。"""

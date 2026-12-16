@@ -85,14 +85,26 @@ def _ws_same_origin(ws: WebSocket) -> bool:
     return (parsed.netloc or "").lower() == host
 
 
-def _validate_console_subpath(subpath: str) -> bool:
+def _validate_console_subpath(subpath: str, raw_path: bytes | None = None) -> bool:
+    if raw_path is not None:
+        try:
+            raw_str = raw_path.decode("latin-1")
+        except Exception:
+            return False
+        if "\\" in raw_str or "//" in raw_str or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_str):
+            return False
+        low_raw = raw_str.lower()
+        if any(tok in low_raw for tok in ("%2e", "%2f", "%5c", "%25", "%00", "%3f", "%23")):
+            return False
     raw = str(subpath or "")
     if not raw:
         return True
+    if raw.startswith("/") or "://" in raw or "//" in raw or "?" in raw or "#" in raw or ";" in raw:
+        return False
     if "\\" in raw or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
         return False
     low = raw.lower()
-    if any(tok in low for tok in ("%2e", "%2f", "%5c", "%00")):
+    if any(tok in low for tok in ("%2e", "%2f", "%5c", "%25", "%00", "%3f", "%23")):
         return False
     return not any(seg in (".", "..") for seg in raw.split("/"))
 
@@ -404,7 +416,7 @@ def register_extension_routes(
     @router.api_route("/ext-console/{ext_id}", methods=["GET"])
     @router.api_route("/ext-console/{ext_id}/{subpath:path}", methods=_METHODS)
     async def proxy_extension_console_http(ext_id: str, request: Request, subpath: str = "") -> Response:
-        if not _validate_console_subpath(subpath):
+        if not _validate_console_subpath(subpath, raw_path=request.scope.get("raw_path")):
             raise HTTPException(status_code=400, detail="非法控制台路径")
         admin_tok = _deps_admin_token(deps)
         if not _console_authorized(request.scope, request.cookies, admin_tok, ext_id):
@@ -416,7 +428,7 @@ def register_extension_routes(
 
     @router.websocket("/ext-console/{ext_id}/{subpath:path}")
     async def proxy_extension_console_ws(ext_id: str, subpath: str, ws: WebSocket) -> None:
-        if not _validate_console_subpath(subpath):
+        if not _validate_console_subpath(subpath, raw_path=ws.scope.get("raw_path")):
             await ws.close(code=1008)
             return
         admin_tok = _deps_admin_token(deps)

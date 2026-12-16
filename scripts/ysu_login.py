@@ -48,7 +48,10 @@ def main() -> int:
     path = args.output.expanduser().absolute()
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if path.parent.is_symlink() or (os.name != "nt" and path.parent.stat().st_mode & 0o077):
+        parent_lstat = path.parent.lstat()
+        if path.parent.is_symlink() or (
+            os.name != "nt" and (parent_lstat.st_uid != os.getuid() or parent_lstat.st_mode & 0o077)
+        ):
             parser.error("the CAS directory must be a private directory owned/accessible only by you")
         if path.is_symlink() or (path.exists() and not path.is_file()):
             parser.error("choose a regular file for the CAS credential")
