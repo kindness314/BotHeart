@@ -367,6 +367,9 @@ async def _task_page(ctx: PluginContext, status: str = "", page: int = 1,
     reader = await _member_read(ctx, msg)
     if reader is not None:
         filters["visible_for"] = (reader.channel_key, reader.person_id)
+    elif msg is not None and msg.channel.channel_type == ChannelType.GROUP:
+        # 即便拥有者在群聊中执行 /任务，也不得把私聊来源任务倾倒进公开群聊（R9-08）
+        filters["visible_for"] = (msg.channel.key(), "")
     if image_delivery:
         if ctx.msg is not msg or msg.channel.key() != source_channel_key:
             return _read_error(mode, "任务板图片未发送：触发会话已发生变化。", retry=False)

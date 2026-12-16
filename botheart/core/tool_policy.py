@@ -36,8 +36,44 @@ def _reject_constant(value: str) -> None:
     raise ValueError(value)
 
 
+def _strip_trailing_commas_outside_strings(text: str) -> str:
+    """仅删除 JSON 字符串字面量外部的尾逗号（,}/,]），绝不改写字符串内容（R7-05）。"""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def repair_tool_arguments(arguments: str | None) -> str:
-    """对模型常见的轻量 JSON 瑕疵做保守修复（空白→{}、代码围栏、尾逗号）。
+    """对模型常见的轻量 JSON 瑕疵做保守修复（空白→{}、代码围栏、字符串外尾逗号）。
 
     若原字符串已是合法 JSON 对象则原样返回；仅在修复后可解析为合法 JSON 对象时
     返回规范化 JSON，否则返回原字符串交由上层校验。
@@ -53,13 +89,13 @@ def repair_tool_arguments(arguments: str | None) -> str:
     except (ValueError, TypeError):
         pass
     cleaned = _FENCE_RE.sub("", stripped).strip()
-    cleaned = _TRAILING_COMMA_RE.sub(r"\1", cleaned)
-    try:
-        value = json.loads(cleaned, parse_constant=_reject_constant)
-    except (ValueError, TypeError):
-        return raw
-    if isinstance(value, dict):
-        return json.dumps(value, ensure_ascii=False)
+    for candidate in (cleaned, _strip_trailing_commas_outside_strings(cleaned)):
+        try:
+            value = json.loads(candidate, parse_constant=_reject_constant)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(value, dict):
+            return json.dumps(value, ensure_ascii=False)
     return raw
 
 

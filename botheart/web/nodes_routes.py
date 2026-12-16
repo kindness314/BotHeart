@@ -147,13 +147,18 @@ def register_node_routes(
                 return
 
             services_raw = hello.get("services") if isinstance(hello.get("services"), list) else []
-            sess = await nh.attach_ws_session(
-                rec,
-                ws,
-                instance_id=str(hello.get("instance_id") or "")[:64],
-                agent_version=str(hello.get("agent_version") or "unknown")[:32],
-                services_raw=services_raw,
-            )
+            try:
+                sess = await nh.attach_ws_session(
+                    rec,
+                    ws,
+                    instance_id=str(hello.get("instance_id") or "")[:64],
+                    agent_version=str(hello.get("agent_version") or "unknown")[:32],
+                    services_raw=services_raw,
+                    token=token,
+                )
+            except PermissionError:
+                await ws.close(code=1008)
+                return
             await sess.send_json({
                 "v": 1,
                 "type": "welcome",
@@ -168,7 +173,7 @@ def register_node_routes(
             })
 
             while True:
-                raw_msg = await ws.receive_text()
+                raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=70.0)
                 if len(raw_msg.encode("utf-8")) > (_MAX_RESPONSE_BYTES * 2):
                     await sess.send_json({"v": 1, "type": "error", "code": "RESPONSE_TOO_LARGE", "message": "消息超出体积上限"})
                     continue

@@ -2798,7 +2798,10 @@ class AgentOrchestrator:
                     if plan is not None:
                         result, files = await self._run_readonly_shell(plan), []
                     else:
-                        result, files = await self.sandbox.run_shell_with_files(args.get("commands", ""))
+                        result, files = await self.sandbox.run_shell_with_files(
+                            args.get("commands", ""),
+                            network=(args.get("network") is not False),
+                        )
                 elif tool_name == "sandbox_download":
                     result, files = await self._run_sandbox_download(args)
                 else:

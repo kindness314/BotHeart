@@ -559,7 +559,7 @@ class PanelProxy:
         if host_hdr and host_hdr not in self._allowed_hosts():
             return JSONResponse({"detail": "拒绝非本机回环 Host 请求"}, status_code=403)
         origin = (request.headers.get("origin") or "").strip().lower()
-        if origin and origin != "null" and origin not in self._allowed_origins():
+        if origin and origin not in self._allowed_origins():
             return JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
         if require_session:
             supplied = request.cookies.get(_DESKTOP_SESSION_COOKIE, "")
@@ -623,7 +623,7 @@ class PanelProxy:
 
         @app.post("/__desktop/probe", include_in_schema=False)
         async def desktop_probe(request: Request) -> Response:
-            err = self._check_gateway_security(request, require_session=False)
+            err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
             session = self._session
@@ -651,7 +651,7 @@ class PanelProxy:
                             allow_redirects=False,
                             timeout=aiohttp.ClientTimeout(total=8.0),
                         ) as st_resp:
-                            if st_resp.status < 500:
+                            if st_resp.status in (200, 401, 403):
                                 self.clear_recovery_state()
                                 return JSONResponse({"ok": True, "legacy": True}, headers={"Cache-Control": "no-store"})
                     return JSONResponse({"ok": False, "detail": f"中心返回异常状态 HTTP {resp.status}"}, status_code=502)
@@ -681,11 +681,17 @@ class PanelProxy:
             err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
+            if not self._is_safe_prefix_path(request, "/api"):
+                return JSONResponse({"detail": "拒绝非法路径穿越"}, status_code=400)
             return await self._forward(request, inject_auth=True)
 
         @app.websocket("/ext-console/{path:path}")
         async def ext_console_ws(ws: WebSocket, path: str) -> None:
             if self.require_desktop_session:
+                host_hdr = (ws.headers.get("host") or "").strip().lower()
+                if host_hdr and host_hdr not in self._allowed_hosts():
+                    await ws.close(code=1008)
+                    return
                 origin = (ws.headers.get("origin") or "").strip().lower()
                 if origin and origin not in self._allowed_origins():
                     await ws.close(code=1008)
@@ -701,6 +707,8 @@ class PanelProxy:
             err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
+            if not self._is_safe_prefix_path(request, "/ext-console"):
+                return JSONResponse({"detail": "拒绝非法路径穿越"}, status_code=400)
             # /ext-console/* 明确不注入全局管理员 Authorization（与主面板认证隔离，只走其受限 bh_ext_console Cookie）
             return await self._forward(request, inject_auth=False)
 
@@ -710,6 +718,8 @@ class PanelProxy:
                 err = self._check_gateway_security(request, require_session=False)
                 if err is not None:
                     return err
+                if not self._is_safe_prefix_path(request, "/static"):
+                    return JSONResponse({"detail": "拒绝非法路径穿越"}, status_code=400)
                 # 静态资源绝不附带管理员令牌
                 return await self._forward(request, inject_auth=False)
         else:
@@ -736,6 +746,23 @@ class PanelProxy:
             session, self._session = self._session, None
             if session is not None:
                 await session.close()
+
+    @staticmethod
+    def _is_safe_prefix_path(request: Request, prefix: str) -> bool:
+        """拦截含 .. / %2e / %2f / %5c / \\ 的路径穿越，防止绕过前缀与鉴权隔离（R6-05）。"""
+        import posixpath
+        from urllib.parse import unquote
+
+        raw_path = request.scope.get("raw_path") or b""
+        raw = raw_path.decode("latin-1") if raw_path else request.url.path
+        low = raw.lower()
+        if any(tok in low for tok in ("%2e", "%2f", "%5c", "\\")):
+            return False
+        decoded = unquote(raw)
+        if any(seg in (".", "..") for seg in decoded.split("/")):
+            return False
+        norm = posixpath.normpath(decoded)
+        return norm == prefix or norm.startswith(prefix + "/")
 
     def _upstream_url(self, request: Request) -> "yarl.URL":
         """用原始 raw_path / raw query 拼目标 URL，避免二次编解码。

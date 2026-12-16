@@ -50,7 +50,7 @@ plugin = BotPlugin(
 )
 
 _API = "https://api.github.com"
-_REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+_REPO_RE = re.compile(r"^(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+$")
 _OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _NOTIFY_PLATFORMS = (Platform.QQ.value, Platform.QQBOT.value, Platform.WEIXIN.value)
 _MAX_MONITORED_REPOS = 50
@@ -514,12 +514,26 @@ async def _detect_pr_updates(
     return updates
 
 
+async def _bg_channel_enabled(ctx: PluginContext, channel: ChatChannel) -> bool:
+    """后台主动推送前复核通道全局开关（R9-09）。"""
+    db = getattr(ctx, "db", None)
+    if db is None:
+        return True
+    val = await db.kv_get(channel.key())
+    # 显式关闭（非空且非 "0"）时拒绝后台推送；未登记过开关的测试/旧环境兼容放行
+    if val is not None and val != "0":
+        return False
+    return True
+
+
 async def _notify_and_record(
     ctx: PluginContext, repo: str, items: list[tuple[dict[str, Any], str]]
 ) -> int:
     channel = _target_channel()
     if channel is None:
         log.warning("GitHub 有新条目但未配置通知通道（github_notify_channel / owner_binding）")
+        return 0
+    if not await _bg_channel_enabled(ctx, channel):
         return 0
     sent = 0
     for item, kind in items:
@@ -542,6 +556,8 @@ async def _notify_pr_updates(
 ) -> int:
     channel = _target_channel()
     if channel is None:
+        return 0
+    if not await _bg_channel_enabled(ctx, channel):
         return 0
     sent = 0
     for item, change_label in updates:
@@ -856,7 +872,7 @@ async def _maybe_send_daily_recommendation(ctx: PluginContext) -> bool:
     if not settings.github_discover_enabled:
         return False
     channel = _target_channel()
-    if channel is None:
+    if channel is None or not await _bg_channel_enabled(ctx, channel):
         return False
     now = time.time()
     now_local = clock.now_local()
@@ -966,8 +982,8 @@ async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, 
         should_alert = (not is_first) and conclusion in ("failure", "timed_out")
         notified_at = 0.0
         if should_alert:
-            if channel is None:
-                # 基线建立后通知目标缺失：不提前标 seen 也不推进 ETag，待配置恢复后可补发（R3-12）
+            if channel is None or not await _bg_channel_enabled(ctx, channel):
+                # 基线建立后通知目标缺失或被关闭：不提前标 seen 也不推进 ETag，待配置恢复后可补发（R3-12 / R9-09）
                 all_sent = False
                 continue
             msg_text = (
@@ -1045,8 +1061,8 @@ async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, rep
         notes = distill_release_notes(str(rel.get("body") or ""))
         notified_at = 0.0
         if not is_first:
-            if channel is None:
-                # 基线建立后通知目标缺失：不提前标 seen 也不推进 ETag，待配置恢复后可补发（R3-12）
+            if channel is None or not await _bg_channel_enabled(ctx, channel):
+                # 基线建立后通知目标缺失或被关闭：不提前标 seen 也不推进 ETag，待配置恢复后可补发（R3-12 / R9-09）
                 all_sent = False
                 continue
             title_suffix = f" · {name}" if name and name != tag else ""
@@ -1229,8 +1245,8 @@ async def _status_lines(ctx: PluginContext) -> list[str]:
     },
 )
 async def monitor_status(ctx: PluginContext, repo: str = "") -> str:
-    if ctx.msg is None or not await ctx.is_owner(ctx.msg):
-        return json.dumps({"error": "仅拥有者可查看监控状态。"}, ensure_ascii=False)
+    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+        return json.dumps({"error": "仅拥有者私聊可查看 GitHub 监控状态。"}, ensure_ascii=False)
     configured = await _active_repos(ctx)
     requested = repo.strip().casefold()
     selected = [item for item in configured if not requested or item.casefold() == requested]
@@ -1305,16 +1321,16 @@ async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> 
 async def tool_github_to_task(
     ctx: PluginContext, repo: str, number: int, priority: str = "normal", note: str = ""
 ) -> str:
-    if ctx.msg is None or not await ctx.is_owner(ctx.msg):
-        return json.dumps({"error": "仅拥有者可将 GitHub 条目转入任务板。"}, ensure_ascii=False)
+    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+        return json.dumps({"error": "仅拥有者私聊可将 GitHub 条目转入任务板。"}, ensure_ascii=False)
     res = await _create_task_from_github(ctx, repo, number, priority=priority, note=note)
     return json.dumps(res, ensure_ascii=False)
 
 
 @plugin.command("github", aliases=("gh",), description="GitHub 监控状态 / 立即检查 / 同步仓库 / 推荐项目 / 转任务板", permission="owner")
 async def cmd_github(ctx: PluginContext, msg, args: str):
-    if not await ctx.is_owner(msg):
-        return "只有主人能操作 GitHub 监控"
+    if msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
+        return "只有主人在私聊中可操作 GitHub 监控"
     raw = (args or "").strip()
     parts = raw.split(None, 1)
     action = parts[0].lower() if parts else ""
@@ -1357,7 +1373,10 @@ async def cmd_github(ctx: PluginContext, msg, args: str):
 @plugin.setup
 async def setup(ctx: PluginContext) -> None:
     global _task
-    await ctx.db.conn.executescript(_SCHEMA)
+    if hasattr(ctx.db, "execute_schema"):
+        await ctx.db.execute_schema(_SCHEMA)
+    else:
+        await ctx.db.conn.executescript(_SCHEMA)
     await ctx.db.conn.commit()
     if _task and not _task.done():
         _task.cancel()

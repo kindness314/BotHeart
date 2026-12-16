@@ -27,17 +27,23 @@ plugin = BotPlugin(
 _PLUGIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _MAX_CODE_BYTES = 32_768
 
-_FORBIDDEN_IMPORTS = frozenset({
-    "subprocess", "os", "sys", "shutil", "socket", "ctypes", "cffi", "pty",
-    "multiprocessing", "signal", "importlib", "builtins", "pickle", "marshal",
-    "webbrowser", "ftplib", "smtplib", "telnetlib", "inspect", "code", "runpy",
+_ALLOWED_STDLIB_IMPORTS = frozenset({
+    "__future__", "time", "datetime", "math", "json", "re", "typing",
+    "collections", "dataclasses", "itertools", "functools", "decimal",
+    "fractions", "random", "statistics", "uuid", "hashlib", "hmac",
+    "base64", "urllib", "html", "textwrap", "enum", "calendar", "string",
 })
-_FORBIDDEN_CALLS = frozenset({
+_ALLOWED_INTERNAL_MODULES = frozenset({
+    "botheart.plugins.base",
+    "botheart.schemas.message",
+    "botheart.schemas.memory",
+})
+_FORBIDDEN_NAMES = frozenset({
     "eval", "exec", "compile", "__import__", "open", "breakpoint", "input",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "type", "object",
+    "__builtins__",
 })
-_FORBIDDEN_ATTRS = frozenset({
-    "__subclasses__", "__globals__", "__builtins__", "__code__", "__class__", "__import__",
-})
+_SAFE_DUNDER_ATTRS = frozenset({"__annotations__", "__doc__", "__name__", "__init__", "__post_init__"})
 
 _PLUGIN_GUIDE = """# BotHeart 用户插件开发规范（data/plugins/<name>.py）
 
@@ -141,11 +147,12 @@ def _safe_plugin_path(name: str) -> Path:
     if not _PLUGIN_NAME_RE.fullmatch(name or ""):
         raise ValueError("插件名仅支持小写字母开头，2~41 位小写字母/数字/下划线（例如 repo_bookmarks）")
     base = _user_plugins_dir()
-    target = (base / f"{name}.py").resolve()
+    raw_target = base / f"{name}.py"
+    if raw_target.is_symlink():
+        raise ValueError("禁止操作符号链接插件文件")
+    target = raw_target.resolve()
     if target.parent != base:
         raise ValueError("非法插件路径")
-    if target.is_symlink():
-        raise ValueError("禁止操作符号链接插件文件")
     return target
 
 
@@ -203,7 +210,9 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
 
     if not found_plugin_decl:
         errors.append("模块顶层缺少 `plugin = BotPlugin(name=..., ...)` 声明。")
-    elif declared_plugin_name and name and declared_plugin_name != name:
+    elif not declared_plugin_name:
+        errors.append("`BotPlugin(name=...)` 必须使用静态字符串常量声明插件名。")
+    elif name and declared_plugin_name != name:
         errors.append(f"`BotPlugin(name='{declared_plugin_name}')` 与参数 name='{name}' 不一致。")
 
     existing_tools: set[str] = set()
@@ -216,23 +225,32 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
 
     seen_tools: set[str] = set()
 
+    def _is_allowed_import(mod_name: str) -> bool:
+        cleaned = (mod_name or "").strip()
+        if not cleaned:
+            return False
+        if cleaned in _ALLOWED_INTERNAL_MODULES:
+            return True
+        if cleaned == "urllib.parse":
+            return True
+        if cleaned.startswith("urllib."):
+            return False
+        root = cleaned.split(".", 1)[0]
+        return root in _ALLOWED_STDLIB_IMPORTS
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                if root in _FORBIDDEN_IMPORTS:
-                    errors.append(f"安全限制：禁止导入模块 `{alias.name}`（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
+                if not _is_allowed_import(alias.name):
+                    errors.append(f"安全限制：不允许导入模块 `{alias.name}`（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
         elif isinstance(node, ast.ImportFrom):
-            mod = (node.module or "").split(".", 1)[0]
-            if mod in _FORBIDDEN_IMPORTS:
-                errors.append(f"安全限制：禁止从模块 `{node.module}` 导入（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
-                errors.append(f"安全限制：禁止调用 `{node.func.id}()`（第 {node.lineno} 行）。")
-            elif isinstance(node.func, ast.Attribute) and node.func.attr in _FORBIDDEN_ATTRS:
-                errors.append(f"安全限制：禁止访问危险属性 `.{node.func.attr}`（第 {node.lineno} 行）。")
-        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_ATTRS:
-            errors.append(f"安全限制：禁止访问危险属性 `.{node.attr}`（第 {node.lineno} 行）。")
+            mod = (node.module or "").strip()
+            if node.level or not _is_allowed_import(mod):
+                errors.append(f"安全限制：不允许从模块 `{mod}` 导入（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
+            errors.append(f"安全限制：禁止引用或调用受限内建 `{node.id}`（第 {node.lineno} 行）。")
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in _SAFE_DUNDER_ATTRS:
+            errors.append(f"安全限制：禁止访问危险双下划线属性 `.{node.attr}`（第 {node.lineno} 行）。")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
                 dec_call = dec if isinstance(dec, ast.Call) else None

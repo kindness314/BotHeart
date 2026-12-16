@@ -1010,9 +1010,26 @@ class DB:
                 try:
                     return await op(self.conn, True)
                 except sqlite3.OperationalError as exc:
+                    if self.conn.in_transaction:
+                        await _finish_sqlite_operation(self.conn.rollback())
                     if not self._is_locked_error(exc) or attempt >= len(_WRITE_RETRY_DELAYS):
                         raise
                     await asyncio.sleep(_WRITE_RETRY_DELAYS[attempt])
+                except BaseException:
+                    if self.conn.in_transaction:
+                        await _finish_sqlite_operation(self.conn.rollback())
+                    raise
+
+    async def execute_schema(self, script: str) -> None:
+        """在写锁保护下执行 DDL 脚本，避免 executescript 隐式 COMMIT 与并发写竞态（R9-13）。"""
+        tx = self._transaction_connection()
+        if tx is not None:
+            await tx.executescript(script)
+            return
+        async with self._write_lock:
+            if self.conn.in_transaction:
+                await _finish_sqlite_operation(self.conn.rollback())
+            await self.conn.executescript(script)
 
     async def execute(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回 lastrowid。"""

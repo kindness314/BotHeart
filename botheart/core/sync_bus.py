@@ -42,9 +42,19 @@ class SyncBus:
     def __init__(self, *, max_subscribers: int = 64, queue_size: int = 64) -> None:
         self._revisions: dict[str, int] = {}
         self._updated_at: dict[str, int] = {}
+        self._resource_locks: dict[str, asyncio.Lock] = {}
         self._subscribers: set[asyncio.Queue[ResourceChangeEvent]] = set()
         self._max_subscribers = max(4, int(max_subscribers))
         self._queue_size = max(8, int(queue_size))
+
+    def resource_lock(self, resource: str) -> asyncio.Lock:
+        """按资源键返回串行锁，防止 expected_revision 检查与 bump 之间的并发覆盖（R6-07）。"""
+        key = str(resource)
+        lock = self._resource_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._resource_locks[key] = lock
+        return lock
 
     def get_revision(self, resource: str) -> int:
         return self._revisions.get(str(resource), 0)
@@ -108,6 +118,7 @@ class SyncBus:
     def reset(self) -> None:
         self._revisions.clear()
         self._updated_at.clear()
+        self._resource_locks.clear()
         self._subscribers.clear()
 
 

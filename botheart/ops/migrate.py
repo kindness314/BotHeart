@@ -381,7 +381,15 @@ def import_bundle(
 
         data_dst = target / "data"
         data_dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(stage / "databases" / "botheart.sqlite3", data_dst / "botheart.db")
+        db_dst = data_dst / "botheart.db"
+        # 覆盖恢复前必须清理旧 WAL/SHM/Journal，防止 SQLite 把旧帧重放到新恢复的库造成损坏（R9-05）
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = data_dst / f"botheart.db{suffix}"
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink(missing_ok=True)
+        tmp_db = data_dst / f".botheart.db.import.{os.getpid()}.tmp"
+        shutil.copy2(stage / "databases" / "botheart.sqlite3", tmp_db)
+        os.replace(tmp_db, db_dst)
 
         if (stage / "state" / "nodes.json").is_file():
             shutil.copy2(stage / "state" / "nodes.json", data_dst / "nodes.json")

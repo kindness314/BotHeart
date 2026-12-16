@@ -22,8 +22,10 @@ import hashlib
 import hmac
 import json
 import mimetypes
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
@@ -39,17 +41,48 @@ _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def _console_cookie_value(admin_token: str) -> str:
-    return hmac.new(admin_token.encode("utf-8"), b"botheart:ext-console:v1", hashlib.sha256).hexdigest()
+def _deps_admin_token(deps: Any) -> str:
+    return str(getattr(getattr(deps, "settings", None), "admin_token", "") or "").strip()
 
 
-def _console_authorized(scope: dict[str, Any], cookies: dict[str, str], admin_token: str) -> bool:
-    if panel_authorized(scope, admin_token):
-        return True
+def _console_cookie_value(admin_token: str, ext_id: str, exp: int) -> str:
+    payload = f"botheart:ext-console:v2:{ext_id}:{exp}".encode("utf-8")
+    sig = hmac.new(admin_token.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _console_authorized(scope: dict[str, Any], cookies: dict[str, str], admin_token: str, ext_id: str) -> bool:
     if not admin_token:
         return False
+    if panel_authorized(scope, admin_token):
+        return True
     offered = cookies.get(_CONSOLE_COOKIE, "")
-    return bool(offered and hmac.compare_digest(offered, _console_cookie_value(admin_token)))
+    if not offered or "." not in offered:
+        return False
+    exp_str, sig = offered.split(".", 1)
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    expected = _console_cookie_value(admin_token, ext_id, exp).split(".", 1)[1]
+    return bool(sig and hmac.compare_digest(sig, expected))
+
+
+def _ws_same_origin(ws: WebSocket) -> bool:
+    origin = (ws.headers.get("origin") or "").strip().lower()
+    if not origin:
+        return True
+    if origin == "null":
+        return False
+    host = (ws.headers.get("host") or "").strip().lower()
+    if not host:
+        return False
+    parsed = urlsplit(origin)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return (parsed.netloc or "").lower() == host
 
 
 async def _parse_optional_json_dict(request: Request) -> dict[str, Any]:
@@ -178,25 +211,26 @@ def register_extension_routes(
             exp_rev = exp_raw
 
         res_key = f"extension:{spec.id}:state"
-        try:
-            sbus.check_expected_revision(res_key, exp_rev)
-        except RevisionConflictError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"message": str(exc), "resource": exc.resource, "current_revision": exc.current},
-            ) from None
+        async with sbus.resource_lock(res_key):
+            try:
+                sbus.check_expected_revision(res_key, exp_rev)
+            except RevisionConflictError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"message": str(exc), "resource": exc.resource, "current_revision": exc.current},
+                ) from None
 
-        db = getattr(deps, "db", None)
-        owner_device = {"platform": "web", "account": "owner", "id": "web-owner"}
-        result = await spec.run_action_fn(db, owner_device, _resolve_web_owner_channel(deps), action_id, payload)
-        if not isinstance(result, dict) or "ok" not in result:
-            raise HTTPException(status_code=502, detail="扩展动作响应缺少结果标志")
-        ev = sbus.bump(res_key, actor="web")
-        return {
-            "ok": bool(result["ok"]),
-            "message": str(result.get("message") or ""),
-            "revision": ev.revision,
-        }
+            db = getattr(deps, "db", None)
+            owner_device = {"platform": "web", "account": "owner", "id": "web-owner"}
+            result = await spec.run_action_fn(db, owner_device, _resolve_web_owner_channel(deps), action_id, payload)
+            if not isinstance(result, dict) or "ok" not in result:
+                raise HTTPException(status_code=502, detail="扩展动作响应缺少结果标志")
+            ev = sbus.bump(res_key, actor="web")
+            return {
+                "ok": bool(result["ok"]),
+                "message": str(result.get("message") or ""),
+                "revision": ev.revision,
+            }
 
     @api.get("/extensions/{ext_id}/settings", dependencies=[Depends(require_owner)])
     async def get_extension_settings(ext_id: str, response: Response) -> dict[str, Any]:
@@ -226,32 +260,39 @@ def register_extension_routes(
                 raise HTTPException(status_code=400, detail="expected_revision 必须为整数")
             exp_rev = exp_raw
         res_key = f"extension:{spec.ext_id}:settings"
-        try:
-            sbus.check_expected_revision(res_key, exp_rev)
-        except RevisionConflictError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"message": str(exc), "resource": exc.resource, "current_revision": exc.current},
-            ) from None
-        values = body.get("values") if isinstance(body.get("values"), dict) else body
-        saved = await spec.save_fn(deps, values)
-        ev = sbus.bump(res_key, actor="web")
-        sbus.bump(f"extension:{spec.ext_id}:state", actor="web")
-        return {"ok": True, "values": saved if isinstance(saved, dict) else {}, "revision": ev.revision}
+        async with sbus.resource_lock(res_key):
+            try:
+                sbus.check_expected_revision(res_key, exp_rev)
+            except RevisionConflictError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"message": str(exc), "resource": exc.resource, "current_revision": exc.current},
+                ) from None
+            values = body.get("values") if isinstance(body.get("values"), dict) else body
+            saved = await spec.save_fn(deps, values)
+            ev = sbus.bump(res_key, actor="web")
+            sbus.bump(f"extension:{spec.ext_id}:state", actor="web")
+            return {"ok": True, "values": saved if isinstance(saved, dict) else {}, "revision": ev.revision}
 
     @api.get("/sync/events", dependencies=[Depends(require_owner)])
     async def stream_sync_events(request: Request) -> StreamingResponse:
         """轻量 SSE 状态变更失效流（仅发送资源名与版本号，由客户端按需拉取最新快照）。"""
-        try:
-            q = sbus.subscribe()
-        except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from None
+        if sbus.subscriber_count() >= sbus._max_subscribers:
+            raise HTTPException(status_code=503, detail="实时同步连接数已达上限")
 
         async def _gen():
+            try:
+                q = sbus.subscribe()
+            except RuntimeError:
+                yield "event: error\ndata: {\"detail\":\"实时同步连接数已达上限\"}\n\n"
+                return
             try:
                 yield "event: ready\ndata: {\"ok\":true}\n\n"
                 while True:
                     if await request.is_disconnected():
+                        break
+                    admin_tok = _deps_admin_token(deps)
+                    if not admin_tok or not panel_authorized(request.scope, admin_tok):
                         break
                     try:
                         ev = await asyncio.wait_for(q.get(), timeout=25.0)
@@ -306,15 +347,16 @@ def register_extension_routes(
             raise HTTPException(status_code=502, detail="扩展控制台会话响应无效")
         if data.get("external") and data.get("url"):
             return {"ok": True, "url": str(data["url"]), "external": True}
-        admin_tok = (getattr(deps.settings, "admin_token", "") or getattr(settings, "admin_token", "") or "").strip()
+        admin_tok = _deps_admin_token(deps)
         if admin_tok:
             secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+            exp = int(time.time()) + 1800
             response.set_cookie(
                 key=_CONSOLE_COOKIE,
-                value=_console_cookie_value(admin_tok),
+                value=_console_cookie_value(admin_tok, console.id, exp),
                 max_age=1800,
                 httponly=True,
-                samesite="lax",
+                samesite="strict",
                 secure=secure,
                 path=f"/ext-console/{console.id}",
             )
@@ -330,8 +372,8 @@ def register_extension_routes(
         if spec is None:
             raise HTTPException(status_code=404, detail="扩展接口不存在")
         if spec.auth == "owner":
-            admin_tok = (getattr(deps.settings, "admin_token", "") or getattr(settings, "admin_token", "") or "").strip()
-            if not panel_authorized(request.scope, admin_tok):
+            admin_tok = _deps_admin_token(deps)
+            if not admin_tok or not panel_authorized(request.scope, admin_tok):
                 raise HTTPException(status_code=401, detail="需要管理员认证")
         res = await spec.handler(request, deps)
         if request.method in _WRITE_METHODS:
@@ -344,8 +386,8 @@ def register_extension_routes(
     @router.api_route("/ext-console/{ext_id}", methods=["GET"])
     @router.api_route("/ext-console/{ext_id}/{subpath:path}", methods=_METHODS)
     async def proxy_extension_console_http(ext_id: str, request: Request, subpath: str = "") -> Response:
-        admin_tok = (getattr(deps.settings, "admin_token", "") or getattr(settings, "admin_token", "") or "").strip()
-        if not _console_authorized(request.scope, request.cookies, admin_tok):
+        admin_tok = _deps_admin_token(deps)
+        if not _console_authorized(request.scope, request.cookies, admin_tok, ext_id):
             raise HTTPException(status_code=401, detail="需要控制台会话认证")
         console = reg.get_console(ext_id)
         if console is None or console.proxy_http_fn is None:
@@ -354,8 +396,8 @@ def register_extension_routes(
 
     @router.websocket("/ext-console/{ext_id}/{subpath:path}")
     async def proxy_extension_console_ws(ext_id: str, subpath: str, ws: WebSocket) -> None:
-        admin_tok = (getattr(deps.settings, "admin_token", "") or getattr(settings, "admin_token", "") or "").strip()
-        if not _console_authorized(ws.scope, ws.cookies, admin_tok):
+        admin_tok = _deps_admin_token(deps)
+        if not _ws_same_origin(ws) or not _console_authorized(ws.scope, ws.cookies, admin_tok, ext_id):
             await ws.close(code=1008)
             return
         console = reg.get_console(ext_id)

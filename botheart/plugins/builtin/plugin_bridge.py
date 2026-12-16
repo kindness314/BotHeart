@@ -156,6 +156,20 @@ async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -
             "ok": False,
             "error": f"安全限制：命令 /{cmd.name} 涉及审批、配对、私密邮箱或外部授权，禁止代理执行。",
         }, ensure_ascii=False)
+    # 校验插件来源层级，防止借免审批桥接绕过外部插件/非拥有者私聊用户插件审批（R7-04）
+    source = getattr(loader, "_paths", {}).get(plugin_name)
+    if source is not None:
+        mod_name, _src_path = source
+        is_builtin = mod_name.startswith("botheart.plugins.builtin.")
+        is_user_plugin = mod_name.startswith("botheart_user_plugins.")
+        is_owner_priv = (msg.channel.channel_type == ChannelType.PRIVATE) and await ctx.is_owner(msg)
+        if not is_builtin and not (is_user_plugin and is_owner_priv):
+            msg_err = f"安全限制：外部插件或非拥有者私聊中的用户插件命令 /{cmd.name} 禁止免审批代理执行。"
+            return json.dumps({
+                "ok": False,
+                "error": msg_err,
+                "output": msg_err,
+            }, ensure_ascii=False)
     if cmd.permission == "owner" and msg.channel.channel_type != ChannelType.PRIVATE:
         return json.dumps({
             "ok": False,

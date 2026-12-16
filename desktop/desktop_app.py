@@ -51,9 +51,10 @@ def remote_ready(api_url: str) -> bool:
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(api_url.rstrip("/") + "/api/status", timeout=10) as response:
-            return response.status < 500
+            return response.status == 200
     except urllib.error.HTTPError as exc:
-        return 400 <= exc.code < 500
+        # 仅接受 401/403（旧中心要求鉴权），严禁接受 404 放行任意第三方服务（R6-03）
+        return exc.code in (401, 403)
     except (OSError, ValueError):
         return False
 
@@ -359,11 +360,12 @@ def main() -> int:
     try:
         if api_url:
             target_url = api_url
-            token = os.environ.pop("BOTHEART_API_TOKEN", "").strip() or read_token()
+            # 远端模式严禁回退读取本机 admin_token 发往远端服务器（R6-03）
+            token = os.environ.pop("BOTHEART_API_TOKEN", "").strip()
             server_first = True
         elif direct_url:
             target_url = direct_url
-            token = os.environ.pop("BOTHEART_API_TOKEN", "").strip() or read_token()
+            token = os.environ.pop("BOTHEART_API_TOKEN", "").strip()
             server_first = True
         else:
             ok, hint = ensure_backend()

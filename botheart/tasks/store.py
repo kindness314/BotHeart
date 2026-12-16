@@ -116,7 +116,10 @@ class TaskStore:
         self._write_lock = asyncio.Lock()
 
     async def init(self) -> None:
-        await self.db.conn.executescript(_SCHEMA)
+        if hasattr(self.db, "execute_schema"):
+            await self.db.execute_schema(_SCHEMA)
+        else:
+            await self.db.conn.executescript(_SCHEMA)
         await self.db.conn.commit()
 
     async def write_board(self) -> Path | None:
@@ -184,15 +187,19 @@ class TaskStore:
             params.append(STATUS_CANCELLED)
         if visible_for is not None:
             channel_key, person_id = visible_for
-            sub = ["COALESCE(source_channel,'') NOT LIKE '%:private:%'"]
-            if channel_key:
-                sub.append("source_channel=?")
-                params.append(channel_key)
-            if person_id:
-                sub.append("(COALESCE(assignee_person_id,'')<>'' AND assignee_person_id=?)")
-                sub.append("(COALESCE(created_by,'')<>'' AND created_by=?)")
-                params.extend([person_id, person_id])
-            clauses.append("(" + " OR ".join(sub) + ")")
+            if ":group:" in (channel_key or ""):
+                # 群聊视角严禁透出任何 :private: 私聊任务（即便由本人创建或认领，R9-08）
+                clauses.append("COALESCE(source_channel,'') NOT LIKE '%:private:%'")
+            else:
+                sub = ["COALESCE(source_channel,'') NOT LIKE '%:private:%'"]
+                if channel_key:
+                    sub.append("source_channel=?")
+                    params.append(channel_key)
+                if person_id:
+                    sub.append("(COALESCE(assignee_person_id,'')<>'' AND assignee_person_id=?)")
+                    sub.append("(COALESCE(created_by,'')<>'' AND created_by=?)")
+                    params.extend([person_id, person_id])
+                clauses.append("(" + " OR ".join(sub) + ")")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 

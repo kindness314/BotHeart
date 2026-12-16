@@ -201,13 +201,30 @@ def _read_text(data: bytes, result: _Extraction) -> None:
 
 
 def _check_office_archive(data: bytes) -> None:
+    """按实际解压字节流校验 Office ZIP 包，防伪造 ZipInfo.file_size 的 ZIP 炸弹 OOM（R8-01）。"""
+    max_total = 64 * 1024 * 1024
+    max_entry = 16 * 1024 * 1024
     with ZipFile(BytesIO(data)) as package:
         entries = package.infolist()
-        if (len(entries) > 1500 or sum(entry.file_size for entry in entries) > 64 * 1024 * 1024
-                or any(entry.file_size > 16 * 1024 * 1024 for entry in entries)):
+        if (len(entries) > 1500 or sum(entry.file_size for entry in entries) > max_total
+                or any(entry.file_size > max_entry for entry in entries)):
             raise ValueError('Office 文件解压后的大小或条目数超出读取限制。')
         if any(entry.flag_bits & 1 for entry in entries):
             raise ValueError('Office 文件受密码保护。')
+        actual_total = 0
+        for entry in entries:
+            if entry.is_dir():
+                continue
+            entry_bytes = 0
+            with package.open(entry, 'r') as stream:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    actual_total += len(chunk)
+                    if entry_bytes > max_entry or actual_total > max_total:
+                        raise ValueError('Office 文件实际解压体积超出安全限制。')
 
 
 def _local_name(tag: str) -> str:

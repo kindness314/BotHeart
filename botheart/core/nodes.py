@@ -23,7 +23,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 
@@ -390,6 +390,55 @@ class _ReverseWsSession:
             await self.ws.close(code=1000)
 
 
+_ALLOWED_DIRECT_TOKEN_ENV_PREFIXES = ("BOTHEART_NODE_", "BOTHEART_AGENTMETER_", "BOTHEART_EXT_")
+
+
+def _validate_direct_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parts = urlsplit(cleaned)
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("direct_url 禁止包含凭据、查询参数或片段")
+    if parts.path and parts.path != "/":
+        raise ValueError("direct_url 仅允许填写协议与主机端口，禁止带路径")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError("direct_url 缺少合法主机名")
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    is_ts = host.endswith(".ts.net") and len(host) > len(".ts.net")
+    if parts.scheme == "https":
+        return cleaned
+    if parts.scheme == "http" and (is_loopback or is_ts):
+        return cleaned
+    raise ValueError("direct_url 仅允许 https://、回环地址或 *.ts.net Tailscale 内网地址")
+
+
+def _validate_direct_token_env(raw_env: str) -> str:
+    env_name = (raw_env or "").strip()
+    if not env_name:
+        return ""
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", env_name):
+        raise ValueError("direct_token_env 格式无效")
+    if not any(env_name.startswith(prefix) for prefix in _ALLOWED_DIRECT_TOKEN_ENV_PREFIXES):
+        raise ValueError(
+            "direct_token_env 仅允许使用受控前缀（BOTHEART_NODE_ / BOTHEART_AGENTMETER_ / BOTHEART_EXT_），防止读取核心敏感凭据"
+        )
+    return env_name
+
+
+def _validate_unix_socket(raw_sock: str) -> str:
+    sock = (raw_sock or "").strip()
+    if not sock:
+        return ""
+    if ".." in Path(sock).parts or not os.path.isabs(sock):
+        raise ValueError("unix_socket 必须是无路径穿越的绝对路径")
+    allowed_roots = ("/run/", "/tmp/", "/var/run/", "/app/data/")
+    if not any(sock.startswith(r) for r in allowed_roots):
+        raise ValueError("unix_socket 必须位于受控运行目录（/run、/tmp、/var/run 或 /app/data）内")
+    return sock
+
+
 class NodeHub:
     """BotHeart 中心分支节点注册与双模调度中枢。"""
 
@@ -458,25 +507,36 @@ class NodeHub:
     ) -> tuple[NodeRecord, str]:
         """注册或更新节点并签发一次性独立节点令牌（仅此次返回明文，存储仅留 SHA-256）。"""
         nid = validate_node_id(node_id)
+        cleaned_direct_url = ""
         if transport_mode == "direct" and direct_url:
-            if not (direct_url.startswith("https://") or direct_url.startswith("http://127.0.0.1") or direct_url.startswith("http://localhost") or ".ts.net" in direct_url):
-                raise ValueError("direct_url 仅允许 https://、回环地址或 Tailscale 内网地址")
+            cleaned_direct_url = _validate_direct_url(direct_url)
+        elif direct_url:
+            cleaned_direct_url = _validate_direct_url(direct_url)
+        cleaned_sock = _validate_unix_socket(unix_socket) if unix_socket else ""
+        cleaned_token_env = _validate_direct_token_env(direct_token_env) if direct_token_env else ""
         token = "bhn_" + secrets.token_urlsafe(32)
         rec = NodeRecord(
             node_id=nid,
             title=(title or nid).strip(),
             trust_tier=trust_tier,
             transport_mode=transport_mode,
-            direct_url=direct_url.strip().rstrip("/"),
-            unix_socket=unix_socket.strip(),
+            direct_url=cleaned_direct_url,
+            unix_socket=cleaned_sock,
             direct_host_header=direct_host_header.strip(),
-            direct_token_env=direct_token_env.strip(),
+            direct_token_env=cleaned_token_env,
             allowed_services=dict(allowed_services or {}),
             token_hash=_hash_token(token),
             enabled=True,
         )
         self._nodes[nid] = rec
         self._persist()
+        old = self._sessions.pop(nid, None)
+        if old is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(old.close("node_reregistered"))
+            except RuntimeError:
+                pass
         sync_bus.bump("extension:nodes:state", actor="node_hub")
         return rec, token
 
@@ -524,8 +584,14 @@ class NodeHub:
         instance_id: str,
         agent_version: str,
         services_raw: list[dict[str, Any]],
+        token: str = "",
     ) -> _ReverseWsSession:
-        """接管新 WS 会话：递增 generation 并立刻驱逐旧会话，彻底防止休眠唤醒双会话串台。"""
+        """接管新 WS 会话：复验节点与令牌未在握手窗口内被删/轮换，递增 generation 并驱逐旧会话（R6-06）。"""
+        current = self._nodes.get(rec.node_id)
+        if current is None or not current.enabled:
+            raise PermissionError(f"节点 {rec.node_id} 已停用或被删除")
+        if token and not hmac.compare_digest(current.token_hash, _hash_token(token)):
+            raise PermissionError(f"节点 {rec.node_id} 令牌已在握手期间轮换")
         declared: dict[str, list[NodeRouteRule]] = {}
         for svc in services_raw:
             if not isinstance(svc, dict):
@@ -689,6 +755,8 @@ class NodeHub:
             sess = self._sessions.get(nid)
             if sess is None or sess._closed:
                 raise NodeCallError("NODE_OFFLINE", f"节点 {nid} 反向隧道当前离线")
+            if sess.last_heartbeat_at > 0 and (time.time() - sess.last_heartbeat_at) > 75.0:
+                raise NodeCallError("NODE_OFFLINE", f"节点 {nid} 心跳已超时，判定离线")
             route = self._resolve_authorized_route(rec, sid, m, clean_path, sess)
             return await sess.dispatch_http(
                 service=sid,
