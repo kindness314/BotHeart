@@ -224,3 +224,52 @@ async def test_rt2_qqbot_5th_attachment_never_stores_unvalidated_url():
     for seg in segs:
         assert "evil.example.com" not in seg.data.get("url", "")
         assert "attachment_context" in seg.data
+
+
+# ---------------- Wave RT-3: Final Convergence Regression Tests ----------------
+
+
+def test_rt3_ast_sandbox_blocks_dotted_imports_dataclasses_inspect_and_forward_ref_eval():
+    from botheart.plugins.builtin.plugin_studio import validate_plugin_code
+
+    payloads = [
+        "import botheart.plugins.base\n",
+        "import botheart.plugins.base as b\n",
+        "import urllib.parse\n",
+        "import dataclasses\ndef f():\n    return dataclasses.inspect\n",
+        "from dataclasses import inspect\n",
+        "import typing\ndef f():\n    return typing.evaluate_forward_ref\n",
+        "from typing import evaluate_forward_ref\n",
+        "def f(r):\n    return r.evaluate()\n",
+    ]
+    for code in payloads:
+        res = validate_plugin_code("demo", code)
+        assert not res["ok"], f"Expected AST validator to reject:\n{code}"
+        assert res["errors"]
+
+
+def test_rt3_onebot11_require_cdn_rejects_public_ip_literals():
+    from botheart.adapters.onebot11.adapter import _sanitize_onebot_image_ref
+
+    assert _sanitize_onebot_image_ref("http://1.1.1.1/redir", require_cdn=True) == ""
+    assert _sanitize_onebot_image_ref("https://[2606:4700:4700::1111]/redir", require_cdn=True) == ""
+    assert _sanitize_onebot_image_ref("https://gchat.qpic.cn/pic.png", require_cdn=True) != ""
+
+
+def test_rt3_sqlite_backup_require_manifest_rejects_empty_sha256(tmp_path):
+    import json
+    import sqlite3
+    from botheart.ops.sqlite_backup import create_verified_backup, manifest_path_for, verify_sqlite_backup
+
+    src = tmp_path / "src.db"
+    with sqlite3.connect(src) as conn:
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        conn.commit()
+    receipt = create_verified_backup(src, tmp_path / "backups", filename="bak.sqlite3")
+    from pathlib import Path
+    bp = Path(receipt.backup_file)
+    mpath = manifest_path_for(bp)
+    mpath.write_text(json.dumps({"sha256": ""}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        verify_sqlite_backup(bp, require_manifest=True)
+

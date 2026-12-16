@@ -8,6 +8,7 @@
 #   {{UPSTREAM_ADDR}} 例: 127.0.0.1:8080
 
 global
+    expose-experimental-directives
     maxconn 256
     ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
 
@@ -42,8 +43,8 @@ frontend botheart_tls_in
     http-request set-header X-Real-IP %[src]
     option forwardfor
 
-    # 基础单 IP 速率保护（10s 窗口最多 120 次请求）+ 配对端点独立速率保护（60s 最多 5 次）
-    stick-table type ipv6 size 10k expire 60s store http_req_rate(10s),gpc0_rate(60s)
+    # 基础单 IP 速率保护（10s 窗口最多 120 次请求）+ 配对端点独立速率保护（60s 最多 5 次，必须存储 gpc0 才能生效）
+    stick-table type ipv6 size 10k expire 60s store http_req_rate(10s),gpc0,gpc0_rate(60s)
     http-request track-sc0 src
     http-request deny deny_status 429 if { sc_http_req_rate(0) gt 120 }
     http-request sc-inc-gpc0(0) if is_pair

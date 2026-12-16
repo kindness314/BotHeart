@@ -209,24 +209,41 @@ class PluginLoader:
             log.error("拒绝加载用户插件 %s（%s）：命令名/别名 '/%s' 与已加载插件冲突", plugin.name, path, dup_cmd)
             sys.modules.pop(import_name, None)
             return
+        registered_name = plugin.name
         # 首次登记 plugin_state（默认启用）
         await self.db.execute(
             "INSERT OR IGNORE INTO plugin_state(plugin, enabled) VALUES(?, 1)",
-            (plugin.name,),
+            (registered_name,),
         )
-        enabled = await self._is_enabled(plugin.name)
+        enabled = await self._is_enabled(registered_name)
         if is_builtin:
-            self._builtin_names.add(plugin.name)
+            self._builtin_names.add(registered_name)
         if is_builtin or is_extra_ext:
-            self._trusted_extension_plugins.add(plugin.name)
-        self._plugins[plugin.name] = plugin
-        self._modules[plugin.name] = module
-        self._paths[plugin.name] = (import_name, path)
-        self._enabled[plugin.name] = enabled
+            self._trusted_extension_plugins.add(registered_name)
+        self._modules[registered_name] = module
+        self._paths[registered_name] = (import_name, path)
+        self._enabled[registered_name] = enabled
         if enabled and not await self._setup_plugin(plugin):
+            self._modules.pop(registered_name, None)
+            self._paths.pop(registered_name, None)
+            self._enabled.pop(registered_name, None)
             return
-        await self._emit(EVENT_PLUGIN_LOADED, plugin.name)
-        log.info("插件已加载: %s v%s（启用=%s）", plugin.name, plugin.version, enabled)
+        if not is_builtin and (
+            plugin.name != registered_name
+            or self._conflicting_tool_name(plugin, ignore_plugin=registered_name)
+            or self._conflicting_command_name(plugin, ignore_plugin=registered_name)
+        ):
+            log.error("拒绝加载插件 %s：setup 阶段存在非法命名或工具/命令冲突", registered_name)
+            if enabled:
+                await self._teardown_plugin(plugin)
+            self._modules.pop(registered_name, None)
+            self._paths.pop(registered_name, None)
+            self._enabled.pop(registered_name, None)
+            sys.modules.pop(import_name, None)
+            return
+        self._plugins[registered_name] = plugin
+        await self._emit(EVENT_PLUGIN_LOADED, registered_name)
+        log.info("插件已加载: %s v%s（启用=%s）", registered_name, plugin.version, enabled)
 
     async def _setup_plugin(self, plugin: BotPlugin) -> bool:
         mod = self._modules.get(plugin.name)
@@ -356,6 +373,19 @@ class PluginLoader:
             if raise_on_setup_error:
                 raise RuntimeError(f"插件初始化失败: {err}")
             return
+        if name not in self._builtin_names and (
+            new_plugin.name != name
+            or self._conflicting_tool_name(new_plugin, ignore_plugin=name)
+            or self._conflicting_command_name(new_plugin, ignore_plugin=name)
+        ):
+            if enabled:
+                await self._teardown_plugin(new_plugin)
+            self._plugins[name] = old_plugin
+            self._modules[name] = old_module
+            sys.modules[import_name] = old_module
+            if enabled and not had_setup_error:
+                await self._setup_plugin(old_plugin)
+            raise ValueError(f"插件 {name} 重载 setup 阶段存在非法命名或工具/命令冲突")
         self._plugins[name] = new_plugin
         await self._emit(EVENT_PLUGIN_LOADED, name)
         log.info("插件已重载: %s", name)

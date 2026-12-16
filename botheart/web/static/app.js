@@ -5331,14 +5331,18 @@ function hideLogin() {
 }
 
 document.addEventListener("bh:desktop-mode", () => {
-  token = "";
-  try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
+  try {
+    const persisted = localStorage.getItem(TOKEN_KEY) || "";
+    if (persisted && token === persisted) token = "";
+    localStorage.removeItem(TOKEN_KEY);
+  } catch (_) {}
 });
 
 $("#btnLoginOk").addEventListener("click", () => {
   const t = $("#loginToken").value.trim();
   const isDesktop = Boolean(window.__BH_DESKTOP_MODE__ || (window.pywebview && window.pywebview.api));
-  token = isDesktop ? "" : t;
+  // 桌面端允许未绑定设备在会话内存内手动输入令牌认证，但绝不明文落盘到 localStorage（已绑定设备由 PanelProxy 强制覆盖 Authorization）
+  token = t;
   if (!isDesktop) {
     if (t) localStorage.setItem(TOKEN_KEY, t);
     else localStorage.removeItem(TOKEN_KEY);

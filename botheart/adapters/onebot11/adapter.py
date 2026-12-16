@@ -74,16 +74,16 @@ def _sanitize_onebot_image_ref(raw: str, *, require_cdn: bool = False) -> str:
         host = (parsed.hostname or "").strip().lower()
         if not host or host in ("localhost", "0.0.0.0") or host.endswith((".local", ".internal")):
             return ""
-        # 拦截纯整数、八进制、十六进制及点分非标准 IP 字面量
+        # 拦截纯整数、八进制、十六进制及点分非标准 IP 字面量；require_cdn=True 时禁止任意 IP 字面量绕过 CDN 白名单
         if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9a-fx]+))*", host):
             try:
                 ipaddress.ip_address(host)
             except ValueError:
                 return ""
-            return val if _is_public_ip(host) else ""
+            return val if (not require_cdn and _is_public_ip(host)) else ""
         try:
             ipaddress.ip_address(host.split("%", 1)[0])
-            return val if _is_public_ip(host) else ""
+            return val if (not require_cdn and _is_public_ip(host)) else ""
         except ValueError:
             pass
         if not require_cdn:

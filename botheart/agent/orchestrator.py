@@ -3581,24 +3581,32 @@ class AgentOrchestrator:
         rows: list[dict] = []
         is_owner_private = False
         try:
-            if person_id and person_id != "global":
-                rows = await self.db.query(
-                    "SELECT platform, external_id, is_owner FROM bindings WHERE person_id=?",
-                    (person_id,),
-                )
-                is_owner_private = any(bool(r.get("is_owner")) for r in rows)
-            if not is_owner_private and msg.platform == Platform.COMPANION and msg.paired_qq is not None:
-                # 复用 PluginLoader._is_owner 精确校验伴侣设备授权状态与配对 QQ 的 owner 身份
+            if msg.platform == Platform.COMPANION:
+                # 伴侣端必须实时复核设备未被撤销且配对 QQ 具拥有者身份，绝不能绕过直接凭 bindings.person_id 放行
                 if self.plugins is not None and hasattr(self.plugins, "_is_owner"):
                     is_owner_private = await self.plugins._is_owner(msg)
                 else:
-                    is_owner_private = settings.matches_owner(msg.paired_qq.platform.value, msg.paired_qq.channel_id)
-            if not is_owner_private and msg.platform == Platform.CONSOLE:
-                rows = await self.db.query(
-                    "SELECT platform, external_id, is_owner FROM bindings "
-                    "WHERE is_owner=1 OR person_id IN (SELECT person_id FROM bindings WHERE is_owner=1)"
-                )
-                is_owner_private = bool(rows)
+                    is_owner_private = False
+                if not is_owner_private:
+                    return False, [], current_key
+                if person_id and person_id != "global":
+                    rows = await self.db.query(
+                        "SELECT platform, external_id, is_owner FROM bindings WHERE person_id=?",
+                        (person_id,),
+                    )
+            else:
+                if person_id and person_id != "global":
+                    rows = await self.db.query(
+                        "SELECT platform, external_id, is_owner FROM bindings WHERE person_id=?",
+                        (person_id,),
+                    )
+                    is_owner_private = any(bool(r.get("is_owner")) for r in rows)
+                if not is_owner_private and msg.platform == Platform.CONSOLE:
+                    rows = await self.db.query(
+                        "SELECT platform, external_id, is_owner FROM bindings "
+                        "WHERE is_owner=1 OR person_id IN (SELECT person_id FROM bindings WHERE is_owner=1)"
+                    )
+                    is_owner_private = bool(rows)
         except Exception:
             log.debug("解析主人跨端通道失败，回退当前通道", exc_info=True)
             return False, [], current_key

@@ -146,9 +146,12 @@ def verify_sqlite_backup(
         exp_clean = str(expected_sha256).strip().lower()
         if not exp_clean or actual_sha.lower() != exp_clean:
             raise RuntimeError(f"备份文件 SHA-256 校验失败：期望 {expected_sha256!r}，实际 {actual_sha}")
-    else:
-        target_sha = manifest_data.get("sha256") if isinstance(manifest_data, dict) else None
-        if target_sha and actual_sha.lower() != str(target_sha).strip().lower():
+    elif require_manifest or manifest_data is not None:
+        raw_sha = manifest_data.get("sha256") if isinstance(manifest_data, dict) else None
+        target_sha = str(raw_sha or "").strip().lower()
+        if len(target_sha) != 64 or any(c not in "0123456789abcdef" for c in target_sha):
+            raise RuntimeError("备份校验清单缺少有效的 64 位 SHA-256 字段")
+        if actual_sha.lower() != target_sha:
             raise RuntimeError(f"备份文件 SHA-256 校验失败：期望 {target_sha}，实际 {actual_sha}")
 
     schema_ver, ic_ok, fk_count = _inspect_sqlite_file(bp)

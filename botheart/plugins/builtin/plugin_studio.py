@@ -47,17 +47,33 @@ _ALLOWED_INTERNAL_SYMBOLS: dict[str, frozenset[str]] = {
     }),
     "botheart.schemas.memory": frozenset({"MemoryEntry", "MemoryKind", "MemoryRecall"}),
 }
+_ALLOWED_STDLIB_SYMBOLS: dict[str, frozenset[str]] = {
+    "dataclasses": frozenset({
+        "dataclass", "field", "fields", "asdict", "astuple", "replace",
+        "is_dataclass", "KW_ONLY", "MISSING",
+    }),
+    "typing": frozenset({
+        "Any", "Callable", "ClassVar", "Dict", "Final", "Generic", "Iterable",
+        "Iterator", "List", "Literal", "Mapping", "MutableMapping", "NamedTuple",
+        "Optional", "Protocol", "Sequence", "Set", "Tuple", "Type", "TypedDict",
+        "TypeVar", "Union", "Annotated", "Self", "Never", "NotRequired", "Required",
+    }),
+}
 _FORBIDDEN_NAMES = frozenset({
     "eval", "exec", "compile", "__import__", "open", "breakpoint", "input",
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "type", "object",
     "__builtins__", "register_extensions", "unregister_extensions",
     "get_type_hints", "get_annotations", "update_wrapper", "wraps",
     "namedtuple", "make_dataclass", "get_guardrails",
+    "inspect", "getattr_static", "getmembers", "getmembers_static",
+    "currentframe", "linecache", "evaluate_forward_ref", "evaluate", "eval_type_backport",
 })
 _FORBIDDEN_MODULE_ATTRS = frozenset({
     "os", "sys", "_os", "_sys", "bltns", "builtins", "subprocess", "importlib",
     "socket", "shutil", "ctypes", "pathlib", "posix", "nt", "ntpath", "posixpath",
     "codecs", "operator", "types", "warnings", "argparse", "gettext", "io",
+    "inspect", "getattr_static", "getmembers", "getmembers_static",
+    "currentframe", "linecache", "evaluate_forward_ref", "evaluate", "eval_type_backport",
     "Formatter", "ForwardRef", "annotationlib",
     "get_type_hints", "get_annotations", "call_evaluate_function", "call_annotate_function",
     "update_wrapper", "wraps", "file_digest", "namedtuple", "make_dataclass", "main",
@@ -269,20 +285,28 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if not _is_allowed_import(alias.name):
-                    errors.append(f"安全限制：不允许导入模块 `{alias.name}`（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
+                aname = (alias.name or "").strip()
+                if aname in _ALLOWED_INTERNAL_MODULES:
+                    errors.append(f"安全限制：内部模块 `{aname}` 仅允许使用 `from {aname} import ...` 导入白名单符号（第 {node.lineno} 行）。")
+                elif not _is_allowed_import(aname):
+                    errors.append(f"安全限制：不允许导入模块 `{aname}`（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
+                elif "." in aname and not alias.asname:
+                    errors.append(f"安全限制：子模块 `{aname}` 必须使用 `from {aname} import ...` 或 `import {aname} as <别名>` 导入，避免暴露父包（第 {node.lineno} 行）。")
         elif isinstance(node, ast.ImportFrom):
             mod = (node.module or "").strip()
             if node.level or not _is_allowed_import(mod):
                 errors.append(f"安全限制：不允许从模块 `{mod}` 导入（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
             else:
                 internal_allow = _ALLOWED_INTERNAL_SYMBOLS.get(mod)
+                stdlib_allow = _ALLOWED_STDLIB_SYMBOLS.get(mod)
                 for alias in node.names:
                     aname = (alias.name or "").strip()
                     if aname == "*" or aname in _FORBIDDEN_NAMES or aname in _FORBIDDEN_MODULE_ATTRS:
                         errors.append(f"安全限制：不允许从 `{mod}` 导入 `{aname}`（第 {node.lineno} 行）。")
                     elif internal_allow is not None and aname not in internal_allow:
                         errors.append(f"安全限制：不允许从内部模块 `{mod}` 导入未授权符号 `{aname}`（第 {node.lineno} 行）。")
+                    elif stdlib_allow is not None and aname not in stdlib_allow:
+                        errors.append(f"安全限制：不允许从标准库 `{mod}` 导入受限符号 `{aname}`（第 {node.lineno} 行）。")
                     elif mod not in _ALLOWED_INTERNAL_MODULES and aname.startswith("_"):
                         errors.append(f"安全限制：不允许从标准库 `{mod}` 导入内部符号 `{aname}`（第 {node.lineno} 行）。")
         elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
