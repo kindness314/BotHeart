@@ -370,7 +370,7 @@ class PersonProfile:
             else:
                 eid = sid[11:]
                 erow = exp_rows.get(eid)
-                if erow is None or erow.get('person_id') != person_id:
+                if erow is None or erow['actor'] == 'tool' or erow.get('person_id') != person_id:
                     continue
                 if any(is_plugin_source(m) for m in exp_msg_rows.get(eid, [])):
                     continue

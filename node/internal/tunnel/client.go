@@ -189,6 +189,9 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 	if err != nil {
 		return fmt.Errorf("read welcome: %w", err)
 	}
+	if sessCtx.Err() != nil {
+		return nil
+	}
 	_ = conn.SetReadDeadline(time.Time{})
 
 	var welcome protocol.WelcomeMessage
@@ -205,9 +208,14 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 	if readTimeout < 30*time.Second {
 		readTimeout = 30 * time.Second
 	}
+	if sessCtx.Err() != nil {
+		return nil
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 	conn.SetPongHandler(func(string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		if sessCtx.Err() == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		}
 		return nil
 	})
 	maxWorkers := c.cfg.MaxConcurrency
@@ -256,12 +264,17 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 	}()
 
 	for {
+		if sessCtx.Err() != nil {
+			break
+		}
 		_, msgBytes, err := conn.ReadMessage()
 		if err != nil {
 			sessCancel()
 			break
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		if sessCtx.Err() == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		}
 		var env protocol.Envelope
 		if err := json.Unmarshal(msgBytes, &env); err != nil || env.V != protocol.Version {
 			continue

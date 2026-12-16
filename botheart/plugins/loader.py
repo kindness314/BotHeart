@@ -315,6 +315,11 @@ class PluginLoader:
         if dup := self._conflicting_tool_name(new_plugin, ignore_plugin=name):
             sys.modules[import_name] = old_module
             raise ValueError(f"插件 {name} 重载失败：工具名 '{dup}' 冲突")
+        if name not in self._builtin_names and (
+            dup_cmd := self._conflicting_command_name(new_plugin, ignore_plugin=name)
+        ):
+            sys.modules[import_name] = old_module
+            raise ValueError(f"插件 {name} 重载失败：命令名/别名 '/{dup_cmd}' 冲突")
         had_setup_error = name in self._setup_errors
         if enabled and not had_setup_error:
             await self._teardown_plugin(old_plugin)
@@ -384,6 +389,12 @@ class PluginLoader:
             else:
                 sys.modules.pop(import_name, None)
             raise ValueError(f"工具名 '{dup}' 与已加载插件冲突")
+        if dup_cmd := self._conflicting_command_name(plugin, ignore_plugin=plugin.name):
+            if prev_mod is not None:
+                sys.modules[import_name] = prev_mod
+            else:
+                sys.modules.pop(import_name, None)
+            raise ValueError(f"命令名/别名 '/{dup_cmd}' 与已加载插件冲突")
         await self.db.execute(
             "INSERT OR IGNORE INTO plugin_state(plugin, enabled) VALUES(?, 1)",
             (plugin.name,),
@@ -475,6 +486,9 @@ class PluginLoader:
                 unloaded = True
             removed = False
             if remove_file is not None and not remove_file.is_symlink() and remove_file.is_file():
+                user_dir = (settings.data_dir / "plugins").resolve()
+                if remove_file.resolve().parent != user_dir:
+                    raise ValueError(f"非法用户插件删除路径: {remove_file}")
                 remove_file.unlink(missing_ok=True)
                 removed = True
             return (unloaded, removed) if remove_file is not None else unloaded

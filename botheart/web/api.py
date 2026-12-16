@@ -465,7 +465,13 @@ def _resolve_and_validate_probe_url(
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return False, "接口地址缺少有效主机名", ""
-    port = parsed.port or (443 if scheme in {"https", "wss"} else 80)
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        return False, "接口地址端口非法", ""
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        return False, "接口地址端口非法", ""
+    port = raw_port if raw_port is not None else (443 if scheme in {"https", "wss"} else 80)
     if allowed_internal_hosts and host in allowed_internal_hosts:
         return True, "", host
     if allow_loopback and host in {"localhost", "127.0.0.1", "::1"}:
@@ -2789,16 +2795,21 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 await queue.put({"type": kind, "text": content})
 
             async def _producer() -> None:
+                cancelled = False
                 try:
                     reply = await deps.orchestrator.handle_text(text, on_chunk=_on_chunk)
                     await queue.put({"type": "done", "reply": str(reply) if reply else ""})
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
                 except GuardrailBlocked as exc:
                     await queue.put({"type": "error", "detail": str(exc)})
                 except Exception as exc:
                     from botheart.memory.experience import redact_secrets
                     await queue.put({"type": "error", "detail": f"调用失败：{redact_secrets(str(exc))}"})
                 finally:
-                    await queue.put(None)
+                    if not cancelled:
+                        await queue.put(None)
 
             task = asyncio.create_task(_producer())
             try:
@@ -2814,6 +2825,9 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             finally:
                 if not task.done():
                     task.cancel()
+                    while not queue.empty():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            queue.get_nowait()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await task
 

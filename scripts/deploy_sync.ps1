@@ -85,7 +85,7 @@ try {
                 $qRemoteTar = Quote-Sh $remoteTar
                 scp -q -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $tarPath "${CloudHost}:${remoteTar}"
                 if ($LASTEXITCODE -ne 0) { throw "scp cloud tar failed" }
-                $remoteCmd = "set -e; trap ""rm -f $qRemoteTar"" EXIT; tar -xf $qRemoteTar -C $qCloudDir; docker exec -i $qContainer tar -xf - -C /app < $qRemoteTar; docker restart $qContainer >/dev/null"
+                $remoteCmd = "set -e; trap 'rm -f $remoteTar' EXIT; tar -xf $qRemoteTar -C $qCloudDir; docker exec -i $qContainer tar -xf - -C /app < $qRemoteTar; docker restart $qContainer >/dev/null"
                 ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost $remoteCmd
                 if ($LASTEXITCODE -ne 0) { throw "cloud unpack/restart failed" }
             }
@@ -123,7 +123,7 @@ try {
                     $qFRemoteTar = Quote-Sh $fRemoteTar
                     scp -q @sshOpts -- $ftPath "${FedoraHost}:${fRemoteTar}"
                     if ($LASTEXITCODE -ne 0) { throw "scp fedora tar failed" }
-                    ssh @sshOpts -- $FedoraHost "set -e; trap ""rm -f $qFRemoteTar"" EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
+                    ssh @sshOpts -- $FedoraHost "set -e; trap 'rm -f $fRemoteTar' EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
                     if ($LASTEXITCODE -ne 0) { throw "fedora unpack/restart failed" }
                 }
                 $fRemotePaths = ($fedoraFiles | ForEach-Object { Quote-Sh "$cleanFedoraDir/$_" }) -join " "

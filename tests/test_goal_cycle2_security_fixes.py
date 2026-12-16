@@ -246,3 +246,71 @@ def test_desktop_app_url_validation_hardening():
     assert is_allowed_external_url("https://mybox.tail123.ts.net/a b") is False
     ok, code, _, _ = verify_remote_hub("ftp://127.0.0.1:8080")
     assert ok is False and code == "invalid_url"
+
+
+def test_probe_url_rejects_invalid_and_zero_ports_without_500():
+    from botheart.web.api import _resolve_and_validate_probe_url
+
+    for bad in ("ws://127.0.0.1:99999", "ws://127.0.0.1:0", "ws://127.0.0.1:abc"):
+        ok, err, ip = _resolve_and_validate_probe_url(bad, allowed_schemes={"ws", "wss"}, allow_loopback=True)
+        assert ok is False and "端口" in err and ip == ""
+
+
+def test_plugin_studio_validates_positional_set_and_dynamic_aliases():
+    from botheart.plugins.builtin.plugin_studio import validate_plugin_code
+
+    fake_cmd = SimpleNamespace(name="允许", aliases=("approve",))
+    fake_loader = SimpleNamespace(_plugins={"approval": SimpleNamespace(commands=(fake_cmd,), tools=())})
+
+    code_pos = '''
+from botheart.plugins.base import BotPlugin
+plugin = BotPlugin(name="u_pos", description="d", version="1.0", author="a")
+@plugin.command("foo", ("允许",))
+async def cmd(ctx, msg, args):
+    return "ok"
+'''
+    res1 = validate_plugin_code("u_pos", code_pos, loader=fake_loader)
+    assert res1["ok"] is False and any("冲突" in e for e in res1["errors"])
+
+    code_dyn = '''
+from botheart.plugins.base import BotPlugin
+plugin = BotPlugin(name="u_dyn", description="d", version="1.0", author="a")
+A = ("允许",)
+@plugin.command("foo", aliases=A)
+async def cmd(ctx, msg, args):
+    return "ok"
+'''
+    res2 = validate_plugin_code("u_dyn", code_dyn, loader=fake_loader)
+    assert res2["ok"] is False and any("aliases" in e for e in res2["errors"])
+
+
+def test_person_profile_raw_records_filters_tool_experiences(tmp_path):
+    from botheart.memory.person_profile import PersonProfile
+
+    async def _run():
+        db = DB(str(tmp_path / "prof.db"))
+        await db.init()
+        try:
+            resolver = IdentityResolver(db)
+            p1 = (await resolver.resolve(Platform.QQ, "111", "Alice")).id
+            ch = "qq:private:111"
+            await db.execute(
+                "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key, content, outcome, occurred_at, invalidated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,0)",
+                ("e_tool", "sk1", "ep1", "tool", p1, ch, "tool output", "", 100.0),
+            )
+            await db.execute(
+                "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key, content, outcome, occurred_at, invalidated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,0)",
+                ("e_user", "sk2", "ep1", "user", p1, ch, "hello world", "", 101.0),
+            )
+            prof = PersonProfile(db)
+            recs = await prof.raw_records(p1, ch)
+            sids = [r["source_id"] for r in recs]
+            assert "experience:e_user" in sids
+            assert "experience:e_tool" not in sids
+        finally:
+            await db.close()
+
+    asyncio.run(_run())
+

@@ -71,11 +71,9 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
         busy = true
         try {
             view = withContext(Dispatchers.IO) { callAnyRouter(connection, action, payload) }
-            if (action == "login") password = ""
         } catch (error: CancellationException) {
             throw error
         } catch (error: ChatConnection.Failure) {
-            if (action == "login") password = ""
             view = AnyRouterRecoveryView(
                 when (error.code) {
                     401, 403 -> "denied"
@@ -89,6 +87,7 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
         } catch (_: org.json.JSONException) {
             view = AnyRouterRecoveryView("unavailable")
         } finally {
+            if (action == "login") password = ""
             busy = false
         }
     }

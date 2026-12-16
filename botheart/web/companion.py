@@ -1281,6 +1281,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
             async def _producer() -> None:
                 attachments: list[Segment] = []
+                cancelled = False
                 try:
                     if receipt is not None and ids:
                         await queue.put({'type': 'status', 'text': '正在读取附件…'})
@@ -1304,6 +1305,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                         await require_authorized(token)
                         await queue.put({'type': 'done', 'reply': reply})
                 except asyncio.CancelledError:
+                    cancelled = True
                     raise
                 except HTTPException as exc:
                     if receipt is not None:
@@ -1330,7 +1332,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     else:
                         await queue.put({'type': 'error', 'code': 500, 'detail': '回复生成失败，请稍后重试。'})
                 finally:
-                    await queue.put(None)
+                    if not cancelled:
+                        await queue.put(None)
 
             task = asyncio.create_task(_producer())
             revoked_midstream = False
@@ -1359,6 +1362,9 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     import anyio
 
                     task.cancel()
+                    while not queue.empty():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            queue.get_nowait()
                     with anyio.CancelScope(shield=True):
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await task

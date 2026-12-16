@@ -327,6 +327,7 @@ final class BedtimePresenceReporter {
     }
 
     private static void drainLatest() {
+        boolean cleanExit = false;
         try {
             while (true) {
                 PendingReport next;
@@ -336,6 +337,7 @@ final class BedtimePresenceReporter {
                     if (next == null) {
                         draining = false;
                         releaseDrainWakeLockLocked();
+                        cleanExit = true;
                         return;
                     }
                     acquireDrainWakeLockLocked(next.app);
@@ -343,9 +345,11 @@ final class BedtimePresenceReporter {
                 sendNow(next.app, next.pairingGen, next.enabled, next.inUse, next.screenOffSinceMs, next.startMin, next.endMin);
             }
         } finally {
-            synchronized (BedtimePresenceReporter.class) {
-                draining = false;
-                releaseDrainWakeLockLocked();
+            if (!cleanExit) {
+                synchronized (BedtimePresenceReporter.class) {
+                    draining = false;
+                    releaseDrainWakeLockLocked();
+                }
             }
         }
     }

@@ -287,15 +287,29 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
                 if isinstance(dec_fn, ast.Attribute) and isinstance(dec_fn.value, ast.Name) and dec_fn.value.id == "plugin":
                     if dec_fn.attr == "command" and dec_call is not None:
                         cname = _const_str(dec_call.args[0]) if dec_call.args else None
-                        aliases_list: list[str] = []
+                        aliases_node: ast.AST | None = dec_call.args[1] if len(dec_call.args) >= 2 else None
                         for kw in dec_call.keywords:
                             if kw.arg == "name":
                                 cname = _const_str(kw.value)
-                            elif kw.arg == "aliases" and isinstance(kw.value, (ast.Tuple, ast.List)):
-                                for elt in kw.value.elts:
+                            elif kw.arg == "aliases":
+                                aliases_node = kw.value
+                        aliases_list: list[str] = []
+                        if aliases_node is not None and not (
+                            isinstance(aliases_node, ast.Constant) and aliases_node.value is None
+                        ):
+                            if isinstance(aliases_node, (ast.Tuple, ast.List, ast.Set)):
+                                for elt in aliases_node.elts:
                                     aval = _const_str(elt)
-                                    if aval:
+                                    if not aval:
+                                        errors.append(
+                                            f"`@plugin.command(...)` 的 aliases 只能包含静态非空字符串常量（第 {node.lineno} 行）。"
+                                        )
+                                    else:
                                         aliases_list.append(aval)
+                            else:
+                                errors.append(
+                                    f"`@plugin.command(...)` 的 aliases 必须使用静态字符串元组/列表常量（第 {node.lineno} 行）。"
+                                )
                         if not cname:
                             errors.append(f"`@plugin.command(...)` 必须使用静态字符串常量声明命令名（第 {node.lineno} 行）。")
                         else:
