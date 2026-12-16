@@ -74,6 +74,13 @@ class NapCatSupervisor:
                 )
                 return "awaiting_scan"
 
+        # 已经确认卡在扫码页时不再累加失败或反复重启打断人工扫码
+        if self._scan_alerted:
+            phase = await self.manager.get_phase()
+            if phase == "awaiting_scan":
+                return "awaiting_scan"
+            self._scan_alerted = False
+
         self._failures += 1
         if self._failures < self.fail_threshold:
             return "awaiting_scan" if self._scan_alerted else "waiting"

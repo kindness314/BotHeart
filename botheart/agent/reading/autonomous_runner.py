@@ -7,6 +7,7 @@ import re
 import time
 
 from botheart import config
+from botheart.guardrails import GuardrailBlocked
 from botheart.agent.reading.archive_sources import archive_work_ids
 from botheart.core.json_reply import parse_json_object
 from botheart.plugins.builtin.autonomous_reading import _run_reading_action
@@ -189,6 +190,8 @@ async def run_autonomous_reading(ctx) -> None:
             session_id="reading:autonomous:choose",
             thinking_disabled=True,
         )
+    except GuardrailBlocked:
+        raise
     except Exception as exc:
         await _record_fail(f"选书调用异常：{type(exc).__name__}")
         return

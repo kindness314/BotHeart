@@ -81,7 +81,7 @@ public final class ChatSession {
     String streamingText = "";
     String streamingStatus = "";
     boolean canStopStream;
-    private int sessionGeneration;
+    private volatile int sessionGeneration;
     private volatile boolean foreground;
     private final AtomicBoolean streamCancelled = new AtomicBoolean(false);
     private final AtomicReference<HttpsURLConnection> activeStreamConn = new AtomicReference<>(null);
@@ -160,6 +160,12 @@ public final class ChatSession {
             try {
                 loaded = ChatConnection.load(context);
             } catch (ChatConnection.Corrupt invalid) {
+                UsageReportJob.disable(context);
+                UsageReportJob.prefs(context).edit().clear().apply();
+                context.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE).edit().clear().apply();
+                context.getSharedPreferences("study_panel", Context.MODE_PRIVATE).edit().clear().apply();
+                deleteTree(new java.io.File(context.getCacheDir(), "chat-viewers"));
+                deleteTree(new java.io.File(context.getFilesDir(), "chat-drafts"));
                 ChatConnection.clear(context);
                 corrupt = true;
             } catch (Exception unavailable) {
@@ -442,7 +448,7 @@ public final class ChatSession {
                                 "user".equals(row.optString("role")), row.optString("content"),
                                 ChatAttachment.read(row.optJSONArray("attachments"), false), row.optBoolean("attachment_removed")));
                     }
-                    rows.addAll(0, page);
+                    rows = prependDeduplicated(rows, page);
                     nextBefore = response.opt("next_before") instanceof String next && !next.isEmpty() ? next : null;
                     changed();
                 });
@@ -509,7 +515,7 @@ public final class ChatSession {
                 rows = page;
                 applySyncState(response);
             } else {
-                rows.addAll(0, page);
+                rows = prependDeduplicated(rows, page);
             }
             saveCachedHistory();
             nextBefore = response.opt("next_before") instanceof String cursor && !cursor.isEmpty() ? cursor : null;
@@ -686,6 +692,7 @@ public final class ChatSession {
             return;
         }
         var current = connection;
+        final var conv = conversation;
         final int gen = sessionGeneration;
         String owner = scope;
         boolean canDeleteUploads = supportsAttachmentStorage;
@@ -701,7 +708,7 @@ public final class ChatSession {
         streamCancelled.set(false);
         activeStreamConn.set(null);
         perform("正在等待 BotHeart 回复…", () -> {
-            savePending(sent, sent.attachments().isEmpty());
+            savePending(conv, gen, sent, sent.attachments().isEmpty());
             var uploaded = new ArrayList<ChatAttachment>(sent.attachments().size());
             var body = new JSONObject().put("text", sent.draft()).put("request_id", sent.id());
             if (!sent.attachments().isEmpty()) {
@@ -715,7 +722,7 @@ public final class ChatSession {
                     }
                     if (streamCancelled.get()) throw new CancelledBeforeSend();
                     body.put("attachments", ids);
-                    savePending(new Pending(sent.id(), sent.draft(), uploaded), true);
+                    savePending(conv, gen, new Pending(sent.id(), sent.draft(), uploaded), true);
                 } catch (Exception failure) {
                     if (canDeleteUploads) discardUploads(current, uploaded);
                     if (failure instanceof TrackingNotSaved || failure instanceof CancelledBeforeSend) throw failure;
@@ -851,9 +858,10 @@ public final class ChatSession {
         }
     }
 
-    private void savePending(Pending sent, boolean postStarted) throws Exception {
+    private void savePending(SharedPreferences targetConv, int expectedGen, Pending sent, boolean postStarted) throws Exception {
         // Save the draft and request ID before any transmission. Record entry into POST separately from uploads.
-        if (!conversation.edit().putString("request_id", sent.id()).putString("request_draft", sent.draft())
+        if (targetConv == null || expectedGen != sessionGeneration) throw new CancelledBeforeSend();
+        if (!targetConv.edit().putString("request_id", sent.id()).putString("request_draft", sent.draft())
                 .putString("request_attachments", ChatAttachment.serialize(sent.attachments()).toString())
                 .putBoolean("request_post_started", postStarted).remove("staged_attachments").remove("draft").commit()) {
             throw new TrackingNotSaved();
@@ -946,6 +954,22 @@ public final class ChatSession {
         target.delete();
     }
 
+    static List<Line> prependDeduplicated(List<Line> existing, List<Line> olderPage) {
+        var seen = new HashSet<String>((existing == null ? 0 : existing.size()) + (olderPage == null ? 0 : olderPage.size()));
+        var result = new ArrayList<Line>((existing == null ? 0 : existing.size()) + (olderPage == null ? 0 : olderPage.size()));
+        if (olderPage != null) {
+            for (var line : olderPage) {
+                if (seen.add(line.id())) result.add(line);
+            }
+        }
+        if (existing != null) {
+            for (var line : existing) {
+                if (seen.add(line.id())) result.add(line);
+            }
+        }
+        return result;
+    }
+
     static List<Line> mergeLatestPage(List<Line> existing, List<Line> latestPage) {
         if (existing == null || existing.isEmpty()) return new ArrayList<>(latestPage);
         if (latestPage == null || latestPage.isEmpty()) return new ArrayList<>(latestPage);
@@ -990,6 +1014,7 @@ public final class ChatSession {
                 .remove("widget_scope")
                 .commit();
         context.getSharedPreferences("calendar_cache", Context.MODE_PRIVATE).edit().clear().apply();
+        UsageReportJob.disable(context);
         UsageReportJob.prefs(context).edit().clear().apply();
         context.getSharedPreferences("study_panel", Context.MODE_PRIVATE).edit().clear().apply();
         StudyInboxJob.enable(context, false);

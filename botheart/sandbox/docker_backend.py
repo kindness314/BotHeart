@@ -239,8 +239,10 @@ class DockerBackend:
             if client is None:
                 return SandboxResult(False, error=self.unavailable_reason or "Docker 沙箱未就绪",
                                      infra_error=True)
+            if not isinstance(code, str) or len(code.encode("utf-8")) > 128 * 1024:
+                return SandboxResult(False, error="Docker 沙箱代码输入非法或超过 128 KiB 上限")
             seconds = timeout if timeout is not None else float(self.timeout)
-            if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
                 return SandboxResult(False, error="Docker 沙箱超时参数非法")
             try:
                 async with asyncio.timeout(min(seconds, self.ACQUIRE_TIMEOUT)):
@@ -258,8 +260,8 @@ class DockerBackend:
                 if not stopping.is_set():
                     self._containers.pop(name)
                     retired = asyncio.get_running_loop().create_future()
-                    worker = self._schedule_worker(client, name, retirement=(container, retired))
-                    await asyncio.wait((worker,), timeout=self.DOCKER_WAIT)
+                    self._schedule_worker(client, name, retirement=(container, retired))
+                    await asyncio.wait((retired,), timeout=self.DOCKER_WAIT)
             if retired is None or not retired.done() or not retired.result():
                 return SandboxResult(False, error="未能确认 Docker 沙箱容器已销毁")
             success = result.ok

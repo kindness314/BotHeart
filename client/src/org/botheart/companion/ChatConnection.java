@@ -30,11 +30,18 @@ import org.json.JSONObject;
 public record ChatConnection(String origin, String token, String identity) {
     private static final String KEY = "botheart-device-key";
     private static final String AES = "AES/GCM/NoPadding";
+    private static final int MAX_STREAM_LINE_CHARS = 512 * 1024;
+    private static final int MAX_STREAM_TOTAL_CHARS = 8 * 1024 * 1024;
 
     ChatConnection(String origin, String token) { this(origin, token, ""); }
 
     public ChatConnection {
         if (identity.length() > 128 || identity.contains("\n")) throw new IllegalArgumentException("Invalid chat identity");
+    }
+
+    @Override
+    public String toString() {
+        return "ChatConnection[origin=" + origin + ", token=<redacted>, identity=" + identity + "]";
     }
 
     String scope() {
@@ -177,8 +184,11 @@ public record ChatConnection(String origin, String token, String identity) {
             JSONObject done = null;
             try (var reader = new BufferedReader(new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
-                while ((line = reader.readLine()) != null) {
+                int totalChars = 0;
+                while ((line = readBoundedLine(reader, MAX_STREAM_LINE_CHARS)) != null) {
                     if (cancelled != null && cancelled.get()) throw new StreamCancelled();
+                    totalChars += line.length() + 1;
+                    if (totalChars > MAX_STREAM_TOTAL_CHARS) throw new IOException("Stream response too large");
                     String trimmed = line.trim();
                     if (trimmed.isEmpty()) continue;
                     JSONObject event = new JSONObject(trimmed);
@@ -205,6 +215,20 @@ public record ChatConnection(String origin, String token, String identity) {
             if (activeConnection != null) activeConnection.accept(null);
             connection.disconnect();
         }
+    }
+
+    private static String readBoundedLine(BufferedReader reader, int maxChars) throws IOException {
+        var sb = new StringBuilder();
+        int ch;
+        boolean sawAny = false;
+        while ((ch = reader.read()) != -1) {
+            sawAny = true;
+            if (ch == '\n') break;
+            if (ch == '\r') continue;
+            if (sb.length() >= maxChars) throw new IOException("Stream line too long");
+            sb.append((char) ch);
+        }
+        return sawAny ? sb.toString() : null;
     }
 
     static final class NotSent extends IOException {

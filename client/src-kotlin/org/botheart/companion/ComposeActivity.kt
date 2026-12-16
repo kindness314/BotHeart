@@ -101,6 +101,15 @@ class ComposeActivity : ComponentActivity() {
     private var usageDate by mutableStateOf<String?>(null)
     private var permissions by mutableStateOf(CompanionPermissions())
     private val chatChanged = Runnable { readSession() }
+    private var focusStorePrefs: android.content.SharedPreferences? = null
+    private val focusPrefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == FocusStore.KEEP_ALIVE_ENABLED_KEY
+            || key == FocusStore.KEEP_ALIVE_STATUS_KEY
+            || key == FocusStore.HIDE_FROM_RECENTS_KEY
+        ) {
+            runOnUiThread { readPermissions() }
+        }
+    }
     private var recordingPanel by mutableStateOf(false)
     private var recording by mutableStateOf(false)
     private var recorder: MediaRecorder? = null
@@ -152,6 +161,9 @@ class ComposeActivity : ComponentActivity() {
         super.onStart()
         session.setForeground(true)
         session.attach(chatChanged)
+        val prefs = FocusStore(this).prefs
+        focusStorePrefs = prefs
+        prefs.registerOnSharedPreferenceChangeListener(focusPrefsListener)
     }
 
     override fun onResume() {
@@ -163,11 +175,11 @@ class ComposeActivity : ComponentActivity() {
             var tick = 0
             while (isActive) {
                 UsageReportRequests.poll(applicationContext)
-                if (tick > 0 && tick % 6 == 0 && destination == Destination.Chat) {
+                if (tick > 0 && destination == Destination.Chat) {
                     runOnUiThread { session.refreshIfStale(25_000L) }
                 }
                 tick++
-                delay(5_000)
+                delay(30_000)
             }
         }
         session.refreshIfStale(15_000L)
@@ -183,6 +195,8 @@ class ComposeActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        focusStorePrefs?.unregisterOnSharedPreferenceChangeListener(focusPrefsListener)
+        focusStorePrefs = null
         attachmentPreview = null
         dismissRecording()
         voice.stop()
@@ -411,20 +425,31 @@ class ComposeActivity : ComponentActivity() {
             if (isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || destination != Destination.Chat) {
                 return@openAttachment
             }
-            val normalizedMime = attachment.mime().lowercase()
+            val normalizedMime = attachment.mime().substringBefore(';').trim().lowercase(java.util.Locale.ROOT)
+            val lowerName = attachment.name().trim().lowercase(java.util.Locale.ROOT)
+            val blockedExts = listOf(".apk", ".apks", ".xapk", ".apkm", ".aab", ".apex", ".html", ".htm", ".xhtml", ".svg")
             if (normalizedMime == "application/vnd.android.package-archive"
-                || attachment.name().lowercase().endsWith(".apk")
+                || normalizedMime == "text/html"
+                || normalizedMime == "application/xhtml+xml"
+                || normalizedMime == "image/svg+xml"
+                || blockedExts.any { lowerName.endsWith(it) }
             ) {
-                attachmentNotice("出于安全限制，暂不支持直接打开安装包附件。")
+                attachmentNotice("出于安全限制，暂不支持直接打开该类型附件。")
                 return@openAttachment
             }
             if (normalizedMime.startsWith("image/")) {
                 attachmentPreview = attachment to file
                 return@openAttachment
             }
+            val safeDisplayName = attachment.name()
+                .replace(Regex("[/\\\\\\u0000-\\u001F\\u007F]+"), "_")
+                .replace("..", "_")
+                .trim()
+                .ifEmpty { file.name }
+                .take(120)
             try {
-                val uri = FileProvider.getUriForFile(this, "$packageName.chat.files", file, attachment.name())
-                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, attachment.mime())
+                val uri = FileProvider.getUriForFile(this, "$packageName.chat.files", file, safeDisplayName)
+                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, normalizedMime.ifEmpty { "application/octet-stream" })
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
             } catch (_: android.content.ActivityNotFoundException) {
                 attachmentNotice("设备没有可打开此附件的应用。")

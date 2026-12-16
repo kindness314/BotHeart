@@ -76,24 +76,33 @@ async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT) -> str:
     api_key = settings.vision_api_key or settings.llm_api_key
     if not api_key:
         return ""
+    base_url = settings.vision_base_url or settings.llm_base_url
     if url.startswith("file://"):
         url = await asyncio.to_thread(_local_image_data_url, url)
         if not url:
             return ""
+    elif url.lower().startswith(("http://", "https://")):
+        # 若视觉接口部署在本地/内网（如 Ollama/vLLM），拒绝把非公网入站 image_url 透传给后端防 SSRF
+        from botheart.core.asr import _is_public_http_url
+        if not await asyncio.to_thread(_is_public_http_url, base_url):
+            if not await asyncio.to_thread(_is_public_http_url, url):
+                log.warning("本地视觉接口拒绝访问非公网图片 URL")
+                return ""
     client: AsyncOpenAI | None = None
     try:
+        from botheart.core.llm import LLMClient
         client = AsyncOpenAI(
-            base_url=settings.vision_base_url or settings.llm_base_url,
+            base_url=base_url,
             api_key=api_key,
             max_retries=0,
         )
         kwargs: dict = {}
-        # deepseek-flash 是推理模型：不关 thinking 时推理会烧光 max_tokens 导致输出为空
-        # （实测 800 token 全被 reasoning 吃掉，finish_reason=length）。描述任务不需要深思
-        if "deepseek" in settings.vision_model.lower():
+        # 仅在受支持供应商白名单上为 deepseek 模型关闭 thinking，避免第三方兼容接口报 400
+        vision_host = (urlparse(base_url).hostname or "").lower()
+        if "deepseek" in settings.vision_model.lower() and vision_host in LLMClient._THINKING_OFF_HOSTS:
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         async with get_guardrails().request(
-            settings.vision_base_url or settings.llm_base_url, settings.vision_model, "vision"
+            base_url, settings.vision_model, "vision"
         ) as call:
             resp = await client.chat.completions.create(
                 model=settings.vision_model,

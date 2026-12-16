@@ -435,9 +435,24 @@ class MemoryConsolidator:
                     )
                     if created is None:
                         failed_ids.update(str(m["id"]) for m in msgs if m.get("id"))
+                        if ":private:" in channel_key:
+                            failed_ids.update(
+                                str(a["id"]) for a in channel_assistant_turns.get(channel_key, []) if a.get("id")
+                            )
                     else:
                         if overflow_ids:
                             failed_ids.update(overflow_ids)
+                            if ":private:" in channel_key:
+                                overflow_set = set(overflow_ids)
+                                min_overflow_ts = min(
+                                    (float(m.get("ts") or 0.0) for m in msgs if str(m.get("id") or "") in overflow_set),
+                                    default=0.0,
+                                )
+                                failed_ids.update(
+                                    str(a["id"])
+                                    for a in channel_assistant_turns.get(channel_key, [])
+                                    if a.get("id") and float(a.get("ts") or 0.0) >= min_overflow_ts
+                                )
                         stats["summarized"] += len(created)
             completed_rows = [row for row in rows if str(row["id"]) not in failed_ids]
             if completed_rows:

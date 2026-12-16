@@ -126,8 +126,10 @@ public final class StudyStopSyncJob extends JobService {
                     retry = true;
                 }
             } finally {
-                if (worker == Thread.currentThread()) worker = null;
-                jobFinished(params, retry);
+                if (worker == Thread.currentThread()) {
+                    worker = null;
+                    jobFinished(params, retry);
+                }
             }
         }, "study-stop-sync");
         worker = current;

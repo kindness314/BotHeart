@@ -41,8 +41,8 @@ func New(cfg *config.NodeConfig, exec *executor.HttpExecutor) *Client {
 }
 
 func (c *Client) buildDialer() (*websocket.Dialer, error) {
-	dialer := &websocket.Dialer{
-		HandshakeTimeout: 12 * time.Second,
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
 	}
 	if c.cfg.TLSCaFile != "" {
 		pemBytes, err := os.ReadFile(c.cfg.TLSCaFile)
@@ -56,10 +56,11 @@ func (c *Client) buildDialer() (*websocket.Dialer, error) {
 		if !pool.AppendCertsFromPEM(pemBytes) {
 			return nil, fmt.Errorf("failed to parse PEM certs from %s", c.cfg.TLSCaFile)
 		}
-		dialer.TLSClientConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    pool,
-		}
+		tlsCfg.RootCAs = pool
+	}
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: 12 * time.Second,
+		TLSClientConfig:  tlsCfg,
 	}
 	return dialer, nil
 }
@@ -70,6 +71,7 @@ func (c *Client) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
@@ -89,7 +91,7 @@ func (c *Client) Run(ctx context.Context) error {
 		if time.Since(sessStart) >= 30*time.Second {
 			backoff = time.Second
 		}
-		jitter := time.Duration(rand.Int63n(int64(backoff/2 + 1)))
+		jitter := time.Duration(rng.Int63n(int64(backoff/2 + 1)))
 		wait := backoff + jitter
 		if backoff < 30*time.Second {
 			backoff *= 2
@@ -121,7 +123,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 		return fmt.Errorf("dial hub: %w", err)
 	}
 	defer conn.Close()
-	conn.SetReadLimit(int64(protocol.MaxResponseBytes) * 2)
+	conn.SetReadLimit(int64(executor.MaxRequestBytes)*2 + 65536)
 
 	var writeMu sync.Mutex
 	sendJSON := func(v any) error {
@@ -133,6 +135,12 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteMessage(websocket.TextMessage, raw)
+	}
+	sendPing := func() error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(websocket.PingMessage, nil)
 	}
 
 	// 1. Handshake: hello -> welcome
@@ -165,6 +173,23 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 	if hbInterval < 5*time.Second || hbInterval > 60*time.Second {
 		hbInterval = 20 * time.Second
 	}
+	readTimeout := hbInterval * 3
+	if readTimeout < 30*time.Second {
+		readTimeout = 30 * time.Second
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		return nil
+	})
+	maxWorkers := c.cfg.MaxConcurrency
+	if welcome.Limits.MaxConcurrency > 0 && welcome.Limits.MaxConcurrency < maxWorkers {
+		maxWorkers = welcome.Limits.MaxConcurrency
+	}
+	if maxWorkers <= 0 {
+		maxWorkers = protocol.DefaultConcur
+	}
+	workerSem := make(chan struct{}, maxWorkers)
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
@@ -173,7 +198,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 	inflight := make(map[string]context.CancelFunc)
 	var wg sync.WaitGroup
 
-	// Application heartbeat loop
+	// Application heartbeat + WS Ping loop
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -184,6 +209,10 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 			case <-sessCtx.Done():
 				return
 			case <-ticker.C:
+				if err := sendPing(); err != nil {
+					sessCancel()
+					return
+				}
 				hb := protocol.HeartbeatMessage{
 					V:               protocol.Version,
 					Type:            "heartbeat",
@@ -200,7 +229,9 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 	}()
 
 	// Wake blocked ReadMessage on either session failure (e.g. heartbeat write error) or parent ctx cancel (R6-04)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		<-sessCtx.Done()
 		if ctx.Err() != nil {
 			log.Printf("[node:%s] state=Draining", c.cfg.NodeID)
@@ -216,6 +247,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 			sessCancel()
 			break
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		var env protocol.Envelope
 		if err := json.Unmarshal(msgBytes, &env); err != nil || env.V != protocol.Version {
 			continue
@@ -229,19 +261,35 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 			inflightMu.Unlock()
 		case "http_request":
 			var req protocol.HttpRequestMessage
-			if err := json.Unmarshal(msgBytes, &req); err != nil {
+			if err := json.Unmarshal(msgBytes, &req); err != nil || req.RequestID == "" {
+				continue
+			}
+			select {
+			case workerSem <- struct{}{}:
+			default:
+				_ = sendJSON(&protocol.ErrorMessage{
+					V:         protocol.Version,
+					Type:      "error",
+					RequestID: req.RequestID,
+					Code:      "OVERLOADED",
+					Message:   "node worker pool saturated",
+				})
 				continue
 			}
 			reqCtx, reqCancel := context.WithCancel(sessCtx)
 			inflightMu.Lock()
+			if prevCancel, exists := inflight[req.RequestID]; exists {
+				prevCancel()
+			}
 			inflight[req.RequestID] = reqCancel
 			inflightMu.Unlock()
 
 			wg.Add(1)
-			go func(r protocol.HttpRequestMessage) {
+			go func(r protocol.HttpRequestMessage, cancelFn context.CancelFunc) {
 				defer wg.Done()
+				defer func() { <-workerSem }()
 				defer func() {
-					reqCancel()
+					cancelFn()
 					inflightMu.Lock()
 					delete(inflight, r.RequestID)
 					inflightMu.Unlock()
@@ -252,7 +300,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 				} else if respMsg != nil {
 					_ = sendJSON(respMsg)
 				}
-			}(req)
+			}(req, reqCancel)
 		}
 	}
 

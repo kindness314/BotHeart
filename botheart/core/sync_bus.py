@@ -39,19 +39,38 @@ class ResourceChangeEvent:
 class SyncBus:
     """进程级轻量资源版本号与状态失效广播总线。"""
 
-    def __init__(self, *, max_subscribers: int = 64, queue_size: int = 64) -> None:
+    def __init__(self, *, max_subscribers: int = 64, queue_size: int = 64, max_resources: int = 1024) -> None:
         self._revisions: dict[str, int] = {}
         self._updated_at: dict[str, int] = {}
         self._resource_locks: dict[str, asyncio.Lock] = {}
-        self._subscribers: set[asyncio.Queue[ResourceChangeEvent]] = set()
+        self._subscribers: set[tuple[asyncio.Queue[ResourceChangeEvent], asyncio.AbstractEventLoop | None]] = set()
         self._max_subscribers = max(4, int(max_subscribers))
         self._queue_size = max(8, int(queue_size))
+        self._max_resources = max(64, int(max_resources))
+
+    def _evict_resources_if_needed(self) -> None:
+        if len(self._revisions) <= self._max_resources:
+            return
+        overflow = len(self._revisions) - self._max_resources
+        for old_key in list(self._revisions.keys())[:overflow]:
+            lock = self._resource_locks.get(old_key)
+            if lock is not None and lock.locked():
+                continue
+            self._revisions.pop(old_key, None)
+            self._updated_at.pop(old_key, None)
+            self._resource_locks.pop(old_key, None)
 
     def resource_lock(self, resource: str) -> asyncio.Lock:
         """按资源键返回串行锁，防止 expected_revision 检查与 bump 之间的并发覆盖（R6-07）。"""
         key = str(resource)
         lock = self._resource_locks.get(key)
         if lock is None:
+            if len(self._resource_locks) >= self._max_resources:
+                for k, lk in list(self._resource_locks.items()):
+                    if not lk.locked() and k not in self._revisions:
+                        self._resource_locks.pop(k, None)
+                        if len(self._resource_locks) < self._max_resources:
+                            break
             lock = asyncio.Lock()
             self._resource_locks[key] = lock
         return lock
@@ -70,9 +89,25 @@ class SyncBus:
     def check_expected_revision(self, resource: str, expected_revision: int | None) -> None:
         if expected_revision is None:
             return
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+            raise ValueError("expected_revision 必须是整数")
         cur = self.get_revision(resource)
-        if int(expected_revision) != cur:
-            raise RevisionConflictError(str(resource), int(expected_revision), cur)
+        if expected_revision != cur:
+            raise RevisionConflictError(str(resource), expected_revision, cur)
+
+    @staticmethod
+    def _enqueue_latest(q: asyncio.Queue[ResourceChangeEvent], ev: ResourceChangeEvent) -> None:
+        try:
+            q.put_nowait(ev)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(ev)
+            except asyncio.QueueFull:
+                pass
 
     def bump(self, resource: str, *, actor: str = "") -> ResourceChangeEvent:
         key = str(resource)
@@ -80,6 +115,7 @@ class SyncBus:
         now = int(time.time())
         self._revisions[key] = rev
         self._updated_at[key] = now
+        self._evict_resources_if_needed()
         ev = ResourceChangeEvent(
             type="resource.changed",
             resource=key,
@@ -87,30 +123,32 @@ class SyncBus:
             updated_at=now,
             actor=actor,
         )
-        for q in list(self._subscribers):
-            try:
-                q.put_nowait(ev)
-            except asyncio.QueueFull:
-                # 慢消费者丢弃最旧一条，保证最新失效通知入队且绝不无限积压内存
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-                try:
-                    q.put_nowait(ev)
-                except asyncio.QueueFull:
-                    pass
+        try:
+            cur_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            cur_loop = None
+        for q, owner_loop in list(self._subscribers):
+            if owner_loop is not None and owner_loop is not cur_loop and not owner_loop.is_closed():
+                owner_loop.call_soon_threadsafe(self._enqueue_latest, q, ev)
+            else:
+                self._enqueue_latest(q, ev)
         return ev
 
     def subscribe(self) -> asyncio.Queue[ResourceChangeEvent]:
         if len(self._subscribers) >= self._max_subscribers:
             raise RuntimeError("实时同步连接数已达上限")
         q: asyncio.Queue[ResourceChangeEvent] = asyncio.Queue(maxsize=self._queue_size)
-        self._subscribers.add(q)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        self._subscribers.add((q, loop))
         return q
 
     def unsubscribe(self, q: asyncio.Queue[ResourceChangeEvent]) -> None:
-        self._subscribers.discard(q)
+        for entry in list(self._subscribers):
+            if entry[0] is q:
+                self._subscribers.discard(entry)
 
     def subscriber_count(self) -> int:
         return len(self._subscribers)

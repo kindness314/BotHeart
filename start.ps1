@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # BotHeart 一键部署启动脚本（Windows）
 # 用法：双击 start.bat，或右键「使用 PowerShell 运行」
 # 功能：检查 Docker → 准备 .env → 构建启动三件套 → 打开面板
@@ -48,8 +48,19 @@ $ready = $false
 for ($i = 0; $i -lt 90; $i++) {
     Start-Sleep -Seconds 1
     try {
-        $r = Invoke-WebRequest -Uri "http://127.0.0.1:8080/api/status" -UseBasicParsing -TimeoutSec 2
-        if ($r.StatusCode -eq 200 -or $r.StatusCode -eq 401) { $ready = $true; break }
+        $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:8080/api/panel/meta")
+        $req.Timeout = 2000
+        $req.Proxy = $null
+        $req.AllowAutoRedirect = $false
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $resp.Close()
+        if ($code -eq 200) { $ready = $true; break }
+    } catch [System.Net.WebException] {
+        if ($_.Exception.Response) {
+            $code = [int]$_.Exception.Response.StatusCode
+            if ($code -eq 401 -or $code -eq 403) { $ready = $true; break }
+        }
     } catch { }
 }
 if ($ready) {
@@ -58,14 +69,12 @@ if ($ready) {
     Write-Host "[警告] 面板 90 秒内未就绪，请稍后手动打开 http://127.0.0.1:8080" -ForegroundColor Yellow
 }
 
-# 5. 打开面板与 NapCat WebUI
+# 5. 打开面板
 Start-Process "http://127.0.0.1:8080"
-Start-Process "http://localhost:6099/webui"
 
 Write-Host ""
 Write-Host "完成！" -ForegroundColor Green
-Write-Host "  管理面板：http://127.0.0.1:8080"
-Write-Host "  NapCat WebUI（首次请扫码登录 QQ）：http://localhost:6099/webui"
+Write-Host "  管理面板：http://127.0.0.1:8080（可在面板内扫码登录 QQ / 配置机器人）"
 Write-Host "  提示：QQ 登录一次后自动保存，重启容器无需重新扫码。"
 Write-Host ""
 Read-Host "按回车关闭本窗口"

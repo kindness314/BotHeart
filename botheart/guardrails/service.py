@@ -222,7 +222,8 @@ class UsageCall:
                 return None
             cached = usage.get("cached_tokens", usage.get("prompt_cache_hit_tokens", 0))
             if cached > prompt:
-                return None
+                # 网关返回异常 cached > prompt 时按未命中缓存保守全额计费，绝不返回 None 绕过单次上限
+                cached = 0
             return (Decimal(prompt - cached) * Decimal(price["input_per_million"]) + Decimal(cached) * Decimal(price["cached_input_per_million"]) + Decimal(output) * Decimal(price["output_per_million"])) * fx / Decimal(1000000)
 
 

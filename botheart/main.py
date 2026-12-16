@@ -646,6 +646,13 @@ class _OrchestratorRef:
     def __init__(self, ctx: "AppContext") -> None:
         self._ctx = ctx
 
+    @property
+    def emotion(self):
+        if self._ctx.emotion is not None:
+            return self._ctx.emotion
+        orch = self._ctx.orchestrator
+        return getattr(orch, "emotion", None) if orch is not None else None
+
     async def handle_text(self, text: str, *, on_chunk=None) -> str:
         orch = self._ctx.orchestrator
         if orch is None:

@@ -36,4 +36,16 @@ public final class ChatSessionMergeTest {
         text = ChatSession.applyStreamEvent(text, "status", "正在调用工具…");
         assertEquals("修正后的回复", text);
     }
+
+    @Test
+    public void deduplicatesOlderPrependAndRedactsConnectionToken() {
+        var existing = List.of(line("m2", "mid"), line("m3", "new"));
+        var older = List.of(line("m1", "old"), line("m2", "mid-dup"));
+        var prepended = ChatSession.prependDeduplicated(existing, older);
+        assertEquals(List.of(line("m1", "old"), line("m2", "mid-dup"), line("m3", "new")), prepended);
+
+        var conn = new ChatConnection("https://example.com", "super-secret-token-xyz", "id-1");
+        String rendered = conn.toString();
+        assertEquals("ChatConnection[origin=https://example.com, token=<redacted>, identity=id-1]", rendered);
+    }
 }

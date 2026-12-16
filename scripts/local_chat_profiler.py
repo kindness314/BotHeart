@@ -398,10 +398,10 @@ _REDUCE_SYSTEM = """你是严谨的本机人物画像整理助手。请将多段
 
 
 def shred_files(files: list[Path]) -> int:
-    """安全粉碎：先覆写全零字节落盘，再彻底删除输入聊天记录文件。"""
+    """安全粉碎：先覆写全零字节落盘，再彻底删除输入聊天记录文件（绝不跟随符号链接）。"""
     shredded = 0
     for f in files:
-        if not f.is_file():
+        if f.is_symlink() or not f.is_file():
             continue
         size = f.stat().st_size
         with f.open("r+b") as fh:
@@ -416,6 +416,19 @@ def shred_files(files: list[Path]) -> int:
         f.unlink()
         shredded += 1
     return shredded
+
+
+def _safe_filename_fragment(name: str, fallback: str = "TA") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (name or "").strip()).strip(". ")
+    return cleaned[:48] or fallback
+
+
+def _default_desktop_report(target: str) -> Path:
+    desktop = (Path.home() / "Desktop").resolve()
+    candidate = (desktop / f"人物喜好与性格分析_{_safe_filename_fragment(target)}.md").resolve()
+    if candidate.parent != desktop:
+        raise ValueError("非法报告输出路径")
+    return candidate
 
 
 def is_low_info_filler(text: str) -> bool:
@@ -619,14 +632,12 @@ def main(argv: list[str] | None = None) -> int:
         if model_in:
             args.model = model_in
         if not args.output:
-            args.output = str(Path.home() / "Desktop" / f"人物喜好与性格分析_{args.target or 'TA'}.md")
+            args.output = str(_default_desktop_report(args.target or "TA"))
         print()
 
     if not args.input or not args.target:
         ap.error("请提供 --input 与 --target，或使用 --interactive 交互模式。")
-    out_path = Path(args.output) if args.output else (
-        Path.home() / "Desktop" / f"人物喜好与性格分析_{args.target}.md"
-    )
+    out_path = Path(args.output) if args.output else _default_desktop_report(args.target)
 
     summary = run_profile_pipeline(
         Path(args.input),

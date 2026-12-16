@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     chat_log_retention_days: int = Field(14, ge=7)
     web_port: int = Field(8080, ge=1, le=65535)
     # Web 面板鉴权 token；为空表示不鉴权
-    admin_token: str = ""
+    admin_token: str = Field("", repr=False)
     companion_device_idle_days: int = Field(90, ge=1)
     # 拥有者绑定，格式 "platform:external_id"，例如 "qq:12345678"；
     # 主人在多个平台各有身份时用逗号分隔，例如 "qq:12345678,weixin:abc@im.wechat"
@@ -59,7 +59,7 @@ class Settings(BaseSettings):
 
     # ---- LLM（OpenAI 兼容接口）----
     llm_base_url: str = "https://api.openai.com/v1"
-    llm_api_key: str = ""
+    llm_api_key: str = Field("", repr=False)
     # 快速模型：日常对话
     llm_chat_model: str = "gpt-4o-mini"
     # 强模型：复杂任务/工具调用/记忆整理
@@ -80,14 +80,14 @@ class Settings(BaseSettings):
 
     # ---- NapCat OneBot v11 ----
     napcat_ws_url: str = "ws://127.0.0.1:3001"
-    napcat_token: str = ""
+    napcat_token: str = Field("", repr=False)
     # 是否启用 NapCat/OneBot 适配器（只用官方 bot 或微信时可关）
     napcat_enabled: bool = True
 
     # ---- QQ 官方机器人（开放平台）----
     qqbot_enabled: bool = False
     qqbot_app_id: str = ""
-    qqbot_app_secret: str = ""
+    qqbot_app_secret: str = Field("", repr=False)
     qqbot_api_base: str = "https://api.bot.qq.com"
     # 被动回复窗口（秒）与窗口内可回复条数：超出后平台拒收
     qqbot_passive_window_s: int = Field(300, ge=10, le=3600)
@@ -101,22 +101,22 @@ class Settings(BaseSettings):
     video_asr_model: str = ""
     bili_resolver_url: str = ""
     bili_resolver_socket: str = ""
-    bili_resolver_token: str = ""
+    bili_resolver_token: str = Field("", repr=False)
     ysu_owner_channel: str = ""
     ysu_relay_socket: str = ""
-    ysu_relay_token: str = ""
+    ysu_relay_token: str = Field("", repr=False)
     ysu_credential_file: str = ""
     ysu_meter_account: str = ""
     ysu_allow_legacy_http: bool = False
     douyin_recovery_owner_channel: str = ""
     douyin_recovery_socket: str = ""
-    douyin_recovery_token: str = ""
+    douyin_recovery_token: str = Field("", repr=False)
     douyin_recovery_poll_min: int = Field(10, ge=1, le=1440)
     douyin_streak_enabled: bool = False
     douyin_streak_time: str = "09:00"
     anyrouter_owner_channel: str = ""
     anyrouter_relay_socket: str = ""
-    anyrouter_relay_token: str = ""
+    anyrouter_relay_token: str = Field("", repr=False)
     anyrouter_checkin_time: str = "08:30"
     anyrouter_poll_min: int = Field(15, ge=1, le=1440)
 
@@ -142,17 +142,17 @@ class Settings(BaseSettings):
     vision_model: str = ""
     # 视觉接口地址/Key：留空则复用 LLM 的 base_url 与 api_key
     vision_base_url: str = ""
-    vision_api_key: str = ""
+    vision_api_key: str = Field("", repr=False)
     # ---- 联网搜索 ----
     # 搜索引擎：bing（免 key，HTML 抓取）/ bocha / tavily（后两者需 search_api_key）
     search_provider: str = "bing"
-    search_api_key: str = ""
+    search_api_key: str = Field("", repr=False)
     # ---- 语音转写（ASR）----
     # 开启后语音消息转文字再进对话（需 OpenAI 兼容 /audio/transcriptions 接口）
     asr_enabled: bool = False
     # ASR 接口地址/Key：留空则复用 LLM 的 base_url 与 api_key
     asr_base_url: str = ""
-    asr_api_key: str = ""
+    asr_api_key: str = Field("", repr=False)
     # ASR 模型名（如 whisper-1、FunAudioLLM/SenseVoiceSmall）
     asr_model: str = ""
     # ---- GitHub 提醒与项目发现 ----
@@ -259,7 +259,7 @@ class Settings(BaseSettings):
 
     # ---- 本机 AgentMeter 监控对接（可选，默认留空不启用，零硬编码私人信息） ----
     agentmeter_endpoint: str = ""
-    agentmeter_token: str = ""
+    agentmeter_token: str = Field("", repr=False)
     agentmeter_host: str = "127.0.0.1:7318"
     agentmeter_owner_channel: str = ""
     agentmeter_alert_enabled: bool = False

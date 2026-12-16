@@ -98,8 +98,17 @@ class AgentMeterClient:
             "Accept": "application/json",
         }
         try:
-            async with aiohttp.ClientSession(**skw) as session:
-                async with session.get(f"{base_url}/api/botheart/v1/status", headers=headers) as resp:
+            async with aiohttp.ClientSession(
+                trust_env=False,
+                auto_decompress=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                **skw,
+            ) as session:
+                async with session.get(
+                    f"{base_url}/api/botheart/v1/status",
+                    headers={**headers, "Accept-Encoding": "identity"},
+                    allow_redirects=False,
+                ) as resp:
                     if resp.status == 401:
                         raise AgentMeterError("AgentMeter 密钥认证失败（401），请检查两端令牌是否一致", status_code=401)
                     if resp.status == 403:
@@ -111,9 +120,15 @@ class AgentMeterClient:
                         raise AgentMeterError("AgentMeter 正在初始化扫描或已暂停采集（503）", status_code=503, unavailable=True)
                     if resp.status != 200:
                         raise AgentMeterError(f"AgentMeter 返回异常状态码 HTTP {resp.status}", status_code=resp.status)
+                    buf = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        buf.extend(chunk)
+                        if len(buf) > 2 * 1024 * 1024:
+                            raise AgentMeterError("AgentMeter 响应体积超出 2 MiB 上限", unavailable=True)
                     try:
-                        data = await resp.json(content_type=None)
-                    except (ValueError, aiohttp.ContentTypeError) as exc:
+                        import json as _json
+                        data = _json.loads(buf.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError) as exc:
                         raise AgentMeterError(f"AgentMeter 返回了非 JSON 响应：{exc}", unavailable=True) from exc
                     if not isinstance(data, dict) or not isinstance(data.get("services"), dict):
                         raise AgentMeterError("AgentMeter 返回数据格式无效")

@@ -69,8 +69,8 @@ async def workbench(ctx: PluginContext, action: str, thread_id: str = "", revisi
     try:
         bench, person_id, channel_key = await _context(ctx)
         if contact_requested:
-            if not await ctx.is_owner(ctx.msg):
-                raise ValueError("主动联系目前只允许向拥有者登记")
+            if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+                raise ValueError("主动联系目前只允许在拥有者私聊登记")
         if action == "list":
             return _json(await bench.list_threads(person_id, channel_key, status=status or ""))
         if action == "read":
@@ -181,7 +181,7 @@ async def care_thread(
 ) -> str:
     try:
         bench, person_id, channel_key = await _context(ctx)
-        if not await ctx.is_owner(ctx.msg):
+        if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
             raise ValueError("情绪轻承诺回访仅限拥有者私聊使用")
         # 伴侣 App 登记的轻回访路由到关联的 QQ 私聊，使主动联系能够准时送达
         if ctx.msg.platform == Platform.COMPANION and ctx.msg.paired_qq is not None:

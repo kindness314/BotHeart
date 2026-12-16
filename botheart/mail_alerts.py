@@ -12,6 +12,8 @@ _MAX_UID = 2**32 - 1
 
 
 def _signature(value, device_token):
+    if not device_token:
+        raise MailError('缺少设备访问令牌。')
     return hmac.digest(device_token.encode(), value.encode(), 'sha256').hex()
 
 
@@ -39,7 +41,10 @@ def _search(connection, *criteria):
     status, data = connection.uid('SEARCH', None, *criteria)
     if status != 'OK' or not data or not isinstance(data[0], bytes):
         raise MailError('无法只读查询邮件状态。')
-    return map(int, data[0].split())
+    try:
+        return [int(tok) for tok in data[0].split()]
+    except ValueError:
+        raise MailError('邮箱返回了无效的邮件编号。') from None
 
 
 def _folder(connection, name, previous, checkpoint=None):

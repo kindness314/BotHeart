@@ -184,15 +184,19 @@ class NodeRecord:
         mode = str(raw.get("transport_mode") or "reverse_ws")
         if mode not in ("direct", "unix_socket", "reverse_ws"):
             mode = "reverse_ws"
+        raw_url = str(raw.get("direct_url") or "").strip()
+        raw_sock = str(raw.get("unix_socket") or "").strip()
+        raw_env = str(raw.get("direct_token_env") or "").strip()
+        raw_host_hdr = str(raw.get("direct_host_header") or "").strip()
         return cls(
             node_id=validate_node_id(str(raw.get("node_id") or "")),
             title=str(raw.get("title") or raw.get("node_id") or ""),
             trust_tier=tier,  # type: ignore[arg-type]
             transport_mode=mode,  # type: ignore[arg-type]
-            direct_url=str(raw.get("direct_url") or "").strip().rstrip("/"),
-            unix_socket=str(raw.get("unix_socket") or "").strip(),
-            direct_host_header=str(raw.get("direct_host_header") or "").strip(),
-            direct_token_env=str(raw.get("direct_token_env") or "").strip(),
+            direct_url=_validate_direct_url(raw_url) if raw_url else "",
+            unix_socket=_validate_unix_socket(raw_sock) if raw_sock else "",
+            direct_host_header=_validate_host_header(raw_host_hdr) if raw_host_hdr else "",
+            direct_token_env=_validate_direct_token_env(raw_env) if raw_env else "",
             allowed_services=dict(raw.get("allowed_services") or {}),
             token_hash=str(raw.get("token_hash") or ""),
             enabled=bool(raw.get("enabled", True)),
@@ -298,8 +302,8 @@ class _ReverseWsSession:
 
         dispatched = False
         try:
-            await self.send_json(msg)
             dispatched = True
+            await self.send_json(msg)
             return await asyncio.wait_for(fut, timeout=timeout_ms / 1000.0 + 0.5)
         except asyncio.TimeoutError:
             with contextlib.suppress(Exception):
@@ -330,8 +334,12 @@ class _ReverseWsSession:
             self.last_heartbeat_at = time.time()
             raw_ss = data.get("service_statuses")
             if isinstance(raw_ss, dict):
-                for k, v in raw_ss.items():
-                    self.service_statuses[str(k)] = str(v)
+                allowed_keys = set(self.declared_services.keys())
+                for k, v in list(raw_ss.items())[:32]:
+                    sk = str(k)
+                    if allowed_keys and sk not in allowed_keys:
+                        continue
+                    self.service_statuses[sk] = str(v)[:64]
             return
 
         req_id = str(data.get("request_id") or "")
@@ -391,9 +399,22 @@ class _ReverseWsSession:
 
 
 _ALLOWED_DIRECT_TOKEN_ENV_PREFIXES = ("BOTHEART_NODE_", "BOTHEART_AGENTMETER_", "BOTHEART_EXT_")
+_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9._-]+(?::[0-9]{1,5})?$")
+_SEMANTICS_RANK: dict[str, int] = {"read_only": 0, "idempotent": 1, "non_idempotent": 2}
+
+
+def _validate_host_header(raw_host: str) -> str:
+    cleaned = (raw_host or "").strip()
+    if not cleaned:
+        return ""
+    if not _HOST_HEADER_RE.fullmatch(cleaned):
+        raise ValueError("direct_host_header 格式无效")
+    return cleaned
 
 
 def _validate_direct_url(raw_url: str) -> str:
+    import ipaddress
+
     cleaned = (raw_url or "").strip().rstrip("/")
     if not cleaned:
         return ""
@@ -408,6 +429,17 @@ def _validate_direct_url(raw_url: str) -> str:
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
     is_ts = host.endswith(".ts.net") and len(host) > len(".ts.net")
     if parts.scheme == "https":
+        if not (is_loopback or is_ts):
+            try:
+                ip = ipaddress.ip_address(host.split("%", 1)[0])
+                mapped = getattr(ip, "ipv4_mapped", None)
+                if mapped is not None:
+                    ip = mapped
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                    raise ValueError("direct_url 禁止指向内网、链路本地、组播或元数据 IP")
+            except ValueError as exc:
+                if "direct_url" in str(exc):
+                    raise
         return cleaned
     if parts.scheme == "http" and (is_loopback or is_ts):
         return cleaned
@@ -433,9 +465,14 @@ def _validate_unix_socket(raw_sock: str) -> str:
         return ""
     if ".." in Path(sock).parts or not os.path.isabs(sock):
         raise ValueError("unix_socket 必须是无路径穿越的绝对路径")
-    allowed_roots = ("/run/", "/tmp/", "/var/run/", "/app/data/")
-    if not any(sock.startswith(r) for r in allowed_roots):
-        raise ValueError("unix_socket 必须位于受控运行目录（/run、/tmp、/var/run 或 /app/data）内")
+    if os.path.islink(sock):
+        raise ValueError("unix_socket 禁止使用符号链接")
+    real_sock = os.path.realpath(sock)
+    allowed_roots = ("/run/botheart-nodes/", "/tmp/botheart-nodes/", "/app/data/nodes/")
+    norm_sock = sock.replace("\\", "/")
+    norm_real = real_sock.replace("\\", "/")
+    if not any(norm_sock.startswith(r) and norm_real.startswith(r) for r in allowed_roots):
+        raise ValueError("unix_socket 必须位于专用节点运行目录（/run/botheart-nodes/、/tmp/botheart-nodes/ 或 /app/data/nodes/）内")
     return sock
 
 
@@ -447,6 +484,8 @@ class NodeHub:
         self._nodes: dict[str, NodeRecord] = {}
         self._sessions: dict[str, _ReverseWsSession] = {}
         self._generations: dict[str, int] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         if store_path is not None:
             self.load(store_path)
 
@@ -507,13 +546,14 @@ class NodeHub:
     ) -> tuple[NodeRecord, str]:
         """注册或更新节点并签发一次性独立节点令牌（仅此次返回明文，存储仅留 SHA-256）。"""
         nid = validate_node_id(node_id)
-        cleaned_direct_url = ""
-        if transport_mode == "direct" and direct_url:
-            cleaned_direct_url = _validate_direct_url(direct_url)
-        elif direct_url:
-            cleaned_direct_url = _validate_direct_url(direct_url)
+        if trust_tier not in ("legacy_http", "managed_node"):
+            raise ValueError(f"非法 trust_tier: {trust_tier!r}")
+        if transport_mode not in ("direct", "unix_socket", "reverse_ws"):
+            raise ValueError(f"非法 transport_mode: {transport_mode!r}")
+        cleaned_direct_url = _validate_direct_url(direct_url) if direct_url else ""
         cleaned_sock = _validate_unix_socket(unix_socket) if unix_socket else ""
         cleaned_token_env = _validate_direct_token_env(direct_token_env) if direct_token_env else ""
+        cleaned_host_hdr = _validate_host_header(direct_host_header) if direct_host_header else ""
         token = "bhn_" + secrets.token_urlsafe(32)
         rec = NodeRecord(
             node_id=nid,
@@ -522,7 +562,7 @@ class NodeHub:
             transport_mode=transport_mode,
             direct_url=cleaned_direct_url,
             unix_socket=cleaned_sock,
-            direct_host_header=direct_host_header.strip(),
+            direct_host_header=cleaned_host_hdr,
             direct_token_env=cleaned_token_env,
             allowed_services=dict(allowed_services or {}),
             token_hash=_hash_token(token),
@@ -534,9 +574,11 @@ class NodeHub:
         if old is not None:
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(old.close("node_reregistered"))
+                task = loop.create_task(old.close("node_reregistered"))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
             except RuntimeError:
-                pass
+                old._closed = True
         sync_bus.bump("extension:nodes:state", actor="node_hub")
         return rec, token
 
@@ -584,47 +626,52 @@ class NodeHub:
         instance_id: str,
         agent_version: str,
         services_raw: list[dict[str, Any]],
-        token: str = "",
+        token: str | None = None,
     ) -> _ReverseWsSession:
         """接管新 WS 会话：复验节点与令牌未在握手窗口内被删/轮换，递增 generation 并驱逐旧会话（R6-06）。"""
-        current = self._nodes.get(rec.node_id)
-        if current is None or not current.enabled:
-            raise PermissionError(f"节点 {rec.node_id} 已停用或被删除")
-        if token and not hmac.compare_digest(current.token_hash, _hash_token(token)):
-            raise PermissionError(f"节点 {rec.node_id} 令牌已在握手期间轮换")
-        declared: dict[str, list[NodeRouteRule]] = {}
-        for svc in services_raw:
-            if not isinstance(svc, dict):
-                continue
-            try:
-                sid = validate_service_id(str(svc.get("id") or ""))
-            except ValueError:
-                continue
-            rules: list[NodeRouteRule] = []
-            for r in svc.get("routes") or []:
-                if isinstance(r, dict):
-                    rules.append(NodeRouteRule.from_dict(r))
-            declared[sid] = rules
+        lock = self._session_locks.setdefault(rec.node_id, asyncio.Lock())
+        async with lock:
+            current = self._nodes.get(rec.node_id)
+            if current is None or not current.enabled:
+                raise PermissionError(f"节点 {rec.node_id} 已停用或被删除")
+            if token is not None:
+                if not token or not hmac.compare_digest(current.token_hash, _hash_token(token)):
+                    raise PermissionError(f"节点 {rec.node_id} 令牌已在握手期间轮换")
+            elif current.token_hash != rec.token_hash:
+                raise PermissionError(f"节点 {rec.node_id} 令牌已在握手期间轮换")
+            declared: dict[str, list[NodeRouteRule]] = {}
+            for svc in list(services_raw)[:32]:
+                if not isinstance(svc, dict):
+                    continue
+                try:
+                    sid = validate_service_id(str(svc.get("id") or ""))
+                except ValueError:
+                    continue
+                rules: list[NodeRouteRule] = []
+                for r in list(svc.get("routes") or [])[:64]:
+                    if isinstance(r, dict):
+                        rules.append(NodeRouteRule.from_dict(r))
+                declared[sid] = rules
 
-        gen = self._generations.get(rec.node_id, 0) + 1
-        self._generations[rec.node_id] = gen
-        sid = "sess-" + uuid.uuid4().hex[:12]
+            gen = self._generations.get(rec.node_id, 0) + 1
+            self._generations[rec.node_id] = gen
+            sid = "sess-" + uuid.uuid4().hex[:12]
 
-        old = self._sessions.get(rec.node_id)
-        sess = _ReverseWsSession(
-            rec.node_id,
-            ws,
-            session_id=sid,
-            generation=gen,
-            instance_id=instance_id,
-            agent_version=agent_version,
-            declared_services=declared,
-        )
-        self._sessions[rec.node_id] = sess
-        if old is not None:
-            await old.close("replaced_by_new_generation")
-        sync_bus.bump("extension:nodes:state", actor="node_ws")
-        return sess
+            old = self._sessions.get(rec.node_id)
+            sess = _ReverseWsSession(
+                rec.node_id,
+                ws,
+                session_id=sid,
+                generation=gen,
+                instance_id=instance_id,
+                agent_version=agent_version,
+                declared_services=declared,
+            )
+            self._sessions[rec.node_id] = sess
+            if old is not None:
+                await old.close("replaced_by_new_generation")
+            sync_bus.bump("extension:nodes:state", actor="node_ws")
+            return sess
 
     async def detach_ws_session(self, sess: _ReverseWsSession, reason: str = "disconnected") -> None:
         # 只有当前仍挂着该 generation 会话时才移除，绝不误删已被新会话取代的条目
@@ -699,18 +746,27 @@ class NodeHub:
             if hub_matched is None:
                 raise NodeCallError("FORBIDDEN_ROUTE", f"中心策略拒绝 {service} {method} {path}")
 
-        # 2. 对 Reverse WS 受管节点，还必须命中节点实际声明的能力（且幂等语义以节点声明为准）
+        # 2. 对 Reverse WS 受管节点，还必须命中节点实际声明的能力（且不得由节点降级中心声明的更严格语义）
         if sess is not None:
             node_rules = sess.declared_services.get(service)
             if not node_rules:
                 raise NodeCallError("FORBIDDEN_ROUTE", f"节点 {rec.node_id} 未声明服务 {service}")
             for rule in node_rules:
                 if match_route(rule.path, rule.method, method, path):
+                    if hub_matched is not None and _SEMANTICS_RANK.get(hub_matched.semantics, 2) > _SEMANTICS_RANK.get(rule.semantics, 2):
+                        return NodeRouteRule(
+                            id=rule.id,
+                            method=rule.method,
+                            path=rule.path,
+                            semantics=hub_matched.semantics,
+                        )
                     return rule
             raise NodeCallError("FORBIDDEN_ROUTE", f"节点 {rec.node_id} 未开放路由 {service} {method} {path}")
 
         if hub_matched is not None:
             return hub_matched
+        if rec.trust_tier != "legacy_http":
+            raise NodeCallError("FORBIDDEN_ROUTE", f"受管节点 {rec.node_id} 未配置允许的服务路由白名单")
         # legacy_http 无显式白名单时按 HTTP 方法保守判定幂等性
         default_sem: RouteSemantics = "read_only" if method in ("GET", "HEAD") else "non_idempotent"
         return NodeRouteRule(id="legacy", method=method, path=path, semantics=default_sem)
@@ -772,7 +828,12 @@ class NodeHub:
         # Direct HTTP(S) / UnixSocket 传输（同一策略与安全红线：禁跟随 3xx、限响应字节、未知结果不重试）
         route = self._resolve_authorized_route(rec, sid, m, clean_path, None)
         if rec.transport_mode == "unix_socket":
-            if not rec.unix_socket or not os.path.exists(rec.unix_socket):
+            import stat as _stat
+            try:
+                st = os.lstat(rec.unix_socket) if rec.unix_socket else None
+            except OSError:
+                st = None
+            if st is None or not _stat.S_ISSOCK(st.st_mode):
                 raise NodeCallError("NODE_OFFLINE", f"节点 {nid} Unix Socket 不可达")
             base_url = "http://localhost"
             skw: dict[str, Any] = {"connector": aiohttp.UnixConnector(path=rec.unix_socket)}
@@ -795,7 +856,12 @@ class NodeHub:
         url = f"{base_url}{clean_path}" + (f"?{qs}" if qs else "")
         timeout = aiohttp.ClientTimeout(total=eff_timeout)
         try:
-            async with aiohttp.ClientSession(timeout=timeout, **skw) as session:
+            async with aiohttp.ClientSession(
+                timeout=timeout,
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                **skw,
+            ) as session:
                 async with session.request(
                     m,
                     url,

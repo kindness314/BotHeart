@@ -55,9 +55,29 @@ def configured_account() -> Account:
     if bool(password) == bool(password_file):
         raise MailError('请在授权码环境变量和授权码文件中任选一种配置。')
     if password_file:
+        import stat as _stat
         try:
-            with Path(password_file).open('rb') as file:
-                password = file.read(1027).decode('ascii').removesuffix('\n').removesuffix('\r')
+            p = Path(password_file)
+            if p.is_symlink():
+                raise MailError('邮箱授权码文件禁止为符号链接，请检查服务配置。')
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(str(p), flags)
+            try:
+                st = os.fstat(fd)
+                if not _stat.S_ISREG(st.st_mode):
+                    raise MailError('邮箱授权码文件必须是普通文件。')
+                if os.name != 'nt' and (st.st_mode & 0o077):
+                    raise MailError('邮箱授权码文件权限过宽（需为 0600）。')
+                with os.fdopen(fd, 'rb') as file:
+                    password = file.read(1027).decode('ascii').removesuffix('\n').removesuffix('\r')
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        except MailError:
+            raise
         except (OSError, UnicodeError, ValueError):
             raise MailError('无法读取邮箱授权码文件，请检查服务配置。') from None
     if not re.fullmatch(r'[!-~]{1,1024}', password):

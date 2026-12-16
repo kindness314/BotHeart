@@ -37,10 +37,28 @@ _INTENT_PROMPT = (
 )
 
 
+def _invalid_approval_command_context(ctx, msg) -> str | None:
+    if getattr(ctx, "approval", None) is None:
+        return "审批服务当前不可用"
+    if msg is None or getattr(msg, "is_self", False):
+        return "审批操作请在本人私聊里进行哦"
+    channel = getattr(msg, "channel", None)
+    if channel is None or channel.channel_type != ChannelType.PRIVATE:
+        return "审批操作请在本人私聊里进行哦"
+    platform = getattr(msg, "platform", None)
+    if platform is not None and platform != channel.platform:
+        return "审批操作请在本人私聊里进行哦"
+    sender_id = getattr(msg, "sender_id", None)
+    platform_val = getattr(platform or channel.platform, "value", "")
+    if sender_id is not None and platform_val != "console" and sender_id != channel.channel_id:
+        return "审批操作请在本人私聊里进行哦"
+    return None
+
+
 @plugin.command("允许", aliases=("approve",), description="批准一个待审批操作", permission="owner")
 async def allow(ctx, msg, args: str) -> str:
-    if msg.channel.channel_type != ChannelType.PRIVATE:
-        return "审批操作请在私聊里进行哦"
+    if err := _invalid_approval_command_context(ctx, msg):
+        return err
     aid = args.strip()
     if not aid:
         return "用法：/允许 <审批号>（如 /允许 ap_xxxx）"
@@ -55,7 +73,8 @@ def _consent_msg_ids(msg) -> list[str] | None:
         *(m.id for m in getattr(msg, "burst_messages", ()) if getattr(m, "id", "")),
         *([msg.id] if getattr(msg, "id", "") else []),
     ]))
-    return ids_list or None
+    # 非控制台消息缺失 msg.id 时绝不放行（返回空哨兵使 decide 事务校验失败）
+    return ids_list if ids_list else [""]
 
 
 async def _approve(ctx, msg, aid: str, *, only_pending: bool = False) -> str | None:
@@ -113,7 +132,7 @@ async def approve_by_message(ctx, msg) -> str | None:
         return f'审批单 {aid} 不存在或已处理' if aid else '目前没有待审批的操作。'
     if len(items) > 1 or len(ids) > 1:
         return '有多项待审批操作，请用「审核通过 审批号」指定一项。发送 /审批 可查看列表。'
-    if aid is None and items[0]['created_at'] > msg.timestamp:
+    if aid is None and int(items[0]['created_at']) > int(msg.timestamp):
         return '这条回复早于当前待审操作，请用「审核通过 审批号」确认。'
     return await _approve(ctx, msg, items[0]['id'], only_pending=aid is None)
 
@@ -136,8 +155,8 @@ async def _explicit_consent(ctx, text: str) -> bool:
 
 @plugin.command("拒绝", aliases=("reject",), description="拒绝一个待审批操作", permission="owner")
 async def reject(ctx, msg, args: str) -> str:
-    if msg.channel.channel_type != ChannelType.PRIVATE:
-        return "审批操作请在私聊里进行哦"
+    if err := _invalid_approval_command_context(ctx, msg):
+        return err
     aid = args.strip()
     if not aid:
         return "用法：/拒绝 <审批号>"
@@ -147,8 +166,8 @@ async def reject(ctx, msg, args: str) -> str:
 
 @plugin.command("审批", aliases=("pending",), description="查看待审批列表或指定审批单的结果", permission="owner")
 async def pending(ctx, msg, args: str) -> str:
-    if msg.channel.channel_type != ChannelType.PRIVATE:
-        return "审批操作请在私聊里进行哦"
+    if err := _invalid_approval_command_context(ctx, msg):
+        return err
     if aid := args.strip():
         item = await ctx.approval.get(aid)
         if item is None:

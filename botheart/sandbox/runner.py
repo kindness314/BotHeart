@@ -143,13 +143,27 @@ def collect_files(out_dir: str) -> list[dict]:
 
 def run_task(task: dict) -> dict:
     """执行单个任务：用子进程跑 code，捕获输出、错误与产出文件。"""
-    task_id = task.get("id")
+    import math
+    import re as _re
+
+    raw_task_id = str(task.get("id") or "")
+    if not _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_task_id):
+        return {"id": raw_task_id, "ok": False, "stdout": "", "stderr": "", "error": "非法 task_id", "files": []}
+    task_id = raw_task_id
     code = task.get("code") or ""
-    timeout = float(task.get("timeout") or 30)
+    raw_timeout = task.get("timeout")
+    try:
+        timeout = float(30 if raw_timeout is None else raw_timeout)
+    except (TypeError, ValueError):
+        timeout = 30.0
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 1800:
+        timeout = 30.0
     # 每任务独立输出目录：执行后收集并删除，池化容器复用不串文件
-    out_dir = os.path.join(OUT_ROOT, str(task_id))
+    out_dir = os.path.join(OUT_ROOT, task_id)
     os.makedirs(out_dir, exist_ok=True)
-    env = dict(os.environ, SANDBOX_OUT=out_dir)
+    safe_env_keys = ("PATH", "LANG", "LC_ALL", "TZ", "HOME", "TMPDIR", "MPLCONFIGDIR", "FONTCONFIG_PATH", "XDG_CACHE_HOME")
+    env = {k: os.environ[k] for k in safe_env_keys if k in os.environ}
+    env["SANDBOX_OUT"] = out_dir
     proc = None
     try:
         proc = subprocess.Popen(

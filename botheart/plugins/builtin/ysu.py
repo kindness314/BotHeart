@@ -598,6 +598,8 @@ async def _notify_cas_expired_once(ctx: PluginContext, channel_key: str) -> None
         ch = ChatChannel(platform=Platform(parts[0]), channel_type=ChannelType.PRIVATE, channel_id=parts[2])
     except ValueError:
         return
+    if await ctx.db.kv_get(ch.key()) not in (None, "0"):
+        return
     notice = (
         "⚠️ 燕大教务 CAS 登录已失效，后台课表自动同步已暂停（超过 6 小时未同步后上课提醒将过期）。\n"
         "请在伴侣 App 重新验证燕大登录，或完成登录后发送「同步燕大日程」立即恢复。"
@@ -608,6 +610,7 @@ async def _notify_cas_expired_once(ctx: PluginContext, channel_key: str) -> None
     except Exception:
         with contextlib.suppress(Exception):
             await record_safe_plugin_event(ctx.db, ch, "ysu", notice)
+            await ctx.db.kv_set(_KV_AUTH_ALERT_DATE, today)
 
 
 async def _refresh_loop(ctx: PluginContext) -> None:

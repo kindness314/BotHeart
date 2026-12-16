@@ -4,9 +4,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'device-token.ps1')
 $ssh = (Get-Command ssh -ErrorAction Stop).Source
 # Capture only in this process; never echo the credential or store plaintext.
-$remoteCode = 'import urllib.request; from botheart.config import settings; r=urllib.request.Request("http://127.0.0.1:8080/api/status",headers={"Authorization":"Bearer "+settings.admin_token}); response=urllib.request.urlopen(r,timeout=10); assert response.status==200; print(settings.admin_token)'
+if ($SshHost -match '^-' -or $SshHost -match '\s') { throw "Invalid SshHost: $SshHost" }
+$remoteCode = 'import urllib.request; from botheart.config import settings; opener=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=urllib.request.Request("http://127.0.0.1:8080/api/status",headers={"Authorization":"Bearer "+settings.admin_token}); response=opener.open(r,timeout=10); assert response.status==200; print(settings.admin_token)'
 $remoteCommand = 'docker exec -i -w /app botheart /opt/venv/bin/python'
-$received = @($remoteCode | & $ssh -o BatchMode=yes -o ConnectTimeout=10 $SshHost $remoteCommand)
+$received = @($remoteCode | & $ssh -o BatchMode=yes -o ConnectTimeout=10 -- $SshHost $remoteCommand)
 if ($LASTEXITCODE -ne 0 -or $received.Count -ne 1) { throw 'Cannot read and validate server token via SSH.' }
 $token = ([string]$received[0]).Trim()
 try {

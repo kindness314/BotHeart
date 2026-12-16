@@ -14,8 +14,21 @@ from pathlib import Path
 from datetime import date, timedelta
 from tempfile import NamedTemporaryFile
 
-_FMT = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s")
-_CHAT_FMT = logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+class _RedactingFormatter(logging.Formatter):
+    """格式化完整日志输出（含 exc_info / stack_info）后统一脱敏密钥字面量，防止异常堆栈泄密。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = super().format(record)
+        try:
+            from botheart.memory.experience import redact_secrets
+
+            return redact_secrets(rendered)
+        except Exception:
+            return rendered
+
+
+_FMT = _RedactingFormatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s")
+_CHAT_FMT = _RedactingFormatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 _LOG_KEEP_DAYS = 14
 
 

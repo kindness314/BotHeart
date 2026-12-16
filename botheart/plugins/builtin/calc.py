@@ -62,8 +62,13 @@ async def _calc(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     return _safe_eval(expr)
 
 
+_MAX_EXPR_CHARS = 256
+
+
 def _safe_eval(expr: str) -> str:
     """安全求值入口：命令与 LLM 工具共用。表达式非法时返回人话提示。"""
+    if len(expr) > _MAX_EXPR_CHARS:
+        return "这个表达式太长了，拆短一点再算吧~"
     try:
         tree = ast.parse(expr, mode="eval")
         # 白名单校验：任何函数调用/属性访问/变量名都会被拒绝
@@ -71,7 +76,7 @@ def _safe_eval(expr: str) -> str:
             if type(node) not in _ALLOWED_NODES:
                 return "只支持数字和基本运算符哦~"
         result = _eval_node(tree.body)
-    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError, TypeError):
+    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError, TypeError, RecursionError):
         return "这个表达式我没法算，换个试试吧~"
     if isinstance(result, float) and result.is_integer():
         result = int(result)

@@ -124,6 +124,31 @@ def load_state(path: Path) -> dict[str, Any] | None:
     return None
 
 
+@contextlib.asynccontextmanager
+async def _async_state_lock(path: Path | None):
+    """异步安全文件锁：在线程池中阻塞获取/释放 flock，不卡住 asyncio 事件循环。"""
+    if path is None or fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if hasattr(os, 'chmod'):
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    lock_path = path.with_name(f'.{path.name}.lock')
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 @contextlib.contextmanager
 def _state_lock(path: Path | None):
     if path is None or fcntl is None:
@@ -136,7 +161,8 @@ def _state_lock(path: Path | None):
         except OSError:
             pass
     lock_path = path.with_name(f'.{path.name}.lock')
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(lock_path), flags, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -921,7 +947,7 @@ async def run_cdp_checkin(
     now: float | None = None,
     poll_interval: float = 0.5,
 ) -> dict[str, Any]:
-    with _state_lock(state_file):
+    async with _async_state_lock(state_file):
         return await _run_cdp_checkin_locked(
             cdp, site=site, api_user=api_user, checkin_path=checkin_path,
             username=username, password=password,
@@ -1231,9 +1257,11 @@ async def _execute_firefox_bidi(profile_dir: Path, dashboard_url: str, expressio
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=5)
+                await asyncio.to_thread(proc.wait, 5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(proc.wait, 5)
 
 
 async def run_firefox_checkin(
@@ -1285,9 +1313,37 @@ async def run_firefox_checkin(
     return record
 
 
+def _validate_checkin_path(checkin_path: str) -> str:
+    clean = (checkin_path or "").strip()
+    if not clean.startswith("/") or clean.startswith("//") or any(c in clean for c in ("\r", "\n", " ", "\\")):
+        raise ValueError(f"非法的 AnyRouter 签到路径: {checkin_path!r}")
+    return clean
+
+
 def load_cookie_credential(path: Path) -> tuple[str, str]:
     """Read session cookie and New-Api-User ID from a private JSON credential file."""
-    data = json.loads(path.read_text(encoding='utf-8'))
+    import stat as _stat
+
+    if path.is_symlink():
+        raise ValueError('Credential file must not be a symlink')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise ValueError('Credential file must be a regular file')
+        if os.name != 'nt' and (st.st_mode & 0o077):
+            raise PermissionError('Credential file permissions must be 0600 or stricter')
+        if st.st_size > 64 * 1024:
+            raise ValueError('Credential file too large')
+        with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     if not isinstance(data, dict):
         raise ValueError('Credential file must contain a JSON object')
     session_val = str(data.get('session') or '').strip()
@@ -1300,16 +1356,29 @@ def load_cookie_credential(path: Path) -> tuple[str, str]:
 
 
 def _save_rotated_session(path: Path, new_session: str, api_user: str) -> None:
+    import tempfile
+
     if not new_session or '\n' in new_session or '\r' in new_session or ';' in new_session:
         return
-    tmp = path.with_name(f'.{path.name}.tmp.{os.getpid()}')
-    tmp.write_text(json.dumps({'session': new_session, 'api_user': api_user}, ensure_ascii=False), encoding='utf-8')
-    if hasattr(os, 'chmod'):
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-    tmp.replace(path)
+    if path.is_symlink():
+        raise ValueError('Refusing to overwrite symlink credential file')
+    payload = json.dumps({'session': new_session, 'api_user': api_user}, ensure_ascii=False).encode('utf-8')
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        if hasattr(os, 'chmod'):
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 async def run_http_checkin(
@@ -1390,8 +1459,9 @@ async def run_http_checkin(
                 record = _make_record(date_str=today, status=status, message=msg, mode='http', site=origin, now=now)
             else:
                 user_data = self_resp['json'].get('data') or {}
+                safe_checkin_path = _validate_checkin_path(checkin_path)
                 async with client.post(
-                    f'{origin}{checkin_path}',
+                    f'{origin}{safe_checkin_path}',
                     headers={**headers, 'Content-Type': 'application/json'},
                     data=b'{}',
                     allow_redirects=False,

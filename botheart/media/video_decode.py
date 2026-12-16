@@ -191,7 +191,7 @@ def decode_video(source: Path, *, visual: bool, at_seconds: float | None, asr_mo
         result["frames"] = _frames(source, video, duration, at_seconds)
     elif audio is not None:
         try:
-            with tempfile.TemporaryDirectory(prefix="botheart-video-") as directory:
+            with tempfile.TemporaryDirectory(prefix="botheart-video-", dir=str(source.parent)) as directory:
                 wav_path = Path(directory) / "audio.wav"
                 coverage = _extract_audio(source, audio, wav_path, duration)
                 if coverage:

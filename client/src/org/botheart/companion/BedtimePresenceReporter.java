@@ -27,6 +27,7 @@ final class BedtimePresenceReporter {
 
     private record PendingReport(
             Context app,
+            String pairingGen,
             boolean enabled,
             boolean inUse,
             long screenOffSinceMs,
@@ -134,6 +135,7 @@ final class BedtimePresenceReporter {
         Context app = context.getApplicationContext();
         String expectedGen = ChatConnection.ensureLegacyPairingGen(app);
         Handler main = new Handler(Looper.getMainLooper());
+        PowerManager.WakeLock wl = acquireShortWakeLock(app, "botheart:bedtime_manual_sleep");
         WORKER.execute(() -> {
             SleepReportResult outcome;
             try {
@@ -162,10 +164,13 @@ final class BedtimePresenceReporter {
             } catch (Exception failure) {
                 Log.w("BedtimePresence", "Manual sleep report failed: " + failure.getClass().getSimpleName());
                 outcome = SleepReportResult.FAILED;
+            } finally {
+                releaseShortWakeLock(wl);
             }
-            if (onResult != null && (outcome == SleepReportResult.UNPAIRED
-                    || expectedGen.equals(ChatConnection.activePairingGen(app)))) {
-                SleepReportResult finalOutcome = outcome;
+            if (onResult != null) {
+                SleepReportResult finalOutcome = (outcome == SleepReportResult.UNPAIRED
+                        || expectedGen.equals(ChatConnection.activePairingGen(app)))
+                        ? outcome : SleepReportResult.UNPAIRED;
                 main.post(() -> onResult.accept(finalOutcome));
             }
         });
@@ -176,6 +181,7 @@ final class BedtimePresenceReporter {
         Context app = context.getApplicationContext();
         String expectedGen = ChatConnection.ensureLegacyPairingGen(app);
         Handler main = new Handler(Looper.getMainLooper());
+        PowerManager.WakeLock wl = acquireShortWakeLock(app, "botheart:bedtime_manual_wake");
         WORKER.execute(() -> {
             WakeReportResult outcome;
             try {
@@ -201,13 +207,65 @@ final class BedtimePresenceReporter {
             } catch (Exception failure) {
                 Log.w("BedtimePresence", "Manual wake report failed: " + failure.getClass().getSimpleName());
                 outcome = WakeReportResult.FAILED;
+            } finally {
+                releaseShortWakeLock(wl);
             }
-            if (onResult != null && (outcome == WakeReportResult.UNPAIRED
-                    || expectedGen.equals(ChatConnection.activePairingGen(app)))) {
-                WakeReportResult finalOutcome = outcome;
+            if (onResult != null) {
+                WakeReportResult finalOutcome = (outcome == WakeReportResult.UNPAIRED
+                        || expectedGen.equals(ChatConnection.activePairingGen(app)))
+                        ? outcome : WakeReportResult.UNPAIRED;
                 main.post(() -> onResult.accept(finalOutcome));
             }
         });
+    }
+
+    /** Doze 闹钟触发且 FocusService 已被系统回收时，直接用持久化息屏时间戳补报，不依赖拉起前台服务。 */
+    static void confirmIdleFromBackground(Context context, Runnable onDone) {
+        Context app = context.getApplicationContext();
+        String expectedGen = ChatConnection.ensureLegacyPairingGen(app);
+        PowerManager.WakeLock wl = acquireShortWakeLock(app, "botheart:bedtime_idle_bg");
+        WORKER.execute(() -> {
+            try {
+                var store = new FocusStore(app);
+                long now = System.currentTimeMillis();
+                if (!expectedGen.isEmpty() && store.bedtimeEnabled() && store.bedtimeQqLinkage()) {
+                    var window = store.bedtimeWindow(now);
+                    if (inReportingWindow(window, now)) {
+                        var pm = app.getSystemService(PowerManager.class);
+                        var km = app.getSystemService(android.app.KeyguardManager.class);
+                        boolean inUse = pm != null && pm.isInteractive() && (km == null || !km.isKeyguardLocked());
+                        long offSince = inUse ? 0L : store.bedtimeScreenOffSince();
+                        if (!inUse && (offSince <= 0L || offSince > now)) offSince = now;
+                        sendNow(app, expectedGen, true, inUse, offSince, store.bedtimeStart(), store.bedtimeEnd());
+                    }
+                }
+            } finally {
+                releaseShortWakeLock(wl);
+                if (onDone != null) onDone.run();
+            }
+        });
+    }
+
+    private static PowerManager.WakeLock acquireShortWakeLock(Context app, String tag) {
+        if (app == null) return null;
+        try {
+            PowerManager pm = app.getSystemService(PowerManager.class);
+            if (pm == null) return null;
+            PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag);
+            wl.setReferenceCounted(false);
+            wl.acquire(25_000L);
+            return wl;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static void releaseShortWakeLock(PowerManager.WakeLock wl) {
+        if (wl == null) return;
+        try {
+            if (wl.isHeld()) wl.release();
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private static void enqueueLatest(
@@ -218,9 +276,11 @@ final class BedtimePresenceReporter {
             int startMin,
             int endMin
     ) {
+        String pairingGen = ChatConnection.ensureLegacyPairingGen(app);
+        if (pairingGen.isEmpty()) return;
         boolean startDrain = false;
         synchronized (BedtimePresenceReporter.class) {
-            pendingReport = new PendingReport(app, enabled, inUse, screenOffSinceMs, startMin, endMin);
+            pendingReport = new PendingReport(app, pairingGen, enabled, inUse, screenOffSinceMs, startMin, endMin);
             acquireDrainWakeLockLocked(app);
             if (!draining) {
                 draining = true;
@@ -241,7 +301,7 @@ final class BedtimePresenceReporter {
                 drainWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "botheart:bedtime_presence");
                 drainWakeLock.setReferenceCounted(false);
             }
-            drainWakeLock.acquire(15_000L);
+            drainWakeLock.acquire(25_000L);
         } catch (RuntimeException ignored) {
             // 单元测试或受限环境下忽略 WakeLock 获取失败，不阻断上报
         }
@@ -268,7 +328,7 @@ final class BedtimePresenceReporter {
                         return;
                     }
                 }
-                sendNow(next.app, next.enabled, next.inUse, next.screenOffSinceMs, next.startMin, next.endMin);
+                sendNow(next.app, next.pairingGen, next.enabled, next.inUse, next.screenOffSinceMs, next.startMin, next.endMin);
             }
         } finally {
             synchronized (BedtimePresenceReporter.class) {
@@ -282,6 +342,7 @@ final class BedtimePresenceReporter {
 
     private static void sendNow(
             Context app,
+            String expectedGen,
             boolean enabled,
             boolean inUse,
             long screenOffSinceMs,
@@ -289,8 +350,12 @@ final class BedtimePresenceReporter {
             int endMin
     ) {
         try {
+            if (expectedGen == null || expectedGen.isEmpty()
+                    || !expectedGen.equals(ChatConnection.activePairingGen(app))) {
+                return;
+            }
             var connection = ChatConnection.load(app);
-            if (connection == null) return;
+            if (connection == null || !expectedGen.equals(ChatConnection.activePairingGen(app))) return;
             var body = new JSONObject()
                     .put("enabled", enabled)
                     .put("in_use", inUse)
@@ -302,7 +367,12 @@ final class BedtimePresenceReporter {
             } else {
                 body.put("screen_off_since", JSONObject.NULL);
             }
-            connection.call("POST", "bedtime-presence", body);
+            connection.callWhileAuthorized(
+                    "bedtime-presence",
+                    body,
+                    () -> expectedGen.equals(ChatConnection.activePairingGen(app))
+            );
+            if (!expectedGen.equals(ChatConnection.activePairingGen(app))) return;
             long sentMs = System.currentTimeMillis();
             synchronized (BedtimePresenceReporter.class) {
                 lastEnabled = enabled;

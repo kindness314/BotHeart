@@ -25,6 +25,7 @@ class ConsoleAdapter(Adapter):
     platform = Platform.CONSOLE
 
     def __init__(self, bus: EventBus) -> None:
+        super().__init__(bus)
         self.running = False
         self._task: asyncio.Task | None = None
         self.last_texts: list[str] = []  # 最近发送的文本（供 Web 测试台回显插件回复）

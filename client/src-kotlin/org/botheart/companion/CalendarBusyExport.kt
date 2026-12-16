@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -117,7 +118,7 @@ private object CalendarBusyExport {
     data class Feedback(val confirmed: String? = null, val error: String? = null)
 
     // Keep manual uploads and clears serial across navigation and Activity recreation.
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var owner: ChatConnection? = null
     private var feedback by mutableStateOf(Feedback())
     var working by mutableStateOf(false)

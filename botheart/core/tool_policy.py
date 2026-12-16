@@ -3,7 +3,6 @@ import json
 import re
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 _AUTO = {
     "calc": frozenset({"calculate"}),

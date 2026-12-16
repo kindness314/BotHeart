@@ -563,6 +563,8 @@ class QQBotAdapter(Adapter):
             else:
                 try:
                     context = await describe_attachment(name, mime, raw)
+                except GuardrailBlocked:
+                    context = "未能读取附件：当前对外 API 已触发费用禁令暂停，暂未解析该附件。"
                 except ValueError as exc:
                     context = f"未能读取附件：{exc}"
             metadata["attachment_context"] = context

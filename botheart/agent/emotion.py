@@ -140,6 +140,10 @@ class EmotionEngine:
         st = self._channel_states.get(channel_key)
         if st is None:
             st = self._default_state()
+            self._set_current(st, channel_key)
+        else:
+            # 维护 LRU 访问顺序
+            self._channel_states.pop(channel_key, None)
             self._channel_states[channel_key] = st
         return st
 
@@ -147,13 +151,15 @@ class EmotionEngine:
         if not channel_key:
             self.state = state
         else:
+            self._channel_states.pop(channel_key, None)
             self._channel_states[channel_key] = state
-            # 防止超多通道内存无限增长
-            if len(self._channel_states) > 512:
-                oldest = min(self._channel_states.items(), key=lambda kv: kv[1].updated_at or 0.0)[0]
-                if oldest != channel_key:
-                    self._channel_states.pop(oldest, None)
-                    self._loaded_keys.discard(self._kv_key(oldest))
+            # O(1) LRU 驱逐并同步清理 _loaded_keys，防止超多通道内存无限增长或驱逐后覆写 DB（R8-09）
+            while len(self._channel_states) > 512:
+                evicted = next(iter(self._channel_states))
+                if evicted == channel_key:
+                    break
+                self._channel_states.pop(evicted, None)
+                self._loaded_keys.discard(self._kv_key(evicted))
 
     # ---------------------------------------------------------------- 持久化
 
@@ -169,6 +175,8 @@ class EmotionEngine:
             row = await self.db.query_one("SELECT value FROM kv WHERE key=?", (kv_key,))
             if row and row.get("value"):
                 self._set_current(EmotionState.from_dict(json.loads(row["value"])), channel_key)
+            if len(self._loaded_keys) > 1024:
+                self._loaded_keys.intersection_update({self._kv_key(k) for k in self._channel_states} | {KV_EMOTION_KEY})
             self._loaded_keys.add(kv_key)
         except Exception:
             log.warning("读取情绪状态失败，使用默认", exc_info=True)

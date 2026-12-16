@@ -520,8 +520,12 @@ async def poll_once(ctx: PluginContext) -> None:
 async def _poll_loop(ctx: PluginContext) -> None:
     while True:
         await asyncio.sleep(max(30, int(settings.agentmeter_poll_min) * 60))
-        with contextlib.suppress(Exception):
+        try:
             await poll_once(ctx)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("AgentMeter 后台提醒轮询异常")
 
 
 @plugin.setup

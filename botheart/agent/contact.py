@@ -61,7 +61,11 @@ async def proactive_contact(orch, person, channel) -> bool:
     if existing_attempt is not None:
         st = existing_attempt["state"]
         age = now_ts - float(existing_attempt["created_at"] or 0.0)
-        can_retry = (st == "deferred" and age >= 4 * 3600) or (st == "failed" and age >= 3600)
+        can_retry = (
+            (st == "deferred" and age >= 4 * 3600)
+            or (st == "failed" and age >= 3600)
+            or (st == "blocked" and age >= 300)
+        )
         if not can_retry:
             return False
         claimed = await orch.db.execute_mod(
@@ -88,6 +92,8 @@ async def proactive_contact(orch, person, channel) -> bool:
         )
         if recalls else ""
     )
+    if hasattr(orch.emotion, "_load"):
+        await orch.emotion._load(channel.key())
     system = orch.persona.build_system_prompt(card, orch.emotion.get_state(channel.key()),
         now.isoformat(timespec='minutes'),
         memory_context + "\n" + notes + "\n" + await orch.workbench.context(person.id, channel.key()),

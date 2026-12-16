@@ -47,18 +47,48 @@ def _is_public_http_url(raw_url: str) -> bool:
     return True
 
 
+_ALLOWED_AUDIO_EXTENSIONS = frozenset({
+    ".mp3", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".amr", ".flac", ".webm", ".silk", ".slk", ".mp4",
+})
+
+
+def _looks_like_audio(head: bytes) -> bool:
+    """魔数嗅探常见语音格式，拒绝把数据库/日志/密钥文件上传给外部 ASR 接口。"""
+    if len(head) < 4:
+        return False
+    if head.startswith((b"ID3", b"OggS", b"fLaC", b"#!AMR", b"#!SILK", b"\x02#!SILK")):
+        return True
+    if head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"WAVE":
+        return True
+    if len(head) >= 8 and head[4:8] == b"ftyp":
+        return True
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return True
+    # MP3 / ADTS AAC 帧同步头（0xFFE0 掩码，排除全 0xFF 填充）
+    if head[0] == 0xFF and (head[1] & 0xE0) == 0xE0 and head[1] != 0xFF:
+        return True
+    return False
+
+
 def _is_allowed_local_audio(raw_path: str) -> Path | None:
-    """本地音频路径必须位于 data_dir 内，防任意文件读取。"""
+    """本地音频路径必须位于 data_dir 内、非符号链接且后缀为音频白名单，防任意文件外泄。"""
     cleaned = raw_path.strip()
     if cleaned.lower().startswith("file://"):
         cleaned = cleaned[7:]
     if not cleaned:
         return None
     try:
-        resolved = Path(cleaned).resolve()
+        candidate = Path(cleaned)
+        if candidate.is_symlink():
+            log.warning("拒绝读取符号链接本地音频路径: %s", candidate)
+            return None
+        resolved = candidate.resolve()
         allowed_root = Path(settings.data_dir).resolve()
         if not resolved.is_relative_to(allowed_root):
             log.warning("拒绝读取 data_dir 之外的本地音频路径: %s", resolved)
+            return None
+        if resolved.suffix.lower() not in _ALLOWED_AUDIO_EXTENSIONS:
+            log.warning("拒绝读取非音频后缀的本地文件: %s", resolved.name)
             return None
         return resolved
     except OSError:
@@ -105,7 +135,11 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
             def _read_local() -> bytes | None:
                 p = _is_allowed_local_audio(path)
                 if p is not None and p.is_file() and p.stat().st_size <= _MAX_AUDIO_BYTES:
-                    return p.read_bytes()
+                    raw = p.read_bytes()
+                    if not _looks_like_audio(raw[:16]):
+                        log.warning("拒绝上传非音频魔数的本地文件到 ASR: %s", p.name)
+                        return None
+                    return raw
                 return None
             local_bytes = await asyncio.to_thread(_read_local)
             if local_bytes is not None:
@@ -162,11 +196,12 @@ async def _transcribe(audio: bytes) -> str | None:
     form.add_field("file", audio, filename="voice.mp3", content_type="audio/mpeg")
     try:
         async with get_guardrails().request(base, settings.asr_model, "asr") as call:
-            async with aiohttp.ClientSession() as s:
+            async with aiohttp.ClientSession(trust_env=False, cookie_jar=aiohttp.DummyCookieJar()) as s:
                 async with s.post(
                     url,
                     data=form,
                     headers={"Authorization": f"Bearer {key}"},
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=settings.llm_timeout_s),
                 ) as r:
                     r.raise_for_status()

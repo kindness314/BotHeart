@@ -78,18 +78,34 @@ def _format(results: list[tuple[str, str, str]]) -> str:
     return "\n".join(lines)
 
 
+_MAX_SEARCH_BYTES = 2 * 1024 * 1024
+
+
+async def _read_bounded_httpx_text(resp: httpx.Response) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.aiter_bytes(65536):
+        total += len(chunk)
+        if total > _MAX_SEARCH_BYTES:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+
+
 async def _search_bing(ctx: PluginContext, query: str) -> list[tuple[str, str, str]]:
     """免 key 抓取必应结果页；免费请求仍检查全局暂停。"""
     async with ctx.guardrails.request("https://www.bing.com", operation="search", billable=False):
-        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
-            resp = await client.get(
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
+            async with client.stream(
+                "GET",
                 "https://www.bing.com/search",
                 params={"q": query, "setlang": "zh-CN"},
                 headers={"User-Agent": _UA},
-            )
-            resp.raise_for_status()
+            ) as resp:
+                resp.raise_for_status()
+                html_text = await _read_bounded_httpx_text(resp)
     out = []
-    for block in _BING_BLOCK_RE.findall(resp.text):
+    for block in _BING_BLOCK_RE.findall(html_text):
         m = _BING_TITLE_RE.search(block)
         if not m:
             continue
@@ -102,30 +118,36 @@ async def _search_bing(ctx: PluginContext, query: str) -> list[tuple[str, str, s
 async def _search_bocha(ctx: PluginContext, query: str) -> list[tuple[str, str, str]]:
     """博查 Web Search API（按请求固定计费）。"""
     async with ctx.guardrails.request("https://api.bochaai.com/v1", operation="search") as call:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.post(
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
+            async with client.stream(
+                "POST",
                 "https://api.bochaai.com/v1/web-search",
                 json={"query": query, "count": _MAX_RESULTS, "summary": True},
                 headers={"Authorization": f"Bearer {settings.search_api_key}"},
-            )
-            resp.raise_for_status()
+            ) as resp:
+                resp.raise_for_status()
+                body_text = await _read_bounded_httpx_text(resp)
         call.record_usage({})
-    pages = ((resp.json().get("data") or {}).get("webPages") or {}).get("value") or []
+    import json
+    pages = ((json.loads(body_text).get("data") or {}).get("webPages") or {}).get("value") or []
     return [(p.get("name", ""), p.get("summary") or p.get("snippet", ""), p.get("url", "")) for p in pages]
 
 
 async def _search_tavily(ctx: PluginContext, query: str) -> list[tuple[str, str, str]]:
     """Tavily Search API（按请求固定计费）。"""
     async with ctx.guardrails.request("https://api.tavily.com", operation="search") as call:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.post(
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
+            async with client.stream(
+                "POST",
                 "https://api.tavily.com/search",
                 json={"query": query, "max_results": _MAX_RESULTS},
                 headers={"Authorization": f"Bearer {settings.search_api_key}"},
-            )
-            resp.raise_for_status()
+            ) as resp:
+                resp.raise_for_status()
+                body_text = await _read_bounded_httpx_text(resp)
         call.record_usage({})
-    return [(r.get("title", ""), r.get("content", ""), r.get("url", "")) for r in resp.json().get("results") or []]
+    import json
+    return [(r.get("title", ""), r.get("content", ""), r.get("url", "")) for r in json.loads(body_text).get("results") or []]
 
 
 @plugin.tool(

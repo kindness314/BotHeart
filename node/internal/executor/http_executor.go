@@ -5,6 +5,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 	"github.com/kindness314/BotHeart/node/internal/config"
 	"github.com/kindness314/BotHeart/node/internal/protocol"
 )
+
+const MaxRequestBytes = 4 * 1024 * 1024
 
 var allowedReqHeaders = map[string]bool{
 	"accept":       true,
@@ -36,9 +39,20 @@ type HttpExecutor struct {
 }
 
 func New(cfg *config.NodeConfig) *HttpExecutor {
+	tr := &http.Transport{
+		// Explicitly disable environment HTTP_PROXY/HTTPS_PROXY so local service secrets never leak to proxies.
+		Proxy: nil,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
 	return &HttpExecutor{
 		cfg: cfg,
 		client: &http.Client{
+			Transport: tr,
 			// Strictly forbid automatic 3xx redirects to prevent SSRF/credential leak.
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -72,7 +86,8 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 		}
 	}
 
-	svc, ok := e.cfg.Services[req.Service]
+	sid := strings.ToLower(strings.TrimSpace(req.Service))
+	svc, ok := e.cfg.Services[sid]
 	if !ok {
 		return nil, &protocol.ErrorMessage{
 			V:         protocol.Version,
@@ -102,6 +117,15 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 
 	var bodyBytes []byte
 	if req.BodyB64 != "" {
+		if base64.StdEncoding.DecodedLen(len(req.BodyB64)) > MaxRequestBytes {
+			return nil, &protocol.ErrorMessage{
+				V:         protocol.Version,
+				Type:      "error",
+				RequestID: req.RequestID,
+				Code:      "REQUEST_TOO_LARGE",
+				Message:   "request body exceeds 4 MiB limit",
+			}
+		}
 		dec, err := base64.StdEncoding.DecodeString(req.BodyB64)
 		if err != nil {
 			return nil, &protocol.ErrorMessage{
@@ -112,6 +136,15 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 				Message:   "invalid base64 request body",
 			}
 		}
+		if len(dec) > MaxRequestBytes {
+			return nil, &protocol.ErrorMessage{
+				V:         protocol.Version,
+				Type:      "error",
+				RequestID: req.RequestID,
+				Code:      "REQUEST_TOO_LARGE",
+				Message:   "request body exceeds 4 MiB limit",
+			}
+		}
 		bodyBytes = dec
 	}
 
@@ -119,8 +152,10 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 	if req.TimeoutMs > 0 && req.TimeoutMs < timeoutMs {
 		timeoutMs = req.TimeoutMs
 	}
-	if timeoutMs <= 0 || timeoutMs > 30000 {
+	if timeoutMs <= 0 {
 		timeoutMs = 10000
+	} else if timeoutMs > 30000 {
+		timeoutMs = 30000
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
@@ -150,8 +185,8 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 	}
 	for k, v := range req.Headers {
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if allowedReqHeaders[lk] {
-			httpReq.Header.Set(k, v)
+		if allowedReqHeaders[lk] && !strings.ContainsAny(v, "\r\n") {
+			httpReq.Header.Set(lk, v)
 		}
 	}
 	if svc.HostHeader != "" {
@@ -177,7 +212,7 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 			Type:      "error",
 			RequestID: req.RequestID,
 			Code:      code,
-			Message:   err.Error(),
+			Message:   "local upstream request failed",
 		}
 	}
 	defer resp.Body.Close()
@@ -231,7 +266,7 @@ func (e *HttpExecutor) ProbeServices(ctx context.Context) map[string]string {
 	statuses := make(map[string]string, len(e.cfg.Services))
 	for sid, svc := range e.cfg.Services {
 		hp := svc.HealthPath
-		if hp == "" && len(svc.Routes) > 0 && svc.Routes[0].Method == "GET" {
+		if hp == "" && len(svc.Routes) > 0 && svc.Routes[0].Method == "GET" && !strings.Contains(svc.Routes[0].Path, "*") {
 			hp = svc.Routes[0].Path
 		}
 		if hp == "" {
@@ -254,12 +289,14 @@ func (e *HttpExecutor) ProbeServices(ctx context.Context) map[string]string {
 			}
 		}
 		resp, err := e.client.Do(req)
-		cancel()
 		if err != nil {
+			cancel()
 			statuses[sid] = "unavailable"
 			continue
 		}
-		resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
 		if resp.StatusCode >= 200 && resp.StatusCode < 500 {
 			statuses[sid] = "healthy"
 		} else {

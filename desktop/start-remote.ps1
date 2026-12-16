@@ -82,8 +82,8 @@ function Test-BotHeartIdentity {
     # 轻量身份确证：只读首页前 4 KiB 即可匹配 <title>...BotHeart...</title>，
     # 避免跨 Tailscale SSH 隧道下载整份 75 KB index.html 在 3 秒内超时误判。
     $probes = @(
-        @{ Path = "/"; Marker = "BotHeart" },
-        @{ Path = "/openapi.json"; Marker = "/api/status" }
+        @{ Path = "/api/panel/meta"; Marker = '"BotHeart"' },
+        @{ Path = "/"; Marker = "BotHeart" }
     )
     foreach ($probe in $probes) {
         $resp = $null
@@ -93,7 +93,7 @@ function Test-BotHeartIdentity {
             $req.Method = "GET"
             $req.Timeout = $TimeoutMs
             $req.ReadWriteTimeout = $TimeoutMs
-            $req.AllowAutoRedirect = $true
+            $req.AllowAutoRedirect = $false
             $req.UserAgent = "BotHeart-start-remote"
             $req.Proxy = $null
             $resp = $req.GetResponse()
@@ -160,15 +160,21 @@ if (-not [string]::IsNullOrWhiteSpace($DirectUrl)) {
     }
     $env:BOTHEART_API_URL = $cleanDirect
     $token = Get-BotHeartDeviceToken -Path $deviceTokenPath -SshHost $SshHost
-    if ([string]::IsNullOrWhiteSpace($token)) {
+    try {
+        if ([string]::IsNullOrWhiteSpace($token)) {
+            Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
+            Write-Warning "当前电脑未绑定服务器令牌，面板需要手动认证。"
+        } else {
+            $env:BOTHEART_API_TOKEN = $token
+        }
+        Write-Host "[直连模式] 启动 BotHeart.exe -> $cleanDirect" -ForegroundColor Cyan
+        $directProc = Start-Process -FilePath $ExePath -PassThru
         Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
-        Write-Warning "当前电脑未绑定服务器令牌，面板需要手动认证。"
-    } else {
-        $env:BOTHEART_API_TOKEN = $token
+        $directProc.WaitForExit()
+        exit $directProc.ExitCode
+    } finally {
+        Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
     }
-    Write-Host "[直连模式] 启动 BotHeart.exe -> $cleanDirect" -ForegroundColor Cyan
-    $directProc = Start-Process -FilePath $ExePath -PassThru -Wait
-    exit $directProc.ExitCode
 }
 
 $sshCommand = Get-Command ssh -ErrorAction SilentlyContinue
@@ -191,14 +197,27 @@ $sshLogDir = Join-Path $PSScriptRoot "..\.tmp\remote-panel"
 New-Item -ItemType Directory -Path $sshLogDir -Force | Out-Null
 $sshErrorLog = Join-Path $sshLogDir ("botheart-ssh-" + [guid]::NewGuid().ToString("N") + ".log")
 $exeExitCode = 0
+if ($SshHost -match '^-' -or $SshHost -match '\s') {
+    Write-Host "[错误] 非法 SSH 主机名参数：$SshHost" -ForegroundColor Red
+    exit 1
+}
+if ($SshConnectHost -and ($SshConnectHost -match '^-' -or $SshConnectHost -match '\s')) {
+    Write-Host "[错误] 非法 SshConnectHost 参数：$SshConnectHost" -ForegroundColor Red
+    exit 1
+}
+if ($SshHostKeyAlias -and ($SshHostKeyAlias -match '^-' -or $SshHostKeyAlias -match '\s')) {
+    Write-Host "[错误] 非法 SshHostKeyAlias 参数：$SshHostKeyAlias" -ForegroundColor Red
+    exit 1
+}
 $sshArgs = @(
     "-N", "-L", "127.0.0.1:${LocalPort}:127.0.0.1:${RemoteApiPort}",
     "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-    "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"
+    "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
+    "-o", "StrictHostKeyChecking=yes"
 )
 if ($SshConnectHost) { $sshArgs += @("-o", "HostName=$SshConnectHost") }
-if ($SshHostKeyAlias) { $sshArgs += @("-o", "HostKeyAlias=$SshHostKeyAlias", "-o", "StrictHostKeyChecking=yes") }
-$sshArgs += $SshHost
+if ($SshHostKeyAlias) { $sshArgs += @("-o", "HostKeyAlias=$SshHostKeyAlias") }
+$sshArgs += @("--", $SshHost)
 
 try {
     # ---------- 1. 复用或建立隧道 ----------
@@ -279,6 +298,8 @@ try {
     # ---------- 3. 启动桌面应用 ----------
     Write-Host "[2/3] 启动 BotHeart.exe（远程模式：不启动 Docker / 本地后端 / NapCat）"
     $exeProcess = Start-Process -FilePath $ExePath -PassThru
+    # 子进程已继承令牌，立即从当前脚本环境清除，防止后续重连 ssh.exe 或父 Shell 泄露令牌（R6-10）
+    Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
     # 只探测管理读取，不重放任何业务请求；断网后保持窗口，联网后重建隧道。
     $nextTunnelCheck = Get-Date
     $failedChecks = 0
@@ -323,6 +344,7 @@ try {
         Write-Host "[3/3] 关闭本次启动的 SSH 隧道（复用的隧道不受影响）"
         Stop-Process -Id $sshProcess.Id -Force -ErrorAction SilentlyContinue
     }
+    Remove-Item Env:BOTHEART_API_TOKEN -ErrorAction SilentlyContinue
     Remove-Item $sshErrorLog -Force -ErrorAction SilentlyContinue
 }
 

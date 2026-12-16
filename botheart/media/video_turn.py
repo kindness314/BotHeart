@@ -76,9 +76,11 @@ def video_request(msg: ChatMessage, quoted: list[Segment] | None = None) -> Vide
 async def _decode(directory: Path, request: VideoRequest) -> dict:
     env = {name: os.environ[name] for name in ('PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR')
            if name in os.environ}
+    raw_model = (settings.video_asr_model or "").strip()
+    resolved_model = str(Path(raw_model).expanduser().resolve()) if raw_model else ""
     process = await asyncio.create_subprocess_exec(
         sys.executable, '-m', 'botheart.media.video_worker', str(directory),
-        json.dumps({'visual': request.visual, 'at_seconds': request.at_seconds, 'asr_model': settings.video_asr_model}),
+        json.dumps({'visual': request.visual, 'at_seconds': request.at_seconds, 'asr_model': resolved_model}),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env=env,
         start_new_session=os.name == 'posix',
@@ -91,11 +93,24 @@ async def _decode(directory: Path, request: VideoRequest) -> dict:
             try:
                 if os.name == 'posix':
                     os.killpg(process.pid, signal.SIGKILL)
+                elif os.name == 'nt':
+                    # Windows 下杀整棵子进程树，避免 ffmpeg/faster-whisper 孙进程占住临时目录句柄
+                    subprocess.run(
+                        ['taskkill', '/F', '/T', '/PID', str(process.pid)],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=5, check=False,
+                    )
                 else:
                     process.kill()
-            except ProcessLookupError:
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                await asyncio.shield(asyncio.wait_for(process.wait(), timeout=5))
+            except BaseException:
                 pass
-            await process.wait()
     result_path = directory / 'result.json'
     if status or not result_path.is_file() or result_path.stat().st_size > 64 * 1024:
         raise ValueError('本地视频处理进程未完成，可能超出资源限制')

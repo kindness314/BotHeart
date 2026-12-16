@@ -50,7 +50,16 @@ function Parse-RemoteHashes([string[]]$Lines, [string]$StripPrefix) {
     return $map
 }
 
+function Quote-Sh([string]$s) {
+    return "'" + ($s -replace "'", "'""'""'") + "'"
+}
+
 try {
+    if ($SinceRef -match '^-' -or $SinceRef -match '\s') { throw "Invalid SinceRef: $SinceRef" }
+    if ($Container -notmatch '^[A-Za-z0-9_.-]+$') { throw "Invalid Container name: $Container" }
+    if ($CloudHost -and ($CloudHost -match '^-' -or $CloudHost -match '\s')) { throw "Invalid CloudHost: $CloudHost" }
+    if ($FedoraHost -and ($FedoraHost -match '^-' -or $FedoraHost -match '\s')) { throw "Invalid FedoraHost: $FedoraHost" }
+
     $changed = @(git diff --name-only --diff-filter=AM $SinceRef HEAD -- botheart/ | Where-Object { $_ })
     if ($changed.Count -eq 0) {
         Write-Host "No changed botheart/ files since $SinceRef."
@@ -61,19 +70,24 @@ try {
     $localHashes = Get-LocalHashes $changed
 
     if ($CloudHost) {
+        $cleanCloudDir = $CloudDir.TrimEnd("/")
+        $qCloudDir = Quote-Sh $cleanCloudDir
+        $qContainer = Quote-Sh $Container
         $tarPath = Join-Path $env:TEMP ("bh-cloud-" + [guid]::NewGuid().ToString("N") + ".tar")
         try {
             if (-not $VerifyOnly) {
                 & tar -cf $tarPath -- @changed
                 if ($LASTEXITCODE -ne 0) { throw "tar create failed" }
-                scp -q -o ConnectTimeout=8 $tarPath "${CloudHost}:/tmp/bh-sync.tar"
+                $remoteTar = "/tmp/bh-sync-" + [guid]::NewGuid().ToString("N") + ".tar"
+                $qRemoteTar = Quote-Sh $remoteTar
+                scp -q -o BatchMode=yes -o ConnectTimeout=8 $tarPath "${CloudHost}:${remoteTar}"
                 if ($LASTEXITCODE -ne 0) { throw "scp cloud tar failed" }
-                $remoteCmd = "set -e; tar -xf /tmp/bh-sync.tar -C '$CloudDir'; docker cp /tmp/bh-sync.tar '${Container}:/tmp/bh-sync.tar'; docker exec '$Container' tar -xf /tmp/bh-sync.tar -C /app; docker exec '$Container' rm -f /tmp/bh-sync.tar; rm -f /tmp/bh-sync.tar; docker restart '$Container' >/dev/null"
-                ssh -o ConnectTimeout=8 $CloudHost $remoteCmd
+                $remoteCmd = "set -e; trap 'rm -f $qRemoteTar' EXIT; tar -xf $qRemoteTar -C $qCloudDir; docker cp $qRemoteTar ${Container}:$remoteTar; docker exec $qContainer tar -xf $qRemoteTar -C /app; docker exec $qContainer rm -f $qRemoteTar; docker restart $qContainer >/dev/null"
+                ssh -o BatchMode=yes -o ConnectTimeout=8 -- $CloudHost $remoteCmd
                 if ($LASTEXITCODE -ne 0) { throw "cloud unpack/restart failed" }
             }
-            $remotePaths = ($changed | ForEach-Object { "'/app/$_'" }) -join " "
-            $remoteLines = @(ssh -o ConnectTimeout=8 $CloudHost "docker exec '$Container' sha256sum $remotePaths")
+            $remotePaths = ($changed | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
+            $remoteLines = @(ssh -o BatchMode=yes -o ConnectTimeout=8 -- $CloudHost "docker exec $qContainer sha256sum $remotePaths")
             if ($LASTEXITCODE -ne 0) { throw "cloud sha256sum failed" }
             $remoteMap = Parse-RemoteHashes $remoteLines "/app/"
             $mismatches = 0
@@ -91,24 +105,28 @@ try {
     }
 
     if ($FedoraHost -and $FedoraDir) {
+        $cleanFedoraDir = $FedoraDir.TrimEnd("/")
+        $qFedoraDir = Quote-Sh $cleanFedoraDir
         $fedoraFiles = @($changed | Where-Object { $_ -match "^botheart/(douyin_|anyrouter_)" })
         if ($fedoraFiles.Count -gt 0) {
-            $sshOpts = @("-o", "ConnectTimeout=8")
+            $sshOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
             if ($FedoraKey) { $sshOpts += @("-i", $FedoraKey) }
             $ftPath = Join-Path $env:TEMP ("bh-fedora-" + [guid]::NewGuid().ToString("N") + ".tar")
             try {
                 if (-not $VerifyOnly) {
                     & tar -cf $ftPath -- @fedoraFiles
                     if ($LASTEXITCODE -ne 0) { throw "fedora tar create failed" }
-                    scp -q @sshOpts $ftPath "${FedoraHost}:/tmp/bh-fedora-sync.tar"
+                    $fRemoteTar = "/tmp/bh-fedora-sync-" + [guid]::NewGuid().ToString("N") + ".tar"
+                    $qFRemoteTar = Quote-Sh $fRemoteTar
+                    scp -q @sshOpts $ftPath "${FedoraHost}:${fRemoteTar}"
                     if ($LASTEXITCODE -ne 0) { throw "scp fedora tar failed" }
-                    ssh @sshOpts $FedoraHost "tar -xf /tmp/bh-fedora-sync.tar -C '$FedoraDir' && rm -f /tmp/bh-fedora-sync.tar && systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service && systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
+                    ssh @sshOpts -- $FedoraHost "set -e; trap 'rm -f $qFRemoteTar' EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
                     if ($LASTEXITCODE -ne 0) { throw "fedora unpack/restart failed" }
                 }
-                $fRemotePaths = ($fedoraFiles | ForEach-Object { "'$FedoraDir/$_'" }) -join " "
-                $fLines = @(ssh @sshOpts $FedoraHost "sha256sum $fRemotePaths")
+                $fRemotePaths = ($fedoraFiles | ForEach-Object { Quote-Sh "$cleanFedoraDir/$_" }) -join " "
+                $fLines = @(ssh @sshOpts -- $FedoraHost "sha256sum $fRemotePaths")
                 if ($LASTEXITCODE -ne 0) { throw "fedora sha256sum failed" }
-                $fMap = Parse-RemoteHashes $fLines "$FedoraDir/"
+                $fMap = Parse-RemoteHashes $fLines "$cleanFedoraDir/"
                 $fm = 0
                 foreach ($f in $fedoraFiles) {
                     if ($fMap[$f] -ne $localHashes[$f]) {

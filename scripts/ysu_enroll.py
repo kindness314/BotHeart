@@ -32,7 +32,19 @@ def main() -> int:
             input=data, capture_output=True, check=True, timeout=10,
         ).stdout
         del data, password, username
-        _save(path, encrypted.decode('ascii'))
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(prefix='.cas-login-', suffix='.tmp', dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(encrypted)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         if path.stat().st_uid != os.getuid():
             raise PermissionError('Credential owner mismatch')
     except (OSError, subprocess.SubprocessError, ValueError, EOFError, KeyboardInterrupt):

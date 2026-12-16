@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import re
@@ -244,5 +245,10 @@ class CASReauthentication:
             return await self._advance(step, code)
 
     async def shutdown(self) -> None:
+        task = getattr(self, 'task', None)
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         async with self.lock:
             self._close()

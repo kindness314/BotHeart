@@ -100,9 +100,11 @@ class QQBotClient:
     async def gateway_url(self) -> str:
         """取 WebSocket 网关地址（``GET /gateway``）。"""
         data = await self._request("GET", "/gateway")
-        url = str(data.get("url") or "")
+        url = str(data.get("url") or "").strip()
         if not url:
             raise QQBotError("网关响应缺少 url", code=data.get("code"))
+        if not url.lower().startswith("wss://"):
+            raise QQBotError(f"拒绝非 wss:// 网关地址：{url[:40]}")
         return url
 
     async def download_attachment(self, url: str | URL, max_bytes: int,
@@ -175,18 +177,22 @@ class QQBotClient:
 
     @staticmethod
     def _message_path(scope: str, target_id: str) -> str:
+        from urllib.parse import quote
+        safe_id = quote(str(target_id), safe="")
         if scope == "c2c":
-            return f"/v2/users/{target_id}/messages"
+            return f"/v2/users/{safe_id}/messages"
         if scope == "group":
-            return f"/v2/groups/{target_id}/messages"
+            return f"/v2/groups/{safe_id}/messages"
         raise QQBotError(f"未知消息作用域: {scope}")
 
     @staticmethod
     def _file_path(scope: str, target_id: str) -> str:
+        from urllib.parse import quote
+        safe_id = quote(str(target_id), safe="")
         if scope == "c2c":
-            return f"/v2/users/{target_id}/files"
+            return f"/v2/users/{safe_id}/files"
         if scope == "group":
-            return f"/v2/groups/{target_id}/files"
+            return f"/v2/groups/{safe_id}/files"
         raise QQBotError(f"未知消息作用域: {scope}")
 
     def _ensure_session(self) -> aiohttp.ClientSession:

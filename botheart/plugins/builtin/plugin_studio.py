@@ -16,6 +16,7 @@ from typing import Any
 
 from botheart.config import settings
 from botheart.plugins.base import BotPlugin, PluginContext
+from botheart.schemas.message import ChannelType
 
 plugin = BotPlugin(
     name="plugin_studio",
@@ -31,7 +32,7 @@ _ALLOWED_STDLIB_IMPORTS = frozenset({
     "__future__", "time", "datetime", "math", "json", "re", "typing",
     "collections", "dataclasses", "itertools", "functools", "decimal",
     "fractions", "random", "statistics", "uuid", "hashlib", "hmac",
-    "base64", "urllib", "html", "textwrap", "enum", "calendar", "string",
+    "base64", "html", "textwrap", "enum", "calendar", "string",
 })
 _ALLOWED_INTERNAL_MODULES = frozenset({
     "botheart.plugins.base",
@@ -42,6 +43,10 @@ _FORBIDDEN_NAMES = frozenset({
     "eval", "exec", "compile", "__import__", "open", "breakpoint", "input",
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "type", "object",
     "__builtins__",
+})
+_FORBIDDEN_MODULE_ATTRS = frozenset({
+    "os", "sys", "_os", "bltns", "builtins", "subprocess", "importlib",
+    "socket", "shutil", "ctypes", "pathlib", "posix", "nt", "ntpath", "posixpath",
 })
 _SAFE_DUNDER_ATTRS = frozenset({"__annotations__", "__doc__", "__name__", "__init__", "__post_init__"})
 
@@ -247,10 +252,29 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
             mod = (node.module or "").strip()
             if node.level or not _is_allowed_import(mod):
                 errors.append(f"安全限制：不允许从模块 `{mod}` 导入（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
+            else:
+                for alias in node.names:
+                    aname = (alias.name or "").strip()
+                    if aname == "*" or aname in _FORBIDDEN_NAMES or aname in _FORBIDDEN_MODULE_ATTRS:
+                        errors.append(f"安全限制：不允许从 `{mod}` 导入 `{aname}`（第 {node.lineno} 行）。")
+                    elif mod not in _ALLOWED_INTERNAL_MODULES and aname.startswith("_"):
+                        errors.append(f"安全限制：不允许从标准库 `{mod}` 导入内部符号 `{aname}`（第 {node.lineno} 行）。")
         elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
             errors.append(f"安全限制：禁止引用或调用受限内建 `{node.id}`（第 {node.lineno} 行）。")
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in _SAFE_DUNDER_ATTRS:
-            errors.append(f"安全限制：禁止访问危险双下划线属性 `.{node.attr}`（第 {node.lineno} 行）。")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in _SAFE_DUNDER_ATTRS:
+                errors.append(f"安全限制：禁止访问危险双下划线属性 `.{node.attr}`（第 {node.lineno} 行）。")
+            elif node.attr in _FORBIDDEN_MODULE_ATTRS:
+                errors.append(f"安全限制：禁止访问受限模块属性 `.{node.attr}`（第 {node.lineno} 行）。")
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "plugin"
+                    and target.attr == "name"
+                ):
+                    errors.append(f"安全限制：禁止运行期篡改 `plugin.name`（第 {node.lineno} 行）。")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
                 dec_call = dec if isinstance(dec, ast.Call) else None
@@ -261,14 +285,18 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
                         for kw in dec_call.keywords:
                             if kw.arg == "name":
                                 cname = _const_str(kw.value)
-                        if cname:
+                        if not cname:
+                            errors.append(f"`@plugin.command(...)` 必须使用静态字符串常量声明命令名（第 {node.lineno} 行）。")
+                        else:
                             detected["commands"].append(f"/{cname}")
                     elif dec_fn.attr == "tool" and dec_call is not None:
                         tname = _const_str(dec_call.args[0]) if dec_call.args else None
                         for kw in dec_call.keywords:
                             if kw.arg == "name":
                                 tname = _const_str(kw.value)
-                        if tname:
+                        if not tname:
+                            errors.append(f"`@plugin.tool(...)` 必须使用静态字符串常量声明工具名（第 {node.lineno} 行）。")
+                        else:
                             detected["tools"].append(tname)
                             if tname in existing_tools:
                                 errors.append(f"工具名冲突：`{tname}` 已被其他已加载插件占用。")
@@ -315,7 +343,7 @@ def _json(data: Any) -> str:
     },
 )
 async def plugin_studio_inspect(ctx: PluginContext, action: str, name: str = "", code: str = "") -> str:
-    if ctx.msg is not None and not await ctx.is_owner(ctx.msg):
+    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
         return _json({"ok": False, "error": "插件工坊仅限拥有者私聊使用。"})
     loader = _loader_from_ctx(ctx)
 
@@ -335,7 +363,7 @@ async def plugin_studio_inspect(ctx: PluginContext, action: str, name: str = "",
         setup_errors = getattr(loader, "_setup_errors", {}) if loader is not None else {}
         enabled_map = getattr(loader, "_enabled", {}) if loader is not None else {}
         for f in sorted(base.glob("*.py")):
-            if f.name.startswith("_"):
+            if f.name.startswith("_") or f.is_symlink() or not f.is_file():
                 continue
             pname = f.stem
             inst = loaded_plugins.get(pname)
@@ -386,8 +414,8 @@ async def plugin_studio_inspect(ctx: PluginContext, action: str, name: str = "",
     sensitive=True,
 )
 async def plugin_install(ctx: PluginContext, name: str, summary: str, code: str) -> str:
-    if ctx.msg is not None and not await ctx.is_owner(ctx.msg):
-        return _json({"ok": False, "error": "仅拥有者可安装用户插件。"})
+    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+        return _json({"ok": False, "error": "仅拥有者私聊可安装用户插件。"})
     loader = _loader_from_ctx(ctx)
     if loader is None:
         return _json({"ok": False, "error": "插件加载器未就绪。"})
@@ -402,22 +430,9 @@ async def plugin_install(ctx: PluginContext, name: str, summary: str, code: str)
         return _json({"ok": False, "error": str(exc)})
 
     existed = target.is_file()
-    previous_content = target.read_text(encoding="utf-8") if existed else None
-    tmp_path = target.with_suffix(".py.tmp")
     try:
-        tmp_path.write_text(code, encoding="utf-8")
-        tmp_path.replace(target)
-        loaded_name = await loader.load_or_reload_user_plugin(target)
+        loaded_name = await loader.install_user_plugin_code(target, code)
     except Exception as exc:
-        tmp_path.unlink(missing_ok=True)
-        if previous_content is not None:
-            target.write_text(previous_content, encoding="utf-8")
-            try:
-                await loader.load_or_reload_user_plugin(target)
-            except Exception:
-                pass
-        else:
-            target.unlink(missing_ok=True)
         return _json({"ok": False, "error": f"热加载失败并已自动回滚：{exc}"})
 
     return _json({
@@ -447,8 +462,8 @@ async def plugin_install(ctx: PluginContext, name: str, summary: str, code: str)
     sensitive=True,
 )
 async def plugin_uninstall(ctx: PluginContext, name: str, reason: str = "") -> str:
-    if ctx.msg is not None and not await ctx.is_owner(ctx.msg):
-        return _json({"ok": False, "error": "仅拥有者可卸载用户插件。"})
+    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+        return _json({"ok": False, "error": "仅拥有者私聊可卸载用户插件。"})
     loader = _loader_from_ctx(ctx)
     if loader is None:
         return _json({"ok": False, "error": "插件加载器未就绪。"})

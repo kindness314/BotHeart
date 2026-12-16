@@ -120,7 +120,7 @@ class TaskStore:
             await self.db.execute_schema(_SCHEMA)
         else:
             await self.db.conn.executescript(_SCHEMA)
-        await self.db.conn.commit()
+            await self.db.conn.commit()
 
     async def write_board(self) -> Path | None:
         """渲染并原子写入 Markdown 任务板。"""
@@ -727,8 +727,12 @@ class TaskStore:
         task = await self.get(task_id)
         if task is None:
             return False, f"找不到任务 {task_id}"
-        await self.db.execute("DELETE FROM tasks WHERE id=?", (task["id"],))
-        await self._log_event(task["id"], "delete", actor_id, actor_name, task["title"])
+        async with self.db.transaction():
+            changed = await self.db.execute_mod("DELETE FROM tasks WHERE id=?", (task["id"],))
+            if changed:
+                await self._log_event(task["id"], "delete", actor_id, actor_name, task["title"])
+        if not changed:
+            return False, f"找不到任务 {task_id}"
         await self._refresh()
         return True, f"已删除任务 {task['id']}"
 

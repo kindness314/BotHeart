@@ -23,6 +23,8 @@
 
 from __future__ import annotations
 
+import json
+
 import asyncio
 import contextlib
 import hmac
@@ -556,8 +558,8 @@ class PanelProxy:
         if not self.require_desktop_session:
             return None
         host_hdr = (request.headers.get("host") or "").strip().lower()
-        if host_hdr and host_hdr not in self._allowed_hosts():
-            return JSONResponse({"detail": "拒绝非本机回环 Host 请求"}, status_code=403)
+        if not host_hdr or host_hdr not in self._allowed_hosts():
+            return JSONResponse({"detail": "拒绝缺失或非本机回环 Host 请求"}, status_code=403)
         origin = (request.headers.get("origin") or "").strip().lower()
         if origin and origin not in self._allowed_origins():
             return JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
@@ -580,6 +582,9 @@ class PanelProxy:
         async def desktop_boot(request: Request, ticket: str = "") -> Response:
             if not self.require_desktop_session:
                 return RedirectResponse("/", status_code=302)
+            err = self._check_gateway_security(request, require_session=False)
+            if err is not None:
+                return err
             expected = self._boot_ticket
             if not expected or not ticket or not hmac.compare_digest(ticket, expected):
                 return JSONResponse({"detail": "无效或已消费的桌面引导票据"}, status_code=403)
@@ -598,7 +603,7 @@ class PanelProxy:
 
         @app.get("/__desktop/recovery", include_in_schema=False)
         async def desktop_recovery(request: Request) -> Response:
-            err = self._check_gateway_security(request, require_session=False)
+            err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
             st = self._recovery_state or {
@@ -636,31 +641,31 @@ class PanelProxy:
                     timeout=aiohttp.ClientTimeout(total=8.0),
                 ) as resp:
                     if resp.status == 200:
-                        data = await resp.json()
+                        raw_meta = await resp.content.read(16384)
+                        try:
+                            data = json.loads(raw_meta.decode("utf-8"))
+                        except (ValueError, UnicodeDecodeError):
+                            return JSONResponse({"ok": False, "detail": "中心元数据格式无效"}, status_code=502)
                         if isinstance(data, dict) and data.get("product") == "BotHeart":
+                            min_bridge = int(data.get("bridge_min_version") or 1)
+                            if min_bridge > 1:
+                                return JSONResponse(
+                                    {"ok": False, "detail": f"中心要求桌面 Bridge v{min_bridge}，请更新 BotHeart.exe"},
+                                    status_code=426,
+                                )
                             self.clear_recovery_state()
                             return JSONResponse({"ok": True, "meta": data}, headers={"Cache-Control": "no-store"})
                         return JSONResponse(
                             {"ok": False, "detail": "目标地址身份校验未通过（非 BotHeart 中心）"},
                             status_code=502,
                         )
-                    # 兼容旧版尚未含 /api/panel/meta 的服务端：回退探测 /api/status
-                    if resp.status == 404:
-                        async with session.get(
-                            f"{self._api_base}/api/status",
-                            allow_redirects=False,
-                            timeout=aiohttp.ClientTimeout(total=8.0),
-                        ) as st_resp:
-                            if st_resp.status in (200, 401, 403):
-                                self.clear_recovery_state()
-                                return JSONResponse({"ok": True, "legacy": True}, headers={"Cache-Control": "no-store"})
                     return JSONResponse({"ok": False, "detail": f"中心返回异常状态 HTTP {resp.status}"}, status_code=502)
             except (aiohttp.ClientError, TimeoutError, OSError) as exc:
                 return JSONResponse({"ok": False, "detail": f"中心暂不可达（{type(exc).__name__}）"}, status_code=502)
 
         @app.get("/", include_in_schema=False)
         async def index(request: Request) -> Response:
-            err = self._check_gateway_security(request, require_session=False)
+            err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
             if self.server_first:
@@ -689,7 +694,7 @@ class PanelProxy:
         async def ext_console_ws(ws: WebSocket, path: str) -> None:
             if self.require_desktop_session:
                 host_hdr = (ws.headers.get("host") or "").strip().lower()
-                if host_hdr and host_hdr not in self._allowed_hosts():
+                if not host_hdr or host_hdr not in self._allowed_hosts():
                     await ws.close(code=1008)
                     return
                 origin = (ws.headers.get("origin") or "").strip().lower()
@@ -700,6 +705,9 @@ class PanelProxy:
                 if not supplied or not hmac.compare_digest(supplied, self._session_id):
                     await ws.close(code=1008)
                     return
+            if not self._is_safe_prefix_path(ws, "/ext-console"):
+                await ws.close(code=1008)
+                return
             await self._forward_ws(ws)
 
         @app.api_route("/ext-console/{path:path}", methods=PROXY_METHODS)
@@ -715,7 +723,7 @@ class PanelProxy:
         if self.server_first:
             @app.get("/static/{path:path}", include_in_schema=False)
             async def remote_static(request: Request, path: str) -> Response:
-                err = self._check_gateway_security(request, require_session=False)
+                err = self._check_gateway_security(request, require_session=True)
                 if err is not None:
                     return err
                 if not self._is_safe_prefix_path(request, "/static"):
@@ -756,7 +764,9 @@ class PanelProxy:
         raw_path = request.scope.get("raw_path") or b""
         raw = raw_path.decode("latin-1") if raw_path else request.url.path
         low = raw.lower()
-        if any(tok in low for tok in ("%2e", "%2f", "%5c", "\\")):
+        if any(tok in low for tok in ("%2e", "%2f", "%5c", "%25", "\\")):
+            return False
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
             return False
         decoded = unquote(raw)
         if any(seg in (".", "..") for seg in decoded.split("/")):
@@ -853,6 +863,9 @@ class PanelProxy:
         for name, value in upstream.headers.items():
             low = name.lower()
             if low in drop:
+                continue
+            # 严禁上游通过 Set-Cookie 覆盖桌面网关本地会话 Cookie（防 Cookie 固定攻击）
+            if low == "set-cookie" and value.lstrip().lower().startswith(f"{_DESKTOP_SESSION_COOKIE.lower()}="):
                 continue
             # 204/304/1xx 无响应体，长度头不可透传；分组编码由本层重新决定。
             if low == "content-length" and (status < 200 or status in (204, 304)):

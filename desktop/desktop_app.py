@@ -45,15 +45,24 @@ def make_panel_proxy(**kwargs):
     return PanelProxy(**kwargs)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
+def _no_redirect_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 def remote_ready(api_url: str) -> bool:
     import urllib.error
 
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = _no_redirect_opener()
         with opener.open(api_url.rstrip("/") + "/api/status", timeout=10) as response:
             return response.status == 200
     except urllib.error.HTTPError as exc:
-        # 仅接受 401/403（旧中心要求鉴权），严禁接受 404 放行任意第三方服务（R6-03）
+        # 仅接受 401/403（旧中心要求鉴权），严禁接受 404 或重定向放行任意第三方服务（R6-03）
         return exc.code in (401, 403)
     except (OSError, ValueError):
         return False
@@ -248,7 +257,7 @@ def verify_remote_hub(api_url: str, *, timeout_s: float = 8.0) -> tuple[bool, st
     import urllib.error
 
     base = api_url.rstrip("/")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _no_redirect_opener()
     try:
         with opener.open(base + "/api/panel/meta", timeout=timeout_s) as resp:
             if resp.status == 200:
@@ -277,9 +286,12 @@ def verify_remote_hub(api_url: str, *, timeout_s: float = 8.0) -> tuple[bool, st
             )
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            # 兼容尚未升级 /api/panel/meta 的旧中心，仅允许在已验证地址上回退检测 /api/status
-            if remote_ready(base):
-                return True, "ok_legacy", "", ""
+            return (
+                False,
+                "identity_mismatch",
+                "目标中心身份校验未通过（缺少 /api/panel/meta）",
+                "目标地址未提供 BotHeart 中心元数据接口，已拒绝发送管理员令牌。",
+            )
         if 400 <= exc.code < 500:
             return (
                 False,
@@ -305,9 +317,11 @@ def verify_remote_hub(api_url: str, *, timeout_s: float = 8.0) -> tuple[bool, st
 def is_allowed_external_url(url: str) -> bool:
     """仅放行私有 Tailscale 域名（https://*.ts.net）或本机回环地址，防止滥用系统浏览器打开任意协议/链接。"""
     text = (url or "").strip()
-    if not text or len(text) > 512:
+    if not text or len(text) > 512 or "\\" in text or any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
         return False
     parts = urllib.parse.urlsplit(text)
+    if parts.username or parts.password:
+        return False
     host = (parts.hostname or "").lower()
     if parts.scheme == "https" and host.endswith(".ts.net") and len(host) > len(".ts.net"):
         return True
@@ -380,7 +394,10 @@ def main() -> int:
         ok_hub, code, title, detail = verify_remote_hub(target_url)
         initial_recovery = None if ok_hub else {"code": code, "title": title, "detail": detail}
 
-        desired_port = int(os.environ.get("BOTHEART_PANEL_PORT", "8765"))
+        try:
+            desired_port = int((os.environ.get("BOTHEART_PANEL_PORT") or "8765").strip())
+        except ValueError:
+            desired_port = 8765
         try:
             proxy = make_panel_proxy(
                 static_dir=static_resource_dir() if static_resource_dir().is_dir() else None,

@@ -8,9 +8,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 
 def panel_authorized(scope: Scope, token: str) -> bool:
-    if token:
+    clean_tok = (token or '').strip()
+    if clean_tok:
         supplied = Headers(scope=scope).get('authorization', '')
-        return hmac.compare_digest(supplied.encode(), f'Bearer {token}'.encode())
+        return hmac.compare_digest(supplied.encode(), f'Bearer {clean_tok}'.encode())
     client = scope.get('client')
     try:
         return client is not None and ipaddress.ip_address(client[0]).is_loopback
@@ -48,6 +49,8 @@ class BodyLimit:
                 limit = 2 * 1024 * 1024
             else:
                 limit = 1024 * 1024
+        elif path.startswith('/ext-console/'):
+            limit = 4 * 1024 * 1024 if panel_authorized(scope, self.admin_token()) else 64 * 1024
         else:
             await self.app(scope, receive, send)
             return

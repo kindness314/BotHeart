@@ -329,11 +329,17 @@ def register_extension_routes(
         asset_path = reg.resolve_asset(ext_id, filename)
         if asset_path is None:
             raise HTTPException(status_code=404, detail="扩展资源不存在")
+        suffix = asset_path.suffix.lower()
         ctype, _ = mimetypes.guess_type(str(asset_path))
+        headers = {**_NO_STORE, "X-Content-Type-Options": "nosniff"}
+        if suffix in {".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml"}:
+            headers["Content-Disposition"] = f'attachment; filename="{asset_path.name}"'
+            headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+            ctype = "application/octet-stream"
         return FileResponse(
             asset_path,
             media_type=ctype or "application/octet-stream",
-            headers=_NO_STORE,
+            headers=headers,
         )
 
     @api.post("/extensions/{ext_id}/console-session", dependencies=[Depends(require_owner)])

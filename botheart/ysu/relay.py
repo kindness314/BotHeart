@@ -69,9 +69,8 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
         result = await execute(operation)
         if result == CAS_LOGIN_REQUIRED:
             if generation and pause_file is not None and not already_paused:
-                temporary = pause_file.with_suffix('.sync-paused.tmp')
-                temporary.write_text(generation, encoding='ascii')
-                temporary.replace(pause_file)
+                from botheart.ysu.cas_storage import save_cas_file
+                save_cas_file(pause_file, generation.encode('ascii'))
             if login is not None and not is_background:
                 await login.on_cas_rejected()
         return web.Response(text=result, headers={'Cache-Control': 'no-store'})

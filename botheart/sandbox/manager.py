@@ -163,7 +163,7 @@ class SandboxManager(DockerBackend):
     async def run(self, code: str, timeout: float | None = None) -> SandboxResult:
         if not self.network_enabled:
             return await super().run(code, timeout)
-        return await self._run_remote("python", code, timeout)
+        return await self._run_remote("python", code, timeout, network=False)
 
     async def run_shell(self, commands: str, timeout: float | None = None) -> SandboxResult:
         if not self.network_enabled:
@@ -196,14 +196,18 @@ class SandboxManager(DockerBackend):
                     json=payload,
                     timeout=aiohttp.ClientTimeout(total=seconds + 15), allow_redirects=False,
                 ) as response:
-                    if response.status in (413, 422, 429):
+                    if response.status in (408, 413, 422, 429):
                         reason = "执行服务繁忙" if response.status == 429 else "执行服务拒绝此请求"
                         return SandboxResult(False, error=f"{reason}（HTTP {response.status}），未重试")
+                    if response.status >= 500:
+                        return SandboxResult(False, error=f"执行服务内部错误（HTTP {response.status}），未重试")
                     data = await self._read_json(response, self.MAX_RESPONSE_BYTES)
                 result = self._parse_result(data)
                 success = result.ok
                 return result
-        except (ValueError, RecursionError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (ValueError, RecursionError) as exc:
+            return SandboxResult(False, error=f"gVisor 执行响应解析失败（{type(exc).__name__}）；未重试")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             self._ready = False
             self.unavailable_reason = f"gVisor 执行服务调用失败（{type(exc).__name__}）；未重试"
             return SandboxResult(False, error=self.unavailable_reason)
@@ -262,6 +266,8 @@ class SandboxManager(DockerBackend):
     async def run_offline_with_files(self, code: str, inputs: list[bytes] | None = None) -> tuple[str, list[dict]]:
         """Execute Python without network access, optionally mounting up to 4 input files."""
         if not self.network_enabled:
+            if inputs:
+                return "执行失败：当前 Docker 后端不支持挂载附件输入文件（需启用 gVisor 执行器）", []
             return await super().run_with_files(code)
         encoded = [base64.b64encode(data).decode("ascii") for data in (inputs or ())] or None
         return self._format(await self._run_remote("python", code, None, network=False, files=encoded))

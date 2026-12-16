@@ -40,7 +40,8 @@ public final class FocusService extends Service {
     private static final String STOP_MANUAL = "stop_focus", STOP_STUDY = "stop_study",
             STOP_BEDTIME = "stop_bedtime", STOP_KEEP_ALIVE = "stop_keep_alive";
     private static final String ACK_BEDTIME = "ack_bedtime";
-    private static final String CONFIRM_BEDTIME_IDLE = "confirm_bedtime_idle";
+    static final String CONFIRM_BEDTIME_IDLE = "confirm_bedtime_idle";
+    static final String ACTION_CONFIRM_BEDTIME_IDLE = "org.botheart.companion.ACTION_CONFIRM_BEDTIME_IDLE";
     static final String ACTION_REVIVE = "org.botheart.companion.ACTION_REVIVE_KEEP_ALIVE";
     private static final int IDLE_CONFIRM_REQ = 741;
     private static final int REVIVE_REQ = 742;
@@ -65,7 +66,10 @@ public final class FocusService extends Service {
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 clearBedtimeAlert();
                 bedtimeResetAt = now;
-                if (screenOffSinceMs == 0L) screenOffSinceMs = now;
+                if (screenOffSinceMs == 0L) {
+                    screenOffSinceMs = now;
+                    store.setBedtimeScreenOffSince(now);
+                }
                 bedtime = null;
                 dismissPopup();
                 reportBedtimePresence(now, true);
@@ -73,6 +77,7 @@ public final class FocusService extends Service {
             } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 if (isPhoneActivelyUsed()) {
                     screenOffSinceMs = 0L;
+                    store.setBedtimeScreenOffSince(0L);
                     cancelIdleConfirmation();
                     reportBedtimePresence(now, true);
                 }
@@ -312,13 +317,65 @@ public final class FocusService extends Service {
         }
     }
 
+    static boolean restoreAll(Context context, boolean foreground) {
+        if (!context.getSystemService(UserManager.class).isUserUnlocked()) return true;
+        var store = new FocusStore(context);
+        boolean wantBedtime = false;
+        if (store.bedtimeEnabled() && !bedtimeQueued && (live == null || !live.hasMode(BEDTIME))) {
+            if (!ready(context, true)) store.bedtimeStatus(FocusStore.PERMISSION);
+            else wantBedtime = true;
+        }
+        boolean wantStudy = false;
+        if (StudyLifecycle.canRestore(store.studyStatus()) && !studyQueued && (live == null || live.study == null)) {
+            if (System.currentTimeMillis() >= store.studyEnd()) markStudyEndedWithSync(context, store);
+            else if (!store.studyAcknowledged()) store.finishStudy(FocusStore.INTERRUPTED);
+            else if (!ready(context, false)) store.finishStudy(FocusStore.PERMISSION);
+            else wantStudy = true;
+        }
+        boolean wantKeepAlive = false;
+        if (store.keepAliveEnabled() && !keepAliveQueued && (live == null || !live.hasMode(KEEP_ALIVE))) {
+            if (!keepAliveReady(context)) store.keepAliveStatus(FocusStore.PERMISSION);
+            else wantKeepAlive = true;
+        }
+        if (!wantBedtime && !wantStudy && !wantKeepAlive) return true;
+        if (submit(context)) {
+            if (wantBedtime) {
+                bedtimeQueued = true;
+                store.bedtimeStatus(FocusStore.PENDING);
+            }
+            if (wantStudy) {
+                studyQueued = true;
+                store.finishStudy(FocusStore.PENDING);
+            }
+            if (wantKeepAlive) {
+                keepAliveQueued = true;
+                store.keepAliveStatus(FocusStore.PENDING);
+            }
+            return true;
+        }
+        if (foreground) {
+            if (wantBedtime) store.bedtimeStatus(FocusStore.INTERRUPTED);
+            if (wantStudy) store.finishStudy(FocusStore.INTERRUPTED);
+            if (wantKeepAlive) store.keepAliveStatus(FocusStore.INTERRUPTED);
+        }
+        return false;
+    }
+
+    static boolean confirmBedtimeIdleIfLive() {
+        FocusService current = live;
+        if (current == null || current.destroyed) return false;
+        current.main.post(() -> {
+            if (current.destroyed) return;
+            current.reportBedtimePresence(System.currentTimeMillis(), true);
+        });
+        return true;
+    }
+
     static void reconcile(Context context) {
         var store = new FocusStore(context);
         reconcileInactive(context, store, System.currentTimeMillis());
         if (live != null) live.poll();
-        restoreBedtime(context, true);
-        restoreStudy(context, true);
-        restoreKeepAlive(context, true);
+        restoreAll(context, true);
         MonitorWatchdogJob.update(context);
     }
 
@@ -357,6 +414,12 @@ public final class FocusService extends Service {
         store = new FocusStore(this);
         usage = new AndroidUsage(this);
         channels(this);
+        long persistedOff = store.bedtimeScreenOffSince();
+        if (!isPhoneActivelyUsed() && persistedOff > 0L && persistedOff <= System.currentTimeMillis()) {
+            screenOffSinceMs = persistedOff;
+        } else if (isPhoneActivelyUsed() && persistedOff > 0L) {
+            store.setBedtimeScreenOffSince(0L);
+        }
         var filter = new IntentFilter(Intent.ACTION_TIME_CHANGED);
         filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -367,6 +430,7 @@ public final class FocusService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         stopping = false;
+        boolean confirmIdle = false;
         if (intent != null) {
             String action = intent.getAction();
             foregroundRequested |= START.equals(action);
@@ -388,13 +452,16 @@ public final class FocusService extends Service {
                 store.setKeepAliveEnabled(false);
                 MonitorWatchdogJob.update(this);
             } else if (CONFIRM_BEDTIME_IDLE.equals(action)) {
-                reportBedtimePresence(System.currentTimeMillis(), true);
+                confirmIdle = true;
             } else if (ACK_BEDTIME.equals(action) && pendingBedtimeId != null
                     && pendingBedtimeId.equals(intent.getIdentifier())) {
                 acknowledgeBedtimeAlert();
             }
         }
         poll();
+        if (confirmIdle && !stopping) {
+            reportBedtimePresence(System.currentTimeMillis(), true);
+        }
         return hasMode(BEDTIME) || hasMode(STUDY) || hasMode(KEEP_ALIVE) ? START_STICKY : START_NOT_STICKY;
     }
 
@@ -446,7 +513,7 @@ public final class FocusService extends Service {
             shutdown();
             return;
         }
-        if (modes != foregroundModes || studyChanged) {
+        if (foregroundRequested || modes != foregroundModes || studyChanged) {
             try {
                 startForeground(RUNNING_ID, runningNotification(modes), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             } catch (IllegalStateException | SecurityException rejected) {
@@ -652,8 +719,20 @@ public final class FocusService extends Service {
     }
 
     private PendingIntent idleConfirmIntent() {
-        var intent = new Intent(this, FocusService.class).setAction(CONFIRM_BEDTIME_IDLE);
-        return PendingIntent.getService(this, IDLE_CONFIRM_REQ, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        var intent = new Intent(this, BedtimeBootReceiver.class).setAction(ACTION_CONFIRM_BEDTIME_IDLE);
+        return PendingIntent.getBroadcast(this, IDLE_CONFIRM_REQ, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static void scheduleWakeupAlarm(AlarmManager alarms, long triggerAtElapsed, PendingIntent pending) {
+        if (alarms.canScheduleExactAlarms()) {
+            try {
+                alarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pending);
+                return;
+            } catch (SecurityException ignored) {
+                // Fall back to inexact idle-allowed alarm if exact permission was revoked mid-flight.
+            }
+        }
+        alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pending);
     }
 
     private void cancelIdleConfirmation() {
@@ -682,11 +761,7 @@ public final class FocusService extends Service {
         main.postDelayed(confirmBedtimeIdle, delayMs);
         var alarms = getSystemService(AlarmManager.class);
         if (alarms != null) {
-            alarms.setAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    SystemClock.elapsedRealtime() + delayMs,
-                    idleConfirmIntent()
-            );
+            scheduleWakeupAlarm(alarms, SystemClock.elapsedRealtime() + delayMs, idleConfirmIntent());
         }
     }
 
@@ -698,9 +773,12 @@ public final class FocusService extends Service {
         if (!linkageEnabled) return;
         boolean inUse = isPhoneActivelyUsed();
         if (inUse) {
+            if (screenOffSinceMs != 0L) store.setBedtimeScreenOffSince(0L);
             screenOffSinceMs = 0L;
         } else if (screenOffSinceMs == 0L) {
-            screenOffSinceMs = bedtimeResetAt > 0L ? bedtimeResetAt : now;
+            long persisted = store.bedtimeScreenOffSince();
+            screenOffSinceMs = (persisted > 0L && persisted <= now) ? persisted : (bedtimeResetAt > 0L ? bedtimeResetAt : now);
+            store.setBedtimeScreenOffSince(screenOffSinceMs);
         }
         BedtimePresenceReporter.reportIfNeeded(
                 this,
@@ -879,11 +957,7 @@ public final class FocusService extends Service {
                 revive,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
-        alarms.setAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + 1_500L,
-                pending
-        );
+        scheduleWakeupAlarm(alarms, SystemClock.elapsedRealtime() + 1_500L, pending);
     }
 
     @Override public void onDestroy() {

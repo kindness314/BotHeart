@@ -19,6 +19,10 @@ public final class FocusStore {
     static final String MANUAL_STATUS_KEY = "status";
     static final String STUDY_STATUS_KEY = "study_status";
     static final String BEDTIME_ALERT_AT_KEY = "bedtime_alert_at";
+    static final String KEEP_ALIVE_ENABLED_KEY = "keep_alive_enabled";
+    static final String KEEP_ALIVE_STATUS_KEY = "keep_alive_status";
+    static final String HIDE_FROM_RECENTS_KEY = "hide_from_recents";
+    private static final String BEDTIME_SCREEN_OFF_SINCE_KEY = "bedtime_screen_off_since";
     private static final String AI_EXCEPTIONS = "study_ai_exceptions", OTHER_EXCEPTIONS = "study_other_exceptions";
     private final Context context;
     final SharedPreferences prefs;
@@ -189,21 +193,28 @@ public final class FocusStore {
         prefs.edit().putLong("bedtime_presence_last_sync", epochMs).apply();
     }
 
-    boolean keepAliveEnabled() { return prefs.getBoolean("keep_alive_enabled", false); }
+    long bedtimeScreenOffSince() { return prefs.getLong(BEDTIME_SCREEN_OFF_SINCE_KEY, 0L); }
 
-    void setKeepAliveEnabled(boolean enabled) {
-        prefs.edit().putBoolean("keep_alive_enabled", enabled)
-                .putString("keep_alive_status", enabled ? PENDING : STOPPED).apply();
+    void setBedtimeScreenOffSince(long epochMs) {
+        if (epochMs <= 0L) prefs.edit().remove(BEDTIME_SCREEN_OFF_SINCE_KEY).apply();
+        else prefs.edit().putLong(BEDTIME_SCREEN_OFF_SINCE_KEY, epochMs).apply();
     }
 
-    String keepAliveStatus() { return prefs.getString("keep_alive_status", IDLE); }
+    boolean keepAliveEnabled() { return prefs.getBoolean(KEEP_ALIVE_ENABLED_KEY, false); }
 
-    void keepAliveStatus(String status) { prefs.edit().putString("keep_alive_status", status).apply(); }
+    void setKeepAliveEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEEP_ALIVE_ENABLED_KEY, enabled)
+                .putString(KEEP_ALIVE_STATUS_KEY, enabled ? PENDING : STOPPED).apply();
+    }
 
-    boolean hideFromRecents() { return prefs.getBoolean("hide_from_recents", true); }
+    String keepAliveStatus() { return prefs.getString(KEEP_ALIVE_STATUS_KEY, IDLE); }
+
+    void keepAliveStatus(String status) { prefs.edit().putString(KEEP_ALIVE_STATUS_KEY, status).apply(); }
+
+    boolean hideFromRecents() { return prefs.getBoolean(HIDE_FROM_RECENTS_KEY, true); }
 
     void setHideFromRecents(boolean hide) {
-        prefs.edit().putBoolean("hide_from_recents", hide).apply();
+        prefs.edit().putBoolean(HIDE_FROM_RECENTS_KEY, hide).apply();
     }
 
     /** #28：本地快捷动作深链鉴权令牌（小爱捷径 / NFC 携带 ?token= 可免确认直达）。 */

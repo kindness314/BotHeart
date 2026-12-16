@@ -20,13 +20,21 @@ plugin = BotPlugin(
     author="BotHeart",
 )
 
-# 永久禁止通过 LLM 桥接调用的管理/安全/私密邮箱命令（防止自批、绕过配对、越权修改或读取私密邮件正文）
-_BLOCKED_PLUGINS = frozenset({"approval", "identity_link", "github_invite", "mail163"})
+# 永久禁止通过 LLM 桥接调用的管理/安全/私密邮箱/高危破坏命令（防止自批、绕过配对、越权修改或破坏数据）
+_BLOCKED_PLUGINS = frozenset({"approval", "identity_link", "github_invite", "mail163", "dream"})
 _BLOCKED_COMMANDS = frozenset({
     "允许", "approve", "拒绝", "reject", "审批", "pending",
     "配对手机", "撤销手机配对", "关联身份", "确认关联", "解除关联",
     "加入开发部", "邮箱",
+    "忘了", "forget", "补发提醒", "dream", "梦境", "整理记忆", "任务删除",
 })
+# 按插件限制高副作用/破坏性子命令，允许只读状态查询但禁止免审批触发外部发信或删改
+_BLOCKED_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "tasks": frozenset({"删除", "delete"}),
+    "douyin_watch": frozenset({"renew", "续", "续火", "立即续火", "confirm", "确认", "确认续火", "heal", "自愈", "修复", "recover", "重续"}),
+    "anyrouter_checkin": frozenset({"run", "force", "checkin", "签到", "立即签到", "强制签到", "now"}),
+    "life_plan": frozenset({"登记出门", "添加待办", "简报开启", "简报关闭", "开启简报", "关闭简报", "删除", "取消"}),
+}
 
 
 def _loader_from_ctx(ctx: PluginContext):
@@ -154,22 +162,33 @@ async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -
     if _is_bridge_blocked(plugin_name, cmd.name, cmd.aliases):
         return json.dumps({
             "ok": False,
-            "error": f"安全限制：命令 /{cmd.name} 涉及审批、配对、私密邮箱或外部授权，禁止代理执行。",
+            "error": f"安全限制：命令 /{cmd.name} 涉及审批、配对、私密邮箱或高危变更，禁止代理执行。",
         }, ensure_ascii=False)
-    # 校验插件来源层级，防止借免审批桥接绕过外部插件/非拥有者私聊用户插件审批（R7-04）
-    source = getattr(loader, "_paths", {}).get(plugin_name)
-    if source is not None:
-        mod_name, _src_path = source
-        is_builtin = mod_name.startswith("botheart.plugins.builtin.")
-        is_user_plugin = mod_name.startswith("botheart_user_plugins.")
-        is_owner_priv = (msg.channel.channel_type == ChannelType.PRIVATE) and await ctx.is_owner(msg)
-        if not is_builtin and not (is_user_plugin and is_owner_priv):
-            msg_err = f"安全限制：外部插件或非拥有者私聊中的用户插件命令 /{cmd.name} 禁止免审批代理执行。"
+    blocked_subs = _BLOCKED_SUBCOMMANDS.get(plugin_name)
+    if blocked_subs:
+        effective_args = f"{_prefix} {merged_args}".strip() if _prefix else merged_args
+        first_sub = effective_args.split(None, 1)[0].lower() if effective_args else ""
+        if first_sub in blocked_subs:
             return json.dumps({
                 "ok": False,
-                "error": msg_err,
-                "output": msg_err,
+                "error": f"安全限制：命令 /{cmd.name} {first_sub} 涉及外部发信或破坏性变更，必须由本人手动触发。",
             }, ensure_ascii=False)
+    # 校验插件来源层级，防止借免审批桥接绕过外部插件/非拥有者私聊用户插件审批（R7-04）；source 缺失时默认拒绝（fail-closed）
+    source = getattr(loader, "_paths", {}).get(plugin_name)
+    if source is None:
+        msg_err = f"安全限制：无法核验插件 {plugin_name} 来源，禁止免审批代理执行 /{cmd.name}。"
+        return json.dumps({"ok": False, "error": msg_err, "output": msg_err}, ensure_ascii=False)
+    mod_name, _src_path = source
+    is_builtin = mod_name.startswith("botheart.plugins.builtin.")
+    is_user_plugin = mod_name.startswith("botheart_user_plugins.")
+    is_owner_priv = (msg.channel.channel_type == ChannelType.PRIVATE) and await ctx.is_owner(msg)
+    if not is_builtin and not (is_user_plugin and is_owner_priv):
+        msg_err = f"安全限制：外部插件或非拥有者私聊中的用户插件命令 /{cmd.name} 禁止免审批代理执行。"
+        return json.dumps({
+            "ok": False,
+            "error": msg_err,
+            "output": msg_err,
+        }, ensure_ascii=False)
     if cmd.permission == "owner" and msg.channel.channel_type != ChannelType.PRIVATE:
         return json.dumps({
             "ok": False,

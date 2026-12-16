@@ -727,20 +727,22 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 raise HTTPException(400, '请求体必须是 JSON 对象。', headers=no_store)
         else:
             payload = {}
-        # 下发实际控制前二次复验设备授权与主人绑定，压缩撤权窗口
-        if await devices.authenticate(token) != device:
-            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
-        if spec.owner_only:
-            await require_device_owner(device)
-        result = await spec.run_action_fn(db, device, agenda_channel(device), action_id, payload)
-        if not isinstance(result, dict) or 'ok' not in result:
-            raise HTTPException(502, '扩展动作响应缺少结果标志。', headers=no_store)
-        if await devices.authenticate(token) != device:
-            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
-        if spec.owner_only:
-            await require_device_owner(device)
+        # 下发实际控制前二次复验设备授权与主人绑定，并在 sync_bus 资源锁内串行执行（与 Web 端同构）
         from botheart.core.sync_bus import sync_bus
-        sync_bus.bump(f'extension:{spec.id}:state', actor='companion')
+        res_key = f'extension:{spec.id}:state'
+        async with sync_bus.resource_lock(res_key):
+            if await devices.authenticate(token) != device:
+                raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+            if spec.owner_only:
+                await require_device_owner(device)
+            result = await spec.run_action_fn(db, device, agenda_channel(device), action_id, payload)
+            if not isinstance(result, dict) or 'ok' not in result:
+                raise HTTPException(502, '扩展动作响应缺少结果标志。', headers=no_store)
+            if await devices.authenticate(token) != device:
+                raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+            if spec.owner_only:
+                await require_device_owner(device)
+            sync_bus.bump(res_key, actor='companion')
         response.headers.update(no_store)
         return {'ok': bool(result['ok']), 'message': str(result.get('message') or '')}
 

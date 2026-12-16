@@ -14,13 +14,14 @@
 1. 按 `targets.example.json` 创建 `~/.config/botheart-douyin/targets.json`（权限 `0600`），仅列出允许续火花的 1:1 私聊对象，并可用 `not_before_date` 设定最早生效日期。
 2. 创建 `~/.config/botheart-douyin/recovery.env`（权限 `0600`）：
 ```ini
+# 注意：systemd 不会在 EnvironmentFile 中展开 %t / %h，请填写真实绝对路径（例：/run/user/1000 与 /home/<用户>）
 BOTHEART_DOUYIN_RECOVERY_TOKEN=<32-128位随机字母数字token>
-BOTHEART_DOUYIN_RECOVERY_SOCKET=%t/botheart-douyin/recovery.sock
+BOTHEART_DOUYIN_RECOVERY_SOCKET=/run/user/1000/botheart-douyin/recovery.sock
 BOTHEART_DOUYIN_CHROME_CDP=http://127.0.0.1:9222
 BOTHEART_DOUYIN_EXPECTED_ACCOUNT=<你已登录抖音账号的 sec_uid>
 BOTHEART_DOUYIN_RECOVERY_LIFETIME=60
-BOTHEART_DOUYIN_STREAK_TARGETS_FILE=%h/.config/botheart-douyin/targets.json
-BOTHEART_DOUYIN_STREAK_STATE_FILE=%h/.local/state/botheart-douyin/streak_state.json
+BOTHEART_DOUYIN_STREAK_TARGETS_FILE=/home/<你的用户名>/.config/botheart-douyin/targets.json
+BOTHEART_DOUYIN_STREAK_STATE_FILE=/home/<你的用户名>/.local/state/botheart-douyin/streak_state.json
 ```
 3. 安装并启动 `botheart-douyin-recovery.service`。
 4. 腾讯云 BotHeart `.env` 配置：
@@ -44,9 +45,10 @@ BOTHEART_ANYROUTER_SITE=https://anyrouter.top
 BOTHEART_ANYROUTER_CHROME_CDP=http://127.0.0.1:9225
 # 可选；留空时自动从页面 localStorage/user.id 读取
 BOTHEART_ANYROUTER_API_USER=
-BOTHEART_ANYROUTER_STATE_FILE=%h/.local/state/botheart-anyrouter/last_checkin.json
+# 注意：systemd 不会在 EnvironmentFile 中展开 %t / %h，请填写真实绝对路径
+BOTHEART_ANYROUTER_STATE_FILE=/home/<你的用户名>/.local/state/botheart-anyrouter/last_checkin.json
 BOTHEART_ANYROUTER_RELAY_TOKEN=<32-128位随机字母数字token>
-BOTHEART_ANYROUTER_RELAY_SOCKET=%t/botheart-anyrouter/checkin.sock
+BOTHEART_ANYROUTER_RELAY_SOCKET=/run/user/1000/botheart-anyrouter/checkin.sock
 ```
    > 如改用轻量 HTTP Cookie 模式（`BOTHEART_ANYROUTER_MODE=http`），需创建 `0600` 权限的 `~/.config/botheart-anyrouter/session.json`：`{"session": "...", "api_user": "12345"}`。服务端下发新 `session` Cookie 时会自动回写续期；若站点开启 WAF/人机验证，会自动上报 `challenge_required` 提醒切回浏览器或人工处理。
 3. 安装并启用：

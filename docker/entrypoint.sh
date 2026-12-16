@@ -33,7 +33,7 @@ fi
 
 # ---------- 3. Xvfb 虚拟显示 ----------
 rm -f /tmp/.X1-lock
-gosu napcat Xvfb :1 -screen 0 1080x760x16 +extension GLX +render >/dev/null 2>&1 &
+gosu napcat Xvfb :1 -nolisten tcp -screen 0 1080x760x16 +extension GLX +render >/dev/null 2>&1 &
 log "Xvfb 已启动 (DISPLAY=:1)"
 
 # ---------- 4. Qdrant 向量库 ----------
@@ -53,6 +53,7 @@ curl -sf http://127.0.0.1:6333/healthz >/dev/null 2>&1 && log "Qdrant 就绪" ||
 # 注意:dockerd ping 通≠能建容器——DinD 外层 cgroup 委派异步就绪,实测 dockerd
 # 启动后头几分钟建容器失败(runc 报 cgroup 非法状态),之后自愈;重启 dockerd 无效。
 # 启动失败的容器由 SandboxManager._warmup 后台退避补起,此处不阻塞主程序。
+rm -f /var/run/docker.pid /run/docker.pid 2>/dev/null || true
 dockerd --iptables=false --bridge=none >/app/data/dockerd.log 2>&1 &
 log "dockerd 已启动(内嵌,沙箱专用),等待就绪..."
 for i in $(seq 1 30); do

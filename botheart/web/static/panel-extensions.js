@@ -165,7 +165,8 @@
     btn.disabled = true;
     try {
       const res = await P().api("/api/backup", { method: "POST" });
-      P().toast("服务端备份完成" + (res?.path ? "：" + res.path : ""));
+      const label = res?.file || res?.path || "";
+      P().toast("服务端备份完成" + (label ? "：" + label : ""));
     } catch (e) {
       P().toast("服务端备份失败：" + P().reasonOf(e), true);
     } finally {
@@ -318,7 +319,21 @@
           if (r && r.ok === false) P().toast("无法打开外部控制台：" + (r.error || "目标地址不在桌面白名单"), true);
           return;
         }
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            P().toast("已拦截非法外部控制台地址", true);
+            return;
+          }
+        } catch (_) {
+          P().toast("外部控制台地址格式无效", true);
+          return;
+        }
         window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      if (!url.startsWith("/ext-console/") || url.startsWith("//")) {
+        P().toast("已拦截非法内嵌控制台地址", true);
         return;
       }
       extConsoleUrl = url;

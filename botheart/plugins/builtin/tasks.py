@@ -28,7 +28,7 @@ from botheart.config import settings
 from botheart.core.outbound_history import record_feature_message
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext
-from botheart.schemas.message import ChatMessage, Platform, Segment, SegmentType, text_segment
+from botheart.schemas.message import ChannelType, ChatMessage, Platform, Segment, SegmentType, text_segment
 from botheart.tasks import (
     OPEN_STATUSES,
     STATUSES,
@@ -519,11 +519,34 @@ async def _cmd_task(ctx: PluginContext, msg: ChatMessage, args: str) -> str | No
     return "用法：/任务、/任务 添加 <标题>、/认领 <编号>、/完成 <编号>、/任务详情 <编号>"
 
 
+def _is_task_visible_in_context(
+    task: dict,
+    msg: ChatMessage | None,
+    reader: _MemberRead | None,
+) -> bool:
+    src = task.get("source_channel") or ""
+    if ":private:" not in src:
+        return True
+    if msg is not None and msg.channel.channel_type == ChannelType.GROUP:
+        return False
+    if reader is None:
+        return True
+    is_own = bool(reader.person_id) and reader.person_id in (
+        task.get("assignee_person_id"),
+        task.get("created_by"),
+    )
+    return src == reader.channel_key or is_own
+
+
 async def _claim(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     tid, _ = _parse_id(args)
     if not tid:
         return "用法：/认领 <编号>，例如 /认领 T-0001"
     store = await _store(ctx)
+    task = await store.get(tid)
+    reader = await _member_read(ctx, msg)
+    if task is None or not _is_task_visible_in_context(task, msg, reader):
+        return f"找不到任务 {tid}"
     pid, name = await _actor(ctx, msg)
     ok, result = await store.claim(tid, pid, name)
     return result
@@ -541,6 +564,10 @@ async def _release(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     if not tid:
         return "用法：/放弃 <编号>"
     store = await _store(ctx)
+    task = await store.get(tid)
+    reader = await _member_read(ctx, msg)
+    if task is None or not _is_task_visible_in_context(task, msg, reader):
+        return f"找不到任务 {tid}"
     pid, name = await _actor(ctx, msg)
     ok, result = await store.release(tid, pid, name, is_owner=await _owner(ctx, msg))
     return result
@@ -578,6 +605,10 @@ async def _set_status(
     if not status:
         return f"未知状态：{status_text or '（空）'}；可用：待认领/进行中/阻塞/已完成/已取消"
     store = await _store(ctx)
+    task = await store.get(task_id)
+    reader = await _member_read(ctx, msg)
+    if task is None or not _is_task_visible_in_context(task, msg, reader):
+        return f"找不到任务 {task_id}"
     pid, name = await _actor(ctx, msg)
     ok, result = await store.update_status(
         task_id, status, pid, name, note=note, is_owner=await _owner(ctx, msg)
@@ -592,13 +623,12 @@ async def _detail(ctx: PluginContext, task_id: str, mode: str = "command") -> st
     task = await store.get(task_id)
     if task is None:
         return _read_error(mode, f"找不到任务 {task_id}")
+    msg = getattr(ctx, 'msg', None)
+    reader = await _member_read(ctx, msg)
+    if not _is_task_visible_in_context(task, msg, reader):
+        return _read_error(mode, f"找不到任务 {task_id}")
     events = await store.events(task["id"], limit=5)
-    reader = await _member_read(ctx, getattr(ctx, 'msg', None))
     if reader is not None:
-        src = task.get("source_channel") or ""
-        is_own = bool(reader.person_id) and reader.person_id in (task.get("assignee_person_id"), task.get("created_by"))
-        if ":private:" in src and src != reader.channel_key and not is_own:
-            return _read_error(mode, f"找不到任务 {task_id}")
         task = reader.task(task, keep_own_id=mode == "data")
         events = [reader.event(event) for event in events]
     if mode == "data":

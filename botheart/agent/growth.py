@@ -285,6 +285,7 @@ def _parse_decisions(
     if parsed is None:
         return None, reason
     allowed = set(target_ids)
+    seen_ids: set[str] = set()
     decisions: list[ReviewDecision] = []
     rejects: list[str] = []
     for index, entry in enumerate(parsed):
@@ -299,6 +300,10 @@ def _parse_decisions(
         if item_id not in allowed:
             rejects.append(f"unknown_item:{item_id}")
             continue
+        if item_id in seen_ids:
+            rejects.append(f"duplicate_item:{item_id}")
+            continue
+        seen_ids.add(item_id)
         if "reason" in entry:
             entry["reason"] = str(entry.get("reason") or "")[:200]
         if "condition" in entry:

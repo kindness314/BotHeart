@@ -255,8 +255,8 @@ class AutoPricingService:
                     self._retry_delay = min(MAX_FAILED_REFRESH_RETRY_S, max(FAILED_REFRESH_RETRY_S, prior_delay * 2))
                 else:
                     self._retry_delay = 0.0
-                if completed_normally:
-                    self._fingerprint_value = fingerprint
+                # 记录本次尝试指纹，避免异常后 run() 每 60s 无视 _retry_delay 空转；同时靠 _retry_delay 在退避到期后自动重试
+                self._fingerprint_value = fingerprint
                 self._last_refresh = time.monotonic()
             return report
 

@@ -131,7 +131,10 @@ public final class UsageReportJob extends JobService {
                 try {
                     UsageReportRequests.poll(this);
                 } finally {
-                    if (requestWorker == Thread.currentThread()) jobFinished(params, false);
+                    if (requestWorker == Thread.currentThread()) {
+                        requestWorker = null;
+                        jobFinished(params, false);
+                    }
                 }
             }, "usage-report-requests");
             requestWorker.start();
@@ -150,7 +153,10 @@ public final class UsageReportJob extends JobService {
             } catch (Exception failure) {
                 Log.w("UsageReportJob", "Usage report worker failed: " + failure.getClass().getSimpleName());
             } finally {
-                if (worker == Thread.currentThread()) jobFinished(params, false);
+                if (worker == Thread.currentThread()) {
+                    worker = null;
+                    jobFinished(params, false);
+                }
             }
         }, "usage-reports");
         worker.start();
@@ -296,7 +302,11 @@ public final class UsageReportJob extends JobService {
                     .setContentTitle((weekly ? "用机周报 · 截至 " : "用机日报 · ") + date)
                     .setContentText("点击查看用量、时段和建议")
                     .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true);
-            manager.notify(key, id, notification.build());
+            try {
+                manager.notify(key, id, notification.build());
+            } catch (SecurityException revoked) {
+                return;
+            }
             settings.edit().remove(key).apply();
         }
     }

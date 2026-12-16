@@ -105,7 +105,16 @@ class _Extraction:
         lines = []
         remaining = _MAX_TEXT
         visual_results: dict[int, tuple[str, str] | ValueError] = {}
-        visual_indices = [idx for idx, part in enumerate(self.parts) if isinstance(part, _Visual)]
+        # 仅对前置文本未耗尽 _MAX_TEXT 预算的视觉段发起并发识别，避免为会被截断的图片浪费计费
+        budget_left = _MAX_TEXT
+        visual_indices: list[int] = []
+        for idx, part in enumerate(self.parts):
+            if budget_left <= 0:
+                break
+            if isinstance(part, _Visual):
+                visual_indices.append(idx)
+            else:
+                budget_left -= len(part)
         if len(visual_indices) > 1:
             sem = asyncio.Semaphore(3)
 

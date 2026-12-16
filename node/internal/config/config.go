@@ -87,6 +87,9 @@ func (c *NodeConfig) Validate() error {
 		if sid == "" {
 			return fmt.Errorf("empty service id")
 		}
+		if _, dup := normalizedServices[sid]; dup {
+			return fmt.Errorf("duplicate normalized service id %q", sid)
+		}
 		if svc.Type == "" {
 			svc.Type = "http_service"
 		}
@@ -94,13 +97,40 @@ func (c *NodeConfig) Validate() error {
 			return fmt.Errorf("service %q: unsupported type %q (Phase 3B/3C supports http_service)", sid, svc.Type)
 		}
 		up, err := url.Parse(strings.TrimSpace(svc.Upstream))
-		if err != nil || (up.Scheme != "http" && up.Scheme != "https") || up.Host == "" {
+		if err != nil || (up.Scheme != "http" && up.Scheme != "https") || up.Host == "" || up.User != nil || up.RawQuery != "" || up.Fragment != "" {
 			return fmt.Errorf("service %q: invalid upstream %q", sid, svc.Upstream)
 		}
 		svc.Upstream = strings.TrimRight(strings.TrimSpace(svc.Upstream), "/")
+		svc.HealthPath = strings.TrimSpace(svc.HealthPath)
+		if svc.HealthPath != "" {
+			if err := protocol.ValidateServicePath(svc.HealthPath); err != nil {
+				return fmt.Errorf("service %q: invalid health_path %q: %w", sid, svc.HealthPath, err)
+			}
+		}
+		authType := strings.ToLower(strings.TrimSpace(svc.Auth.Type))
+		if authType != "" && authType != "none" && authType != "bearer" {
+			return fmt.Errorf("service %q: unsupported auth.type %q", sid, svc.Auth.Type)
+		}
+		if authType == "bearer" && strings.TrimSpace(svc.Auth.SecretEnv) == "" {
+			return fmt.Errorf("service %q: auth.secret_env is required when auth.type=bearer", sid)
+		}
+		svc.Auth.Type = authType
 		for i := range svc.Routes {
 			r := &svc.Routes[i]
+			r.ID = strings.TrimSpace(r.ID)
+			if r.ID == "" {
+				return fmt.Errorf("service %q route[%d]: id is required", sid, i)
+			}
 			r.Method = strings.ToUpper(strings.TrimSpace(r.Method))
+			switch r.Method {
+			case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD":
+			default:
+				return fmt.Errorf("service %q route %q: invalid method %q", sid, r.ID, r.Method)
+			}
+			r.Path = strings.TrimSpace(r.Path)
+			if r.Path == "" || !strings.HasPrefix(r.Path, "/") || strings.Contains(r.Path, "..") {
+				return fmt.Errorf("service %q route %q: invalid path %q", sid, r.ID, r.Path)
+			}
 			if r.Semantics == "" {
 				if r.Method == "GET" || r.Method == "HEAD" {
 					r.Semantics = "read_only"
@@ -113,6 +143,8 @@ func (c *NodeConfig) Validate() error {
 			}
 			if r.TimeoutMs <= 0 {
 				r.TimeoutMs = 5000
+			} else if r.TimeoutMs > 30000 {
+				r.TimeoutMs = 30000
 			}
 			if r.MaxResponseBytes <= 0 || r.MaxResponseBytes > protocol.MaxResponseBytes {
 				r.MaxResponseBytes = protocol.MaxResponseBytes

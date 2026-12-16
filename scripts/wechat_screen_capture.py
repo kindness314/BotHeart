@@ -1361,9 +1361,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[已保存纯文本] {out_txt}（提示：分析完后可用 local_chat_profiler.py 自动粉碎）")
             return 0
 
-        out_md = Path(args.output) if args.output else (
-            Path.home() / "Desktop" / f"人物喜好与性格分析_{args.name}.md"
-        )
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (args.name or "").strip()).strip(". ")[:48] or "TA"
+        desktop = (Path.home() / "Desktop").resolve()
+        out_md = Path(args.output) if args.output else (desktop / f"人物喜好与性格分析_{safe_name}.md")
         print(f"[步骤 3/3] 启动本机离线模型（{args.model}）分析，原始聊天全程仅驻留内存不落盘…", flush=True)
         if curtain is not None:
             curtain.set_status(

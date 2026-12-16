@@ -33,14 +33,29 @@ CREATE INDEX IF NOT EXISTS idx_reading_discussions_ts ON reading_discussions(cre
 """
 
 
+_DISCUSSION_INIT_DBS: set[int] = set()
+
+
 async def _ensure_discussion_table(db) -> None:
     if db is None:
         return
-    await db.conn.executescript(_DISCUSSION_SCHEMA)
+    db_id = id(db)
+    if db_id in _DISCUSSION_INIT_DBS:
+        return
+    if hasattr(db, "execute_schema"):
+        await db.execute_schema(_DISCUSSION_SCHEMA)
+    else:
+        await db.conn.executescript(_DISCUSSION_SCHEMA)
+        await db.conn.commit()
     cols = {row["name"] for row in await db.query("PRAGMA table_info(reading_discussions)")}
     if "person_id" not in cols:
         await db.execute("ALTER TABLE reading_discussions ADD COLUMN person_id TEXT NOT NULL DEFAULT ''")
-    await db.conn.commit()
+    _DISCUSSION_INIT_DBS.add(db_id)
+
+
+@plugin.setup
+async def _setup(ctx: PluginContext) -> None:
+    await _ensure_discussion_table(getattr(ctx, "db", None))
 
 
 async def _discussion_owner_id(ctx: PluginContext) -> str:
@@ -219,8 +234,15 @@ async def _run_reading_action(
     if action not in {"read", "reflect"}:
         return _json(error="action 必须是 catalog、read、reflect、reflections、share_card 或 discuss")
     needs_owner = action == "reflect" or source in {"local", "archive"}
-    if needs_owner and not trusted_internal and (ctx.msg is None or not await ctx.is_owner(ctx.msg)):
-        return _json(error="仅拥有者可发起阅读反思或读取本地/归档原文")
+    if needs_owner and not trusted_internal and (
+        ctx.msg is None
+        or not await ctx.is_owner(ctx.msg)
+        or (
+            source in {"local", "archive"}
+            and getattr(getattr(ctx.msg, "channel", None), "channel_type", None) != ChannelType.PRIVATE
+        )
+    ):
+        return _json(error="仅拥有者可发起阅读反思，读取本地/归档原文须在拥有者私聊进行")
     if not isinstance(work_id, str) or work_id not in service.catalog:
         return _json(error="书目中没有此作品")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:

@@ -52,6 +52,15 @@
   async function openExternal(url) {
     const target = String(url || "").trim();
     if (!target) return { ok: false, error: "链接为空" };
+    let parsed;
+    try {
+      parsed = new URL(target);
+    } catch (_) {
+      return { ok: false, error: "外部链接格式无效" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false, error: "仅允许打开 http/https 外部链接" };
+    }
     const bridge = window.pywebview && window.pywebview.api;
     if (bridge && typeof bridge.open_external_url === "function") {
       try {

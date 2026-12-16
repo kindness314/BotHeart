@@ -153,27 +153,37 @@ class ExperienceStore:
         channel_key = row["channel_key"]
         recalled_at = float(row.get("recalled_at") or 0.0)
         experience_id = uuid.uuid4().hex[:16]
-        await self.db.execute(
-            "INSERT OR IGNORE INTO experiences"
-            "(id, source_key, episode_id, actor, person_id, channel_key, content, outcome,"
-            " occurred_at, invalidated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (
-                experience_id,
-                source_key,
-                await self._episode_for(channel_key, occurred_at),
-                _ACTOR_BY_ROLE.get(str(row["role"]), ExperienceActor.USER).value,
-                await self._person_for(channel_key),
-                channel_key,
-                "" if recalled_at > 0 else (row.get("content") or ""),
-                "",
-                occurred_at,
-                recalled_at,  # 撤回先于摄取：直接记为已失效，不成为有效证据
-            ),
-        )
-        await self.db.execute(
-            "INSERT OR IGNORE INTO experience_sources(experience_id, message_id) VALUES (?,?)",
-            (experience_id, row["id"]),
-        )
+        episode_id = await self._episode_for(channel_key, occurred_at)
+        person_id = await self._person_for(channel_key)
+        async with self.db.transaction():
+            existing = await self.db.query_one("SELECT id FROM experiences WHERE source_key=?", (source_key,))
+            if existing:
+                await self.db.execute(
+                    "INSERT OR IGNORE INTO experience_sources(experience_id, message_id) VALUES (?,?)",
+                    (existing["id"], row["id"]),
+                )
+                return False
+            await self.db.execute(
+                "INSERT OR IGNORE INTO experiences"
+                "(id, source_key, episode_id, actor, person_id, channel_key, content, outcome,"
+                " occurred_at, invalidated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    experience_id,
+                    source_key,
+                    episode_id,
+                    _ACTOR_BY_ROLE.get(str(row["role"]), ExperienceActor.USER).value,
+                    person_id,
+                    channel_key,
+                    "" if recalled_at > 0 else (row.get("content") or ""),
+                    "",
+                    occurred_at,
+                    recalled_at,  # 撤回先于摄取：直接记为已失效，不成为有效证据
+                ),
+            )
+            await self.db.execute(
+                "INSERT OR IGNORE INTO experience_sources(experience_id, message_id) VALUES (?,?)",
+                (experience_id, row["id"]),
+            )
         return True
 
     async def _episode_for(self, channel_key: str, occurred_at: float) -> str:

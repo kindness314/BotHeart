@@ -52,47 +52,60 @@ class OneBot11Adapter(Adapter):
         self.client = self._make_client()
         self._self_id: str = ""
         self._bot_name: str = ""
+        self._lifecycle_lock = asyncio.Lock()
         self._name_cache: dict[str, tuple[str, float]] = {}  # qq -> (昵称, 获取时间)，10 分钟 TTL
         self._seen_messages: dict[tuple[str, str, str, str], None] = {}
+
+    async def _on_connected(self) -> None:
+        try:
+            profile = await self.get_profile()
+            if profile.connected and profile.bot_id:
+                self._self_id = profile.bot_id
+        except Exception:
+            pass
+        await self.bus.emit(EVENT_ADAPTER_CONNECTED, {"platform": self.platform.value})
 
     def _make_client(self) -> OneBot11Client:
         return OneBot11Client(
             settings.napcat_ws_url,
             settings.napcat_token,
             self._on_event,
-            on_connect=lambda: asyncio.create_task(
-                self.bus.emit(EVENT_ADAPTER_CONNECTED, {"platform": self.platform.value})
-            ),
+            on_connect=lambda: asyncio.create_task(self._on_connected()),
             on_disconnect=lambda: asyncio.create_task(
                 self.bus.emit(EVENT_ADAPTER_DISCONNECTED, {"platform": self.platform.value})
             ),
         )
 
     async def start(self) -> None:
-        await self.client.start()
-        profile = await self.get_profile()
-        if profile.connected:
-            self._self_id = profile.bot_id
-            log.info("QQ 登录账号: %s (%s)", self._bot_name, self._self_id)
+        async with self._lifecycle_lock:
+            await self.client.start()
+            profile = await self.get_profile()
+            if profile.connected:
+                self._self_id = profile.bot_id
+                log.info("QQ 登录账号: %s (%s)", self._bot_name, self._self_id)
 
     async def reconnect(self) -> None:
         """按最新配置（ws 地址/token）重建连接：清空旧账号缓存防换号后 _self_id 陈旧（R8-03）。"""
-        self._self_id = ""
-        self._bot_name = ""
-        await self.client.close()
-        self.client = self._make_client()
-        await self.client.start()
-        profile = await self.get_profile()
-        if profile.connected:
-            self._self_id = profile.bot_id
-        log.info("OneBot 连接已按新配置重建: %s", settings.napcat_ws_url)
+        async with self._lifecycle_lock:
+            self._self_id = ""
+            self._bot_name = ""
+            await self.client.close()
+            self.client = self._make_client()
+            await self.client.start()
+            profile = await self.get_profile()
+            if profile.connected:
+                self._self_id = profile.bot_id
+            log.info("OneBot 连接已按新配置重建: %s", settings.napcat_ws_url)
 
     async def stop(self) -> None:
-        await self.client.close()
+        async with self._lifecycle_lock:
+            await self.client.close()
 
     # ---------------------------------------------------------------- 入站
 
     async def _on_event(self, data: dict) -> None:
+        if not self._self_id and data.get("self_id"):
+            self._self_id = str(data.get("self_id"))
         if data.get("post_type") == "notice":
             await self._on_notice(data)
             return
@@ -215,7 +228,20 @@ class OneBot11Adapter(Adapter):
         if data.get("notice_type") in ("group_recall", "friend_recall"):
             recalled_id = str(data.get("message_id") or "")
             if recalled_id:
-                await self.bus.emit(EVENT_MESSAGE_RECALLED, {"message_id": recalled_id})
+                payload: dict[str, str] = {"message_id": recalled_id}
+                if data.get("notice_type") == "group_recall" and data.get("group_id"):
+                    payload["channel_key"] = ChatChannel(
+                        platform=Platform.QQ,
+                        channel_type=ChannelType.GROUP,
+                        channel_id=str(data["group_id"]),
+                    ).key()
+                elif data.get("notice_type") == "friend_recall" and data.get("user_id"):
+                    payload["channel_key"] = ChatChannel(
+                        platform=Platform.QQ,
+                        channel_type=ChannelType.PRIVATE,
+                        channel_id=str(data["user_id"]),
+                    ).key()
+                await self.bus.emit(EVENT_MESSAGE_RECALLED, payload)
             return
         if data.get("notice_type") != "notify" or data.get("sub_type") != "poke":
             return

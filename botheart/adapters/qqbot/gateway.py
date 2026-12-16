@@ -195,6 +195,11 @@ class QQBotGateway:
                 log.warning("QQ 网关被限流（4008），等待 %.0fs 后重连", _RATE_LIMIT_DELAY_S)
                 await self._sleep(_RATE_LIMIT_DELAY_S)
                 continue
+            if not self._attempt_established and self.session_id:
+                # RESUME 未建立即断开（含握手超时 4000 / 1006 / 1000）：清空过期 session 改走重新 IDENTIFY
+                self.session_id = ""
+                self.last_seq = None
+                log.warning("QQ 网关 RESUME 握手未完成即断开（关闭码 %s），已清空会话改走 IDENTIFY", close_code or "-")
             if self._attempt_established:
                 backoff_index = 0
             # 快速断开只统计「连上后 5 秒内又断」；没连上（取令牌/握手失败）只走退避

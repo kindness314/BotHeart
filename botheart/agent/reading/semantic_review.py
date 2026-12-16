@@ -24,6 +24,7 @@ from typing import Any
 import yaml
 
 from botheart import config
+from botheart.guardrails import GuardrailBlocked
 from botheart.agent.reading.prompts import REVIEW_CANDIDATES_INTRO, REVIEW_PROMPT
 from botheart.agent.reading.schemas import (
     REVIEW_FAILURE_DUPLICATE,
@@ -320,6 +321,8 @@ async def review_candidates(
             build_review_messages(foundations=foundations, candidates=batch),
             **chat_kwargs,
         )
+    except GuardrailBlocked:
+        raise
     except Exception as exc:  # 网络/鉴权/超时都按「评审不可用」处理，候选全部待审
         log.warning("语义评审调用失败：%s", exc)
         return {

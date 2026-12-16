@@ -41,7 +41,7 @@ def read_archive_passage(root: Path, work_id: str, offset: int) -> dict:
         if not isinstance(data, dict) or data.get("work") != work_id or not isinstance(data.get("blocks"), list):
             raise ValueError("阅读归档的作品标识或内容不合规")
         blocks = data["blocks"]
-        if offset >= len(blocks):
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset >= len(blocks):
             raise ValueError(f"归档段落序号超出范围，共 {len(blocks)} 段")
         if not isinstance(blocks[offset], str) or not blocks[offset].strip():
             raise ValueError("归档段落为空或格式不合规")

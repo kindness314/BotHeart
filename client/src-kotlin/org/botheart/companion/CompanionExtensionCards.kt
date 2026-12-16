@@ -117,15 +117,20 @@ private data class ExtensionCardDetail(
     val error: String = "",
 )
 
+private val SAFE_EXT_SEGMENT = Regex("^[A-Za-z0-9_-]{1,64}$")
+
+private fun isSafeExtSegment(value: String): Boolean = SAFE_EXT_SEGMENT.matches(value)
+
 private fun fetchExtensionCardList(connection: ChatConnection): List<ExtensionCardSummary> {
     val data = connection.call("GET", "extensions/cards", null)
     val arr = data.optJSONArray("cards") ?: return emptyList()
     return buildList {
+        val seenIds = HashSet<String>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val id = item.optString("id").trim()
             val title = item.optString("title").trim()
-            if (id.isNotEmpty() && title.isNotEmpty()) {
+            if (isSafeExtSegment(id) && title.isNotEmpty() && seenIds.add(id)) {
                 add(ExtensionCardSummary(id = id, title = title, subtitle = item.optString("subtitle").trim()))
             }
         }
@@ -133,6 +138,7 @@ private fun fetchExtensionCardList(connection: ChatConnection): List<ExtensionCa
 }
 
 private fun fetchExtensionCardDetail(connection: ChatConnection, extId: String): ExtensionCardDetail {
+    require(isSafeExtSegment(extId)) { "Invalid extension id" }
     val data = connection.call("GET", "extensions/$extId/card", null)
     val reachable = data.optBoolean("reachable", false)
     val summaryArr = data.optJSONArray("summary_lines")
@@ -191,12 +197,16 @@ private fun fetchExtensionCardDetail(connection: ChatConnection, extId: String):
         if (arr != null) {
             for (i in 0 until arr.length()) {
                 val g = arr.optJSONObject(i) ?: continue
+                val action = g.optString("action").trim()
+                if (!isSafeExtSegment(action)) continue
                 val itemsArr = g.optJSONArray("items")
+                val seenValues = HashSet<String>()
                 val items = buildList {
                     if (itemsArr != null) {
                         for (j in 0 until itemsArr.length()) {
                             val it = itemsArr.optJSONObject(j) ?: continue
                             val v = it.optString("value")
+                            if (!seenValues.add(v)) continue
                             val lbl = it.optString("label").ifEmpty { v }
                             add(ExtensionChipItem(value = v, label = lbl))
                         }
@@ -206,7 +216,7 @@ private fun fetchExtensionCardDetail(connection: ChatConnection, extId: String):
                     add(
                         ExtensionChipGroup(
                             title = g.optString("title"),
-                            action = g.optString("action"),
+                            action = action,
                             paramKey = g.optString("param_key").ifEmpty { "value" },
                             selected = g.optString("selected"),
                             enabled = g.optBoolean("enabled", true),
@@ -227,7 +237,7 @@ private fun fetchExtensionCardDetail(connection: ChatConnection, extId: String):
                         val b = rowArr.optJSONObject(j) ?: continue
                         val id = b.optString("id").trim()
                         val label = b.optString("label").trim()
-                        if (id.isEmpty() || label.isEmpty()) continue
+                        if (!isSafeExtSegment(id) || label.isEmpty()) continue
                         val cObj = b.optJSONObject("confirm")
                         val confirm = if (cObj != null) {
                             ExtensionConfirmSpec(
@@ -277,6 +287,7 @@ private fun sendExtensionAction(
     actionId: String,
     payload: JSONObject,
 ): String {
+    require(isSafeExtSegment(extId) && isSafeExtSegment(actionId)) { "Invalid extension route segment" }
     val data = connection.call("POST", "extensions/$extId/actions/$actionId", payload)
     return data.optString("message").ifEmpty {
         if (data.optBoolean("ok", false)) "操作已提交。" else "操作未能完成。"
@@ -293,7 +304,7 @@ internal fun CompanionExtensionsPage(
     var listState by remember(connection) { mutableStateOf(if (connection == null) "unpaired" else "loading") }
     var listSeq by remember(connection) { mutableIntStateOf(0) }
     var refreshEpoch by remember(connection) { mutableIntStateOf(0) }
-    var selectedId by rememberSaveable(connection?.origin() ?: "") { mutableStateOf<String?>(null) }
+    var selectedId by rememberSaveable(connection?.scope() ?: "") { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     suspend fun loadList() {
@@ -544,6 +555,8 @@ private fun InlineExtensionCard(
             if (seq == reqSeq && (!silent || view.state == "loading")) view = ExtensionCardDetail("offline")
         } catch (_: org.json.JSONException) {
             if (seq == reqSeq && (!silent || view.state == "loading")) view = ExtensionCardDetail("offline")
+        } catch (_: IllegalArgumentException) {
+            if (seq == reqSeq && (!silent || view.state == "loading")) view = ExtensionCardDetail("offline")
         } finally {
             if (!silent && seq == reqSeq) refreshing = false
         }
@@ -579,6 +592,8 @@ private fun InlineExtensionCard(
             actionNotice = if (deliveredNotice.isNotEmpty()) deliveredNotice else "请求超时，执行结果未知，请刷新确认。"
         } catch (_: org.json.JSONException) {
             actionNotice = if (deliveredNotice.isNotEmpty()) deliveredNotice else "服务端响应格式无效。"
+        } catch (_: IllegalArgumentException) {
+            actionNotice = "扩展操作标识无效，已拒绝发送。"
         } finally {
             actionBusy = false
         }

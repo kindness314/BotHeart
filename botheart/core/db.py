@@ -891,7 +891,8 @@ class DB:
         if self.in_transaction:
             raise RuntimeError('Cannot close SQLite from inside a transaction')
         async with self._tx_lock:
-            await self._close_connections()
+            async with self._write_lock:
+                await self._close_connections()
 
     async def _close_connections(self) -> None:
         tx, self._tx_conn = self._tx_conn, None
@@ -1024,7 +1025,7 @@ class DB:
         """在写锁保护下执行 DDL 脚本，避免 executescript 隐式 COMMIT 与并发写竞态（R9-13）。"""
         tx = self._transaction_connection()
         if tx is not None:
-            await tx.executescript(script)
+            await _execute_schema(tx, script)
             return
         async with self._write_lock:
             if self.conn.in_transaction:

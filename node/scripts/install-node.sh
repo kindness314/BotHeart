@@ -7,6 +7,15 @@ BIN_PATH="${1:?missing botheart-node binary path}"
 CFG_PATH="${2:?missing node.json path}"
 ENV_PATH="${3:-}"
 
+BIN_PATH="$(realpath "$BIN_PATH")"
+CFG_PATH="$(realpath "$CFG_PATH")"
+for p in "$BIN_PATH" "$CFG_PATH" "$ENV_PATH"; do
+  if [[ "$p" == *$'\n'* || "$p" == *$'\r'* || "$p" == *'"'* ]]; then
+    echo "Refusing unsafe path containing control characters or quotes" >&2
+    exit 1
+  fi
+done
+
 "$BIN_PATH" -config "$CFG_PATH" -validate
 
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -14,7 +23,9 @@ mkdir -p "$UNIT_DIR"
 
 ENV_LINE=""
 if [[ -n "$ENV_PATH" ]]; then
-  ENV_LINE="EnvironmentFile=$ENV_PATH"
+  ENV_PATH="$(realpath "$ENV_PATH")"
+  chmod 0600 "$ENV_PATH"
+  ENV_LINE="EnvironmentFile=\"$ENV_PATH\""
 fi
 
 cat > "$UNIT_DIR/botheart-node.service" <<EOF
@@ -26,10 +37,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 $ENV_LINE
-ExecStart=$BIN_PATH -config $CFG_PATH
+ExecStart="$BIN_PATH" -config "$CFG_PATH"
 Restart=always
 RestartSec=3
 NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+UMask=0077
 
 [Install]
 WantedBy=default.target

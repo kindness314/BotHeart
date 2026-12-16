@@ -485,16 +485,18 @@ async def consolidate_reading(db: QueryableDB, *, dry_run: bool = True) -> Conso
     """合并重复观点/张力并修复候选引用；``dry_run=True``（默认）不写库。
 
     返回的报告在两种模式下结构一致：dry-run 描述「将会发生什么」，apply 描述「已发生
-    什么」。无重复行且无候选改写时（例如第二次执行）连事务都不开，库内容保持不变。
+    什么」。无重复行且无候选改写时（例如第二次执行）不执行写操作。
+    非 dry-run 时把 scan 与 _apply 放进同一个 BEGIN IMMEDIATE 事务，彻底消除并发 propose() TOCTOU。
     """
-    if not dry_run:
-        _require_writable(db)
-    report = await scan(db)
     if dry_run:
-        return report
-    if report.is_noop:
-        return replace(report, dry_run=False)
-    await _apply(cast(DB, db), report)  # _require_writable 已校验可写接口
+        return await scan(db)
+    _require_writable(db)
+    writable = cast(DB, db)
+    async with writable.transaction():
+        report = await scan(writable)
+        if report.is_noop:
+            return replace(report, dry_run=False)
+        await _apply(writable, report)
     return replace(report, dry_run=False)
 
 

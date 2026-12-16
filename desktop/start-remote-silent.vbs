@@ -37,6 +37,18 @@ If Not fso.FileExists(psScript) Then
     WScript.Quit 1
 End If
 
+Function IsSafeSwitch(ByVal s)
+    Dim re
+    Set re = New RegExp
+    re.Pattern = "^-[A-Za-z][A-Za-z0-9_]*$"
+    re.IgnoreCase = True
+    IsSafeSwitch = re.Test(s)
+End Function
+
+Function CmdQuote(ByVal s)
+    CmdQuote = """" & Replace(s, """", "\""") & """"
+End Function
+
 Dim psArgs, i, arg, hasExePath
 psArgs = ""
 hasExePath = False
@@ -44,34 +56,26 @@ For i = 0 To WScript.Arguments.Count - 1
     arg = WScript.Arguments(i)
     If LCase(arg) = "-exepath" Then hasExePath = True
     If Left(arg, 1) = "-" Then
+        If Not IsSafeSwitch(arg) Then
+            MsgBox "Invalid launch switch rejected: " & arg, vbCritical, "BotHeart"
+            WScript.Quit 1
+        End If
         psArgs = psArgs & " " & arg
     Else
-        psArgs = psArgs & " " & PsQuote(arg)
+        psArgs = psArgs & " " & CmdQuote(arg)
     End If
 Next
 If Not hasExePath Then
-    psArgs = " -ExePath " & PsQuote(exePath) & psArgs
+    psArgs = " -ExePath " & CmdQuote(exePath) & psArgs
 End If
 
-Dim psCmd, cmd, rc
-psCmd = "$PSDefaultParameterValues['Out-File:Encoding']='utf8'; & " & PsQuote(psScript) & psArgs & " *> " & PsQuote(logPath) & "; exit $LASTEXITCODE"
-cmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command """ & Replace(psCmd, """", "\""") & """"
+Dim cmd, rc
+cmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File " & CmdQuote(psScript) & psArgs
 
 rc = shell.Run(cmd, 0, True)
 
-Dim detail
-detail = ""
-If fso.FileExists(logPath) Then
-    detail = Trim(ReadUtf8File(logPath))
-    On Error Resume Next
-    fso.DeleteFile logPath, True
-    On Error GoTo 0
-End If
-
 If rc <> 0 Then
-    If Len(detail) > 1200 Then detail = Right(detail, 1200)
-    If detail = "" Then detail = "Exit code: " & CStr(rc)
-    MsgBox "BotHeart failed to start (exit " & CStr(rc) & "):" & vbCrLf & vbCrLf & detail, vbExclamation, "BotHeart"
+    MsgBox "BotHeart failed to start (exit " & CStr(rc) & "). Please run start-remote.ps1 in PowerShell for details.", vbExclamation, "BotHeart"
 End If
 
 WScript.Quit rc

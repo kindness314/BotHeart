@@ -97,22 +97,40 @@ def _sha256_file(path: Path) -> str:
 
 def _try_qdrant_snapshot(qdrant_url: str, collection: str, out_dir: Path) -> dict[str, Any]:
     """尝试通过 Qdrant 官方 HTTP API 导出集合快照；不可达时显式标注可重建而非静默忽略。"""
+    import re as _re
+    from urllib.parse import quote as _quote, urlsplit as _urlsplit
+
     base = (qdrant_url or "").strip().rstrip("/")
     col = (collection or "").strip()
     if not base or not col:
         return {"status": "skipped", "reason": "qdrant_not_configured"}
+    parsed = _urlsplit(base)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return {"status": "rebuildable_only", "collection": col, "reason": "非法 Qdrant URL 协议"}
+    if not _re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", col) or col in (".", ".."):
+        return {"status": "rebuildable_only", "collection": col, "reason": "非法 Qdrant 集合名"}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    max_snap_bytes = 512 * 1024 * 1024
     try:
-        req = urllib.request.Request(f"{base}/collections/{col}/snapshots", method="POST")
-        with urllib.request.urlopen(req, timeout=15) as r:
-            res = json.loads(r.read().decode("utf-8"))
+        req = urllib.request.Request(f"{base}/collections/{_quote(col, safe='')}/snapshots", method="POST")
+        with opener.open(req, timeout=15) as r:
+            res = json.loads(r.read(1024 * 1024).decode("utf-8"))
         snap_name = str((res.get("result") or {}).get("name") or "").strip()
-        if not snap_name:
-            return {"status": "skipped", "reason": "empty_snapshot_name"}
+        if not snap_name or "/" in snap_name or "\\" in snap_name or ".." in snap_name:
+            return {"status": "skipped", "reason": "empty_or_invalid_snapshot_name"}
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / f"{col}.snapshot"
-        with urllib.request.urlopen(f"{base}/collections/{col}/snapshots/{snap_name}", timeout=30) as r:
+        written = 0
+        with opener.open(f"{base}/collections/{_quote(col, safe='')}/snapshots/{_quote(snap_name, safe='')}", timeout=30) as r:
             with out_file.open("wb") as f:
-                shutil.copyfileobj(r, f)
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_snap_bytes:
+                        raise ValueError("Qdrant 快照超过 512 MiB 上限")
+                    f.write(chunk)
         return {
             "status": "captured",
             "collection": col,
@@ -305,6 +323,8 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
             if not member.isfile():
                 raise ValueError(f"拒绝非普通文件成员：{member.name!r}")
             rel = _validate_tar_member_name(member.name)
+            if rel in extracted:
+                raise ValueError(f"迁移包包含重复归档成员：{rel!r}")
             total_bytes += max(0, int(member.size))
             if total_bytes > _MAX_EXTRACT_BYTES:
                 raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
@@ -317,7 +337,9 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
             fobj = tf.extractfile(member)
             if fobj is None:
                 continue
-            with fobj, out_path.open("wb") as wf:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(out_path), flags, 0o600)
+            with fobj, os.fdopen(fd, "wb") as wf:
                 shutil.copyfileobj(fobj, wf)
             extracted[rel] = out_path
 
@@ -327,18 +349,23 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
     if not isinstance(manifest, dict) or manifest.get("format_version") != _FORMAT_VERSION:
         raise ValueError(f"不支持的迁移包格式版本：{manifest.get('format_version')!r}")
 
-    # 逐项核对 checksums.sha256
+    # 逐项核对 checksums.sha256，并禁止归档混入未列清单的额外文件
+    listed_paths: set[str] = set()
     for line in extracted["checksums.sha256"].read_text(encoding="utf-8").splitlines():
         s = line.strip()
         if not s:
             continue
         expected_hash, rel_path = s.split("  ", 1)
+        listed_paths.add(rel_path)
         target = extracted.get(rel_path)
         if target is None or not target.is_file():
             raise ValueError(f"迁移包缺少清单声明的文件：{rel_path}")
         actual_hash = _sha256_file(target)
         if actual_hash.lower() != expected_hash.lower():
             raise ValueError(f"文件校验和不一致：{rel_path}")
+    extra_files = set(extracted.keys()) - listed_paths - {"manifest.json", "checksums.sha256"}
+    if extra_files:
+        raise ValueError(f"迁移包包含未登记校验和的多余文件：{sorted(extra_files)[:5]}")
 
     # 校验 SQLite 副本完整性
     db_file = extracted.get("databases/botheart.sqlite3")
@@ -391,32 +418,60 @@ def import_bundle(
         shutil.copy2(stage / "databases" / "botheart.sqlite3", tmp_db)
         os.replace(tmp_db, db_dst)
 
-        if (stage / "state" / "nodes.json").is_file():
-            shutil.copy2(stage / "state" / "nodes.json", data_dst / "nodes.json")
+        def _safe_copy_file(src: Path, dst: Path, *, mode: int | None = None) -> None:
+            if dst.is_symlink():
+                raise ValueError(f"拒绝覆盖符号链接目标：{dst}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.parent.is_symlink():
+                raise ValueError(f"拒绝写入符号链接目录：{dst.parent}")
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+            tmp_p = Path(tmp_name)
+            try:
+                if mode is not None and os.name != "nt":
+                    os.chmod(tmp_p, mode)
+                with src.open("rb") as rf, os.fdopen(fd, "wb") as wf:
+                    shutil.copyfileobj(rf, wf)
+                os.replace(tmp_p, dst)
+            except BaseException:
+                tmp_p.unlink(missing_ok=True)
+                raise
 
-        for src_rel, dst_rel in (
-            ("state/napcat_config", "data/napcat_config"),
-            ("extensions", "data/extensions"),
-            ("secrets/files", "data/secrets"),
-            ("secrets/qq", "data/qq"),
-            ("vectors", "data/qdrant_snapshots"),
+        def _safe_copy_tree(src_root: Path, dst_root: Path, *, private_mode: bool = False) -> None:
+            if dst_root.is_symlink():
+                raise ValueError(f"拒绝覆盖符号链接目录：{dst_root}")
+            dst_root.mkdir(parents=True, exist_ok=True)
+            if private_mode and os.name != "nt":
+                os.chmod(dst_root, 0o700)
+            for item in src_root.rglob("*"):
+                rel = item.relative_to(src_root)
+                dst_item = dst_root / rel
+                if item.is_dir():
+                    if dst_item.is_symlink():
+                        raise ValueError(f"拒绝覆盖符号链接目录：{dst_item}")
+                    dst_item.mkdir(parents=True, exist_ok=True)
+                    if private_mode and os.name != "nt":
+                        os.chmod(dst_item, 0o700)
+                elif item.is_file():
+                    _safe_copy_file(item, dst_item, mode=0o600 if private_mode else None)
+
+        if (stage / "state" / "nodes.json").is_file():
+            _safe_copy_file(stage / "state" / "nodes.json", data_dst / "nodes.json", mode=0o600)
+
+        for src_rel, dst_rel, is_priv in (
+            ("state/napcat_config", "data/napcat_config", True),
+            ("extensions", "data/extensions", False),
+            ("secrets/files", "data/secrets", True),
+            ("secrets/qq", "data/qq", True),
+            ("vectors", "data/qdrant_snapshots", False),
         ):
             src_sub = stage / src_rel
             if src_sub.is_dir():
-                dst_sub = target / dst_rel
-                shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True)
+                _safe_copy_tree(src_sub, target / dst_rel, private_mode=is_priv)
 
         if (stage / "config" / "root.env").is_file():
-            env_dst = target / ".env"
-            shutil.copy2(stage / "config" / "root.env", env_dst)
-            if os.name != "nt":
-                os.chmod(env_dst, 0o600)
+            _safe_copy_file(stage / "config" / "root.env", target / ".env", mode=0o600)
         if (stage / "config" / "docker.env").is_file():
-            (target / "docker").mkdir(parents=True, exist_ok=True)
-            denv_dst = target / "docker" / ".env"
-            shutil.copy2(stage / "config" / "docker.env", denv_dst)
-            if os.name != "nt":
-                os.chmod(denv_dst, 0o600)
+            _safe_copy_file(stage / "config" / "docker.env", target / "docker" / ".env", mode=0o600)
 
     from botheart.ops.doctor import run_doctor
 

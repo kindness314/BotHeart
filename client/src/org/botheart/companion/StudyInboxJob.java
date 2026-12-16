@@ -88,6 +88,10 @@ public final class StudyInboxJob extends JobService {
     private record LocalStudySnapshot(String pairingGen, String studyId, long studyEnd) {}
 
     @Override public boolean onStartJob(JobParameters params) {
+        if (worker != null) {
+            worker.interrupt();
+            worker = null;
+        }
         var initialStore = new FocusStore(this);
         boolean inboxEnabled = enabled(this);
         boolean localActive = MonitorWatchdogJob.studyInProgress(initialStore);

@@ -393,7 +393,10 @@ class AiohttpCDPClient:
                     })
                     attach_id = next_id
                     next_id += 1
+                    attach_deadline = time.monotonic() + float(self._timeout.total or 10.0)
                     while True:
+                        if time.monotonic() >= attach_deadline:
+                            raise TimeoutError('CDP Target.attachToTarget overall deadline exceeded')
                         msg = await self._recv_with_timeout(ws, 'Target.attachToTarget')
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             payload = json.loads(msg.data)
@@ -415,7 +418,10 @@ class AiohttpCDPClient:
                         req['sessionId'] = session_id
                     await ws.send_json(req)
                     got = False
+                    cmd_deadline = time.monotonic() + float(self._timeout.total or 10.0)
                     while True:
+                        if time.monotonic() >= cmd_deadline:
+                            raise TimeoutError(f'CDP {method} overall deadline exceeded')
                         msg = await self._recv_with_timeout(ws, method)
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             payload = json.loads(msg.data)
@@ -881,6 +887,8 @@ class ChromeDouyinBrowser:
         if not isinstance(probe, dict) or probe.get('status') != 'login_required':
             raise RuntimeError('Refusing to capture QR outside confirmed login_required state')
 
+        # 在点击触发二维码前先登记 _active_target，确保中途失败时 close_qr() 能关闭暴露的登录二维码
+        self._active_target = target
         prepared = await self._cdp.evaluate(target, _PREPARE_QR_SCRIPT)
         clip = prepared.get('clip') if isinstance(prepared, dict) else None
         if not clip and isinstance(prepared, dict) and prepared.get('clicked'):
@@ -902,7 +910,6 @@ class ChromeDouyinBrowser:
             'scale': 1.0,
         })
         encoded = _normalize_qr_png(raw_png)
-        self._active_target = target
         return encoded
 
     async def close_qr(self) -> None:

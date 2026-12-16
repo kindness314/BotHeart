@@ -48,11 +48,15 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -588,20 +592,22 @@ private fun ChatBubble(
                                 if (delete != null) DeleteAttachmentButton(item, canOpen, delete)
                                 return@forEach
                             }
-                            val thumbnail = remember(item.thumbnail()) {
-                                if (item.thumbnail().length !in 1..24_000) null else runCatching {
-                                    val data = android.util.Base64.decode(item.thumbnail(), android.util.Base64.DEFAULT)
-                                    android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size)?.asImageBitmap()
-                                }.getOrNull()
+                            val thumbnail by produceState<ImageBitmap?>(initialValue = null, key1 = item.thumbnail()) {
+                                val raw = item.thumbnail()
+                                value = if (raw.length !in 1..24_000) null else withContext(Dispatchers.Default) {
+                                    decodeBoundedThumbnail(raw, maxEdgePx = 512)
+                                }
                             }
                             Column(
                                 modifier = Modifier.clickable(enabled = canOpen, role = Role.Button, onClick = { openAttachment(item) })
                                     .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
                             ) {
-                                if (thumbnail != null) Image(thumbnail, contentDescription = null,
-                                    modifier = Modifier.widthIn(max = 180.dp).heightIn(max = 140.dp).clip(RoundedCornerShape(10.dp)),
-                                    contentScale = ContentScale.Fit)
+                                thumbnail?.let { bmp ->
+                                    Image(bmp, contentDescription = null,
+                                        modifier = Modifier.widthIn(max = 180.dp).heightIn(max = 140.dp).clip(RoundedCornerShape(10.dp)),
+                                        contentScale = ContentScale.Fit)
+                                }
                                 Text(attachmentLabel(item), color = if (canOpen) colors.primary else colors.onSurfaceVariant,
                                     style = MaterialTheme.typography.labelLarge, maxLines = 2,
                                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -614,6 +620,21 @@ private fun ChatBubble(
         }
     }
 }
+
+private fun decodeBoundedThumbnail(base64: String, maxEdgePx: Int): ImageBitmap? = runCatching {
+    val data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+    val width = bounds.outWidth
+    val height = bounds.outHeight
+    if (width <= 0 || height <= 0 || width > 16_384 || height > 16_384) return null
+    var sample = 1
+    while (width / sample > maxEdgePx * 2 || height / sample > maxEdgePx * 2) {
+        sample *= 2
+    }
+    val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, decodeOpts)?.asImageBitmap()
+}.getOrNull()
 
 @Composable
 private fun DeleteAttachmentButton(item: ChatAttachment, enabled: Boolean, delete: (ChatAttachment) -> Unit) {

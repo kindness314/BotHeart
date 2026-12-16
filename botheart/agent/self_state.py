@@ -44,14 +44,21 @@ async def snapshot(orch, person_id: str, channel_key: str, *, workbench_snapshot
         },
         "recent_tool_failures": failures,
     }
+    if hasattr(orch.emotion, "_load"):
+        await orch.emotion._load(channel_key)
     emotion = orch.emotion.get_state(channel_key)
     state["emotional_model"] = {
         "description": emotion.describe() if emotion is not None else "unavailable",
     }
     evo = getattr(orch, "evolution", None)
-    if evo is not None:
+    if evo is not None and ":group:" not in channel_key:
         try:
-            state["evolution"] = await evo.status_summary()
+            owner_row = await orch.db.query_one(
+                "SELECT 1 FROM bindings WHERE person_id=? AND is_owner=1 LIMIT 1",
+                (person_id,),
+            )
+            if owner_row is not None or channel_key.startswith("console:private:"):
+                state["evolution"] = await evo.status_summary()
         except Exception:
             pass
     bench = getattr(orch, "workbench", None)

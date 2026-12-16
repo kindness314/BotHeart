@@ -12,8 +12,9 @@ import android.os.Looper;
 import android.os.UserManager;
 
 public final class MonitorWatchdogJob extends JobService {
-    private static final int JOB = 723, NOTICE = 724;
-    private static final String NOTIFIED = "watchdog_notified";
+    private static final int JOB = 723;
+    static final int NOTICE = 724;
+    static final String NOTIFIED = "watchdog_notified";
     private static final long PERIOD_MILLIS = 15 * 60_000L;
     private static final long START_GRACE_MILLIS = 5_000;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -48,9 +49,7 @@ public final class MonitorWatchdogJob extends JobService {
 
     @Override public boolean onStartJob(JobParameters params) {
         if (!unlocked(this)) return false;
-        FocusService.restoreBedtime(this, false);
-        FocusService.restoreStudy(this, false);
-        FocusService.restoreKeepAlive(this, false);
+        FocusService.restoreAll(this, false);
         var store = new FocusStore(this);
         if (!store.bedtimeEnabled() && !studyInProgress(store) && !store.keepAliveEnabled()) {
             update(this);

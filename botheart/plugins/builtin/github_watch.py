@@ -37,7 +37,7 @@ from botheart.core.outbound_history import record_safe_plugin_event
 from botheart.guardrails import GuardrailBlocked
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext
-from botheart.schemas.message import ChatChannel, Platform
+from botheart.schemas.message import ChannelType, ChatChannel, Platform
 from botheart.tasks import OPEN_STATUSES, TaskStore
 
 log = get_logger(__name__)
@@ -50,10 +50,30 @@ plugin = BotPlugin(
 )
 
 _API = "https://api.github.com"
+_MAX_GH_RESPONSE_BYTES = 4 * 1024 * 1024
 _REPO_RE = re.compile(r"^(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+$")
 _OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _NOTIFY_PLATFORMS = (Platform.QQ.value, Platform.QQBOT.value, Platform.WEIXIN.value)
 _MAX_MONITORED_REPOS = 50
+
+
+def _gh_session(timeout_s: float) -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=timeout_s),
+        trust_env=False,
+        cookie_jar=aiohttp.DummyCookieJar(),
+    )
+
+
+async def _read_bounded_json(resp: aiohttp.ClientResponse) -> Any:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.content.iter_chunked(65536):
+        total += len(chunk)
+        if total > _MAX_GH_RESPONSE_BYTES:
+            raise ValueError("GitHub 响应体积超出上限")
+        chunks.append(chunk)
+    return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS github_seen (
@@ -266,12 +286,12 @@ async def _fetch_paginated_repos(
         page_params = {**params, "per_page": "100", "page": str(page)}
         try:
             async with ctx.guardrails.request(_API, operation="github", billable=False):
-                async with session.get(url, headers=_headers(), params=page_params) as resp:
-                    if resp.status in (401, 403, 404):
+                async with session.get(url, headers=_headers(), params=page_params, allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 307, 308, 401, 403, 404):
                         log.warning("同步 GitHub 仓库列表失败 %s: HTTP %s", url, resp.status)
                         break
                     resp.raise_for_status()
-                    batch = await resp.json()
+                    batch = await _read_bounded_json(resp)
         except GuardrailBlocked:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
@@ -515,7 +535,9 @@ async def _detect_pr_updates(
 
 
 async def _bg_channel_enabled(ctx: PluginContext, channel: ChatChannel) -> bool:
-    """后台主动推送前复核通道全局开关（R9-09）。"""
+    """后台主动推送前复核通道私聊约束与全局开关（R9-09）。"""
+    if channel.channel_type != ChannelType.PRIVATE:
+        return False
     db = getattr(ctx, "db", None)
     if db is None:
         return True
@@ -598,20 +620,20 @@ async def _poll_repo(ctx: PluginContext, session: aiohttp.ClientSession, repo: s
     new_etag = None
     try:
         async with ctx.guardrails.request(_API, operation="github", billable=False):
-            async with session.get(url, headers=headers, params=params) as resp:
+            async with session.get(url, headers=headers, params=params, allow_redirects=False) as resp:
                 if resp.status == 304:
                     await ctx.db.kv_set(f"github:last_check:{repo}", str(time.time()))
                     await ctx.db.kv_set(f"github:last_error:{repo}", "")
                     await _record_check(ctx, repo, "unchanged")
                     return []
-                if resp.status in (403, 404):
-                    body = (await resp.text())[:300]
+                if resp.status in (301, 302, 307, 308, 403, 404):
+                    body = (await resp.content.read(300)).decode("utf-8", errors="replace")
                     log.warning("GitHub API %s %s: %s", resp.status, repo, body)
                     await ctx.db.kv_set(f"github:last_error:{repo}", f"HTTP {resp.status}: {body}")
                     await _record_check(ctx, repo, "failed", error=f"HTTP {resp.status}")
                     return []
                 resp.raise_for_status()
-                payload = await resp.json()
+                payload = await _read_bounded_json(resp)
                 new_etag = resp.headers.get("ETag")
     except GuardrailBlocked:
         raise
@@ -747,12 +769,12 @@ async def _search_candidates(
     params = {"q": query, "sort": "stars", "order": "desc", "per_page": "20"}
     try:
         async with ctx.guardrails.request(_API, operation="github", billable=False):
-            async with session.get(f"{_API}/search/repositories", headers=_headers(), params=params) as resp:
-                if resp.status in (403, 422):
+            async with session.get(f"{_API}/search/repositories", headers=_headers(), params=params, allow_redirects=False) as resp:
+                if resp.status in (301, 302, 307, 308, 403, 422):
                     log.warning("GitHub 项目搜索返回 HTTP %s (q=%s)", resp.status, query[:80])
                     return []
                 resp.raise_for_status()
-                payload = await resp.json()
+                payload = await _read_bounded_json(resp)
     except GuardrailBlocked:
         raise
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
@@ -767,8 +789,7 @@ async def discover_projects(
 ) -> dict[str, Any]:
     """基于主人仓库画像（或指定方向）检索未推荐过的优秀活跃开源项目。"""
     cap = max(1, min(int(limit), 5))
-    timeout = aiohttp.ClientTimeout(total=25)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with _gh_session(25) as session:
         synced = await _sync_owner_repos(ctx, session, force=False)
         profile = await _load_interest_profile(ctx)
         own_names = {str(r.get("full_name") or "").casefold() for r in synced}
@@ -942,11 +963,11 @@ async def _poll_ci_failures(ctx: PluginContext, session: aiohttp.ClientSession, 
     params = {"status": "completed", "per_page": "5"}
     try:
         async with ctx.guardrails.request(_API, operation="github_ci", billable=False):
-            async with session.get(url, headers=headers, params=params) as resp:
-                if resp.status in (304, 403, 404):
+            async with session.get(url, headers=headers, params=params, allow_redirects=False) as resp:
+                if resp.status in (301, 302, 304, 307, 308, 403, 404):
                     return []
                 resp.raise_for_status()
-                payload = await resp.json()
+                payload = await _read_bounded_json(resp)
                 new_etag = resp.headers.get("ETag")
     except GuardrailBlocked:
         raise
@@ -1024,11 +1045,11 @@ async def _poll_releases(ctx: PluginContext, session: aiohttp.ClientSession, rep
     params = {"per_page": "3"}
     try:
         async with ctx.guardrails.request(_API, operation="github_release", billable=False):
-            async with session.get(url, headers=headers, params=params) as resp:
-                if resp.status in (304, 403, 404):
+            async with session.get(url, headers=headers, params=params, allow_redirects=False) as resp:
+                if resp.status in (301, 302, 304, 307, 308, 403, 404):
                     return []
                 resp.raise_for_status()
-                payload = await resp.json()
+                payload = await _read_bounded_json(resp)
                 new_etag = resp.headers.get("ETag")
     except GuardrailBlocked:
         raise
@@ -1108,13 +1129,13 @@ async def _create_task_from_github(
     url = f"{_API}/repos/{clean_repo}/issues/{number}"
     own_session = session is None
     if own_session:
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+        session = _gh_session(20)
     try:
         async with ctx.guardrails.request(_API, operation="github_to_task", billable=False):
-            async with session.get(url, headers=_headers()) as resp:
+            async with session.get(url, headers=_headers(), allow_redirects=False) as resp:
                 if resp.status != 200:
                     return {"error": f"拉取 {clean_repo}#{number} 失败（HTTP {resp.status}）。"}
-                item = await resp.json()
+                item = await _read_bounded_json(resp)
     except GuardrailBlocked:
         raise
     except Exception as exc:
@@ -1172,9 +1193,8 @@ async def _create_task_from_github(
 
 async def _poll_once(ctx: PluginContext, *, force_sync: bool = False) -> list[tuple[str, dict, str]]:
     async with _poll_lock:
-        timeout = aiohttp.ClientTimeout(total=30)
         results: list[tuple[str, dict, str]] = []
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with _gh_session(30) as session:
             await _sync_owner_repos(ctx, session, force=force_sync)
             repos = await _active_repos(ctx)
             if not repos:
@@ -1294,8 +1314,8 @@ async def monitor_status(ctx: PluginContext, repo: str = "") -> str:
     },
 )
 async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> str:
-    if ctx.msg is None or not await ctx.is_owner(ctx.msg):
-        return json.dumps({"error": "仅拥有者可使用项目推荐雷达。"}, ensure_ascii=False)
+    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+        return json.dumps({"error": "仅拥有者私聊可使用项目推荐雷达。"}, ensure_ascii=False)
     res = await discover_projects(ctx, topic=topic, limit=limit, mark_seen=True)
     return json.dumps(res, ensure_ascii=False)
 
@@ -1355,8 +1375,7 @@ async def cmd_github(ctx: PluginContext, msg, args: str):
             f"- {repo}#{item.get('number')} ({kind}) {item.get('title') or ''}" for repo, item, kind in fresh[:10]
         )
     if action in ("sync", "同步"):
-        timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with _gh_session(30) as session:
             synced = await _sync_owner_repos(ctx, session, force=True)
         profile = await _load_interest_profile(ctx)
         langs = "、".join((profile.get("languages") or [])[:4]) or "待识别"

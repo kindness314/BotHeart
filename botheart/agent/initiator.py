@@ -82,15 +82,22 @@ class Initiator:
 
     async def stop(self) -> None:
         """停止后台调度任务（可安全重复调用）。"""
-        if self._task is None:
+        task = self._task
+        if task is None:
             return
+        self._task = None
         self._stopping = True
         self._wake_event.set()
         try:
-            await asyncio.wait_for(self._task, timeout=10)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            self._task.cancel()
-        self._task = None
+            await asyncio.wait_for(task, timeout=10)
+        except asyncio.TimeoutError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
         log.info("主动对话调度已停止")
 
     async def _loop(self) -> None:
@@ -104,7 +111,7 @@ class Initiator:
                 log.exception("主动对话轮询出错")
             try:
                 current = self.runtime_settings
-                interval = current.initiator_interval_min if current is not None else self.interval_min
+                interval = max(1, int(current.initiator_interval_min if current is not None else self.interval_min))
                 await asyncio.wait_for(self._wake_event.wait(), timeout=interval * 60)
             except asyncio.TimeoutError:
                 continue
@@ -131,7 +138,8 @@ class Initiator:
                 "ORDER BY EXISTS("
                 "SELECT 1 FROM workbench_thread_versions w "
                 "WHERE w.channel_key = c.key AND w.deleted = 0 AND w.contact_requested = 1 "
-                "AND w.notified_at = 0 AND w.status IN ('open','blocked')"
+                "AND w.notified_at = 0 AND w.status IN ('open','blocked') "
+                "AND w.revision = (SELECT MAX(w2.revision) FROM workbench_thread_versions w2 WHERE w2.thread_id = w.thread_id)"
                 ") DESC, c.last_active DESC LIMIT 20"
             )
         except Exception:
@@ -139,13 +147,22 @@ class Initiator:
                 "SELECT key, platform, channel_type, channel_id FROM channels "
                 "WHERE last_active > 0 AND channel_type = 'private' ORDER BY last_active DESC LIMIT 20"
             )
+        cooldown_s = (
+            current.initiator_channel_cooldown_s
+            if current is not None and hasattr(current, "initiator_channel_cooldown_s")
+            else settings.initiator_channel_cooldown_s
+        )
         now_ts = time.time()
         for row in rows:
             key = row["key"]
-            # 冷却：最近 60 分钟内触发过的通道跳过
+            # 冷却：最近冷却窗口内触发过的通道跳过
             last_trigger = await self.db.kv_get(f"init:{key}")
-            if last_trigger and now_ts - float(last_trigger) < settings.initiator_channel_cooldown_s:
-                continue
+            if last_trigger:
+                try:
+                    if now_ts - float(last_trigger) < cooldown_s:
+                        continue
+                except ValueError:
+                    pass
             if row["channel_type"] == ChannelType.GROUP.value:
                 continue  # 主动对话仅面向私聊绑定的人（群聊主动发消息会打扰群友，与「群聊默认仅 @回复」一致）
             person = await self._find_person(row["platform"], row["channel_id"])
@@ -154,7 +171,10 @@ class Initiator:
             # 每日限频
             day = now.strftime("%Y-%m-%d")
             count_key = f"init_count:{person.id}:{day}"
-            count = int(await self.db.kv_get(count_key) or 0)
+            try:
+                count = int(await self.db.kv_get(count_key) or 0)
+            except ValueError:
+                count = 0
             if count >= daily_cap:
                 log.debug("person %s 今日已触发 %s 次，达到上限", person.name, count)
                 continue

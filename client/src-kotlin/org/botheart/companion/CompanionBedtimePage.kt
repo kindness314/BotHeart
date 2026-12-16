@@ -193,7 +193,12 @@ internal fun CompanionBedtimePage(
                     RowActionButton(label = "复制链接", onClick = {
                         val link = QuickActionActivity.buildAuthorizedDeepLink(QuickActionActivity.ACTION_SLEEP, actionToken)
                         val clip = activity.getSystemService(android.content.ClipboardManager::class.java)
-                        clip?.setPrimaryClip(android.content.ClipData.newPlainText("BotHeart Sleep", link))
+                        val data = android.content.ClipData.newPlainText("BotHeart Sleep", link).apply {
+                            description.extras = android.os.PersistableBundle().apply {
+                                putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                        }
+                        clip?.setPrimaryClip(data)
                         android.widget.Toast.makeText(activity, "已复制带令牌的入睡深链", android.widget.Toast.LENGTH_SHORT).show()
                     })
                     RowActionButton(label = "重置令牌", onClick = {

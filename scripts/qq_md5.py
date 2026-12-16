@@ -14,4 +14,4 @@ if not pwd:
     raise SystemExit(1)
 digest = hashlib.md5(pwd.encode("utf-8")).hexdigest()
 print("NAPCAT_QUICK_PASSWORD_MD5=" + digest)
-print("（把 = 后面那 32 位发给我，配好免扫码即可）")
+print("（请仅自行写入本机私密 .env 文件，切勿通过聊天发送给他人或粘贴到公开位置）")

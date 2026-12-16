@@ -279,8 +279,8 @@ def _env_quote(value: str) -> str:
         ch in value for ch in "\x85\u2028\u2029"
     ):
         raise HTTPException(status_code=400, detail="配置值不能包含换行或控制字符")
-    if any(ch in value for ch in ('"', "'", " ", "=")):
-        return '"' + value.replace('"', '\\"') + '"'
+    if any(ch in value for ch in ('"', "'", " ", "=", "#", "\\")):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return value
 
 
@@ -425,7 +425,68 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"重定向已被拒绝（HTTP {code}）", headers, fp)
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
+_MAX_PROBE_RESPONSE_BYTES = 2 * 1024 * 1024
+_SAFE_INLINE_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+
+def _resolve_and_validate_probe_url(
+    raw_url: str,
+    *,
+    allowed_schemes: set[str],
+    allow_loopback: bool = True,
+    allowed_internal_hosts: set[str] | None = None,
+) -> tuple[bool, str, str]:
+    """校验探测目标 URL 并返回已校验的可直连 IP（消除 DNS Rebinding TOCTOU 与组播/内网 SSRF）。"""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(raw_url.strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes:
+        return False, f"不支持的协议：{scheme or '空'}（仅允许 {'/'.join(sorted(allowed_schemes))}）", ""
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "接口地址缺少有效主机名", ""
+    port = parsed.port or (443 if scheme in {"https", "wss"} else 80)
+    if allowed_internal_hosts and host in allowed_internal_hosts:
+        return True, "", host
+    if allow_loopback and host in {"localhost", "127.0.0.1", "::1"}:
+        return True, "", "127.0.0.1" if host == "localhost" else host
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False, "无法解析目标主机地址", ""
+    if not infos:
+        return False, "无法解析目标主机地址", ""
+    pinned_ip = ""
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False, "目标地址格式无效", ""
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        if ip.is_loopback and allow_loopback:
+            if not pinned_ip:
+                pinned_ip = addr
+            continue
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False, "出于安全限制，禁止探测私有内网、组播或云元数据地址", ""
+        if not pinned_ip:
+            pinned_ip = addr
+    return True, "", pinned_ip
 
 
 def _validate_probe_url(
@@ -435,39 +496,70 @@ def _validate_probe_url(
     allow_loopback: bool = True,
     allowed_internal_hosts: set[str] | None = None,
 ) -> tuple[bool, str]:
-    """校验探测目标 URL：严格协议白名单并阻断内网/元数据 SSRF。"""
-    import ipaddress
+    ok, err, _ip = _resolve_and_validate_probe_url(
+        raw_url,
+        allowed_schemes=allowed_schemes,
+        allow_loopback=allow_loopback,
+        allowed_internal_hosts=allowed_internal_hosts,
+    )
+    return ok, err
+
+
+def _pinned_http_get_json(
+    url: str,
+    headers: dict[str, str],
+    *,
+    allow_loopback: bool = True,
+    timeout: float = 8.0,
+) -> tuple[int, dict[str, Any]]:
+    """直连已校验解析 IP 发起无重定向、无代理、有字节上限的 GET JSON 请求（防 DNS Rebinding 与 OOM）。"""
+    import http.client
     import socket
+    import ssl
     from urllib.parse import urlsplit
 
-    parsed = urlsplit(raw_url.strip())
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in allowed_schemes:
-        return False, f"不支持的协议：{scheme or '空'}（仅允许 {'/'.join(sorted(allowed_schemes))}）"
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        return False, "接口地址缺少有效主机名"
-    if allowed_internal_hosts and host in allowed_internal_hosts:
-        return True, ""
-    if allow_loopback and host in {"localhost", "127.0.0.1", "::1"}:
-        return True, ""
+    ok_url, err_msg, pinned_ip = _resolve_and_validate_probe_url(
+        url, allowed_schemes={"http", "https"}, allow_loopback=allow_loopback,
+    )
+    if not ok_url:
+        raise ValueError(err_msg)
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    host_hdr = f"[{host}]" if ":" in host else host
+    if parsed.port is not None:
+        host_hdr = f"{host_hdr}:{parsed.port}"
+    req_headers = {"Host": host_hdr, "Connection": "close", **headers}
+
+    if scheme == "https":
+        ssl_ctx = ssl.create_default_context()
+
+        class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self) -> None:
+                raw_sock = socket.create_connection((pinned_ip, port), self.timeout)
+                self.sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=host)
+
+        conn: http.client.HTTPConnection = _PinnedHTTPSConnection(host, port, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(pinned_ip, port, timeout=timeout)
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if scheme in {"https", "wss"} else 80), type=socket.SOCK_STREAM)
-    except OSError:
-        return False, "无法解析目标主机地址"
-    if not infos:
-        return False, "无法解析目标主机地址"
-    for info in infos:
-        addr = info[4][0].split("%", 1)[0]
-        try:
-            ip = ipaddress.ip_address(addr)
-        except ValueError:
-            return False, "目标地址格式无效"
-        if ip.is_loopback and allow_loopback:
-            continue
-        if not ip.is_global:
-            return False, "出于安全限制，禁止探测私有内网或云元数据地址"
-    return True, ""
+        conn.request("GET", path, headers=req_headers)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if status in (301, 302, 303, 307, 308):
+            raise urllib.error.HTTPError(url, status, f"重定向已被拒绝（HTTP {status}）", resp.headers, None)
+        raw = resp.read(_MAX_PROBE_RESPONSE_BYTES + 1)
+        if len(raw) > _MAX_PROBE_RESPONSE_BYTES:
+            raise ValueError("上游响应体积超过 2 MiB 安全上限")
+        if status >= 400:
+            raise urllib.error.HTTPError(url, status, resp.reason, resp.headers, None)
+        return status, json.loads(raw.decode("utf-8"))
+    finally:
+        conn.close()
 
 
 async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str]:
@@ -482,14 +574,16 @@ async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str
     url = base_url.rstrip("/") + "/models"
 
     def _sync_probe() -> tuple[bool, str]:
-        ok_url, err_msg = _validate_probe_url(url, allowed_schemes={"http", "https"}, allow_loopback=True)
-        if not ok_url:
-            return False, err_msg
         get_guardrails().check_open()
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA})
         try:
-            with _NO_REDIRECT_OPENER.open(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            _status, data = _pinned_http_get_json(
+                url,
+                headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA},
+                allow_loopback=True,
+                timeout=8.0,
+            )
+        except ValueError as exc:
+            return False, str(exc)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 return False, f"鉴权失败（HTTP {exc.code}）：请检查 API Key 是否正确"
@@ -508,21 +602,23 @@ async def _probe_llm(base_url: str, api_key: str, mock: bool) -> tuple[bool, str
         return await asyncio.to_thread(_sync_probe)
 
 
-async def _fetch_llm_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]:
+async def _fetch_llm_models(base_url: str, api_key: str, *, allow_loopback: bool = True) -> tuple[bool, list[str], str]:
     """拉取供应商模型列表：GET {base_url}/models（OpenAI 兼容标准端点）。"""
     if not api_key:
         return False, [], "未配置 API Key"
     url = base_url.rstrip("/") + "/models"
 
     def _sync_fetch() -> tuple[bool, list[str], str]:
-        ok_url, err_msg = _validate_probe_url(url, allowed_schemes={"http", "https"}, allow_loopback=True)
-        if not ok_url:
-            return False, [], err_msg
         get_guardrails().check_open()
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA})
         try:
-            with _NO_REDIRECT_OPENER.open(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            _status, data = _pinned_http_get_json(
+                url,
+                headers={"Authorization": f"Bearer {api_key}", "User-Agent": _HTTP_UA},
+                allow_loopback=allow_loopback,
+                timeout=8.0,
+            )
+        except ValueError as exc:
+            return False, [], str(exc)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 return False, [], f"鉴权失败（HTTP {exc.code}）"
@@ -625,20 +721,29 @@ def _profiles_read(deps: WebDeps) -> list[dict]:
 
 
 def _profiles_write(deps: WebDeps, profiles: list[dict]) -> None:
-    """写回档案列表：临时文件 + 原子替换（挂载不支持时直接覆盖写，与 _env_write 同款兜底）。"""
+    """写回档案列表：同目录唯一临时文件 + 0o600 + 原子替换（防并发写覆盖与权限窗口）。"""
+    import tempfile
+
     path = _profiles_path(deps)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps({"profiles": profiles}, ensure_ascii=False, indent=2) + "\n"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    try:
-        tmp.replace(path)
-    except OSError:
-        path.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            tmp.replace(path)
+        except OSError:
+            path.write_text(text, encoding="utf-8")
+            tmp.unlink(missing_ok=True)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -1748,7 +1853,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         import json as _json
         from pathlib import Path as _Path
 
-        path = _Path(settings.data_dir) / "reading-full-round1" / "MATERIALS.json"
+        path = _Path(deps.settings.data_dir) / "reading-full-round1" / "MATERIALS.json"
         if not path.exists():
             raise HTTPException(status_code=404, detail="还没有生成材料包")
         payload = _json.loads(path.read_text(encoding="utf-8"))
@@ -2062,6 +2167,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     # ------------------------------------------------------------ 设置
 
     settings_lock = asyncio.Lock()
+    profiles_lock = asyncio.Lock()
     pending_restart: dict[str, Any] = {}
 
     @api.get("/settings")
@@ -2099,8 +2205,10 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                     continue
                 if pricing_reason == "settings_change" and key in _MASKED_KEYS and value in (_MASK_API_KEY, _MASK_TOKEN):
                     continue
-                if key == "admin_token" and len(value.strip()) < 16:
-                    raise HTTPException(status_code=422, detail="面板令牌至少需要 16 个字符")
+                if key == "admin_token":
+                    value = value.strip()
+                    if len(value) < 16:
+                        raise HTTPException(status_code=422, detail="面板令牌至少需要 16 个字符")
                 _env_quote(_env_value_str(value))
                 try:
                     setattr(validated, key, value)
@@ -2201,13 +2309,11 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         # 安全：自定义外部探测地址时禁止附带已保存的 llm_api_key，并禁止探测本机/内网回环地址
         same_origin = bool(saved_url and url.rstrip("/").lower() == saved_url.rstrip("/").lower())
         if custom_url and not same_origin:
-            from botheart.core.asr import _is_public_http_url
-            if not await asyncio.to_thread(_is_public_http_url, url):
-                return {"ok": False, "models": [], "message": "自定义探测地址仅允许公网 HTTP/HTTPS 接口"}
             key = (x_api_key or "").strip()
+            ok, models, message = await _fetch_llm_models(url, key, allow_loopback=False)
         else:
             key = (x_api_key or deps.settings.llm_api_key or "").strip()
-        ok, models, message = await _fetch_llm_models(url, key)
+            ok, models, message = await _fetch_llm_models(url, key, allow_loopback=True)
         return {"ok": ok, "models": models, "message": message}
 
     @api.post("/settings/test")
@@ -2241,27 +2347,29 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 guards().check_model(getattr(body, key, ""), block_pro=deps.settings.llm_block_pro)
             except GuardrailBlocked as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-        profiles = await asyncio.to_thread(_profiles_read, deps)
-        existing = next((p for p in profiles if p["name"] == name), None)
-        record: dict[str, str] = {"name": name}
-        for key in _LLM_PROFILE_FIELDS:
-            value = getattr(body, key)
-            if key == "llm_api_key" and value == _MASK_API_KEY:
-                value = (existing or {}).get(key, "")
-            record[key] = value
-        profiles = [p for p in profiles if p["name"] != name] + [record]
-        await asyncio.to_thread(_profiles_write, deps, profiles)
+        async with profiles_lock:
+            profiles = await asyncio.to_thread(_profiles_read, deps)
+            existing = next((p for p in profiles if p["name"] == name), None)
+            record: dict[str, str] = {"name": name}
+            for key in _LLM_PROFILE_FIELDS:
+                value = getattr(body, key)
+                if key == "llm_api_key" and value == _MASK_API_KEY:
+                    value = (existing or {}).get(key, "")
+                record[key] = value
+            profiles = [p for p in profiles if p["name"] != name] + [record]
+            await asyncio.to_thread(_profiles_write, deps, profiles)
         log.info("LLM 档案已保存: %s", name)
         return {"ok": True, "profile": _profile_masked(record)}
 
     @api.delete("/llm_profiles/{name}")
     async def delete_llm_profile(name: str) -> dict:
         """删除档案；不存在返回 404。"""
-        profiles = await asyncio.to_thread(_profiles_read, deps)
-        remaining = [p for p in profiles if p["name"] != name]
-        if len(remaining) == len(profiles):
-            raise HTTPException(status_code=404, detail=f"档案不存在: {name}")
-        await asyncio.to_thread(_profiles_write, deps, remaining)
+        async with profiles_lock:
+            profiles = await asyncio.to_thread(_profiles_read, deps)
+            remaining = [p for p in profiles if p["name"] != name]
+            if len(remaining) == len(profiles):
+                raise HTTPException(status_code=404, detail=f"档案不存在: {name}")
+            await asyncio.to_thread(_profiles_write, deps, remaining)
         log.info("LLM 档案已删除: %s", name)
         return {"ok": True}
 
@@ -2593,7 +2701,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         except GuardrailBlocked:
             raise
         except Exception as exc:
-            return {"reply": f"(调用失败：{exc})"}
+            from botheart.memory.experience import redact_secrets
+            return {"reply": f"(调用失败：{redact_secrets(str(exc))})"}
 
     @api.post("/chat/stream")
     async def chat_stream(body: ChatTestBody):
@@ -2658,14 +2767,19 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 except GuardrailBlocked as exc:
                     await queue.put({"type": "error", "detail": str(exc)})
                 except Exception as exc:
-                    await queue.put({"type": "error", "detail": f"调用失败：{exc}"})
+                    from botheart.memory.experience import redact_secrets
+                    await queue.put({"type": "error", "detail": f"调用失败：{redact_secrets(str(exc))}"})
                 finally:
                     await queue.put(None)
 
             task = asyncio.create_task(_producer())
             try:
                 while True:
-                    item = await queue.get()
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        yield _line({"type": "ping"})
+                        continue
                     if item is None:
                         break
                     yield _line(item)
@@ -3163,11 +3277,17 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             "ELSE '' END AS name "
             "FROM channels c ORDER BY c.last_active DESC LIMIT 200"
         )
+        keys = [str(r["key"]) for r in rows if r["platform"] != Platform.CONSOLE.value]
+        kv_map: dict[str, str] = {}
+        if keys:
+            placeholders = ",".join("?" for _ in keys)
+            kv_rows = await deps.db.query(f"SELECT k, v FROM kv WHERE k IN ({placeholders})", tuple(keys))
+            kv_map = {str(kr["k"]): str(kr["v"]) for kr in kv_rows}
         out = []
         for r in rows:
             item = dict(r)
             # 与编排器闸门同一判据：console 不受控；其余 kv 未显式放行（"0"）即禁用
-            item["denied"] = item["platform"] != Platform.CONSOLE.value and (await deps.db.kv_get(item["key"])) != "0"
+            item["denied"] = item["platform"] != Platform.CONSOLE.value and kv_map.get(item["key"]) != "0"
             out.append(item)
         return out
 
@@ -3619,19 +3739,25 @@ def create_api_router(deps: WebDeps) -> APIRouter:
 
         if not _re.fullmatch(r"[0-9a-f]{32}", file_id or ""):
             raise HTTPException(status_code=400, detail="非法文件编号")
-        out_dir = (settings.data_dir / "sandbox_outputs").resolve()
+        out_dir = (Path(deps.settings.data_dir) / "sandbox_outputs").resolve()
         meta_path = (out_dir / f"{file_id}.json").resolve()
         bin_path = (out_dir / f"{file_id}.bin").resolve()
         if meta_path.parent != out_dir or not meta_path.is_file() or not bin_path.is_file():
             raise HTTPException(status_code=404, detail="产物不存在或已过期")
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         fname = str(meta.get("name") or f"{file_id}.bin")
-        mime = str(meta.get("mime") or "application/octet-stream")
-        disposition = f"inline; filename*=UTF-8''{quote(fname)}" if mime.startswith("image/") else f"attachment; filename*=UTF-8''{quote(fname)}"
+        mime = str(meta.get("mime") or "application/octet-stream").split(";", 1)[0].strip().lower()
+        is_safe_inline = mime in _SAFE_INLINE_IMAGE_MIMES
+        disposition = f"inline; filename*=UTF-8''{quote(fname)}" if is_safe_inline else f"attachment; filename*=UTF-8''{quote(fname)}"
         return Response(
             content=bin_path.read_bytes(),
-            media_type=mime,
-            headers={"Content-Disposition": disposition, "Cache-Control": "no-store"},
+            media_type=mime if is_safe_inline else "application/octet-stream",
+            headers={
+                "Content-Disposition": disposition,
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
         )
 
     router.include_router(api)

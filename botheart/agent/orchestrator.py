@@ -265,7 +265,11 @@ class AgentOrchestrator:
         self.bus.unsubscribe(EVENT_APPROVAL_DECIDED, self._on_approval_decided)
         self.bus.unsubscribe(EVENT_APPROVAL_REQUESTED, self._on_approval_requested)
         self.bus.unsubscribe(EVENT_APPROVAL_RESULT, self._on_approval_result)
+        self.bus.unsubscribe(EVENT_MESSAGE_RECALLED, self._on_message_recalled)
+        self.bus.unsubscribe(EVENT_QQ_REQUEST, self._on_qq_request)
         self.bus.unsubscribe(EVENT_ADAPTER_CONNECTED, self._on_adapter_connected)
+        self.bus.unsubscribe(EVENT_ADAPTER_DISCONNECTED, self._on_adapter_disconnected)
+        self._started = False
         recoveries = tuple(self._recovery_tasks.values())
         for task in recoveries:
             task.cancel()
@@ -282,6 +286,13 @@ class AgentOrchestrator:
         """入口：同通道消息串行处理（防并发回复乱序/历史竞态），再交给内部处理。"""
         if msg.is_self:
             return
+        if len(self._channel_locks) > 512:
+            for k in list(self._channel_locks):
+                if k != msg.channel.key() and not self._channel_locks[k].locked():
+                    self._channel_locks.pop(k, None)
+                    self._last_reply_ts.pop(k, None)
+                    if len(self._channel_locks) <= 512:
+                        break
         lock = self._channel_locks.setdefault(msg.channel.key(), asyncio.Lock())
         async with lock:
             adapter = self.adapters.get(msg.platform)
@@ -1341,7 +1352,9 @@ class AgentOrchestrator:
                 "# 本轮话题相关的往期读书回应（你自己曾经写下的想法，可自然化用、延伸或修正，不必生硬搬运）\n"
                 + reading_recalled
             )
-        fresh_reflection_id, fresh_reflection_cue = await self._fresh_reading_reflection(msg.channel)
+        fresh_reflection_id, fresh_reflection_cue = (
+            await self._fresh_reading_reflection(msg.channel) if is_owner_private else ("", "")
+        )
         if fresh_reflection_cue:
             turn_blocks.append(
                 "# 你最近刚自己读完的一段新感悟（由你自行决定是否顺嘴聊起；若当下话题或节奏不合适，完全可以不提）\n"
@@ -1360,7 +1373,7 @@ class AgentOrchestrator:
             )
         if feedback_context:
             turn_blocks.append(feedback_context)
-        if msg.channel.channel_type != ChannelType.GROUP and getattr(self, "evolution", None) is not None:
+        if is_owner_private and getattr(self, "evolution", None) is not None:
             try:
                 felt = await self.evolution.felt_context()
             except Exception:
@@ -1599,6 +1612,7 @@ class AgentOrchestrator:
                 batch_read_indices: list[tuple[int, dict]] = []
                 if len(round_tools) >= 2:
                     planned_calls = tool_calls_total
+                    seen_batch_keys: set[tuple[str, str]] = set()
                     for idx_r, tc_r in enumerate(round_tools):
                         if idx_r >= settings.agent_tool_calls_per_round or planned_calls >= max_calls:
                             break
@@ -1609,8 +1623,9 @@ class AgentOrchestrator:
                         if classify_call(tc_r['name'], args_r) != 'read':
                             break  # 遇到首个非只读调用即停止预并发，保持读写屏障顺序
                         key_r = (tc_r['name'], json.dumps(args_r, sort_keys=True, ensure_ascii=False))
-                        if key_r in read_results:
+                        if key_r in read_results or key_r in seen_batch_keys:
                             continue
+                        seen_batch_keys.add(key_r)
                         batch_read_indices.append((idx_r, tc_r))
                         planned_calls += 1
                     if len(batch_read_indices) >= 2:
@@ -1734,6 +1749,8 @@ class AgentOrchestrator:
                         if isinstance(display, dict) and not display.get('error'):
                             text = display.get('display_text')
                             if isinstance(text, str) and text:
+                                if on_chunk is not None:
+                                    await on_chunk('replace', text)
                                 if on_part is not None:
                                     await on_part(text)
                                 return AgentResult(text=text, parts=[text], tool_calls=tool_calls_total,
@@ -3115,6 +3132,8 @@ class AgentOrchestrator:
             self._quoted.pop(msg.msg_id, None)
             return None
         if info and msg.msg_id:
+            if len(self._quoted) >= 512:
+                self._quoted.pop(next(iter(self._quoted)), None)
             self._quoted[msg.msg_id] = info
         return info or None
 
@@ -3134,7 +3153,9 @@ class AgentOrchestrator:
         if not quoted_id:
             return False
         quoted = await self._quoted_context(msg)
-        if quoted is not None:
+        if quoted is not None and msg.msg_id:
+            if len(self._quoted) >= 512:
+                self._quoted.pop(next(iter(self._quoted)), None)
             self._quoted[msg.msg_id] = quoted
         return bool(quoted and quoted.get("is_bot"))
 
@@ -3394,12 +3415,12 @@ class AgentOrchestrator:
             log.warning("掉线恢复：读取通道列表失败", exc_info=True)
             return
         saved_total = 0
-        for row in rows:
+        for ch_row in rows:
             try:
                 channel = ChatChannel(
                     platform=plat,
-                    channel_type=ChannelType(row["channel_type"]),
-                    channel_id=row["channel_id"],
+                    channel_type=ChannelType(ch_row["channel_type"]),
+                    channel_id=ch_row["channel_id"],
                 )
                 history = await adapter.fetch_history(channel, limit=50)
                 if not history or history[-1].is_self:
@@ -3412,17 +3433,17 @@ class AgentOrchestrator:
                     target = missed[-1]
                     for m in missed:
                         phase = 'reply_pending' if m is target else 'done'
-                        row = await self._admit_inbound(m, phase)
-                        if row.get('id') == m.id:
+                        admitted_row = await self._admit_inbound(m, phase)
+                        if admitted_row.get('id') == m.id:
                             saved_total += 1
-                    row = await self.db.query_one('SELECT inbound_phase FROM messages WHERE id=?', (target.id,))
-                    if row and row['inbound_phase'] == 'reply_pending':
+                    phase_row = await self.db.query_one('SELECT inbound_phase FROM messages WHERE id=?', (target.id,))
+                    if phase_row and phase_row['inbound_phase'] == 'reply_pending':
                         await self._handle_message_locked(target)
             except GuardrailBlocked as exc:
                 log.info("掉线恢复已暂停：%s", exc)
                 return
             except Exception:
-                log.warning("掉线恢复：通道 %s 处理失败", row.get("key"), exc_info=True)
+                log.warning("掉线恢复：通道 %s 处理失败", ch_row.get("key"), exc_info=True)
         if saved_total:
             log.info('掉线恢复完成：补拉 %d 条入站', saved_total)
 

@@ -94,10 +94,10 @@ class ChannelDispatcher:
             finally:
                 channel.submissions.discard(submitter)
                 if channel.worker is None and channel.messages.empty() and not channel.submissions:
-                    del self._channels[key]
+                    self._channels.pop(key, None)
         else:
             channel.messages.put_nowait(msg)
-        if channel.worker is None:
+        if not self._closed and channel.worker is None:
             channel.worker = asyncio.create_task(self._run(key, channel))
 
     async def _run(self, key: str, channel: _ChannelQueue) -> None:
@@ -120,17 +120,23 @@ class ChannelDispatcher:
                         if remaining <= 0:
                             break
                         get_task = asyncio.create_task(channel.messages.get())
-                        done, pending = await asyncio.wait({get_task}, timeout=min(window, remaining))
-                        if get_task in done:
-                            nxt = get_task.result()
-                        else:
-                            get_task.cancel()
-                            await asyncio.gather(get_task, return_exceptions=True)
-                            if not get_task.cancelled() and get_task.exception() is None:
-                                # 恰好在取消瞬间取出了一帧：绝不丢弃，留待本轮或下一轮处理
+                        try:
+                            done, _pending = await asyncio.wait({get_task}, timeout=min(window, remaining))
+                            if get_task in done:
                                 nxt = get_task.result()
                             else:
-                                break
+                                get_task.cancel()
+                                await asyncio.gather(get_task, return_exceptions=True)
+                                if not get_task.cancelled() and get_task.exception() is None:
+                                    # 恰好在取消瞬间取出了一帧：绝不丢弃，留待本轮或下一轮处理
+                                    nxt = get_task.result()
+                                else:
+                                    break
+                        except BaseException:
+                            if not get_task.done():
+                                get_task.cancel()
+                                await asyncio.gather(get_task, return_exceptions=True)
+                            raise
                         nxt_len = len((nxt.raw_text or '').strip())
                         if (
                             _can_coalesce(nxt)
@@ -151,7 +157,7 @@ class ChannelDispatcher:
         finally:
             channel.worker = None
             if not channel.submissions:
-                del self._channels[key]
+                self._channels.pop(key, None)
 
     async def stop(self) -> None:
         self._closed = True

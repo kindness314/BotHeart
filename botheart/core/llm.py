@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -62,6 +63,7 @@ class LLMClient:
             self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
         # token 用量累计:{model: {prompt, completion, calls}},持久化到 kv(60s 周期 + 关停落盘)
         self.usage: dict[str, dict[str, int]] = {}
+        self._bg_close_tasks: set[asyncio.Task[Any]] = set()
 
     # 关闭思考模式的供应商白名单：只允许 DeepSeek 官方与已核实的达海聚合渠道，
     # 且模型必须是 flash 家族。理由是 thinking 会吃光 llm_max_tokens，令结构化输出为空；
@@ -83,10 +85,11 @@ class LLMClient:
             and model in self._THINKING_OFF_MODELS
         )
 
-    def _session_headers(self, session_id: str | None = None) -> dict[str, str]:
+    def _session_headers(self, session_id: str | None = None, base_url: str | None = None) -> dict[str, str]:
         """opencode Go 需要 x-opencode-session;per-request 传值优先,兜底用全局 ID。"""
         sid = session_id or self._session_id
-        if sid and "opencode.ai" in (self.base_url or ""):
+        host = (urlsplit(base_url if base_url is not None else (self.base_url or "")).hostname or "").lower()
+        if sid and (host == "opencode.ai" or host.endswith(".opencode.ai")):
             return {"x-opencode-session": sid}
         return {}
 
@@ -177,15 +180,21 @@ class LLMClient:
                     continue
                 raise
 
-    @staticmethod
-    def _schedule_close_client(client: AsyncOpenAI | None) -> None:
+    def _schedule_close_client(self, client: AsyncOpenAI | None) -> None:
         if client is None:
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(client.close())
         except RuntimeError:
-            pass
+            return
+        async def _close_quietly() -> None:
+            try:
+                await client.close()
+            except Exception:
+                pass
+        task = loop.create_task(_close_quietly())
+        self._bg_close_tasks.add(task)
+        task.add_done_callback(self._bg_close_tasks.discard)
 
     async def aclose(self) -> None:
         old_c, old_e = self._client, self._embed_client
@@ -195,6 +204,8 @@ class LLMClient:
             await old_c.close()
         if old_e is not None:
             await old_e.close()
+        if self._bg_close_tasks:
+            await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
 
     def reconfigure(self, base_url: str, api_key: str, mock: bool = False) -> None:
         """Web 面板热更新配置：原子替换并异步回收旧连接池，防泄漏与并发竞态（R7-14）。"""
@@ -205,7 +216,7 @@ class LLMClient:
             new_client = None
             new_embed = None
         else:
-            headers = self._session_headers() or None
+            headers = self._session_headers(base_url=base_url) or None
             new_client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=headers)
             new_embed = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=headers)
         self.base_url = base_url

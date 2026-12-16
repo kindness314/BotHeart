@@ -18,10 +18,10 @@ def credential_generation(path: Path) -> str:
     Avoids resetting .sync-paused / .ip-frozen guards when non-TGC session cookies rotate.
     """
     try:
-        raw = path.read_bytes()
+        raw = read_cas_file(path)
     except FileNotFoundError:
         return 'missing'
-    except OSError:
+    except (OSError, ValueError):
         return 'unreadable'
     try:
         data = json.loads(raw.decode('utf-8'))
@@ -46,8 +46,9 @@ def read_cas_file(path: Path) -> bytes:
     return content
 
 
-def save_cas_file(path: Path, content: str, *, expected: bytes | None = None) -> None:
+def save_cas_file(path: Path, content: str | bytes, *, expected: bytes | None = None) -> None:
     """Save atomically if the file still matches the query's original credential."""
+    raw = bytes(content) if isinstance(content, (bytes, bytearray)) else content.encode('utf-8')
     lock_path = path.with_name(f'.{path.name}.lock')
     with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | _OPEN_FLAGS, 0o600), 'r+b') as lock:
         if os.name == 'nt':
@@ -64,7 +65,7 @@ def save_cas_file(path: Path, content: str, *, expected: bytes | None = None) ->
         try:
             with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent, prefix='.ysu-cas-', delete=False) as stream:
                 temporary = Path(stream.name)
-                stream.write(content.encode('utf-8'))
+                stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
