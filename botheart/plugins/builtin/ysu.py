@@ -567,7 +567,10 @@ async def sync_agenda_message(ctx: PluginContext, msg: ChatMessage) -> str | Non
             f"另有 {result['covered_by_manual']} 个场次沿用已有提醒。")
 
 
-_AGENDA_REMINDER_CHANGE = r'\A\s*(?:(暂停|恢复)燕大课程提醒\s+([^\r\n。！？]+?)|([^\r\n。！？?，、]{1,60})不上了(?:已经)?)[。！!]?\s*\Z'
+_AGENDA_REMINDER_CHANGE = (
+    r'\A\s*(?:(暂停|恢复)燕大课程提醒\s+([^\s。！？](?:[^\r\n。！？]{0,120}?[^\s。！？])?)'
+    r'|([^\s。！？?，、][^\r\n。！？?，、]{0,59})不上了(?:已经)?)[。！!]?\s*\Z'
+)
 
 
 @plugin.on_message(pattern=_AGENDA_REMINDER_CHANGE, priority=60)

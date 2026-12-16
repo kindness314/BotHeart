@@ -480,14 +480,19 @@ class QQBotAdapter(Adapter):
                 self._history_reference(row, index, message_id) if row is not None else {"id": message_id}
             ))
         if not match or not match.get('content'):
+            if index and "," not in index:
+                platform_clause = f" OR {PLATFORM_ID_MATCH.format(column='platform_msg_id')}"
+                q_params: tuple = (channel.key(), index, index, index)
+            else:
+                platform_clause = ""
+                q_params = (channel.key(), index, index)
             row = await db.query_one(
                 "SELECT platform_msg_id, content, sender_id, sender_name, segments_json FROM messages "
-                "WHERE channel_key=? AND (platform_msg_id=? OR "
-                "instr(',' || platform_msg_id || ',', ',' || ? || ',') > 0 OR EXISTS ("
+                f"WHERE channel_key=? AND (platform_msg_id=?{platform_clause} OR EXISTS ("
                 "SELECT 1 FROM json_each(CASE WHEN json_valid(segments_json) THEN segments_json ELSE '[]' END) AS segment "
                 "WHERE json_extract(CASE WHEN segment.type='object' THEN segment.value END, '$.data.qq_message_index')=?)) "
                 "AND COALESCE(recalled_at, 0)=0 AND restored_at=0 ORDER BY ts DESC LIMIT 1",
-                (channel.key(), index, index, index),
+                q_params,
             )
             if row is not None:
                 result.update(self._history_reference(row, index, row['platform_msg_id'] or index))

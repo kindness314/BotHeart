@@ -20,7 +20,7 @@ async def snapshot(orch, person_id: str, channel_key: str, *, workbench_snapshot
     params = tuple(channels)
     messages = await orch.db.query_one(
         f"SELECT count(*) AS total,sum(role='assistant') AS self_messages FROM messages "
-        f"WHERE channel_key IN ({marks}) AND COALESCE(recalled_at,0)=0", params)
+        f"WHERE channel_key IN ({marks}) AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0", params)
     failures = await orch.db.query(
         f"SELECT id,content,outcome,occurred_at FROM experiences e WHERE channel_key IN ({marks}) "
         "AND actor='tool' AND outcome IN ('failed','denied') AND " + valid_experience_sql("e") +

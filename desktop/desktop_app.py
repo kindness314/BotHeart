@@ -357,7 +357,11 @@ def is_allowed_external_url(url: str) -> bool:
         or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in text)
     ):
         return False
-    parts = urllib.parse.urlsplit(text)
+    try:
+        parts = urllib.parse.urlsplit(text)
+        _ = parts.port
+    except ValueError:
+        return False
     if parts.username is not None or parts.password is not None:
         return False
     host = (parts.hostname or "").lower()

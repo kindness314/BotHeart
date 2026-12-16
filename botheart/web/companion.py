@@ -380,12 +380,12 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 log.debug('读取 Companion 同步情绪失败', exc_info=True)
         ph = ','.join('?' for _ in channels)
         qq_row = await db.query_one(
-            "SELECT MAX(ts) AS last_ts FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0",
+            "SELECT MAX(ts) AS last_ts FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
             (paired_key,),
         )
         notice_rows = await db.query(
             f"SELECT origin, content, ts FROM messages WHERE channel_key IN ({ph}) AND role='assistant' "
-            "AND COALESCE(recalled_at,0)=0 AND origin IN ('plugin','reminder','proactive') AND ts>=? "
+            "AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0 AND origin IN ('plugin','reminder','proactive') AND ts>=? "
             "ORDER BY ts DESC, rowid DESC LIMIT 8",
             (*channels, now - 24 * 3600),
         )

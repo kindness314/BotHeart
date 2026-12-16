@@ -36,7 +36,7 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
 
     async def query(request: web.Request) -> web.Response:
         require_token(request)
-        if request.content_type != 'text/plain' or request.headers.get('Content-Encoding', 'identity') != 'identity':
+        if not _has_single_content_type(request.headers, 'text/plain') or not _is_identity_encoding(request.headers):
             raise web.HTTPUnsupportedMediaType()
         if request.rel_url.raw_query_string:
             raise web.HTTPBadRequest()
@@ -80,12 +80,12 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
     if login is not None:
         async def authenticate(request: web.Request) -> web.Response:
             require_token(request)
-            if request.rel_url.raw_query_string or request.headers.get('Content-Encoding', 'identity') != 'identity':
+            if request.rel_url.raw_query_string or not _is_identity_encoding(request.headers):
                 raise web.HTTPBadRequest()
             if request.method == 'GET':
                 result = await login.status()
             else:
-                if request.content_type != 'application/json':
+                if not _has_single_content_type(request.headers, 'application/json'):
                     raise web.HTTPUnsupportedMediaType()
                 try:
                     data = await request.json()
@@ -98,7 +98,7 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
                     challenge_id, code = data['id'], data['code']
                     if not (re.fullmatch(r'[a-f0-9]{32}', challenge_id) and re.fullmatch(r'[A-Za-z0-9]{1,12}', code)):
                         raise ValueError()
-                except (TypeError, KeyError, ValueError, UnicodeError):
+                except (TypeError, KeyError, ValueError, UnicodeError, RecursionError):
                     raise web.HTTPBadRequest() from None
                 result = await login.submit(challenge_id, code)
             return web.json_response(result, headers={'Cache-Control': 'no-store'})
@@ -110,6 +110,16 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
         app.router.add_post('/login', authenticate)
         app.on_cleanup.append(close_login)
     return app
+
+
+def _is_identity_encoding(headers) -> bool:
+    vals = headers.getall('Content-Encoding', [])
+    return len(vals) == 0 or (len(vals) == 1 and vals[0].strip().lower() == 'identity')
+
+
+def _has_single_content_type(headers, expected: str) -> bool:
+    vals = headers.getall('Content-Type', [])
+    return len(vals) == 1 and vals[0].split(';', 1)[0].strip().lower() == expected
 
 
 async def query_remote(args: str, socket_path: str, token: str) -> str:
@@ -128,8 +138,8 @@ async def query_remote(args: str, socket_path: str, token: str) -> str:
                 'Authorization': f'Bearer {token}', 'Content-Type': 'text/plain; charset=utf-8',
                 'Accept-Encoding': 'identity',
             }) as response:
-                if (response.status != 200 or response.content_type != 'text/plain'
-                        or response.headers.get('Content-Encoding', 'identity') != 'identity'
+                if (response.status != 200 or not _has_single_content_type(response.headers, 'text/plain')
+                        or not _is_identity_encoding(response.headers)
                         or response.content_length is not None and response.content_length > reply_limit):
                     return _UNAVAILABLE
                 result = bytearray()
@@ -191,8 +201,8 @@ async def login_remote(socket_path: str, token: str, submission: dict | None = N
                                        headers={'Authorization': f'Bearer {token}', 'Accept-Encoding': 'identity'}) as response:
                 if response.status == 404:
                     return {'state': 'unconfigured'}
-                if (response.status != 200 or response.content_type != 'application/json'
-                        or response.headers.get('Content-Encoding', 'identity') != 'identity'):
+                if (response.status != 200 or not _has_single_content_type(response.headers, 'application/json')
+                        or not _is_identity_encoding(response.headers)):
                     return {'state': 'unavailable'}
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(8192):
@@ -201,7 +211,7 @@ async def login_remote(socket_path: str, token: str, submission: dict | None = N
                     body.extend(chunk)
                 view = json.loads(body)
                 return _sanitize_login_view(view)
-    except (aiohttp.ClientError, OSError, ValueError, TimeoutError):
+    except (aiohttp.ClientError, OSError, ValueError, TimeoutError, RecursionError):
         return {'state': 'unavailable'}
 
 

@@ -1577,7 +1577,7 @@ class GrowthService:
             return "other_scope"
         recalled = await self.db.query_one(
             "SELECT 1 AS hit FROM experience_sources s JOIN messages m ON m.id = s.message_id"
-            " WHERE s.experience_id=? AND COALESCE(m.recalled_at, 0) > 0 LIMIT 1",
+            " WHERE s.experience_id=? AND (COALESCE(m.recalled_at, 0) > 0 OR COALESCE(m.restored_at, 0) > 0) LIMIT 1",
             (experience_id,),
         )
         if recalled:

@@ -424,3 +424,132 @@ def test_desktop_url_hardening_and_web_api_urlsplit():
     assert is_allowed_external_url("http://127.0.0.1:18080/") is True
     assert is_allowed_external_url("https://@bot.tail123.ts.net/panel") is False
     assert is_allowed_external_url("http://:@127.0.0.1:18080/") is False
+
+
+# -------- Round 5 bypass & sibling hardening regression tests --------
+
+
+def test_r5_ysu_agenda_reminder_change_no_cubic_redos():
+    evil = "暂停燕大课程提醒" + (" " * 3000) + "。x"
+    t0 = time.perf_counter()
+    assert ysu_plugin.re.fullmatch(ysu_plugin._AGENDA_REMINDER_CHANGE, evil) is None
+    assert time.perf_counter() - t0 < 0.1
+
+    m1 = ysu_plugin.re.fullmatch(ysu_plugin._AGENDA_REMINDER_CHANGE, "暂停燕大课程提醒 线性代数")
+    assert m1 is not None and m1.group(1) == "暂停" and m1.group(2) == "线性代数"
+    m2 = ysu_plugin.re.fullmatch(ysu_plugin._AGENDA_REMINDER_CHANGE, "体育课不上了")
+    assert m2 is not None and m2.group(3) == "体育课"
+
+
+@pytest.mark.asyncio
+async def test_r5_restored_trash_excluded_from_experience_and_companion_sync(tmp_path):
+    from botheart.identity.companion import CompanionDevices
+    from botheart.memory.experience import valid_experience_sql
+    from botheart.web.companion import companion_router
+
+    db = DB(str(tmp_path / "r5_exp.db"))
+    await db.init()
+    try:
+        ck = "qqbot:private:owner1"
+        now = time.time()
+        await db.execute("INSERT INTO persons(id, name, created_at) VALUES(?,?,1)", ("p_owner", "Owner"))
+        await db.execute(
+            "INSERT INTO bindings(person_id, platform, external_id, is_owner) VALUES(?,?,?,1)",
+            ("p_owner", "qqbot", "owner1"),
+        )
+        await db.execute(
+            "INSERT INTO messages(id, channel_key, role, content, sender_id, ts, recalled_at, restored_at, origin) "
+            "VALUES(?,?,?,?,?,?,0,?,?)",
+            ("m_restored_notice", ck, "assistant", "被恢复的提醒不应再推送", "bot", now - 60, now - 30, "reminder"),
+        )
+        await db.execute(
+            "INSERT INTO messages(id, channel_key, role, content, sender_id, ts, recalled_at, restored_at, origin) "
+            "VALUES(?,?,?,?,?,?,0,0,?)",
+            ("m_live_notice", ck, "assistant", "正常提醒", "bot", now - 10, "reminder"),
+        )
+
+        # ExperienceStore.capture_messages must skip restored_at > 0
+        store = ExperienceStore(db)
+        captured = await store.capture_messages(limit=20)
+        assert captured == 1
+        rows = await db.query(
+            f"SELECT id, content FROM experiences e WHERE {valid_experience_sql('e')}"
+        )
+        assert all("被恢复的提醒不应再推送" not in r["content"] for r in rows)
+
+        # Even if an experience is manually linked to a restored message, valid_experience_sql excludes it
+        await db.execute(
+            "INSERT INTO experiences(id, source_key, episode_id, actor, person_id, channel_key, content, outcome, occurred_at, invalidated_at) "
+            "VALUES('e_bad','msg:m_restored_notice','ep1','self','p_owner',?,'秘密','',?,0)",
+            (ck, now - 60),
+        )
+        await db.execute(
+            "INSERT INTO experience_sources(experience_id, message_id) VALUES('e_bad', 'm_restored_notice')"
+        )
+        valid_ids = [r["id"] for r in await db.query(f"SELECT id FROM experiences e WHERE {valid_experience_sql('e')}")]
+        assert "e_bad" not in valid_ids
+
+        # Companion /companion/v1/messages sync_state excludes restored_at > 0 notices
+        devices = CompanionDevices(db)
+        dev_tok = await devices.redeem(await devices.issue("qqbot", "owner1"), label="TestPhone")
+        app = FastAPI()
+        app.include_router(companion_router(db, SimpleNamespace()))
+
+        def _fetch():
+            with TestClient(app) as tc:
+                resp = tc.get("/companion/v1/messages", headers={"Authorization": f"Bearer {dev_tok}"})
+                assert resp.status_code == 200
+                return resp.json()
+
+        payload = await asyncio.to_thread(_fetch)
+        notice_texts = [n["text"] for n in payload["sync_state"]["recent_notices"]]
+        assert all("被恢复的提醒不应再推送" not in t for t in notice_texts)
+        assert any("正常提醒" in t for t in notice_texts)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_r5_ysu_relay_rejects_duplicate_content_encoding_and_deep_json():
+    import gzip
+    from aiohttp.test_utils import TestClient, TestServer
+    from botheart.ysu.relay import create_app
+
+    token = "b" * 32
+    execute = AsyncMock(return_value="ok")
+    login = AsyncMock()
+    login.is_frozen = lambda: False
+    login.status.return_value = {"state": "idle"}
+
+    async with TestClient(TestServer(create_app(token, execute, login=login))) as client:
+        gz_payload = gzip.compress(b"schedule today")
+        # Duplicate Content-Encoding: identity + gzip must be rejected with 415
+        async with client.post(
+            "/query",
+            data=gz_payload,
+            headers=[
+                ("Authorization", f"Bearer {token}"),
+                ("Content-Type", "text/plain"),
+                ("Content-Encoding", "identity"),
+                ("Content-Encoding", "gzip"),
+            ],
+        ) as resp:
+            assert resp.status == 415
+        execute.assert_not_awaited()
+
+        # Deeply nested JSON (exceeding Python recursion limit) returns 400 cleanly instead of 500
+        deep = "[" * 5000 + "]" * 5000
+        async with client.post(
+            "/login",
+            data=deep,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        ) as resp:
+            assert resp.status in (400, 413)
+
+
+def test_r5_desktop_external_url_handles_malformed_url_without_raising():
+    assert is_allowed_external_url("http://[::1/") is False
+    assert is_allowed_external_url("https://bot.tail.ts.net:99999/") is False

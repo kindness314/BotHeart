@@ -85,7 +85,7 @@ def valid_experience_sql(alias: str = "e") -> str:
         f"   SELECT 1 FROM experience_sources s"
         f"   LEFT JOIN messages m ON m.id = s.message_id"
         f"   WHERE s.experience_id = {alias}.id"
-        f"   AND (m.id IS NULL OR COALESCE(m.recalled_at, 0) > 0))"
+        f"   AND (m.id IS NULL OR COALESCE(m.recalled_at, 0) > 0 OR COALESCE(m.restored_at, 0) > 0))"
     )
 
 
@@ -123,7 +123,7 @@ class ExperienceStore:
         rows = await self.db.query(
             "SELECT m.id, m.channel_key, m.role, m.content, m.ts, m.recalled_at"
             " FROM messages m"
-            " WHERE m.ts IS NOT NULL AND COALESCE(m.experience_skip, 0) = 0"
+            " WHERE m.ts IS NOT NULL AND COALESCE(m.experience_skip, 0) = 0 AND COALESCE(m.restored_at, 0) = 0"
             " AND NOT EXISTS ("
             "   SELECT 1 FROM experiences e JOIN experience_sources s ON s.experience_id = e.id"
             "   WHERE s.message_id = m.id AND e.source_key = 'msg:' || m.id"
@@ -156,6 +156,12 @@ class ExperienceStore:
         episode_id = await self._episode_for(channel_key, occurred_at)
         person_id = await self._person_for(channel_key)
         async with self.db.transaction():
+            live = await self.db.query_one(
+                "SELECT 1 FROM messages WHERE id=? AND COALESCE(restored_at, 0)=0",
+                (row["id"],),
+            )
+            if not live:
+                return False
             existing = await self.db.query_one("SELECT id FROM experiences WHERE source_key=?", (source_key,))
             if existing:
                 await self.db.execute(
@@ -272,7 +278,7 @@ class ExperienceStore:
                 # （触发消息未被持久化时，行动本身仍可作为独立证据）
                 await self.db.execute_mod(
                     "INSERT OR IGNORE INTO experience_sources(experience_id, message_id)"
-                    " SELECT ?, id FROM messages WHERE id=?",
+                    " SELECT ?, id FROM messages WHERE id=? AND COALESCE(recalled_at, 0)=0 AND COALESCE(restored_at, 0)=0",
                     (row["id"], message_id),
                 )
             log.info("行动经历: %s %s（%s）", name, outcome, context.channel_key)

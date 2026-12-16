@@ -164,6 +164,7 @@ async def _run_reading_action(
     if action == "share_card":
         if not trusted_internal and (
             ctx.msg is None
+            or getattr(ctx.msg, "is_self", False)
             or ctx.msg.channel.channel_type != ChannelType.PRIVATE
             or not await ctx.is_owner(ctx.msg)
         ):
@@ -202,6 +203,7 @@ async def _run_reading_action(
     if action == "discuss":
         if not trusted_internal and (
             ctx.msg is None
+            or getattr(ctx.msg, "is_self", False)
             or ctx.msg.channel.channel_type != ChannelType.PRIVATE
             or not await ctx.is_owner(ctx.msg)
         ):

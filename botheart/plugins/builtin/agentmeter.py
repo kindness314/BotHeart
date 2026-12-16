@@ -581,13 +581,13 @@ async def _build_status_text(db: Any, window: str = "today") -> str:
 
 # ---------------- 主人私聊快捷规则 ----------------
 
-@plugin.on_message(pattern=r"^(?:agent|Agent|AGENT|电脑agent|电脑Agent)\s*(?:状态|监控|用量)(?:\s*(.+))?$")
+@plugin.on_message(pattern=r"\A(?:agent|Agent|AGENT|电脑agent|电脑Agent)\s*(?:状态|监控|用量)(?:\s+(\S.{0,32}))?\Z")
 async def _rule_status(ctx: PluginContext, msg: ChatMessage) -> None:
     ok, _ = await _authorized(ctx, msg)
     if not ok:
         return
     import re
-    m = re.match(r"^(?:agent|Agent|AGENT|电脑agent|电脑Agent)\s*(?:状态|监控|用量)(?:\s*(.+))?$", (msg.raw_text or "").strip())
+    m = re.match(r"\A(?:agent|Agent|AGENT|电脑agent|电脑Agent)\s*(?:状态|监控|用量)(?:\s+(\S.{0,32}))?\Z", (msg.raw_text or "").strip())
     win = normalize_window(m.group(1) if m and m.group(1) else "today")
     await ctx.reply(msg, await _build_status_text(getattr(ctx, "db", None), window=win))
     raise StopProcessing

@@ -138,6 +138,43 @@ function Stop-StaleBotHeartTunnel {
     return $stopped
 }
 
+function Split-Win32CommandLine {
+    param([string]$CommandLine)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $null }
+    try {
+        if (-not ("BotHeartWin32CmdLine" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class BotHeartWin32CmdLine {
+    [DllImport("shell32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CommandLineToArgvW([MarshalAs(UnmanagedType.LPWStr)] string lpCmdLine, out int pNumArgs);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+    public static string[] Split(string cmdLine) {
+        int count = 0;
+        IntPtr argv = CommandLineToArgvW(cmdLine, out count);
+        if (argv == IntPtr.Zero || count <= 0) return null;
+        try {
+            string[] result = new string[count];
+            for (int i = 0; i < count; i++) {
+                IntPtr ptr = Marshal.ReadIntPtr(argv, i * IntPtr.Size);
+                result[i] = Marshal.PtrToStringUni(ptr) ?? "";
+            }
+            return result;
+        } finally {
+            LocalFree(argv);
+        }
+    }
+}
+"@ -ErrorAction Stop
+        }
+        return [BotHeartWin32CmdLine]::Split($CommandLine)
+    } catch {
+        return $null
+    }
+}
+
 function Test-BotHeartTunnelOwner {
     param(
         [int]$Port,
@@ -146,11 +183,14 @@ function Test-BotHeartTunnelOwner {
         [string]$ConnectHost = "",
         [string]$HostKeyAlias = "",
         [int]$ExpectedPid = 0,
-        [string]$SshExecutablePath = ""
+        [string]$SshExecutablePath = "",
+        [string[]]$ExpectedArgs = @()
     )
-    # Fail-closed：任何异常、空监听、多监听者、0.0.0.0 监听、非可信 ssh.exe 路径或危险 OpenSSH 覆盖项均返回 $false
+    # Fail-closed：校验唯一 127.0.0.1 监听者、可信 ssh.exe 路径，以及 Win32 CommandLineToArgvW 精确参数表白名单匹配
     try {
-        if ([string]::IsNullOrWhiteSpace($SshExecutablePath)) { return $false }
+        if ([string]::IsNullOrWhiteSpace($SshExecutablePath) -or $null -eq $ExpectedArgs -or $ExpectedArgs.Count -eq 0) {
+            return $false
+        }
         $conns = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object {
             $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::", "::1")
         })
@@ -166,26 +206,10 @@ function Test-BotHeartTunnelOwner {
         if ([string]::IsNullOrWhiteSpace($pinfo.ExecutablePath) -or ($pinfo.ExecutablePath -ine $SshExecutablePath)) {
             return $false
         }
-        $cmd = [string]$pinfo.CommandLine
-        $escFwd = [regex]::Escape("127.0.0.1:${Port}:127.0.0.1:${RemotePort}")
-        $escHost = [regex]::Escape($TargetHost)
-        if ($cmd -notmatch "(?i)(?:^|\s)-L\s+`"?$escFwd`"?" ) { return $false }
-        if ($cmd -notmatch "(?i)(?:^|\s)--\s+`"?$escHost`"?\s*$") { return $false }
-        if ($cmd -notmatch "(?i)(?:^|\s)-o\s+StrictHostKeyChecking=yes(?:\s|$)") { return $false }
-        if ($cmd -match "(?i)(?:^|\s)(?:-F\b|-o\s*(?:ProxyCommand|ProxyJump|LocalCommand|RemoteCommand|UserKnownHostsFile|Include)\b|(?:ProxyCommand|ProxyJump|LocalCommand|RemoteCommand|UserKnownHostsFile|Include)\s*=|-o\s*StrictHostKeyChecking=(?!yes\b)|StrictHostKeyChecking=(?!yes\b)|-oHostName=|-oHostKeyAlias=)") {
-            return $false
-        }
-        if ([string]::IsNullOrWhiteSpace($ConnectHost)) {
-            if ($cmd -match "(?i)(?:^|\s)HostName=") { return $false }
-        } else {
-            $escConn = [regex]::Escape($ConnectHost)
-            if ($cmd -notmatch "(?i)(?:^|\s)-o\s+HostName=$escConn(?:\s|$)") { return $false }
-        }
-        if ([string]::IsNullOrWhiteSpace($HostKeyAlias)) {
-            if ($cmd -match "(?i)(?:^|\s)HostKeyAlias=") { return $false }
-        } else {
-            $escAlias = [regex]::Escape($HostKeyAlias)
-            if ($cmd -notmatch "(?i)(?:^|\s)-o\s+HostKeyAlias=$escAlias(?:\s|$)") { return $false }
+        $argv = Split-Win32CommandLine -CommandLine ([string]$pinfo.CommandLine)
+        if ($null -eq $argv -or $argv.Count -ne ($ExpectedArgs.Count + 1)) { return $false }
+        for ($i = 0; $i -lt $ExpectedArgs.Count; $i++) {
+            if ($argv[$i + 1] -cne $ExpectedArgs[$i]) { return $false }
         }
         return $true
     } catch {
@@ -251,13 +275,18 @@ if (-not [string]::IsNullOrWhiteSpace($DirectUrl)) {
     }
 }
 
-$sshCommand = Get-Command ssh -ErrorAction SilentlyContinue
-if ($null -eq $sshCommand) {
-    Write-Host "[错误] 未找到 OpenSSH 客户端 ssh.exe（Windows 设置 → 应用 → 可选功能 → OpenSSH 客户端）。" -ForegroundColor Red
-    exit 1
+$systemSsh = Join-Path $env:SystemRoot "System32\OpenSSH\ssh.exe"
+if (Test-Path -LiteralPath $systemSsh -PathType Leaf) {
+    $sshPath = $systemSsh
+} else {
+    $sshCommand = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $sshCommand) {
+        Write-Host "[错误] 未找到 OpenSSH 客户端 ssh.exe（Windows 设置 → 应用 → 可选功能 → OpenSSH 客户端）。" -ForegroundColor Red
+        exit 1
+    }
+    $sshPath = $sshCommand.Source
+    if ([string]::IsNullOrWhiteSpace($sshPath)) { $sshPath = $sshCommand.Path }
 }
-$sshPath = $sshCommand.Source
-if ([string]::IsNullOrWhiteSpace($sshPath)) { $sshPath = $sshCommand.Path }
 if ([string]::IsNullOrWhiteSpace($sshPath)) {
     Write-Host "[错误] 找到的 ssh 不是可执行文件（可能是别名或函数），请直接安装 OpenSSH 客户端。" -ForegroundColor Red
     exit 1
@@ -302,7 +331,7 @@ try {
         }
     }
     if (Test-ApiReachable -Status $existingStatus) {
-        if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -SshExecutablePath $sshPath) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
+        if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -SshExecutablePath $sshPath -ExpectedArgs $sshArgs) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
             Write-Host "[1/3] 复用已有隧道：$apiBase（已核验属主 ssh.exe 与 BotHeart 身份，/api/status 返回 $existingStatus）" -ForegroundColor Green
         } else {
             Write-Host "[错误] 端口 $LocalPort 可达，但未能确认属于发往 $SshHost 的 BotHeart SSH 隧道；请换端口重试（-LocalPort 18081）。" -ForegroundColor Red
@@ -331,7 +360,7 @@ try {
             if ($sshProcess.HasExited) { break }
             $tunnelStatus = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 2000
             if (Test-ApiReachable -Status $tunnelStatus) {
-                if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -ExpectedPid $sshProcess.Id -SshExecutablePath $sshPath) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
+                if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -ExpectedPid $sshProcess.Id -SshExecutablePath $sshPath -ExpectedArgs $sshArgs) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
                     $tunnelVerified = $true
                     break
                 }
@@ -393,7 +422,7 @@ try {
         $nextTunnelCheck = (Get-Date).AddSeconds(5)
         $status = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 5000
         $expectedPid = if ($createdTunnel -and $null -ne $sshProcess -and -not $sshProcess.HasExited) { $sshProcess.Id } else { 0 }
-        $ownerMatches = Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -ExpectedPid $expectedPid
+        $ownerMatches = Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -ExpectedPid $expectedPid -SshExecutablePath $sshPath -ExpectedArgs $sshArgs
         if ((Test-ApiReachable -Status $status) -and $ownerMatches) {
             if ($connectionLost -and -not (Test-BotHeartIdentity -BaseUrl $apiBase)) {
                 Write-Warning "重连探测端口未通过 BotHeart 身份校验，暂不标记恢复。"
