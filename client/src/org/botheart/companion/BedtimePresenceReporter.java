@@ -3,6 +3,7 @@ package org.botheart.companion;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Log;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,7 +18,7 @@ final class BedtimePresenceReporter {
     enum WakeReportResult { SUCCESS, UNPAIRED, FAILED }
     static final int SUPPRESS_AFTER_SEC = 600; // 10 分钟
     private static final long HEARTBEAT_MS = 10 * 60_000L;
-    private static final long PRE_WINDOW_GRACE_MS = 15 * 60_000L;
+    static final long PRE_WINDOW_GRACE_MS = 15 * 60_000L;
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         var t = new Thread(r, "bedtime-presence");
         t.setDaemon(true);
@@ -39,6 +40,7 @@ final class BedtimePresenceReporter {
     private static long confirmedOffSinceMs;
     private static PendingReport pendingReport;
     private static boolean draining;
+    private static PowerManager.WakeLock drainWakeLock;
 
     private BedtimePresenceReporter() {}
 
@@ -219,6 +221,7 @@ final class BedtimePresenceReporter {
         boolean startDrain = false;
         synchronized (BedtimePresenceReporter.class) {
             pendingReport = new PendingReport(app, enabled, inUse, screenOffSinceMs, startMin, endMin);
+            acquireDrainWakeLockLocked(app);
             if (!draining) {
                 draining = true;
                 startDrain = true;
@@ -229,18 +232,51 @@ final class BedtimePresenceReporter {
         }
     }
 
+    private static void acquireDrainWakeLockLocked(Context app) {
+        if (app == null) return;
+        try {
+            if (drainWakeLock == null) {
+                PowerManager pm = app.getSystemService(PowerManager.class);
+                if (pm == null) return;
+                drainWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "botheart:bedtime_presence");
+                drainWakeLock.setReferenceCounted(false);
+            }
+            drainWakeLock.acquire(15_000L);
+        } catch (RuntimeException ignored) {
+            // 单元测试或受限环境下忽略 WakeLock 获取失败，不阻断上报
+        }
+    }
+
+    private static void releaseDrainWakeLockLocked() {
+        if (drainWakeLock == null) return;
+        try {
+            if (drainWakeLock.isHeld()) drainWakeLock.release();
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     private static void drainLatest() {
-        while (true) {
-            PendingReport next;
+        try {
+            while (true) {
+                PendingReport next;
+                synchronized (BedtimePresenceReporter.class) {
+                    next = pendingReport;
+                    pendingReport = null;
+                    if (next == null) {
+                        draining = false;
+                        releaseDrainWakeLockLocked();
+                        return;
+                    }
+                }
+                sendNow(next.app, next.enabled, next.inUse, next.screenOffSinceMs, next.startMin, next.endMin);
+            }
+        } finally {
             synchronized (BedtimePresenceReporter.class) {
-                next = pendingReport;
-                pendingReport = null;
-                if (next == null) {
+                if (pendingReport == null) {
                     draining = false;
-                    return;
+                    releaseDrainWakeLockLocked();
                 }
             }
-            sendNow(next.app, next.enabled, next.inUse, next.screenOffSinceMs, next.startMin, next.endMin);
         }
     }
 
@@ -290,6 +326,13 @@ final class BedtimePresenceReporter {
         lastSentAtMs = 0L;
         confirmedOffSinceMs = 0L;
         pendingReport = null;
+    }
+
+    static void clear(Context context) {
+        clear();
+        if (context != null) {
+            new FocusStore(context.getApplicationContext()).setBedtimePresenceLastSync(0L);
+        }
     }
 
     static synchronized void resetForTest() {

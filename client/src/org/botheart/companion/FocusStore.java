@@ -200,6 +200,12 @@ public final class FocusStore {
 
     void keepAliveStatus(String status) { prefs.edit().putString("keep_alive_status", status).apply(); }
 
+    boolean hideFromRecents() { return prefs.getBoolean("hide_from_recents", true); }
+
+    void setHideFromRecents(boolean hide) {
+        prefs.edit().putBoolean("hide_from_recents", hide).apply();
+    }
+
     /** #28：本地快捷动作深链鉴权令牌（小爱捷径 / NFC 携带 ?token= 可免确认直达）。 */
     synchronized String quickActionToken() {
         String existing = prefs.getString("quick_action_token", "");

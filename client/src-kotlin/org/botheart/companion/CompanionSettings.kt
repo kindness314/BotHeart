@@ -47,6 +47,7 @@ internal data class CompanionPermissions(
     val keepAliveEnabled: Boolean = false,
     val keepAliveLive: Boolean = false,
     val keepAliveStatus: String = FocusStore.IDLE,
+    val hideFromRecents: Boolean = true,
 )
 
 @Composable
@@ -58,6 +59,7 @@ internal fun CompanionSettingsPage(
     openUsage: () -> Unit,
     openNotifications: () -> Unit,
     toggleKeepAlive: (Boolean) -> Unit,
+    toggleHideFromRecents: (Boolean) -> Unit,
     openBatteryOptimization: () -> Unit,
     revoke: () -> Unit,
     endCheck: () -> Unit,
@@ -130,6 +132,18 @@ internal fun CompanionSettingsPage(
                 symbol = CompanionSymbol.Pulse,
                 actionLabel = if (permissions.keepAliveEnabled) "关闭" else "开启",
                 action = { toggleKeepAlive(!permissions.keepAliveEnabled) },
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "无页面后台（隐藏最近任务卡片）",
+                detail = when {
+                    !permissions.keepAliveEnabled -> "开启上方「常驻后台守护」后生效 · 无需保留 App 页面"
+                    permissions.hideFromRecents -> "已隐藏 · 切出后不留多任务卡片，点图标或通知随时唤出"
+                    else -> "未隐藏 · 切出后仍在最近任务保留页面卡片"
+                },
+                symbol = CompanionSymbol.Settings,
+                actionLabel = if (permissions.hideFromRecents) "显示卡片" else "隐藏卡片",
+                action = { toggleHideFromRecents(!permissions.hideFromRecents) },
             )
             HorizontalDivider(color = colors.outlineVariant)
             SettingsRow(

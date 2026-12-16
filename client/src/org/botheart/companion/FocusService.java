@@ -41,7 +41,9 @@ public final class FocusService extends Service {
             STOP_BEDTIME = "stop_bedtime", STOP_KEEP_ALIVE = "stop_keep_alive";
     private static final String ACK_BEDTIME = "ack_bedtime";
     private static final String CONFIRM_BEDTIME_IDLE = "confirm_bedtime_idle";
+    static final String ACTION_REVIVE = "org.botheart.companion.ACTION_REVIVE_KEEP_ALIVE";
     private static final int IDLE_CONFIRM_REQ = 741;
+    private static final int REVIVE_REQ = 742;
     private static final String BEDTIME_TITLE = "该休息了";
     private static final long BEDTIME_REPEAT_MILLIS = 60_000L;
     private static final int RUNNING_ID = 1, ALERT_ID = 2, STUDY_ALERT_ID = 3, BEDTIME_ALERT_ID = 4;
@@ -856,6 +858,32 @@ public final class FocusService extends Service {
         foregroundModes = 0;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
+    }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        // 用户从最近任务划掉页面后，若后台守护/睡前/学习监测已开启，通过 AlarmManager 1.5s 后无页面自动复活
+        if (store != null && (store.keepAliveEnabled() || store.bedtimeEnabled() || MonitorWatchdogJob.studyInProgress(store))) {
+            scheduleHeadlessRevive(this);
+            MonitorWatchdogJob.update(this);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    static void scheduleHeadlessRevive(Context context) {
+        var alarms = context.getSystemService(AlarmManager.class);
+        if (alarms == null) return;
+        var revive = new Intent(context, BedtimeBootReceiver.class).setAction(ACTION_REVIVE);
+        var pending = PendingIntent.getBroadcast(
+                context,
+                REVIVE_REQ,
+                revive,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        alarms.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 1_500L,
+                pending
+        );
     }
 
     @Override public void onDestroy() {

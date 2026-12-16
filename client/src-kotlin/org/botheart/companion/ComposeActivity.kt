@@ -188,6 +188,7 @@ class ComposeActivity : ComponentActivity() {
         voice.stop()
         session.setForeground(false)
         session.detach(chatChanged)
+        applyRecentsVisibility()
         super.onStop()
     }
 
@@ -246,7 +247,7 @@ class ComposeActivity : ComponentActivity() {
                 destination = Destination.ManualMode
                 directOpen++
             }
-            section == "" -> {
+            section == "" || section == "settings" -> {
                 destination = Destination.Settings
                 directOpen++
             }
@@ -455,7 +456,23 @@ class ComposeActivity : ComponentActivity() {
             keepAliveEnabled = store.keepAliveEnabled(),
             keepAliveLive = FocusService.isKeepAliveLive(),
             keepAliveStatus = store.keepAliveStatus(),
+            hideFromRecents = store.hideFromRecents(),
         )
+        applyRecentsVisibility()
+    }
+
+    private fun applyRecentsVisibility() {
+        val store = FocusStore(this)
+        val shouldHide = store.keepAliveEnabled() && store.hideFromRecents()
+        runCatching {
+            val am = getSystemService(android.app.ActivityManager::class.java)
+            am?.appTasks?.forEach { task -> task.setExcludeFromRecents(shouldHide) }
+        }
+    }
+
+    private fun toggleHideFromRecents(hide: Boolean) {
+        FocusStore(this).setHideFromRecents(hide)
+        readPermissions()
     }
 
     private fun toggleKeepAlive(enable: Boolean) {
@@ -661,6 +678,7 @@ class ComposeActivity : ComponentActivity() {
                                             openUsage = ::openUsage,
                                             openNotifications = ::openNotifications,
                                             toggleKeepAlive = ::toggleKeepAlive,
+                                            toggleHideFromRecents = ::toggleHideFromRecents,
                                             openBatteryOptimization = ::openBatteryOptimization,
                                             revoke = { confirmation = DestructiveAction.Revoke },
                                             endCheck = { confirmation = DestructiveAction.EndCheck },
