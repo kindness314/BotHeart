@@ -153,21 +153,23 @@ class EmotionEngine:
                 oldest = min(self._channel_states.items(), key=lambda kv: kv[1].updated_at or 0.0)[0]
                 if oldest != channel_key:
                     self._channel_states.pop(oldest, None)
+                    self._loaded_keys.discard(self._kv_key(oldest))
 
     # ---------------------------------------------------------------- 持久化
 
     async def _load(self, channel_key: str = "") -> None:
-        """首次使用时从 kv 恢复上次情绪（按 channel_key 隔离持久化）。"""
+        """首次使用时从 kv 恢复上次情绪（按 channel_key 隔离持久化；仅读取成功后标记已加载，R8-09）。"""
         kv_key = self._kv_key(channel_key)
         if kv_key in self._loaded_keys:
             return
-        self._loaded_keys.add(kv_key)
         if not self.db:
+            self._loaded_keys.add(kv_key)
             return
         try:
             row = await self.db.query_one("SELECT value FROM kv WHERE key=?", (kv_key,))
             if row and row.get("value"):
                 self._set_current(EmotionState.from_dict(json.loads(row["value"])), channel_key)
+            self._loaded_keys.add(kv_key)
         except Exception:
             log.warning("读取情绪状态失败，使用默认", exc_info=True)
 

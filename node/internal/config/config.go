@@ -81,7 +81,12 @@ func (c *NodeConfig) Validate() error {
 	if c.MaxConcurrency <= 0 || c.MaxConcurrency > 32 {
 		c.MaxConcurrency = protocol.DefaultConcur
 	}
-	for sid, svc := range c.Services {
+	normalizedServices := make(map[string]ServiceConfig, len(c.Services))
+	for rawSid, svc := range c.Services {
+		sid := strings.ToLower(strings.TrimSpace(rawSid))
+		if sid == "" {
+			return fmt.Errorf("empty service id")
+		}
 		if svc.Type == "" {
 			svc.Type = "http_service"
 		}
@@ -113,8 +118,9 @@ func (c *NodeConfig) Validate() error {
 				r.MaxResponseBytes = protocol.MaxResponseBytes
 			}
 		}
-		c.Services[sid] = svc
+		normalizedServices[sid] = svc
 	}
+	c.Services = normalizedServices
 	return nil
 }
 

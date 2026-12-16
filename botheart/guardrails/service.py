@@ -151,6 +151,10 @@ class UsageCall:
         if usage is None:
             return
         self.usage_received = True
+        # 每次收到新分片先清空旧估算/上报费用，防止首片 cost=0 残留绕过末片熔断（R7-09）
+        self.reported_cost = None
+        self.reported_basis = None
+        self.usage = None
         try:
             if hasattr(usage, "model_dump"):
                 usage = usage.model_dump()
@@ -161,7 +165,9 @@ class UsageCall:
             if self.price and self.price["currency"] == "USD" and self.provider in opencode_bases | {"https://openrouter.ai/api/v1"}:
                 reported, basis = usage.get("cost"), "provider_reported"
                 if self.provider in opencode_bases:
-                    details = usage.get("opencode") or {}
+                    details = usage.get("opencode")
+                    if not isinstance(details, dict):
+                        details = {}
                     if details.get("billing_source") in {"go", "go-plus"}:
                         reported, basis = details.get("allowance"), "provider_allowance"
                     elif details.get("billing_source") not in {"balance", "free"} or details.get("estimated"):
@@ -395,7 +401,7 @@ class GuardrailService:
                 raise GuardrailBlocked("所有对外 API 已暂停，需管理员核实当前事故并人工恢复")
             self.check_model(model)
             matched = next((row for row in self._prices if (row["provider"], row["model"], row["operation"]) == (provider, model, operation)), None)
-            if cost_enabled and billable and (matched is None or (operation == "search" and matched["per_request"] is None)):
+            if cost_enabled and billable and (matched is None or (operation in ("search", "asr") and matched["per_request"] is None)):
                 raise GuardrailBlocked(f"尚未明确配置供应商 {provider} / {model} / {operation} 的计费价格，请先在禁令管理页配置")
             call = UsageCall(provider, model, operation, billable, copy.deepcopy(matched), self._epoch, asyncio.current_task())
             if cost_enabled:

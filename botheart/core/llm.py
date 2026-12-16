@@ -138,25 +138,30 @@ class LLMClient:
             }
 
     async def _create_stream(self, **kwargs) -> AsyncIterator[Any]:
-        """结算流式用量；仅明确拒绝 usage 参数的 400 响应允许兼容重发。"""
+        """结算流式用量；仅明确拒绝 usage 参数的 400 响应允许兼容重发，并强制总壁钟超时防 keep-alive 永久挂死（R7-08）。"""
         kwargs["stream"] = True
         kwargs["stream_options"] = {"include_usage": True}
+        total_timeout = max(float(kwargs.get("timeout") or settings.llm_timeout_s) * 2.5, 180.0)
+        base_url = self.base_url
+        client = self._client
+        assert client is not None
         for attempt in range(2):
             created = False
             try:
-                async with get_guardrails().request(self.base_url, kwargs["model"], "chat") as call:
-                    stream = await self._client.chat.completions.create(**kwargs)
-                    created = True
-                    try:
-                        async for chunk in stream:
-                            usage = getattr(chunk, "usage", None)
-                            if usage is not None:
-                                call.record_usage(usage)
-                            yield chunk
-                    finally:
-                        close = getattr(stream, "close", None)
-                        if close is not None:
-                            await close()
+                async with asyncio.timeout(total_timeout):
+                    async with get_guardrails().request(base_url, kwargs["model"], "chat") as call:
+                        stream = await client.chat.completions.create(**kwargs)
+                        created = True
+                        try:
+                            async for chunk in stream:
+                                usage = getattr(chunk, "usage", None)
+                                if usage is not None:
+                                    call.record_usage(usage)
+                                yield chunk
+                        finally:
+                            close = getattr(stream, "close", None)
+                            if close is not None:
+                                await close()
                 return
             except GuardrailBlocked:
                 raise
@@ -172,17 +177,44 @@ class LLMClient:
                     continue
                 raise
 
+    @staticmethod
+    def _schedule_close_client(client: AsyncOpenAI | None) -> None:
+        if client is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(client.close())
+        except RuntimeError:
+            pass
+
+    async def aclose(self) -> None:
+        old_c, old_e = self._client, self._embed_client
+        self._client = None
+        self._embed_client = None
+        if old_c is not None:
+            await old_c.close()
+        if old_e is not None:
+            await old_e.close()
+
     def reconfigure(self, base_url: str, api_key: str, mock: bool = False) -> None:
-        """Web 面板热更新配置。"""
+        """Web 面板热更新配置：原子替换并异步回收旧连接池，防泄漏与并发竞态（R7-14）。"""
+        old_client = self._client
+        old_embed = self._embed_client
+        is_mock = mock or not api_key
+        if is_mock:
+            new_client = None
+            new_embed = None
+        else:
+            headers = self._session_headers() or None
+            new_client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=headers)
+            new_embed = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=headers)
         self.base_url = base_url
         self.api_key = api_key
-        self.mock = mock or not api_key
-        if self.mock:
-            self._client = None
-            self._embed_client = None
-        else:
-            self._client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
-            self._embed_client = AsyncOpenAI(base_url=base_url, api_key=api_key, max_retries=0, default_headers=self._session_headers() or None)
+        self._client = new_client
+        self._embed_client = new_embed
+        self.mock = is_mock
+        self._schedule_close_client(old_client)
+        self._schedule_close_client(old_embed)
 
     # ---- 对话 ----
     async def stream_chat(
@@ -214,17 +246,18 @@ class LLMClient:
                 extra_headers=self._session_headers(session_id) or None,
                 **extra,
             )
-            usage_done = False
+            last_usage = None
             async with aclosing(stream):
                 async for chunk in stream:
-                    # usage 可在末尾空 choices 或供应商的 finish_reason chunk 上。
-                    if not usage_done and getattr(chunk, "usage", None):
-                        self._record_usage(used_model, chunk.usage)
-                        usage_done = True
+                    # 保留末片累计 usage，避免被首片 0 completion 锁死（R7-09）
+                    if getattr(chunk, "usage", None):
+                        last_usage = chunk.usage
                     if not chunk.choices:
                         continue
                     if chunk.choices[0].delta and chunk.choices[0].delta.content:
                         yield chunk.choices[0].delta.content
+            if last_usage is not None:
+                self._record_usage(used_model, last_usage)
             self._record_success(used_model)
         except GuardrailBlocked:
             raise
@@ -349,13 +382,12 @@ class LLMClient:
                 extra_headers=self._session_headers(session_id) or None,
             )
             pending: dict[int, dict[str, str]] = {}
-            usage_done = False
+            last_usage = None
             finish_reason = None
             async with aclosing(stream):
                 async for chunk in stream:
-                    if not usage_done and getattr(chunk, "usage", None):
-                        self._record_usage(used_model, chunk.usage)
-                        usage_done = True
+                    if getattr(chunk, "usage", None):
+                        last_usage = chunk.usage
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]
@@ -364,23 +396,37 @@ class LLMClient:
                     delta = choice.delta
                     if delta.tool_calls:
                         for tc in delta.tool_calls:
-                            idx = tc.index if tc.index is not None else len(pending)
+                            if tc.index is not None:
+                                idx = tc.index
+                            elif pending and not tc.id:
+                                idx = max(pending)
+                            else:
+                                idx = len(pending)
                             slot = pending.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                             if tc.id:
-                                slot['id'] += tc.id
+                                if not slot["id"]:
+                                    slot["id"] = tc.id
+                                elif slot["id"] != tc.id and not slot["id"].endswith(tc.id):
+                                    slot["id"] += tc.id
                             if tc.function and tc.function.name:
-                                slot["name"] += tc.function.name
+                                fn_name = tc.function.name
+                                if not slot["name"]:
+                                    slot["name"] = fn_name
+                                elif slot["name"] != fn_name:
+                                    slot["name"] += fn_name
                             if tc.function and tc.function.arguments:
                                 slot["arguments"] += tc.function.arguments
                     if delta.content:
                         yield ("content", delta.content)
+            if last_usage is not None:
+                self._record_usage(used_model, last_usage)
             # 部分兼容网关返回完整 tool_calls 时 finish_reason 为 stop/None；仅在截断或空调用时报错
             if (finish_reason == 'tool_calls' and not pending) or (pending and finish_reason == 'length'):
                 raise ToolCallStreamError('工具调用流未完整结束')
             if pending:
                 ids = set()
                 parsed_calls: list[dict[str, str]] = []
-                for call in pending.values():
+                for _, call in sorted(pending.items()):
                     if not call['id'] or not call['name'] or call['id'] in ids:
                         raise ToolCallStreamError('工具调用缺少唯一 ID 或工具名')
                     ids.add(call['id'])

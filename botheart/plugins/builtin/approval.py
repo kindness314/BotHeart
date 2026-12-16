@@ -113,7 +113,7 @@ async def approve_by_message(ctx, msg) -> str | None:
         return f'审批单 {aid} 不存在或已处理' if aid else '目前没有待审批的操作。'
     if len(items) > 1 or len(ids) > 1:
         return '有多项待审批操作，请用「审核通过 审批号」指定一项。发送 /审批 可查看列表。'
-    if items[0]['created_at'] > msg.timestamp:
+    if aid is None and items[0]['created_at'] > msg.timestamp:
         return '这条回复早于当前待审操作，请用「审核通过 审批号」确认。'
     return await _approve(ctx, msg, items[0]['id'], only_pending=aid is None)
 

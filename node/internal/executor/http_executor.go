@@ -185,11 +185,15 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 	limit := int64(matched.MaxResponseBytes)
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
+		code := "UPSTREAM_ERROR"
+		if matched.Semantics == "non_idempotent" {
+			code = "OUTCOME_UNKNOWN"
+		}
 		return nil, &protocol.ErrorMessage{
 			V:         protocol.Version,
 			Type:      "error",
 			RequestID: req.RequestID,
-			Code:      "UPSTREAM_ERROR",
+			Code:      code,
 			Message:   "failed reading upstream response",
 		}
 	}

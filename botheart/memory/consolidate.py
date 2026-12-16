@@ -71,10 +71,11 @@ def _sanitize_generated_profile(
     profile: Any,
     *,
     fact_source_ids: set[str],
+    offered_source_ids: set[str] | None = None,
     max_per_layer: int = 20,
     max_total_sources: int = 30,
 ) -> Any:
-    """在校验落库前对 LLM 生成的人物画像做去重与容量收敛（每层 <=20 项，总来源 <=30 个），防止长期对话后卡死回滚。"""
+    """在校验落库前对 LLM 生成的人物画像做字段清洗、去重与容量收敛（保留最早核心基础事实 + 近期事实），防止长期对话后卡死回滚（R4-03）。"""
     if not isinstance(profile, dict):
         return profile
     layers = ("facts", "judgments", "relationship_notes")
@@ -86,22 +87,20 @@ def _sanitize_generated_profile(
         dedup_order: list[dict[str, Any]] = []
         by_text: dict[str, dict[str, Any]] = {}
         for item in profile[layer]:
-            if not isinstance(item, dict) or set(item) != {"content", "source_ids"}:
-                dedup_order.append(item)
+            if not isinstance(item, dict):
                 continue
-            content = item["content"]
-            sids = item["source_ids"]
+            content = item.get("content")
+            sids = item.get("source_ids")
             if not isinstance(content, str) or not content.strip() or not isinstance(sids, list):
-                dedup_order.append(item)
                 continue
             key = content.strip()
             uniq_sids = list(dict.fromkeys(s for s in sids if isinstance(s, str) and s))
-            if layer == "facts" and fact_source_ids:
-                # 仅保留合法本人原话来源，避免混入助手输出导致整张画像校验失败
-                human_only = [s for s in uniq_sids if s in fact_source_ids]
-                if not human_only:
-                    continue
-                uniq_sids = human_only
+            if offered_source_ids is not None:
+                uniq_sids = [s for s in uniq_sids if s in offered_source_ids]
+            if layer == "facts":
+                uniq_sids = [s for s in uniq_sids if s in fact_source_ids]
+            if not uniq_sids:
+                continue
             if key in by_text:
                 merged = list(dict.fromkeys(by_text[key]["source_ids"] + uniq_sids))
                 by_text[key]["source_ids"] = merged
@@ -109,8 +108,13 @@ def _sanitize_generated_profile(
                 entry = {"content": key[:2000], "source_ids": uniq_sids}
                 by_text[key] = entry
                 dedup_order.append(entry)
-        # 超过单层上限时保留最新/靠后的 20 条（通常模型按时间顺序输出，保留新认知）
-        cleaned[layer] = dedup_order[-max_per_layer:] if len(dedup_order) > max_per_layer else dedup_order
+        if len(dedup_order) > max_per_layer:
+            # 保留前 5 条最早的基础长期事实 + 最新 (max_per_layer - 5) 条，避免基础身份事实被 [-20:] 挤出
+            head_n = min(5, max_per_layer // 3)
+            tail_n = max_per_layer - head_n
+            cleaned[layer] = dedup_order[:head_n] + dedup_order[-tail_n:]
+        else:
+            cleaned[layer] = dedup_order
 
     def _collect_sources() -> list[str]:
         seen: list[str] = []
@@ -129,17 +133,15 @@ def _sanitize_generated_profile(
                 if isinstance(item, dict) and isinstance(item.get("source_ids"), list) and len(item["source_ids"]) > 1:
                     item["source_ids"] = [item["source_ids"][-1]]
 
-    # 若仍超过 30 个来源：从条目最多的层移除最旧条目直到满足 <=30
+    # 若仍超过 30 个来源：从条目最多的层优先淘汰中间段条目（保留头部核心 + 尾部最新）
     while len(_collect_sources()) > max_total_sources:
         richest = max(layers, key=lambda l: len(cleaned[l]))
         if len(cleaned[richest]) <= 1:
             break
-        cleaned[richest].pop(0)
+        mid_idx = len(cleaned[richest]) // 2
+        cleaned[richest].pop(mid_idx)
 
-    out = dict(profile)
-    for layer in layers:
-        out[layer] = cleaned[layer]
-    return out
+    return {layer: cleaned[layer] for layer in layers}
 
 
 def _score_text(text: str) -> tuple[float, bool, str]:
@@ -851,12 +853,18 @@ class MemoryConsolidator:
                     if previous and previous['sources_changed']:
                         input_evidence += '\n修复证据失效的画像版本 ' + str(previous['revision'])
                     fingerprint = generation_fingerprint(self.llm, _PROFILE_PROMPT + input_evidence)
+                    offered = {record["source_id"] for record in records}
+                    fact_ids = {r["source_id"] for r in records if r["actor"] in {"user", "human"}}
                     cached = await self.db.query_one(
                         "SELECT profile_json FROM profile_generation_cache WHERE person_id=? AND fingerprint=?",
                         (pid, fingerprint),
                     )
                     if cached:
-                        profile = json.loads(cached["profile_json"])
+                        profile = _sanitize_generated_profile(
+                            json.loads(cached["profile_json"]),
+                            fact_source_ids=fact_ids,
+                            offered_source_ids=offered,
+                        )
                         await service._validate(pid, channel, profile)
                         if previous and not previous['sources_changed'] and previous['profile'] == profile:
                             continue
@@ -866,29 +874,34 @@ class MemoryConsolidator:
                             await service.write(pid, channel, profile)
                         updated += 1
                         continue
-                    if not await self._claim_generation("self_profile", f"{pid}|{channel}", _PROFILE_PROMPT + input_evidence):
+                    scope_key = f"{pid}|{channel}"
+                    if not await self._claim_generation("self_profile", scope_key, _PROFILE_PROMPT + input_evidence):
                         continue
-                    profile_kwargs = {
-                        "model": settings.llm_think_model,
-                        "temperature": settings.llm_temperature,
-                    }
-                    if "thinking_disabled" in inspect.signature(self.llm.chat).parameters:
-                        profile_kwargs["thinking_disabled"] = True
-                    raw = await self.llm.chat(
-                        [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                        **profile_kwargs,
-                    )
+                    try:
+                        profile_kwargs = {
+                            "model": settings.llm_think_model,
+                            "temperature": settings.llm_temperature,
+                        }
+                        if "thinking_disabled" in inspect.signature(self.llm.chat).parameters:
+                            profile_kwargs["thinking_disabled"] = True
+                        raw = await self.llm.chat(
+                            [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                            **profile_kwargs,
+                        )
+                    except GuardrailBlocked:
+                        await release_generation(self.db, "self_profile", scope_key, fingerprint)
+                        raise
+                    except Exception as llm_exc:
+                        if self._is_transient_llm_error(llm_exc):
+                            await release_generation(self.db, "self_profile", scope_key, fingerprint)
+                        raise
                     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S).strip()
                     profile = json.loads(text)
-                    offered = {record["source_id"] for record in records}
-                    fact_ids = {r["source_id"] for r in records if r["actor"] in {"user", "human"}}
-                    if isinstance(profile, dict):
-                        for items in profile.values():
-                            if isinstance(items, list):
-                                for item in items:
-                                    if isinstance(item, dict) and any(s not in offered for s in item.get("source_ids", [])):
-                                        raise ValueError("画像生成引用了本轮未提供的原始记录")
-                    profile = _sanitize_generated_profile(profile, fact_source_ids=fact_ids)
+                    profile = _sanitize_generated_profile(
+                        profile,
+                        fact_source_ids=fact_ids,
+                        offered_source_ids=offered,
+                    )
                     async with self.db.transaction():
                         if previous:
                             await service.revise(pid, channel, profile, expected_revision=previous["revision"])

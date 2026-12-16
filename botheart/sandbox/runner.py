@@ -173,8 +173,8 @@ def run_task(task: dict) -> dict:
             result = {
                 "id": task_id,
                 "ok": proc.returncode == 0,
-                "stdout": out_buf.decode("utf-8", errors="replace"),
-                "stderr": err_buf.decode("utf-8", errors="replace"),
+                "stdout": truncate(out_buf.decode("utf-8", errors="replace")),
+                "stderr": truncate(err_buf.decode("utf-8", errors="replace")),
                 "error": None,
             }
         except subprocess.TimeoutExpired:

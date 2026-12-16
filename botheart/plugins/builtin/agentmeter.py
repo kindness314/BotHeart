@@ -476,8 +476,12 @@ async def poll_once(ctx: PluginContext) -> None:
     if not await is_alerts_enabled(db):
         return
     ch = _owner_channel_obj()
-    if ch is None:
+    if ch is None or ch.channel_type != ChannelType.PRIVATE:
         return
+    if db is not None:
+        ch_flag = await db.kv_get(ch.key())
+        if ch_flag is not None and ch_flag != "0":
+            return
     async with _poll_lock:
         try:
             raw = await _get_client(timeout_s=8.0).status()

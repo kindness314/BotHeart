@@ -295,7 +295,7 @@ def _word_blocks(container, result: _Extraction) -> None:
             break
         if isinstance(block, Paragraph):
             text = block.text
-            style = block.style.style_id
+            style = getattr(block.style, 'style_id', '') or ''
             if text.strip() and style.startswith('Heading') and style[7:].isdigit():
                 text = '#' * min(6, int(style[7:])) + ' ' + text
             elif text.strip() and style == 'Title':

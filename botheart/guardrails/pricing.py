@@ -65,17 +65,27 @@ def catalog_prices(provider, models, payload, usd_cny):
                     for name, amount in zip(names, values): rates.setdefault(name, {})[category] = amount
         warnings.append('DeepSeek采用官方高峰价格上界计算，空闲时段可能低于估算；不是实际账单。')
     else:
-        for model in payload.get('data', []):
-            if model.get('id') not in {name for name, _ in models}: continue
+        data_rows = payload.get('data') if isinstance(payload, dict) else None
+        if not isinstance(data_rows, list):
+            raise ValueError('OpenRouter 报价响应格式无效')
+        for model in data_rows:
+            if not isinstance(model, dict) or model.get('id') not in {name for name, _ in models}:
+                continue
             p = model.get('pricing') or {}
-            if not all(k in p for k in ('prompt', 'completion')): continue
-            # 固定附加收费、缓存写入和分段价格未纳入当前计算模型，不能静默漏计。
+            if not isinstance(p, dict) or p.get('prompt') is None or p.get('completion') is None:
+                continue
+            # 固定附加收费、缓存写入和分段价格未纳入当前计算模型，不能静默漏计；显式 null 可选字段视为 0（R7-11）。
             try:
-                if p.get('overrides') or any(_decimal(value, key) for key, value in p.items()
-                    if key not in {'prompt', 'completion', 'input_cache_read', 'overrides'}):
+                if p.get('overrides') or any(
+                    _decimal(value, key)
+                    for key, value in p.items()
+                    if key not in {'prompt', 'completion', 'input_cache_read', 'overrides'} and value is not None
+                ):
                     continue
-                rates[model['id']] = {target: str(_decimal(p.get(key, p['prompt']), key) * 1000000)
-                    for target, key in [('input_per_million','prompt'),('output_per_million','completion'),('cached_input_per_million','input_cache_read')]}
+                rates[model['id']] = {
+                    target: str(_decimal(p['prompt'] if p.get(key) is None else p[key], key) * 1000000)
+                    for target, key in [('input_per_million', 'prompt'), ('output_per_million', 'completion'), ('cached_input_per_million', 'input_cache_read')]
+                }
             except ValueError:
                 warnings.append(model['id'] + '：报价不是有限非负token单价，未导入')
     for model, operation in dict.fromkeys(models):

@@ -1164,15 +1164,17 @@ class ReadingService:
         return created
 
     async def summarize_self(self, *, limit: int = 1000) -> dict:
-        """让心用自己的话总结她此前的回应；不替她归纳，也不直接给提示词用。"""
+        """让心用自己的话总结她此前的回应；尊重 limit 并限制总提示词预算防上下文溢出（R8-06）。"""
+        cap = min(max(1, int(limit)), 1000)
         rows: list[dict] = []
         offset = 0
-        while offset < max(limit, 100) and offset < 1000:
-            page = await self.store.list_reflections(limit=100, offset=offset)
+        while offset < cap:
+            page_size = min(100, cap - offset)
+            page = await self.store.list_reflections(limit=page_size, offset=offset)
             rows.extend(page)
-            if len(page) < 100:
+            if len(page) < page_size:
                 break
-            offset += 100
+            offset += len(page)
         # 总结取自她自己的回答；未决定的照样算「她说过什么」，被人工否决的不算
         adopted = [
             row for row in rows
@@ -1180,7 +1182,16 @@ class ReadingService:
         ]
         if len(adopted) < 3:
             raise ValueError("心的回答太少，先让她多回应几个主题")
-        blocks = "\n".join(f"- {row['topic']}：{row['answer']}" for row in adopted)
+        lines: list[str] = []
+        total_chars = 0
+        max_total_chars = 28_000
+        for row in adopted:
+            entry = f"- {row['topic']}：{str(row['answer']).strip()[:400]}"
+            if total_chars + len(entry) > max_total_chars and len(lines) >= 3:
+                break
+            lines.append(entry)
+            total_chars += len(entry) + 1
+        blocks = "\n".join(lines)
         try:
             raw = await self.llm.chat(
                 [

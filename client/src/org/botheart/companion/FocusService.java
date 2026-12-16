@@ -664,9 +664,18 @@ public final class FocusService extends Service {
         cancelIdleConfirmation();
         if (store == null || !hasMode(BEDTIME) || !store.bedtimeQqLinkage()) return;
         BedtimeWindow window = bedtimeWindow != null ? bedtimeWindow : store.bedtimeWindow(now);
-        if (!BedtimePresenceReporter.inReportingWindow(window, now)) return;
-        long targetMs = (screenOffSinceMs > 0L ? screenOffSinceMs : now)
+        long idleReadyMs = (screenOffSinceMs > 0L ? screenOffSinceMs : now)
                 + BedtimePresenceReporter.SUPPRESS_AFTER_SEC * 1000L + 5_000L;
+        long windowReportStartMs = window.start() - BedtimePresenceReporter.PRE_WINDOW_GRACE_MS;
+        long targetMs;
+        if (BedtimePresenceReporter.inReportingWindow(window, now)) {
+            targetMs = idleReadyMs;
+        } else if (now < windowReportStartMs && (windowReportStartMs - now) <= 4L * 3600L * 1000L) {
+            // 提前息屏入睡时也必须预约 Doze 穿透闹钟，防止深度休眠冻结上报导致整晚误发 QQ 催睡（R10-04）
+            targetMs = Math.max(windowReportStartMs + 5_000L, idleReadyMs);
+        } else {
+            return;
+        }
         long delayMs = Math.max(5_000L, targetMs - now);
         main.postDelayed(confirmBedtimeIdle, delayMs);
         var alarms = getSystemService(AlarmManager.class);

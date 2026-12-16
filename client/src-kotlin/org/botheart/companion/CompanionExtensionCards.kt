@@ -912,7 +912,7 @@ private fun InlineExtensionCard(
             text = { Text(confirmBtn.confirm.message) },
             confirmButton = {
                 Button(
-                    enabled = controlsEnabled && confirmBtn.enabled,
+                    enabled = !actionBusy && confirmBtn.enabled && (view.reachable || view.state == "offline"),
                     onClick = {
                         pendingConfirm = null
                         scope.launch { trigger(confirmBtn.id, confirmBtn.payload) }

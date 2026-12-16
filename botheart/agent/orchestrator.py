@@ -1441,7 +1441,7 @@ class AgentOrchestrator:
                 'calculate', 'web_search', 'public_fetch', 'github_repository',
                 'github_latest_release', 'github_recent_releases', 'github_monitor_status', 'github_discover',
                 'ysu_schedule', 'list_reminders', 'reminder_history',
-                'self_state', 'task_list', 'task_detail',
+                'self_state', 'task_list', 'task_detail', 'plugin_commands_catalog',
             }:
                 return 'read'
             action = args.get('action')
@@ -1798,19 +1798,32 @@ class AgentOrchestrator:
                     final_reply += '\n已确认的结果：\n' + '\n'.join(f'- {receipt}' for receipt in confirmed_writes[:6])
                     if len(confirmed_writes) > 6:
                         final_reply += f'\n共确认 {len(confirmed_writes)} 项变更。'
+                if on_chunk is not None:
+                    await on_chunk('replace', final_reply)
+                    await on_chunk('commit_tool' if tool_calls_total else 'commit', final_reply)
             except Exception as exc:
                 log.warning('最终总结答复生成失败：%s', type(exc).__name__, exc_info=True)
                 stop_reason = stop_reason or '最终答复生成失败'
-                final_reply = '工具执行已完成，但整理最终答复时接口临时异常，请稍后再试。'
+                final_reply = (
+                    '工具执行已完成，但整理最终答复时接口临时异常，请稍后再试。'
+                    if tool_calls_total
+                    else '生成答复时接口临时异常，请稍后再试。'
+                )
                 if confirmed_writes:
                     final_reply += '\n已确认的结果：\n' + '\n'.join(f'- {receipt}' for receipt in confirmed_writes[:6])
                     if len(confirmed_writes) > 6:
                         final_reply += f'\n共确认 {len(confirmed_writes)} 项变更。'
+                if on_chunk is not None:
+                    await on_chunk('replace', final_reply)
+                    await on_chunk('commit_tool' if tool_calls_total else 'commit', final_reply)
             if turn is not None and stop_reason:
                 turn['tool_stop_reason'] = stop_reason
             # 模型已给出完整自然语言说明时，不再把机械内部提示（如「工具调用没有新进展。」）硬拼到回复末尾
             if stop_reason and not final_reply.strip():
                 final_reply = f'{stop_reason}。'
+                if on_chunk is not None:
+                    await on_chunk('replace', final_reply)
+                    await on_chunk('commit_tool' if tool_calls_total else 'commit', final_reply)
             await feed(final_reply)
         if pending.strip() and on_part is not None:
             flushed.append(pending.strip())
@@ -1999,7 +2012,7 @@ class AgentOrchestrator:
             value = json.loads(text)
         except (ValueError, TypeError):
             value = None
-        if isinstance(value, dict) and value.get("error"):
+        if isinstance(value, dict) and (value.get("error") or value.get("ok") is False):
             return "failed"
         return "succeeded"
 
@@ -2158,6 +2171,7 @@ class AgentOrchestrator:
             req_kwargs = {
                 "reason": approval_reason,
                 "requester_is_owner": await self.plugins._is_owner(msg),
+                "requester_raw_text": msg.raw_text or "",
             }
             if companion_origin is not None:
                 req_kwargs["companion_origin"] = companion_origin
@@ -2834,9 +2848,11 @@ class AgentOrchestrator:
                             channel_type=ChannelType.PRIVATE,
                             channel_id=pairing['account'],
                         )
+                    raw_req_text = str(payload.get('requester_raw_text') or '')
                     requester = ChatMessage(platform=channel.platform, channel=channel,
                                             sender_id=payload['requester_id'],
                                             sender_name=payload.get('requester_name') or '',
+                                            raw_text=raw_req_text,
                                             paired_qq=paired_qq,
                                             companion_device_id=origin_device_id)
                 result = await self.plugins.invoke_tool(

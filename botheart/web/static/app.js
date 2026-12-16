@@ -4967,8 +4967,9 @@ function safeHttpUrl(raw) {
 }
 
 function safeTaskUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
   try {
-    const url = new URL(raw, window.location.origin);
+    const url = new URL(raw.trim());
     return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
   } catch (e) {
     return "";

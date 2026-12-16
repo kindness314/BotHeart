@@ -100,15 +100,17 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
     path = data.get("file") or data.get("path") or ""
     url = data.get("url") or ""
     try:
-        if path and not path.startswith("http"):
-            # 同步 resolve/stat/read 最大 25MB：放线程池并限定 data_dir 边界
+        if path and not path.lower().startswith(("http://", "https://")):
+            # 同步 resolve/stat/read 最大 25MB：放线程池并限定 data_dir 边界；范围外时允许回退尝试 url（R8-10）
             def _read_local() -> bytes | None:
                 p = _is_allowed_local_audio(path)
                 if p is not None and p.is_file() and p.stat().st_size <= _MAX_AUDIO_BYTES:
                     return p.read_bytes()
                 return None
-            return await asyncio.to_thread(_read_local)
-        remote_url = url or (path if path.startswith("http") else "")
+            local_bytes = await asyncio.to_thread(_read_local)
+            if local_bytes is not None:
+                return local_bytes
+        remote_url = url or (path if path.lower().startswith(("http://", "https://")) else "")
         if remote_url:
             get_guardrails().check_open()
             if not await asyncio.to_thread(_is_public_http_url, remote_url):

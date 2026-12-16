@@ -111,7 +111,10 @@ class AgentMeterClient:
                         raise AgentMeterError("AgentMeter 正在初始化扫描或已暂停采集（503）", status_code=503, unavailable=True)
                     if resp.status != 200:
                         raise AgentMeterError(f"AgentMeter 返回异常状态码 HTTP {resp.status}", status_code=resp.status)
-                    data = await resp.json(content_type=None)
+                    try:
+                        data = await resp.json(content_type=None)
+                    except (ValueError, aiohttp.ContentTypeError) as exc:
+                        raise AgentMeterError(f"AgentMeter 返回了非 JSON 响应：{exc}", unavailable=True) from exc
                     if not isinstance(data, dict) or not isinstance(data.get("services"), dict):
                         raise AgentMeterError("AgentMeter 返回数据格式无效")
                     return data

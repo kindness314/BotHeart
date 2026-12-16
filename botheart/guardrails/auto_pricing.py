@@ -239,17 +239,24 @@ class AutoPricingService:
                         "自动报价已刷新: %s（新增/覆盖 %s，保留旧价 %s）",
                         provider, merged.get("refreshed"), merged.get("preserved_previous"),
                     )
+                completed_normally = True
+            except BaseException:
+                completed_normally = False
+                raise
             finally:
                 self.last_report = report
-                # 用开始时的指纹，抓取期间的配置变化会在下一轮被发现并重刷。
+                # 仅在未发生未捕获存储/内部异常时推进指纹；异常中断时退避重试，避免静默跳过 24h（R7-11）。
                 fingerprint = (start_targets, start_rate)
-                failed = any(provider.get('status') == 'failed' for provider in report['providers'].values())
+                failed = (not completed_normally) or any(
+                    provider.get('status') == 'failed' for provider in report['providers'].values()
+                )
                 if failed:
                     prior_delay = self._retry_delay if fingerprint == self._fingerprint_value else 0.0
                     self._retry_delay = min(MAX_FAILED_REFRESH_RETRY_S, max(FAILED_REFRESH_RETRY_S, prior_delay * 2))
                 else:
                     self._retry_delay = 0.0
-                self._fingerprint_value = fingerprint
+                if completed_normally:
+                    self._fingerprint_value = fingerprint
                 self._last_refresh = time.monotonic()
             return report
 

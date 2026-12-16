@@ -76,12 +76,12 @@ class OneBot11Adapter(Adapter):
             log.info("QQ 登录账号: %s (%s)", self._bot_name, self._self_id)
 
     async def reconnect(self) -> None:
-        """按最新配置（ws 地址/token）重建连接：面板保存设置后热生效。"""
+        """按最新配置（ws 地址/token）重建连接：清空旧账号缓存防换号后 _self_id 陈旧（R8-03）。"""
+        self._self_id = ""
+        self._bot_name = ""
         await self.client.close()
         self.client = self._make_client()
         await self.client.start()
-        # 重建后重新拉取登录账号：换号或首次连接未登录时 self_id 需刷新，
-        # 否则 @ 剥离 / is_self / 戳一戳判定全部失效
         profile = await self.get_profile()
         if profile.connected:
             self._self_id = profile.bot_id

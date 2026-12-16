@@ -75,6 +75,7 @@ class ApprovalService:
         reason: str = "",
         requester_is_owner: bool = False,
         companion_origin: dict | None = None,
+        requester_raw_text: str = "",
     ) -> str:
         """为敏感工具调用生成审批单，返回给 LLM 的回执文本。"""
         await self._expire_stale()
@@ -149,6 +150,8 @@ class ApprovalService:
                     f"approval_origin:{aid}",
                     json.dumps(companion_origin, ensure_ascii=False),
                 )
+            if requester_raw_text:
+                await self.db.kv_set(f"approval_raw_text:{aid}", requester_raw_text[:2000])
         notice = {
             "id": aid,
             "tool_name": tool_name,
@@ -241,6 +244,7 @@ class ApprovalService:
                     companion_origin = parsed
             except (TypeError, ValueError):
                 companion_origin = None
+        requester_raw_text = await self.db.kv_get(f"approval_raw_text:{approval_id}") or ""
         await self.bus.emit(
             EVENT_APPROVAL_DECIDED,
             {
@@ -252,6 +256,7 @@ class ApprovalService:
                 "platform": row["platform"],
                 "requester_id": row["requester_id"],
                 "requester_name": row["requester_name"],
+                "requester_raw_text": requester_raw_text,
                 "companion_origin": companion_origin,
             },
         )

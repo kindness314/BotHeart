@@ -116,22 +116,24 @@ class OneBot11Client:
                 log.exception("事件处理失败")
 
     async def call_action(self, action: str, params: dict | None = None) -> dict | None:
-        """调用 OneBot 动作，返回响应 dict；未连接/超时返回 None。"""
+        """调用 OneBot 动作，返回响应 dict；未连接/超时返回 None（单调序号防 Windows 时钟碰撞，finally 清理 _pending，R8-02）。"""
         if not self.connected or self._ws is None:
             return None
-        echo = f"bh_{time.time_ns()}"
+        seq = getattr(self, "_echo_seq", 0) + 1
+        self._echo_seq = seq
+        echo = f"bh_{seq}_{time.time_ns()}"
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[echo] = fut
         try:
             await self._ws.send(json.dumps({"action": action, "params": params or {}, "echo": echo}))
             return await asyncio.wait_for(fut, timeout=10)
         except asyncio.TimeoutError:
-            self._pending.pop(echo, None)
             log.warning("action 超时: %s", action)
             return None
-        except ConnectionClosed:
-            self._pending.pop(echo, None)
+        except (ConnectionClosed, OSError):
             return None
+        finally:
+            self._pending.pop(echo, None)
 
     async def close(self) -> None:
         self._stop = True

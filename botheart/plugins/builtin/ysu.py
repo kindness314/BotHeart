@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -24,7 +25,9 @@ log = get_logger(__name__)
 _reminder_lock = asyncio.Lock()
 _patrol_lock = asyncio.Lock()
 _refresh_task: asyncio.Task | None = None
+_refresh_wake = asyncio.Event()
 _auth_paused: bool = False
+_KV_AUTH_ALERT_DATE = "ysu:auth:alert_date"
 
 _PATROL_INTERVAL_SECONDS = 4 * 3600
 _ECARD_LOW_YUAN = 20.0
@@ -36,12 +39,13 @@ _KV_PATROL_SEEN_GRADES = "ysu:patrol:seen_grades"
 
 
 def resume_auth() -> bool:
-    """伴侣端或交互重新认证成功后解除后台自动同步暂停标记，返回此前是否处于暂停态。"""
+    """伴侣端或交互重新认证成功后解除后台自动同步暂停标记并立即唤醒后台刷新循环（R4-05）。"""
     global _auth_paused
     was_paused = _auth_paused
     if _auth_paused:
         _auth_paused = False
         log.info("燕大 CAS 重新认证成功，已恢复后台自动刷新")
+    _refresh_wake.set()
     return was_paused
 
 _REPLY_LIMIT = 4500
@@ -582,6 +586,30 @@ async def change_agenda_reminders(ctx: PluginContext, msg: ChatMessage) -> str |
     return f'已恢复本学期「{course}」的教务日程提醒。按最新同步课表和线上规则提醒。'
 
 
+async def _notify_cas_expired_once(ctx: PluginContext, channel_key: str) -> None:
+    """CAS 授权失效暂停后台刷新时，每日最多主动提醒主人一次，避免 6 小时后课表提醒静默过期（R4-05）。"""
+    today = datetime.now(local_tz()).date().isoformat()
+    if (await ctx.db.kv_get(_KV_AUTH_ALERT_DATE)) == today:
+        return
+    parts = (channel_key or "").split(":", 2)
+    if len(parts) != 3 or parts[1] != "private":
+        return
+    try:
+        ch = ChatChannel(platform=Platform(parts[0]), channel_type=ChannelType.PRIVATE, channel_id=parts[2])
+    except ValueError:
+        return
+    notice = (
+        "⚠️ 燕大教务 CAS 登录已失效，后台课表自动同步已暂停（超过 6 小时未同步后上课提醒将过期）。\n"
+        "请在伴侣 App 重新验证燕大登录，或完成登录后发送「同步燕大日程」立即恢复。"
+    )
+    try:
+        await ctx.send_text(ch, notice)
+        await ctx.db.kv_set(_KV_AUTH_ALERT_DATE, today)
+    except Exception:
+        with contextlib.suppress(Exception):
+            await record_safe_plugin_event(ctx.db, ch, "ysu", notice)
+
+
 async def _refresh_loop(ctx: PluginContext) -> None:
     global _auth_paused
     consecutive_failures = 0
@@ -590,8 +618,13 @@ async def _refresh_loop(ctx: PluginContext) -> None:
         try:
             channel = settings.ysu_owner_channel
             if _auth_paused:
-                # 已确认 CAS 失效：暂停后台反复刷新，等待用户手动认证或发送「同步燕大日程」恢复。
-                await asyncio.sleep(reminders.REFRESH_SECONDS)
+                # 即使 CAS 暂停，依然尝试运行不依赖 CAS 的寝室电费巡检，并支持 _refresh_wake 秒级唤醒（R4-05）
+                if await _source_allowed(ctx, channel):
+                    with contextlib.suppress(Exception):
+                        await run_campus_patrol(ctx, channel)
+                _refresh_wake.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(_refresh_wake.wait(), timeout=reminders.REFRESH_SECONDS)
                 continue
             if await _source_allowed(ctx, channel):
                 async with _reminder_lock:
@@ -601,6 +634,7 @@ async def _refresh_loop(ctx: PluginContext) -> None:
                             consecutive_failures += 1
                             if result.get('auth_failed'):
                                 log.warning('燕大 CAS 授权已失效，已暂停后台自动刷新（手动重新认证或发送「同步燕大日程」后恢复）')
+                                await _notify_cas_expired_once(ctx, channel)
                             else:
                                 if consecutive_failures == 1:
                                     log.warning('燕大日程未刷新，保留上次快照（将退避重试）')
@@ -612,8 +646,7 @@ async def _refresh_loop(ctx: PluginContext) -> None:
                         if state['rules']:
                             await reminders.apply_snapshot(ctx.scheduler, channel, state, await _snapshot())
                             consecutive_failures = 0
-                if not _auth_paused:
-                    await run_campus_patrol(ctx, channel)
+                await run_campus_patrol(ctx, channel)
         except (ValueError, OSError):
             consecutive_failures += 1
             if consecutive_failures == 1:
@@ -621,7 +654,9 @@ async def _refresh_loop(ctx: PluginContext) -> None:
             sleep_s = min(6 * 3600, reminders.REFRESH_SECONDS * (2 ** min(consecutive_failures - 1, 2)))
         except Exception:
             log.exception('燕大提醒刷新失败')
-        await asyncio.sleep(sleep_s)
+        _refresh_wake.clear()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(_refresh_wake.wait(), timeout=sleep_s)
 
 
 @plugin.setup

@@ -96,9 +96,13 @@ export function mountDeclarativeCard({ container, extId, title, subtitle, panel 
       if (disposed) return;
       if (typeof res?.revision === "number") currentRevision = res.revision;
       panel.toast(res?.message || (res?.ok === false ? "操作未完成" : "操作已执行"), res?.ok === false);
+      acting = false;
+      btnRefresh.disabled = false;
       await refresh(false);
     } catch (e) {
       if (disposed) return;
+      acting = false;
+      btnRefresh.disabled = false;
       if (e?.status === 409) {
         panel.toast("其他终端刚刚更新了状态（409 版本冲突），已自动刷新，请核对后再试", true);
         await refresh(false);

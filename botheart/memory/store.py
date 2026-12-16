@@ -238,19 +238,57 @@ class MemoryStore:
         if not self.vector.available or self.db.in_transaction or limit <= 0:
             return 0
         await self._reset_stale_embedded_on_rebuild(limit)
-        rows = await self.db.query(
-            "SELECT id, person_id, content, source_channel, kind FROM memories WHERE status='active' AND embedded_at=0"
-            " ORDER BY created_at, id LIMIT ?",
-            (min(limit, _VECTOR_WORK_LIMIT),),
-        )
+        poison = getattr(self, "_vector_poison_until", None)
+        if poison is None:
+            poison = {}
+            self._vector_poison_until = poison
+        now = time.time()
+        active_poison = [mid for mid, until in list(poison.items()) if until > now]
+        for mid in list(poison):
+            if poison[mid] <= now:
+                poison.pop(mid, None)
+        cap = min(limit, _VECTOR_WORK_LIMIT)
+        if active_poison:
+            marks = ",".join("?" for _ in active_poison)
+            rows = await self.db.query(
+                f"SELECT id, person_id, content, source_channel, kind FROM memories"
+                f" WHERE status='active' AND embedded_at=0 AND id NOT IN ({marks})"
+                f" ORDER BY created_at, id LIMIT ?",
+                (*active_poison, cap),
+            )
+        else:
+            rows = await self.db.query(
+                "SELECT id, person_id, content, source_channel, kind FROM memories WHERE status='active' AND embedded_at=0"
+                " ORDER BY created_at, id LIMIT ?",
+                (cap,),
+            )
         completed = 0
         for start in range(0, len(rows), _EMBED_BATCH_SIZE):
             batch = rows[start : start + _EMBED_BATCH_SIZE]
             vectors = await self._embed_batch([row["content"] for row in batch])
             if not vectors:
+                # 批处理失败时降级单条隔离毒丸记忆，避免整批 32 条永久饿死（R9-04）
+                for row in batch:
+                    single = await self._embed_batch([row["content"]])
+                    if not single:
+                        poison[row["id"]] = time.time() + 1800.0
+                        continue
+                    ok_n = await self._upsert_pending(
+                        row["id"],
+                        row["person_id"],
+                        row["content"],
+                        single[0],
+                        source_channel=row.get("source_channel") or "",
+                        kind=row.get("kind") or "",
+                    )
+                    if ok_n:
+                        completed += ok_n
+                        poison.pop(row["id"], None)
+                    else:
+                        poison[row["id"]] = time.time() + 600.0
                 continue
             for row, vector in zip(batch, vectors, strict=True):
-                completed += await self._upsert_pending(
+                ok_n = await self._upsert_pending(
                     row["id"],
                     row["person_id"],
                     row["content"],
@@ -258,6 +296,11 @@ class MemoryStore:
                     source_channel=row.get("source_channel") or "",
                     kind=row.get("kind") or "",
                 )
+                if ok_n:
+                    completed += ok_n
+                    poison.pop(row["id"], None)
+                else:
+                    poison[row["id"]] = time.time() + 600.0
         return completed
 
     # ---- 增删改查 ----

@@ -215,7 +215,14 @@ public final class ChatReplyReceiver extends BroadcastReceiver {
         CharSequence raw = results.getCharSequence(KEY_REPLY_TEXT);
         if (raw == null) return;
         String text = ChatSession.textOf(raw.toString());
-        if (text.isEmpty() || text.startsWith("/")) return;
+        if (text.isEmpty()) {
+            notifyState(app, expectedGen, expectedScope, "", "消息不能为空。", true);
+            return;
+        }
+        if (text.startsWith("/")) {
+            notifyState(app, expectedGen, expectedScope, text, "通知栏快捷回复暂不支持 / 指令，请打开 BotHeart 发送。", true);
+            return;
+        }
 
         // #03：不再在 BroadcastReceiver.goAsync() 里执行长网络请求，立即持久化并交由 QuickReplyJobService 发送。
         if (!expectedGen.equals(ChatConnection.activePairingGen(app))) {

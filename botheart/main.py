@@ -254,10 +254,11 @@ class AppContext:
                 log.exception("记忆固化失败")
 
     async def _usage_persist_loop(self) -> None:
-        """每 60s 把 LLM token 用量持久化到 kv 表（崩溃最多丢一分钟用量）。"""
+        """每 60s 把 LLM token 用量持久化到 kv 表（崩溃最多丢一分钟用量）；仅当启动恢复成功才覆写（R9-12）。"""
         while True:
             await asyncio.sleep(60)
-            await self._persist_usage()
+            if self._usage_restored:
+                await self._persist_usage()
 
     async def _persist_usage(self) -> None:
         try:
@@ -730,13 +731,17 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def _security_headers(request, call_next):
-        """面板安全响应头:CSP 抬高度存储型 XSS 利用门槛(纵深防御)。"""
+        """面板安全响应头:CSP 抬高存储型 XSS 利用门槛(纵深防御)；对内嵌同源 /ext-console/* 允许 SAMEORIGIN 渲染（R10-03）。"""
         resp = await call_next(request)
-        resp.headers.setdefault("Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
+        if request.url.path.startswith("/ext-console/"):
+            resp.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'; object-src 'none'; base-uri 'self'")
+            resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        else:
+            resp.headers.setdefault("Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
+            resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-        resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         return resp
     app.router.lifespan_context = lifespan

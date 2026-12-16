@@ -306,32 +306,35 @@ public record ChatConnection(String origin, String token, String identity) {
                 throw new IOException("Unable to save device credential");
             }
             UsageReportRequests.pairingSaved(context, this);
+            BedtimePresenceReporter.clear(context);
             CompanionWidgetProvider.requestUpdate(context);
         }
     }
 
     static ChatConnection load(Context context) throws Exception {
-        var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
-        String encrypted = prefs.getString("token", "");
-        if (encrypted.isEmpty()) return null;
-        try {
-            String origin = validateOrigin(prefs.getString("origin", ""));
-            var secret = key(false);
-            if (secret == null) throw new Corrupt(null);
-            var iv = Base64.decode(prefs.getString("iv", ""), Base64.NO_WRAP);
-            var ciphertext = Base64.decode(encrypted, Base64.NO_WRAP);
-            if (iv.length == 0 || ciphertext.length < 16) throw new Corrupt(null);
-            var cipher = Cipher.getInstance(AES);
-            cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
-            cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
-            String credential = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
-            ensureLegacyPairingGen(context);
-            int separator = credential.indexOf('\n');
-            return separator < 0 ? new ChatConnection(origin, credential)
-                    : new ChatConnection(origin, credential.substring(separator + 1), credential.substring(0, separator));
-        } catch (Exception failure) {
-            if (isPermanent(failure)) throw new Corrupt(failure);
-            throw failure;
+        synchronized (PAIRING_NOTIFY_LOCK) {
+            var prefs = context.getSharedPreferences("chat_device", Context.MODE_PRIVATE);
+            String encrypted = prefs.getString("token", "");
+            if (encrypted.isEmpty()) return null;
+            try {
+                String origin = validateOrigin(prefs.getString("origin", ""));
+                var secret = key(false);
+                if (secret == null) throw new Corrupt(null);
+                var iv = Base64.decode(prefs.getString("iv", ""), Base64.NO_WRAP);
+                var ciphertext = Base64.decode(encrypted, Base64.NO_WRAP);
+                if (iv.length == 0 || ciphertext.length < 16) throw new Corrupt(null);
+                var cipher = Cipher.getInstance(AES);
+                cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
+                cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+                String credential = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+                ensureLegacyPairingGen(context);
+                int separator = credential.indexOf('\n');
+                return separator < 0 ? new ChatConnection(origin, credential)
+                        : new ChatConnection(origin, credential.substring(separator + 1), credential.substring(0, separator));
+            } catch (Exception failure) {
+                if (isPermanent(failure)) throw new Corrupt(failure);
+                throw failure;
+            }
         }
     }
 
@@ -348,6 +351,7 @@ public record ChatConnection(String origin, String token, String identity) {
         synchronized (PAIRING_NOTIFY_LOCK) {
             MailAlertJob.disable(context);
             UsageReportRequests.clear(context);
+            BedtimePresenceReporter.clear(context);
             context.getSharedPreferences("chat_device", Context.MODE_PRIVATE).edit().clear().commit();
             clearPairingDisplayCaches(context);
             try {

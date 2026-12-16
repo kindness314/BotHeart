@@ -1434,7 +1434,7 @@ async def run_http_checkin(
 
 async def run_configured(*, force: bool = False, environ: dict[str, str] | None = None) -> dict[str, Any]:
     env = os.environ if environ is None else environ
-    mode = (env.get('BOTHEART_ANYROUTER_MODE') or 'firefox').strip().lower()
+    mode = (env.get('BOTHEART_ANYROUTER_MODE') or 'cdp').strip().lower()
     site = (env.get('BOTHEART_ANYROUTER_SITE') or DEFAULT_SITE).strip()
     checkin_path = (env.get('BOTHEART_ANYROUTER_CHECKIN_PATH') or DEFAULT_CHECKIN_PATH).strip()
     api_user = (env.get('BOTHEART_ANYROUTER_API_USER') or '').strip()
@@ -1454,7 +1454,7 @@ async def run_configured(*, force: bool = False, environ: dict[str, str] | None 
             force=force,
         )
     if mode == 'cdp':
-        cdp_url = (env.get('BOTHEART_ANYROUTER_CHROME_CDP') or 'http://127.0.0.1:9224').strip()
+        cdp_url = (env.get('BOTHEART_ANYROUTER_CHROME_CDP') or 'http://127.0.0.1:9225').strip()
         username = (env.get('BOTHEART_ANYROUTER_USERNAME') or '').strip()
         password = env.get('BOTHEART_ANYROUTER_PASSWORD') or ''
         return await run_cdp_checkin(

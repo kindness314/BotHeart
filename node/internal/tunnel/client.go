@@ -77,6 +77,7 @@ func (c *Client) Run(ctx context.Context) error {
 			return nil
 		}
 		log.Printf("[node:%s] state=Connecting target=%s", c.cfg.NodeID, c.cfg.HubWSURL)
+		sessStart := time.Now()
 		err := c.runOnce(ctx, dialer)
 		if ctx.Err() != nil {
 			log.Printf("[node:%s] state=Stopped", c.cfg.NodeID)
@@ -84,6 +85,9 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		if err != nil {
 			log.Printf("[node:%s] session ended: %v", c.cfg.NodeID, err)
+		}
+		if time.Since(sessStart) >= 30*time.Second {
+			backoff = time.Second
 		}
 		jitter := time.Duration(rand.Int63n(int64(backoff/2 + 1)))
 		wait := backoff + jitter
@@ -117,6 +121,7 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 		return fmt.Errorf("dial hub: %w", err)
 	}
 	defer conn.Close()
+	conn.SetReadLimit(int64(protocol.MaxResponseBytes) * 2)
 
 	var writeMu sync.Mutex
 	sendJSON := func(v any) error {
@@ -194,11 +199,15 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 		}
 	}()
 
-	// Graceful draining on parent ctx cancel
+	// Wake blocked ReadMessage on either session failure (e.g. heartbeat write error) or parent ctx cancel (R6-04)
 	go func() {
-		<-ctx.Done()
-		log.Printf("[node:%s] state=Draining", c.cfg.NodeID)
-		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		<-sessCtx.Done()
+		if ctx.Err() != nil {
+			log.Printf("[node:%s] state=Draining", c.cfg.NodeID)
+			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		} else {
+			_ = conn.Close()
+		}
 	}()
 
 	for {

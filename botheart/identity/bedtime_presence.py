@@ -129,11 +129,12 @@ async def record_bedtime_presence(
         asleep_cycle = None
         manual_sleep_cycle = None
     elif manual_sleep:
-        # 显式手动「我准备睡了」：仅在当晚睡前周期内生效（P2-07：窗口外不伪造息屏时间戳，避免误触发后续自动抑制）
-        if cycle is not None:
+        # 显式手动「我准备睡了」：放宽至睡前窗口前 90 分钟（如 22:00 起即可报早睡），但白昼窗口外仍不伪造时间戳（R4-04）
+        manual_cycle = cycle or cycle_for_moment(dt, start_min, end_min, grace_before=90)
+        if manual_cycle is not None:
             clean_off_since = ts
-            manual_sleep_cycle = cycle
-            asleep_cycle = cycle
+            manual_sleep_cycle = manual_cycle
+            asleep_cycle = manual_cycle
         else:
             clean_off_since = None
     elif in_use:
