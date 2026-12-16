@@ -98,7 +98,7 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
                     challenge_id, code = data['id'], data['code']
                     if not (re.fullmatch(r'[a-f0-9]{32}', challenge_id) and re.fullmatch(r'[A-Za-z0-9]{1,12}', code)):
                         raise ValueError()
-                except (TypeError, KeyError, ValueError, UnicodeError, RecursionError):
+                except (TypeError, KeyError, ValueError, UnicodeError, RecursionError, LookupError):
                     raise web.HTTPBadRequest() from None
                 result = await login.submit(challenge_id, code)
             return web.json_response(result, headers={'Cache-Control': 'no-store'})

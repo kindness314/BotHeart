@@ -553,3 +553,74 @@ async def test_r5_ysu_relay_rejects_duplicate_content_encoding_and_deep_json():
 def test_r5_desktop_external_url_handles_malformed_url_without_raising():
     assert is_allowed_external_url("http://[::1/") is False
     assert is_allowed_external_url("https://bot.tail.ts.net:99999/") is False
+
+
+@pytest.mark.asyncio
+async def test_r5_record_action_aborts_on_recalled_or_restored_or_trashed_source_and_comm_feedback_rejects_restored(tmp_path):
+    from botheart.agent.communication_feedback import CommunicationFeedback
+    from botheart.schemas.growth import GrowthContext
+
+    db = DB(str(tmp_path / "r5_action_fb.db"))
+    await db.init()
+    try:
+        ck = "qqbot:private:owner1"
+        now = time.time()
+        await db.execute("INSERT INTO persons(id, name, created_at) VALUES(?,?,1)", ("p_owner", "Owner"))
+        await db.execute(
+            "INSERT INTO bindings(person_id, platform, external_id, is_owner) VALUES(?,?,?,1)",
+            ("p_owner", "qqbot", "owner1"),
+        )
+        await db.execute(
+            "INSERT INTO messages(id, channel_key, role, content, sender_id, ts, recalled_at, restored_at) "
+            "VALUES(?,?,?,?,?,?,?,0)",
+            ("m_recalled", ck, "user", "撤回消息", "owner1", now - 20, now - 10),
+        )
+        await db.execute(
+            "INSERT INTO messages(id, channel_key, role, content, sender_id, ts, recalled_at, restored_at) "
+            "VALUES(?,?,?,?,?,?,0,?)",
+            ("m_restored", ck, "user", "恢复查看消息", "owner1", now - 15, now - 5),
+        )
+        await db.execute(
+            "INSERT INTO message_trash(id, channel_key, role, sender_id, platform_msg_id, deleted_at, recalled_at, snapshot) "
+            "VALUES(?,?,?,?,?,?,0,NULL)",
+            ("m_trashed", ck, "user", "owner1", "", now - 3),
+        )
+        await db.execute(
+            "INSERT INTO messages(id, channel_key, role, content, sender_id, ts, recalled_at, restored_at) "
+            "VALUES(?,?,?,?,?,?,0,0)",
+            ("m_live", ck, "user", "有效消息", "owner1", now - 1),
+        )
+
+        store = ExperienceStore(db)
+        gctx = GrowthContext(person_id="p_owner", channel_key=ck)
+        assert await store.record_action(
+            source_key="act:rec", context=gctx, episode_id="", name="search",
+            outcome="succeeded", content="leaked_recalled", source_message_ids=["m_recalled"],
+        ) is None
+        assert await store.record_action(
+            source_key="act:res", context=gctx, episode_id="", name="search",
+            outcome="succeeded", content="leaked_restored", source_message_ids=["m_restored"],
+        ) is None
+        assert await store.record_action(
+            source_key="act:trash", context=gctx, episode_id="", name="search",
+            outcome="succeeded", content="leaked_trashed", source_message_ids=["m_trashed"],
+        ) is None
+        assert await store.visible(gctx) == []
+
+        # Valid live source succeeds and links experience_sources properly
+        ok_exp = await store.record_action(
+            source_key="act:live", context=gctx, episode_id="", name="search",
+            outcome="succeeded", content="ok_live", source_message_ids=["m_live"],
+        )
+        assert ok_exp is not None
+        links = await db.query("SELECT message_id FROM experience_sources WHERE experience_id=?", (ok_exp.id,))
+        assert [r["message_id"] for r in links] == ["m_live"]
+
+        # CommunicationFeedback rejects restored_at > 0
+        fb = CommunicationFeedback(db, llm=SimpleNamespace())
+        src_restored = await fb._source("m_restored")
+        assert await fb._source_problem(src_restored, "p_owner", ck) == "source_restored"
+        src_live = await fb._source("m_live")
+        assert await fb._source_problem(src_live, "p_owner", ck) == ""
+    finally:
+        await db.close()

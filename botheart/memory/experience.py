@@ -251,36 +251,52 @@ class ExperienceStore:
             context.channel_key
         ) else ""
         payload = redact_secrets(f"{name} {content}".strip())[: settings.memory_content_max_chars]
-        created = await self.db.execute_mod(
-            "INSERT OR IGNORE INTO experiences"
-            "(id, source_key, episode_id, actor, person_id, channel_key, content, outcome,"
-            " occurred_at, invalidated_at) VALUES (?,?,?,?,?,?,?,?,?,0)",
-            (
-                uuid.uuid4().hex[:16],
-                source_key,
-                episode_id,
-                ExperienceActor.TOOL.value,
-                person_id,
-                context.channel_key,
-                payload,
-                outcome,
-                occurred_at,
-            ),
-        )
-        row = await self.db.query_one("SELECT * FROM experiences WHERE source_key=?", (source_key,))
-        if row is None:
-            return None
-        if created:
-            for message_id in source_message_ids:
-                if not message_id:
-                    continue
-                # 只关联真实存在的消息：悬空来源关联会让行动证据无法判断有效性
-                # （触发消息未被持久化时，行动本身仍可作为独立证据）
-                await self.db.execute_mod(
-                    "INSERT OR IGNORE INTO experience_sources(experience_id, message_id)"
-                    " SELECT ?, id FROM messages WHERE id=? AND COALESCE(recalled_at, 0)=0 AND COALESCE(restored_at, 0)=0",
-                    (row["id"], message_id),
+        clean_sources = [mid for mid in dict.fromkeys(source_message_ids or []) if mid]
+        async with self.db.transaction():
+            # 若任一来源消息已撤回、已删入回收站或仅作查看恢复，则拒绝写入行动经历（防止产生无来源关联的永久有效幽灵经历）
+            if clean_sources:
+                ph = ",".join("?" for _ in clean_sources)
+                tainted = await self.db.query_one(
+                    f"SELECT 1 FROM messages WHERE id IN ({ph}) "
+                    "AND (COALESCE(recalled_at, 0) > 0 OR COALESCE(restored_at, 0) > 0) LIMIT 1",
+                    tuple(clean_sources),
                 )
+                if tainted is not None:
+                    return None
+                trashed = await self.db.query_one(
+                    f"SELECT 1 FROM message_trash WHERE id IN ({ph}) LIMIT 1",
+                    tuple(clean_sources),
+                )
+                if trashed is not None:
+                    return None
+            created = await self.db.execute_mod(
+                "INSERT OR IGNORE INTO experiences"
+                "(id, source_key, episode_id, actor, person_id, channel_key, content, outcome,"
+                " occurred_at, invalidated_at) VALUES (?,?,?,?,?,?,?,?,?,0)",
+                (
+                    uuid.uuid4().hex[:16],
+                    source_key,
+                    episode_id,
+                    ExperienceActor.TOOL.value,
+                    person_id,
+                    context.channel_key,
+                    payload,
+                    outcome,
+                    occurred_at,
+                ),
+            )
+            row = await self.db.query_one("SELECT * FROM experiences WHERE source_key=?", (source_key,))
+            if row is None:
+                return None
+            if created:
+                for message_id in clean_sources:
+                    # 事务内关联真实存在的有效消息，确保后续撤回/删除可精确级联失效
+                    await self.db.execute_mod(
+                        "INSERT OR IGNORE INTO experience_sources(experience_id, message_id)"
+                        " SELECT ?, id FROM messages WHERE id=?",
+                        (row["id"], message_id),
+                    )
+        if created:
             log.info("行动经历: %s %s（%s）", name, outcome, context.channel_key)
         return experience_from_row(row)
 

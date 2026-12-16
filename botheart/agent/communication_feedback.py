@@ -121,7 +121,7 @@ class CommunicationFeedback:
 
     async def _source(self, message_id: str) -> dict | None:
         return await self.db.query_one(
-            "SELECT id,channel_key,role,sender_id,recalled_at FROM messages WHERE id=?", (message_id,)
+            "SELECT id,channel_key,role,sender_id,recalled_at,restored_at FROM messages WHERE id=?", (message_id,)
         )
 
     async def _source_problem(self, source: dict | None, person_id: str, channel_key: str) -> str:
@@ -131,6 +131,8 @@ class CommunicationFeedback:
             return "source_scope"
         if source["recalled_at"]:
             return "source_recalled"
+        if source.get("restored_at"):
+            return "source_restored"
         if source["sender_id"]:
             binding = await self.db.query_one(
                 "SELECT person_id FROM bindings WHERE platform=? AND external_id=?",
