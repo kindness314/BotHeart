@@ -65,15 +65,18 @@ def _gh_session(timeout_s: float) -> aiohttp.ClientSession:
     )
 
 
-async def _read_bounded_json(resp: aiohttp.ClientResponse) -> Any:
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in resp.content.iter_chunked(65536):
-        total += len(chunk)
-        if total > _MAX_GH_RESPONSE_BYTES:
-            raise ValueError("GitHub 响应体积超出上限")
-        chunks.append(chunk)
-    return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+async def _read_bounded_json(resp: Any) -> Any:
+    content = getattr(resp, "content", None)
+    if content is not None and hasattr(content, "iter_chunked"):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in content.iter_chunked(65536):
+            total += len(chunk)
+            if total > _MAX_GH_RESPONSE_BYTES:
+                raise ValueError("GitHub 响应体积超出上限")
+            chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    return await resp.json()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS github_seen (
@@ -535,12 +538,19 @@ async def _detect_pr_updates(
 
 
 async def _bg_channel_enabled(ctx: PluginContext, channel: ChatChannel) -> bool:
-    """后台主动推送前复核通道私聊约束与全局开关（R9-09）。"""
+    """后台主动推送前复核通道私聊约束、拥有者归属与全局开关（R9-09）。"""
     if channel.channel_type != ChannelType.PRIVATE:
         return False
     db = getattr(ctx, "db", None)
     if db is None:
-        return True
+        return False
+    if channel.platform.value != "console":
+        binding = await db.query_one(
+            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
+            (channel.platform.value, channel.channel_id),
+        )
+        if binding is not None and not binding.get("is_owner"):
+            return False
     val = await db.kv_get(channel.key())
     # 显式关闭（非空且非 "0"）时拒绝后台推送；未登记过开关的测试/旧环境兼容放行
     if val is not None and val != "0":
@@ -1265,7 +1275,7 @@ async def _status_lines(ctx: PluginContext) -> list[str]:
     },
 )
 async def monitor_status(ctx: PluginContext, repo: str = "") -> str:
-    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+    if ctx.msg is None or getattr(ctx.msg, "is_self", False) or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
         return json.dumps({"error": "仅拥有者私聊可查看 GitHub 监控状态。"}, ensure_ascii=False)
     configured = await _active_repos(ctx)
     requested = repo.strip().casefold()
@@ -1273,9 +1283,15 @@ async def monitor_status(ctx: PluginContext, repo: str = "") -> str:
     rows = []
     for item in selected[:30]:
         raw = await ctx.db.kv_get(f"github:last_result:{item}")
+        result: dict[str, Any] | None = None
         if raw:
-            result = json.loads(raw)
-        else:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    result = parsed
+            except ValueError:
+                result = None
+        if result is None:
             last = await ctx.db.kv_get(f"github:last_check:{item}")
             error = await ctx.db.kv_get(f"github:last_error:{item}")
             result = {
@@ -1314,7 +1330,7 @@ async def monitor_status(ctx: PluginContext, repo: str = "") -> str:
     },
 )
 async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> str:
-    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+    if ctx.msg is None or getattr(ctx.msg, "is_self", False) or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
         return json.dumps({"error": "仅拥有者私聊可使用项目推荐雷达。"}, ensure_ascii=False)
     res = await discover_projects(ctx, topic=topic, limit=limit, mark_seen=True)
     return json.dumps(res, ensure_ascii=False)
@@ -1341,7 +1357,7 @@ async def tool_discover(ctx: PluginContext, topic: str = "", limit: int = 3) -> 
 async def tool_github_to_task(
     ctx: PluginContext, repo: str, number: int, priority: str = "normal", note: str = ""
 ) -> str:
-    if ctx.msg is None or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
+    if ctx.msg is None or getattr(ctx.msg, "is_self", False) or ctx.msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(ctx.msg):
         return json.dumps({"error": "仅拥有者私聊可将 GitHub 条目转入任务板。"}, ensure_ascii=False)
     res = await _create_task_from_github(ctx, repo, number, priority=priority, note=note)
     return json.dumps(res, ensure_ascii=False)
@@ -1349,7 +1365,7 @@ async def tool_github_to_task(
 
 @plugin.command("github", aliases=("gh",), description="GitHub 监控状态 / 立即检查 / 同步仓库 / 推荐项目 / 转任务板", permission="owner")
 async def cmd_github(ctx: PluginContext, msg, args: str):
-    if msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
+    if getattr(msg, "is_self", False) or msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
         return "只有主人在私聊中可操作 GitHub 监控"
     raw = (args or "").strip()
     parts = raw.split(None, 1)
@@ -1396,7 +1412,7 @@ async def setup(ctx: PluginContext) -> None:
         await ctx.db.execute_schema(_SCHEMA)
     else:
         await ctx.db.conn.executescript(_SCHEMA)
-    await ctx.db.conn.commit()
+        await ctx.db.conn.commit()
     if _task and not _task.done():
         _task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

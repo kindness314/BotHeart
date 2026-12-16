@@ -94,8 +94,9 @@ async def _decode(directory: Path, request: VideoRequest) -> dict:
                 if os.name == 'posix':
                     os.killpg(process.pid, signal.SIGKILL)
                 elif os.name == 'nt':
-                    # Windows 下杀整棵子进程树，避免 ffmpeg/faster-whisper 孙进程占住临时目录句柄
-                    subprocess.run(
+                    # Windows 下异步杀整棵子进程树，避免阻塞事件循环并防止孙进程占住临时目录句柄
+                    await asyncio.to_thread(
+                        subprocess.run,
                         ['taskkill', '/F', '/T', '/PID', str(process.pid)],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         timeout=5, check=False,
@@ -114,7 +115,12 @@ async def _decode(directory: Path, request: VideoRequest) -> dict:
     result_path = directory / 'result.json'
     if status or not result_path.is_file() or result_path.stat().st_size > 64 * 1024:
         raise ValueError('本地视频处理进程未完成，可能超出资源限制')
-    result = json.loads(result_path.read_text(encoding='utf-8'))
+    try:
+        result = json.loads(result_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError('本地视频处理结果损坏') from exc
+    if not isinstance(result, dict):
+        raise ValueError('本地视频处理结果格式无效')
     if 'error' in result:
         raise ValueError(result['error'])
     return result

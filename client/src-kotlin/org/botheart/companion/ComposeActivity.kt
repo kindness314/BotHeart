@@ -171,12 +171,17 @@ class ComposeActivity : ComponentActivity() {
         MailAlertJob.restore(this)
         UsageReportJob.restore(this)
         UsageReportRequests.restore(this)
+        usageRequestPoll?.cancel()
         usageRequestPoll = lifecycleScope.launch(Dispatchers.IO) {
             var tick = 0
             while (isActive) {
                 UsageReportRequests.poll(applicationContext)
-                if (tick > 0 && destination == Destination.Chat) {
-                    runOnUiThread { session.refreshIfStale(25_000L) }
+                if (tick > 0) {
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing && destination == Destination.Chat) {
+                            session.refreshIfStale(25_000L)
+                        }
+                    }
                 }
                 tick++
                 delay(30_000)
@@ -185,7 +190,7 @@ class ComposeActivity : ComponentActivity() {
         session.refreshIfStale(15_000L)
         FocusService.reconcile(this)
         readPermissions()
-        window.decorView.postDelayed({ readPermissions() }, 350L)
+        window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
     }
 
     override fun onPause() {
@@ -417,7 +422,9 @@ class ComposeActivity : ComponentActivity() {
     }
 
     private fun toggleVoice(attachment: ChatAttachment) {
-        voice.toggle(attachment) { opened -> session.openAttachment(attachment, opened) }
+        voice.toggle(attachment) { opened, onError ->
+            session.openAttachment(attachment, opened, onError)
+        }
     }
 
     private fun openAttachment(attachment: ChatAttachment) {
@@ -425,14 +432,37 @@ class ComposeActivity : ComponentActivity() {
             if (isFinishing || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || destination != Destination.Chat) {
                 return@openAttachment
             }
-            val normalizedMime = attachment.mime().substringBefore(';').trim().lowercase(java.util.Locale.ROOT)
+            val rawMime = attachment.mime().substringBefore(';').trim().lowercase(java.util.Locale.ROOT)
+            val normalizedMime = if (rawMime.matches(Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$"))) rawMime else "application/octet-stream"
             val lowerName = attachment.name().trim().lowercase(java.util.Locale.ROOT)
-            val blockedExts = listOf(".apk", ".apks", ".xapk", ".apkm", ".aab", ".apex", ".html", ".htm", ".xhtml", ".svg")
-            if (normalizedMime == "application/vnd.android.package-archive"
-                || normalizedMime == "text/html"
-                || normalizedMime == "application/xhtml+xml"
-                || normalizedMime == "image/svg+xml"
-                || blockedExts.any { lowerName.endsWith(it) }
+            val safeDisplayName = attachment.name()
+                .replace(Regex("[/\\\\\\u0000-\\u001F\\u007F]+"), "_")
+                .replace("..", "_")
+                .trim()
+                .ifEmpty { file.name }
+                .take(120)
+            val blockedMimes = setOf(
+                "application/vnd.android.package-archive",
+                "text/html",
+                "application/xhtml+xml",
+                "image/svg+xml",
+                "multipart/related",
+                "text/xml",
+                "application/xml",
+                "text/javascript",
+                "application/javascript",
+            )
+            val blockedExts = listOf(
+                ".apk", ".apks", ".xapk", ".apkm", ".aab", ".apex",
+                ".html", ".htm", ".xhtml", ".mhtml", ".mht", ".svg", ".svgz", ".xml", ".js",
+            )
+            val candidateNames = listOf(
+                lowerName,
+                safeDisplayName.lowercase(java.util.Locale.ROOT),
+                file.name.lowercase(java.util.Locale.ROOT),
+            )
+            if (normalizedMime in blockedMimes
+                || candidateNames.any { candidate -> blockedExts.any { candidate.endsWith(it) } }
             ) {
                 attachmentNotice("出于安全限制，暂不支持直接打开该类型附件。")
                 return@openAttachment
@@ -441,15 +471,9 @@ class ComposeActivity : ComponentActivity() {
                 attachmentPreview = attachment to file
                 return@openAttachment
             }
-            val safeDisplayName = attachment.name()
-                .replace(Regex("[/\\\\\\u0000-\\u001F\\u007F]+"), "_")
-                .replace("..", "_")
-                .trim()
-                .ifEmpty { file.name }
-                .take(120)
             try {
                 val uri = FileProvider.getUriForFile(this, "$packageName.chat.files", file, safeDisplayName)
-                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, normalizedMime.ifEmpty { "application/octet-stream" })
+                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, normalizedMime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
             } catch (_: android.content.ActivityNotFoundException) {
                 attachmentNotice("设备没有可打开此附件的应用。")
@@ -515,7 +539,7 @@ class ComposeActivity : ComponentActivity() {
             FocusService.disableKeepAlive(this)
         }
         readPermissions()
-        window.decorView.postDelayed({ readPermissions() }, 350L)
+        window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
     }
 
     private fun openBatteryOptimization() {

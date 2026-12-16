@@ -85,6 +85,18 @@ def _ws_same_origin(ws: WebSocket) -> bool:
     return (parsed.netloc or "").lower() == host
 
 
+def _validate_console_subpath(subpath: str) -> bool:
+    raw = str(subpath or "")
+    if not raw:
+        return True
+    if "\\" in raw or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        return False
+    low = raw.lower()
+    if any(tok in low for tok in ("%2e", "%2f", "%5c", "%00")):
+        return False
+    return not any(seg in (".", "..") for seg in raw.split("/"))
+
+
 async def _parse_optional_json_dict(request: Request) -> dict[str, Any]:
     raw = await request.body()
     if not raw.strip():
@@ -377,7 +389,7 @@ def register_extension_routes(
         spec = reg.resolve_api(ext_id, request.method, subpath)
         if spec is None:
             raise HTTPException(status_code=404, detail="扩展接口不存在")
-        if spec.auth == "owner":
+        if spec.auth != "public":
             admin_tok = _deps_admin_token(deps)
             if not admin_tok or not panel_authorized(request.scope, admin_tok):
                 raise HTTPException(status_code=401, detail="需要管理员认证")
@@ -392,6 +404,8 @@ def register_extension_routes(
     @router.api_route("/ext-console/{ext_id}", methods=["GET"])
     @router.api_route("/ext-console/{ext_id}/{subpath:path}", methods=_METHODS)
     async def proxy_extension_console_http(ext_id: str, request: Request, subpath: str = "") -> Response:
+        if not _validate_console_subpath(subpath):
+            raise HTTPException(status_code=400, detail="非法控制台路径")
         admin_tok = _deps_admin_token(deps)
         if not _console_authorized(request.scope, request.cookies, admin_tok, ext_id):
             raise HTTPException(status_code=401, detail="需要控制台会话认证")
@@ -402,6 +416,9 @@ def register_extension_routes(
 
     @router.websocket("/ext-console/{ext_id}/{subpath:path}")
     async def proxy_extension_console_ws(ext_id: str, subpath: str, ws: WebSocket) -> None:
+        if not _validate_console_subpath(subpath):
+            await ws.close(code=1008)
+            return
         admin_tok = _deps_admin_token(deps)
         if not _ws_same_origin(ws) or not _console_authorized(ws.scope, ws.cookies, admin_tok, ext_id):
             await ws.close(code=1008)

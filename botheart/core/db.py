@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 from collections.abc import Coroutine
 from contextlib import asynccontextmanager, closing
@@ -526,6 +527,11 @@ class DB:
                 await conn.close()
                 raise
             self._conn = conn
+            if os.name != 'nt' and self.path and self.path != ':memory:':
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
         log.info('数据库就绪: %s', self.path)
 
     async def _attach_reading_corpus(self, conn: aiosqlite.Connection) -> None:
@@ -944,10 +950,20 @@ class DB:
 
     async def _publish_snapshot(self, target: Path) -> None:
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != 'nt':
+            try:
+                os.chmod(target.parent, 0o700)
+            except OSError:
+                pass
         with NamedTemporaryFile(dir=target.parent, delete=False) as temp:
             staged = Path(temp.name)
         try:
             await self.copy_snapshot(staged)
+            if os.name != 'nt':
+                try:
+                    os.chmod(staged, 0o600)
+                except OSError:
+                    pass
             staged.replace(target)
         finally:
             staged.unlink(missing_ok=True)
@@ -1036,31 +1052,46 @@ class DB:
         """执行写操作，返回 lastrowid。"""
         async def _op(conn: aiosqlite.Connection, commit: bool) -> int:
             cur = await conn.execute(sql, params)
+            try:
+                lastrowid = cur.lastrowid or 0
+            finally:
+                close = getattr(cur, "close", None)
+                if close is not None:
+                    await close()
             if commit:
                 await conn.commit()
-            return cur.lastrowid or 0
+            return lastrowid
         return await self._run_write(_op)
 
     async def execute_mod(self, sql: str, params: tuple = ()) -> int:
         """执行写操作，返回受影响行数（条件更新判成败用）。"""
         async def _op(conn: aiosqlite.Connection, commit: bool) -> int:
             cur = await conn.execute(sql, params)
+            try:
+                rowcount = cur.rowcount
+            finally:
+                close = getattr(cur, "close", None)
+                if close is not None:
+                    await close()
             if commit:
                 await conn.commit()
-            return cur.rowcount
+            return rowcount
         return await self._run_write(_op)
 
     async def execute_many(self, sql: str, seq: list[tuple]) -> None:
         async def _op(conn: aiosqlite.Connection, commit: bool) -> None:
-            await conn.executemany(sql, seq)
+            cur = await conn.executemany(sql, seq)
+            close = getattr(cur, "close", None)
+            if close is not None:
+                await close()
             if commit:
                 await conn.commit()
         await self._run_write(_op)
 
     async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         conn = self._transaction_connection() or self.conn
-        cur = await conn.execute(sql, params)
-        rows = await cur.fetchall()
+        async with conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
     async def query_one(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:

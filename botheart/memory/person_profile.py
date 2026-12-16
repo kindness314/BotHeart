@@ -95,7 +95,9 @@ class PersonProfile:
         for source in sources:
             if source['source_id'].startswith('message:'):
                 mrow = msg_rows.get(source['id'])
-                messages = [mrow] if mrow is not None else []
+                if mrow is None:
+                    raise ValueError('来源不存在、已撤回或不在本会话可见范围')
+                messages = [mrow]
             else:
                 messages = exp_msg_rows.get(source['id'], [])
             if any(is_plugin_source(message) for message in messages):
@@ -243,11 +245,19 @@ class PersonProfile:
                 raise ValueError('画像版本冲突，请先 get 并携带最新版本 revise')
             id = previous['id'] if previous else uuid.uuid4().hex
             revision = previous['revision'] + 1 if previous else 1
+            created_at = time.time()
             await self.db.execute('INSERT INTO person_profile_versions(id,revision,person_id,channel_key,profile_json,source_ids_json,created_at) '
                                   'VALUES(?,?,?,?,?,?,?)', (id, revision, person_id, channel_key,
-                                  json.dumps(cleaned, ensure_ascii=False), json.dumps(ids, ensure_ascii=False), time.time()))
-            row = await self._latest(person_id, channel_key)
-            return await self._record(row)
+                                  json.dumps(cleaned, ensure_ascii=False), json.dumps(ids, ensure_ascii=False), created_at))
+            return {
+                'id': id,
+                'person_id': person_id,
+                'channel_key': channel_key,
+                'revision': revision,
+                'created_at': created_at,
+                'profile': cleaned,
+                'source_ids': ids,
+            }
 
     async def context(self, person_id: str, channel_key: str) -> str:
         try:
@@ -275,22 +285,106 @@ class PersonProfile:
         )
 
     async def raw_records(self, person_id: str, channel_key: str) -> list[dict]:
-        """最近原话/经历，压缩归档仍可用，撤回失效不可用。"""
+        """最近原话/经历，压缩归档仍可用，撤回失效不可用（批量预取替代 120 次 N+1 查询）。"""
         self._scope(person_id, channel_key)
         rows = await self.db.query(
             "SELECT 'message:'||id AS source_id,ts AS occurred_at FROM messages WHERE channel_key=? AND COALESCE(recalled_at,0)=0 "
             "UNION ALL SELECT 'experience:'||id,occurred_at FROM experiences WHERE channel_key=? AND person_id=? "
             "AND COALESCE(invalidated_at,0)=0 ORDER BY occurred_at DESC,source_id DESC LIMIT 120",
             (channel_key, channel_key, person_id))
+        if not rows:
+            return []
+        try:
+            await self._check_private_owner(person_id, channel_key)
+        except ValueError:
+            return []
+        candidate_ids = [row['source_id'] for row in rows]
+        msg_ids = [sid[8:] for sid in candidate_ids if sid.startswith('message:')]
+        exp_ids = [sid[11:] for sid in candidate_ids if sid.startswith('experience:')]
+        msg_rows: dict[str, dict] = {}
+        if msg_ids:
+            marks = ','.join('?' * len(msg_ids))
+            for r in await self.db.query(
+                f'SELECT id, channel_key, role AS actor, content, ts AS occurred_at, sender_id, plugin_derived '
+                f'FROM messages WHERE id IN ({marks}) AND COALESCE(recalled_at,0)=0',
+                tuple(msg_ids),
+            ):
+                msg_rows[r['id']] = r
+        exp_rows: dict[str, dict] = {}
+        exp_msg_rows: dict[str, list[dict]] = {}
+        if exp_ids:
+            marks = ','.join('?' * len(exp_ids))
+            for r in await self.db.query(
+                f'SELECT id, channel_key, actor, content, outcome, occurred_at, person_id FROM experiences e '
+                f'WHERE id IN ({marks}) AND COALESCE(invalidated_at,0)=0 AND NOT EXISTS '
+                f'(SELECT 1 FROM experience_sources s LEFT JOIN messages m ON m.id=s.message_id '
+                f'WHERE s.experience_id=e.id AND (m.id IS NULL OR COALESCE(m.recalled_at,0)>0))',
+                tuple(exp_ids),
+            ):
+                exp_rows[r['id']] = r
+            for r in await self.db.query(
+                f'SELECT s.experience_id, m.role, m.content, m.plugin_derived FROM experience_sources s '
+                f'JOIN messages m ON m.id=s.message_id WHERE s.experience_id IN ({marks})',
+                tuple(exp_ids),
+            ):
+                exp_msg_rows.setdefault(r['experience_id'], []).append(r)
+        platform = channel_key.split(':', 1)[0]
+        senders = list(dict.fromkeys(
+            str(r.get('sender_id') or '')
+            for r in msg_rows.values()
+            if r.get('actor') in {'user', 'human'}
+        ))
+        sender_bindings: dict[str, str] = {}
+        if senders:
+            marks = ','.join('?' * len(senders))
+            for r in await self.db.query(
+                f'SELECT external_id, person_id FROM bindings WHERE platform=? AND external_id IN ({marks})',
+                (platform, *senders),
+            ):
+                sender_bindings[r['external_id']] = r['person_id']
+        is_group = ':group:' in channel_key
         out = []
-        for row in rows:
-            try:
-                source = (await self._sources(person_id, channel_key, [row['source_id']]))[0]
-            except ValueError:
-                continue
-            # 群聊自己的回复可能针对其他成员，只用这个人的原话。
-            if ':group:' in channel_key and source['actor'] not in {'user', 'human'}:
-                continue
+        for sid in candidate_ids:
+            if sid.startswith('message:'):
+                mid = sid[8:]
+                mrow = msg_rows.get(mid)
+                if mrow is None or mrow['actor'] == 'tool':
+                    continue
+                if is_plugin_source({'role': mrow['actor'], 'content': mrow['content'], 'plugin_derived': mrow['plugin_derived']}):
+                    continue
+                if mrow['actor'] in {'user', 'human'}:
+                    sender = str(mrow.get('sender_id') or '')
+                    owner = sender_bindings.get(sender, f'{platform}:{sender}')
+                    if owner != person_id:
+                        continue
+                elif is_group:
+                    continue
+                source = {
+                    'id': mrow['id'],
+                    'channel_key': mrow['channel_key'],
+                    'actor': mrow['actor'],
+                    'content': mrow['content'],
+                    'occurred_at': mrow['occurred_at'],
+                    'source_id': sid,
+                }
+            else:
+                eid = sid[11:]
+                erow = exp_rows.get(eid)
+                if erow is None or erow.get('person_id') != person_id:
+                    continue
+                if any(is_plugin_source(m) for m in exp_msg_rows.get(eid, [])):
+                    continue
+                if is_group and erow['actor'] not in {'user', 'human'}:
+                    continue
+                source = {
+                    'id': erow['id'],
+                    'channel_key': erow['channel_key'],
+                    'actor': erow['actor'],
+                    'content': erow['content'],
+                    'outcome': erow['outcome'],
+                    'occurred_at': erow['occurred_at'],
+                    'source_id': sid,
+                }
             out.append(source)
             if len(out) == 30:
                 break

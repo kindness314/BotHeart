@@ -163,7 +163,7 @@ class ApprovalService:
             "notified": False,
         }
         await self.bus.emit(EVENT_APPROVAL_REQUESTED, notice)
-        log.info("审批请求 %s: %s %s", aid, tool_name, str(args)[:80])
+        log.info("审批请求 %s: %s (args_bytes=%d)", aid, tool_name, len(args_json))
         delivery = '已通知主人' if notice['notified'] else '主人可在管理面板或私聊 /审批 查看'
         return f"[审批中] 该操作需要主人批准（审批号 {aid}），{delivery}，请等待结果"
 
@@ -175,12 +175,19 @@ class ApprovalService:
         consent_message_ids: list[str] | tuple[str, ...] | None = None,
     ) -> bool:
         """批准/拒绝审批单。action: approve | reject。返回是否成功。"""
+        if action not in ("approve", "reject"):
+            raise ValueError(f"非法审批动作：{action!r}")
         await self._expire_stale()
         status = "approved" if action == "approve" else "rejected"
         # 原子决策:并发批准时只有先把 pending 翻走的那个成功(防同一审批单被执行两次)
         unique_pending = (" AND NOT EXISTS (SELECT 1 FROM approvals WHERE status='pending' AND id<>?)"
                           if only_pending else '')
-        clean_consent = list(dict.fromkeys(mid for mid in (consent_message_ids or ()) if mid))
+        clean_consent: list[str] = []
+        if consent_message_ids is not None:
+            raw_list = list(consent_message_ids)
+            if not raw_list or any(not isinstance(mid, str) or not mid for mid in raw_list):
+                return False
+            clean_consent = list(dict.fromkeys(raw_list))
         async with self.db.transaction():
             # P1-F04：在审批状态落库同一事务内复核批准消息及全部聚合成员仍未撤回，防止语义判定期间撤回仍误批
             if clean_consent:
@@ -260,6 +267,12 @@ class ApprovalService:
                 "companion_origin": companion_origin,
             },
         )
+        # 决策事件分发完成后清理临时 kv 上下文，避免原始对话文本无限留存
+        for temp_key in (f"approval_origin:{approval_id}", f"approval_raw_text:{approval_id}"):
+            try:
+                await self.db.execute("DELETE FROM kv WHERE key=?", (temp_key,))
+            except Exception:
+                pass
 
     async def complete_decision(self, approval_id: str, channel_key: str, text: str, *, blocked: bool = False) -> None:
         changed = await self.db.execute_mod(

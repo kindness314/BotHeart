@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -103,18 +104,18 @@ def read_token() -> str:
 
 
 def backend_ready(timeout: float) -> bool:
-    """等待后端就绪（/api/status 可达即视为已启动；401 等 4xx 也说明服务在运行）。"""
+    """等待后端就绪（/api/status 返回 200/401/403 即视为已启动；禁止跟随重定向）。"""
     import urllib.error
 
     deadline = time.time() + timeout
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _no_redirect_opener()
     while time.time() < deadline:
         try:
             with opener.open(f"{PANEL_URL}/api/status", timeout=2) as resp:
-                if resp.status < 500:
+                if resp.status == 200:
                     return True
         except urllib.error.HTTPError as exc:
-            if exc.code < 500:
+            if exc.code in (401, 403):
                 return True
         except Exception:
             pass
@@ -256,7 +257,20 @@ def verify_remote_hub(api_url: str, *, timeout_s: float = 8.0) -> tuple[bool, st
     """显式启动状态机核验：校验传输可达、中心产品身份与 Bridge 版本兼容（绝不静默降级）。"""
     import urllib.error
 
-    base = api_url.rstrip("/")
+    if __package__:
+        from desktop.panel_proxy import normalize_api_url
+    else:
+        from panel_proxy import normalize_api_url
+
+    try:
+        base = normalize_api_url(api_url)
+    except ValueError as exc:
+        return (
+            False,
+            "invalid_url",
+            "中心地址格式非法",
+            f"目标地址未通过安全校验：{exc}",
+        )
     opener = _no_redirect_opener()
     try:
         with opener.open(base + "/api/panel/meta", timeout=timeout_s) as resp:
@@ -269,7 +283,26 @@ def verify_remote_hub(api_url: str, *, timeout_s: float = 8.0) -> tuple[bool, st
                         "目标中心身份校验未通过",
                         "连接目标未返回合法的 BotHeart 中心标识，已阻断加载。",
                     )
-                min_bridge = int(data.get("bridge_min_version") or 1)
+                raw_min = data.get("bridge_min_version")
+                if raw_min is None:
+                    min_bridge = 1
+                elif isinstance(raw_min, bool):
+                    return (
+                        False,
+                        "identity_mismatch",
+                        "目标中心元数据格式无效",
+                        "中心返回的 bridge_min_version 字段非法，已阻断加载。",
+                    )
+                else:
+                    try:
+                        min_bridge = int(raw_min)
+                    except (TypeError, ValueError):
+                        return (
+                            False,
+                            "identity_mismatch",
+                            "目标中心元数据格式无效",
+                            "中心返回的 bridge_min_version 字段非法，已阻断加载。",
+                        )
                 if min_bridge > DESKTOP_BRIDGE_VERSION:
                     return (
                         False,
@@ -317,12 +350,19 @@ def verify_remote_hub(api_url: str, *, timeout_s: float = 8.0) -> tuple[bool, st
 def is_allowed_external_url(url: str) -> bool:
     """仅放行私有 Tailscale 域名（https://*.ts.net）或本机回环地址，防止滥用系统浏览器打开任意协议/链接。"""
     text = (url or "").strip()
-    if not text or len(text) > 512 or "\\" in text or any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+    if (
+        not text
+        or len(text) > 512
+        or "\\" in text
+        or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in text)
+    ):
         return False
     parts = urllib.parse.urlsplit(text)
     if parts.username or parts.password:
         return False
     host = (parts.hostname or "").lower()
+    if not host or host.startswith(".") or ".." in host:
+        return False
     if parts.scheme == "https" and host.endswith(".ts.net") and len(host) > len(".ts.net"):
         return True
     if parts.scheme in ("http", "https") and host in ("127.0.0.1", "localhost"):

@@ -28,12 +28,17 @@ _BLOCKED_COMMANDS = frozenset({
     "加入开发部", "邮箱",
     "忘了", "forget", "补发提醒", "dream", "梦境", "整理记忆", "任务删除",
 })
-# 按插件限制高副作用/破坏性子命令，允许只读状态查询但禁止免审批触发外部发信或删改
+# 按插件限制高副作用/破坏性子命令：对默认触发外部动作的插件采用严格只读白名单，其余使用黑名单
+_READONLY_SUBCOMMAND_ALLOWLIST: dict[str, frozenset[str]] = {
+    "douyin_watch": frozenset({"check", "health", "自检", "体检"}),
+    "anyrouter_checkin": frozenset({"", "status", "状态"}),
+}
 _BLOCKED_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "tasks": frozenset({"删除", "delete"}),
-    "douyin_watch": frozenset({"renew", "续", "续火", "立即续火", "confirm", "确认", "确认续火", "heal", "自愈", "修复", "recover", "重续"}),
-    "anyrouter_checkin": frozenset({"run", "force", "checkin", "签到", "立即签到", "强制签到", "now"}),
-    "life_plan": frozenset({"登记出门", "添加待办", "简报开启", "简报关闭", "开启简报", "关闭简报", "删除", "取消"}),
+    "life_plan": frozenset({
+        "登记出门", "添加待办", "简报开启", "简报关闭", "开启简报", "关闭简报",
+        "晨报开启", "晨报关闭", "删除", "取消",
+    }),
 }
 
 
@@ -71,8 +76,10 @@ async def plugin_commands_catalog(ctx: PluginContext, query: str = "") -> str:
     if loader is None:
         return json.dumps({"ok": False, "error": "插件系统未就绪"}, ensure_ascii=False)
     msg = getattr(ctx, "msg", None)
-    channel_key = msg.channel.key() if msg is not None else None
-    is_owner = await ctx.is_owner(msg) if msg is not None else False
+    if msg is None or getattr(msg, "is_self", False):
+        return json.dumps({"ok": False, "error": "缺少当前会话上下文"}, ensure_ascii=False)
+    channel_key = msg.channel.key()
+    is_owner = await ctx.is_owner(msg)
     kw = (query or "").strip().lower()
 
     entries: list[dict[str, Any]] = []
@@ -131,7 +138,7 @@ async def plugin_commands_catalog(ctx: PluginContext, query: str = "") -> str:
 async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -> str:
     loader = _loader_from_ctx(ctx)
     msg = getattr(ctx, "msg", None)
-    if loader is None or msg is None:
+    if loader is None or msg is None or getattr(msg, "is_self", False):
         return json.dumps({"ok": False, "error": "缺少插件加载器或当前会话上下文"}, ensure_ascii=False)
 
     raw_cmd = (command or "").strip().lstrip("/")
@@ -145,14 +152,26 @@ async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -
 
     found = loader._find_command(token)
     if found is None:
-        # 若模型误传了插件模块名（如 douyin_watch），直接提示该插件实际注册的命令名，避免盲目重试（R3-03）
+        # 若模型误传了插件模块名（如 douyin_watch），仅提示当前会话有权限调用的命令名（防泄露受限命令）
         mod_plugin = getattr(loader, "_plugins", {}).get(token)
-        if mod_plugin is not None and getattr(mod_plugin, "commands", None):
-            actual = "、".join(f"/{c.name}" for c in mod_plugin.commands[:4])
-            return json.dumps({
-                "ok": False,
-                "error": f"'{token}' 是插件模块名而非命令名，请改用命令：{actual}。",
-            }, ensure_ascii=False)
+        if (
+            mod_plugin is not None
+            and token not in _BLOCKED_PLUGINS
+            and loader.is_allowed(token, msg.channel.key())
+            and getattr(mod_plugin, "commands", None)
+        ):
+            is_owner = await ctx.is_owner(msg)
+            visible_cmds = [
+                c for c in mod_plugin.commands
+                if not _is_bridge_blocked(token, c.name, c.aliases)
+                and (c.permission != "owner" or (is_owner and msg.channel.channel_type == ChannelType.PRIVATE))
+            ]
+            if visible_cmds:
+                actual = "、".join(f"/{c.name}" for c in visible_cmds[:4])
+                return json.dumps({
+                    "ok": False,
+                    "error": f"'{token}' 是插件模块名而非命令名，请改用命令：{actual}。",
+                }, ensure_ascii=False)
         return json.dumps({
             "ok": False,
             "error": f"未找到命令 /{token}，请先调用 plugin_commands_catalog 查看可用命令名。",
@@ -164,15 +183,20 @@ async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -
             "ok": False,
             "error": f"安全限制：命令 /{cmd.name} 涉及审批、配对、私密邮箱或高危变更，禁止代理执行。",
         }, ensure_ascii=False)
+    effective_args = f"{_prefix} {merged_args}".strip() if _prefix else merged_args
+    first_sub = effective_args.split(None, 1)[0].lower() if effective_args else ""
+    allowed_subs = _READONLY_SUBCOMMAND_ALLOWLIST.get(plugin_name)
+    if allowed_subs is not None and first_sub not in allowed_subs:
+        return json.dumps({
+            "ok": False,
+            "error": f"安全限制：命令 /{cmd.name} 仅允许免审批代理只读子命令，触发外部续火/签到/变更请由本人手动执行。",
+        }, ensure_ascii=False)
     blocked_subs = _BLOCKED_SUBCOMMANDS.get(plugin_name)
-    if blocked_subs:
-        effective_args = f"{_prefix} {merged_args}".strip() if _prefix else merged_args
-        first_sub = effective_args.split(None, 1)[0].lower() if effective_args else ""
-        if first_sub in blocked_subs:
-            return json.dumps({
-                "ok": False,
-                "error": f"安全限制：命令 /{cmd.name} {first_sub} 涉及外部发信或破坏性变更，必须由本人手动触发。",
-            }, ensure_ascii=False)
+    if blocked_subs and first_sub in blocked_subs:
+        return json.dumps({
+            "ok": False,
+            "error": f"安全限制：命令 /{cmd.name} {first_sub} 涉及外部发信或破坏性变更，必须由本人手动触发。",
+        }, ensure_ascii=False)
     # 校验插件来源层级，防止借免审批桥接绕过外部插件/非拥有者私聊用户插件审批（R7-04）；source 缺失时默认拒绝（fail-closed）
     source = getattr(loader, "_paths", {}).get(plugin_name)
     if source is None:

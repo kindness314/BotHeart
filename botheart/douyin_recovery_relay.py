@@ -125,10 +125,11 @@ def prepare_unix_socket(socket_path: str | Path) -> Path:
 
 
 async def start_unix_site(app: web.Application, socket_path: str | Path) -> tuple[web.AppRunner, Path]:
-    """Start an aiohttp UnixSite bound to a 0600 private socket."""
+    """Start an aiohttp UnixSite bound to a 0600 private socket (narrow umask around bind to prevent TOCTOU)."""
     path = prepare_unix_socket(socket_path)
     runner = web.AppRunner(app, access_log=None, keepalive_timeout=5)
     await runner.setup()
+    old_umask = os.umask(0o077) if hasattr(os, 'umask') else None
     try:
         site = web.UnixSite(runner, str(path))
         await site.start()
@@ -137,6 +138,9 @@ async def start_unix_site(app: web.Application, socket_path: str | Path) -> tupl
     except BaseException:
         await runner.cleanup()
         raise
+    finally:
+        if old_umask is not None:
+            os.umask(old_umask)
     return runner, path
 
 
@@ -179,6 +183,7 @@ def build_configured_app(environ: dict[str, str] | None = None) -> web.Applicati
     else:
         conv_id = env.get('BOTHEART_DOUYIN_STREAK_CONV_ID', '').strip()
         owner_uid = env.get('BOTHEART_DOUYIN_STREAK_OWNER_UID', '').strip()
+        owner_sec_uid = env.get('BOTHEART_DOUYIN_STREAK_OWNER_SEC_UID', '').strip()
         peer_sec_uid = env.get('BOTHEART_DOUYIN_STREAK_PEER_SEC_UID', '').strip()
         display_title = env.get('BOTHEART_DOUYIN_STREAK_TITLE', '').strip()
         if conv_id or owner_uid or peer_sec_uid or display_title:
@@ -189,6 +194,7 @@ def build_configured_app(environ: dict[str, str] | None = None) -> web.Applicati
                 StreakTargetConfig(
                     conv_id=conv_id,
                     owner_uid=owner_uid,
+                    owner_sec_uid=owner_sec_uid,
                     peer_sec_uid=peer_sec_uid,
                     display_title=display_title,
                     state_file=state_file,
@@ -210,6 +216,8 @@ async def _run_local_precheck(op: str = 'heal_reload') -> int:
     timeout = aiohttp.ClientTimeout(total=30)
     if loopback_port:
         port = int(loopback_port)
+        if not (1024 <= port <= 65535):
+            raise ValueError(f'Invalid loopback port: {port}')
         url = f'http://127.0.0.1:{port}/douyin/streak'
         connector = None
     else:
@@ -221,7 +229,8 @@ async def _run_local_precheck(op: str = 'heal_reload') -> int:
         auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(),
     ) as session:
         async with session.post(url, json={'op': op}, allow_redirects=False, headers=headers) as resp:
-            body = await resp.text()
+            raw = await resp.content.read(16 * 1024)
+            body = raw.decode('utf-8', errors='replace')
             if resp.status != 200:
                 _log.error('douyin precheck HTTP %s: %s', resp.status, body[:200])
                 return 1

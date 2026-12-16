@@ -150,22 +150,38 @@ def _attachment_url(raw: str) -> URL | None:
 
 class _PublicResolver(aiohttp.ThreadedResolver):
     async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET):
+        import os
+
         answers = await super().resolve(host, port, family)
+        denied = os.environ.get('SANDBOX_DENY_IPV4', '').strip()
+        networks = [ipaddress.IPv4Network(item.strip(), strict=False) for item in denied.split(',') if item.strip()] if denied else []
+        nat64_wk = ipaddress.IPv6Network('64:ff9b::/96')
+        nat64_local = ipaddress.IPv6Network('64:ff9b:1::/48')
         for answer in answers:
             address = ipaddress.ip_address(answer['host'])
-            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-                address = address.ipv4_mapped
-            if not address.is_global or address.is_multicast or address.is_reserved:
+            if isinstance(address, ipaddress.IPv6Address):
+                if address.scope_id is not None or address.sixtofour or address.teredo or address in nat64_wk or address in nat64_local:
+                    raise OSError('QQ 附件地址未解析到公网')
+                if address.ipv4_mapped:
+                    address = address.ipv4_mapped
+            if (
+                not address.is_global
+                or address.is_multicast
+                or address.is_reserved
+                or address.is_unspecified
+                or any(address in net for net in networks)
+            ):
                 raise OSError('QQ 附件地址未解析到公网')
         return answers
 
 
 async def _download(url: URL, mime: str, declared_size: int | None) -> bytes | None:
     try:
-        connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False)
+        connector = aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, force_close=True)
         timeout = aiohttp.ClientTimeout(total=8, connect=3, sock_read=4)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=False,
-                                         auto_decompress=False, headers={'Accept-Encoding': 'identity'}) as session:
+                                         auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(),
+                                         headers={'Accept-Encoding': 'identity'}) as session:
             async with session.get(url, allow_redirects=False) as response:
                 if (response.status != 200 or response.headers.get('Content-Encoding', 'identity').lower() != 'identity'
                         or response.content_type != mime):
@@ -245,7 +261,12 @@ async def _vision(data: bytes, mime: str) -> str:
     if not model or not key:
         return ''
     image_url = f'data:{mime};base64,{base64.b64encode(data).decode("ascii")}'
-    kwargs = {'extra_body': {'thinking': {'type': 'disabled'}}} if 'deepseek' in model.lower() else {}
+    host = (urlsplit(base).hostname or '').lower()
+    kwargs = (
+        {'extra_body': {'thinking': {'type': 'disabled'}}}
+        if 'deepseek' in model.lower() and host in LLMClient._THINKING_OFF_HOSTS
+        else {}
+    )
     async with AsyncOpenAI(base_url=base, api_key=key, max_retries=0) as client:
         async with get_guardrails().request(base, model, 'vision') as call:
             result = await client.chat.completions.create(
@@ -255,6 +276,8 @@ async def _vision(data: bytes, mime: str) -> str:
                 ]}], max_tokens=800, temperature=0, timeout=settings.llm_timeout_s, **kwargs,
             )
             call.record_usage(result.usage)
+    if not result.choices:
+        return ''
     choice = result.choices[0]
     return (choice.message.content or '').strip() if choice.finish_reason == 'stop' else ''
 
@@ -274,18 +297,28 @@ class ImageService:
         if len(attachments) != 1:
             return ImageAssessment(reason='请在当前消息附一张图片')
         attachment = attachments[0]
-        mime = attachment.get('content_type', '').strip().lower()
-        url = _attachment_url(attachment.get('url', ''))
+        mime = str(attachment.get('content_type') or '').strip().lower()
+        raw_url = attachment.get('url') if isinstance(attachment.get('url'), str) else ''
+        url = _attachment_url(raw_url)
         if mime not in _FORMATS or url is None:
             return ImageAssessment(reason='图片来源或类型不受支持')
         size_value = attachment.get('size')
-        if size_value is not None and (not re.fullmatch(r'[0-9]{1,8}', size_value)
-                                       or not 0 < int(size_value) <= _MAX_BYTES):
-            return ImageAssessment(reason='图片大小无效或超限')
+        declared_size: int | None = None
+        if size_value is not None:
+            if isinstance(size_value, bool):
+                return ImageAssessment(reason='图片大小无效或超限')
+            if isinstance(size_value, int):
+                declared_size = size_value
+            elif isinstance(size_value, str) and re.fullmatch(r'[0-9]{1,8}', size_value):
+                declared_size = int(size_value)
+            else:
+                return ImageAssessment(reason='图片大小无效或超限')
+            if not 0 < declared_size <= _MAX_BYTES:
+                return ImageAssessment(reason='图片大小无效或超限')
         async with self._ingest:
             if allowed is not None and not await allowed():
                 return ImageAssessment(reason='当前会话收藏授权已失效')
-            data = await _download(url, mime, int(size_value) if size_value is not None else None)
+            data = await _download(url, mime, declared_size)
             if not data:
                 return ImageAssessment(reason='图片读取失败、损坏或超限')
             return await self.assess_bytes(data, mime, explicit=explicit, collect=collect, allowed=allowed)

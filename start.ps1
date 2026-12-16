@@ -20,13 +20,20 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 }
 Write-Host "[1/5] Docker 已就绪"
 
-# 2. 准备 .env
+# 2. 准备 .env（同时确保 docker/.env 为文件而非目录）
 if (-not (Test-Path ".env")) {
     Write-Host "[提示] 未找到 .env，正在从 .env.example 创建……" -ForegroundColor Yellow
     Copy-Item ".env.example" ".env"
     Write-Host "[提示] 已创建 .env。API Key 可在面板「设置」页填写（不填则进入演示模式）。" -ForegroundColor Yellow
 } else {
     Write-Host "[2/5] .env 已存在"
+}
+if (Test-Path "docker\.env" -PathType Container) {
+    Write-Host "[错误] docker\.env 是目录而非文件，请删除后重试。" -ForegroundColor Red
+    Read-Host "按回车退出"
+    exit 1
+} elseif (-not (Test-Path "docker\.env" -PathType Leaf)) {
+    New-Item -ItemType File -Path "docker\.env" -Force | Out-Null
 }
 
 # 3. 构建并启动容器
@@ -58,8 +65,12 @@ for ($i = 0; $i -lt 90; $i++) {
         if ($code -eq 200) { $ready = $true; break }
     } catch [System.Net.WebException] {
         if ($_.Exception.Response) {
-            $code = [int]$_.Exception.Response.StatusCode
-            if ($code -eq 401 -or $code -eq 403) { $ready = $true; break }
+            try {
+                $code = [int]$_.Exception.Response.StatusCode
+                if ($code -eq 401 -or $code -eq 403) { $ready = $true; break }
+            } finally {
+                $_.Exception.Response.Close()
+            }
         }
     } catch { }
 }

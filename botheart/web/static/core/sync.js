@@ -82,7 +82,6 @@ export function createSyncClient({ getToken, onEvent, onState }) {
         return;
       }
 
-      backoffMs = 1000;
       setState("connected");
 
       const reader = resp.body.getReader();
@@ -105,7 +104,9 @@ export function createSyncClient({ getToken, onEvent, onState }) {
               const evType = eventName;
               dataLines = [];
               eventName = "message";
-              if (evType === "resource.changed") {
+              if (evType === "ready") {
+                backoffMs = 1000;
+              } else if (evType === "resource.changed") {
                 try {
                   const parsed = JSON.parse(raw);
                   if (parsed && typeof onEvent === "function") onEvent(parsed);

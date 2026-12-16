@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -239,7 +240,7 @@ def _assess(code: str, entry: dict, snapshot: Snapshot | None, account: Account,
             return f"已发现同一线程邮件 {entry['reply']}", False
     if not snapshot.complete:
         return '本次未能完整取得范围内的邮件头，未判定回复状态。', False
-    if snapshot.count > RECENT_WINDOW and snapshot.messages[-1].reference.uid > entry['checked_through']:
+    if snapshot.count > RECENT_WINDOW and snapshot.messages and snapshot.messages[-1].reference.uid > entry['checked_through']:
         return '两次检查之间有邮件超出扫描范围，请重新登记以继续跟进。', False
     if snapshot.messages:
         entry['checked_through'] = max(entry['checked_through'], snapshot.messages[0].reference.uid)
@@ -316,6 +317,11 @@ async def _refresh_loop(ctx: PluginContext) -> None:
 @plugin.setup
 async def _setup(ctx: PluginContext) -> None:
     global _refresh_task
+    if _refresh_task is not None and not _refresh_task.done():
+        _refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _refresh_task
+        _refresh_task = None
     if ctx.scheduler is None or ctx.db is None or not _configured_channel():
         return
     ctx.scheduler.source_permissions[_ORIGIN] = lambda channel: _may_deliver(ctx, channel)

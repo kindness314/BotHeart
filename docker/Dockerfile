@@ -87,6 +87,7 @@ ENV TZ=Asia/Shanghai \
     BOTHEART_NAPCAT_WS_URL=ws://127.0.0.1:3001 \
     BOTHEART_QDRANT_URL=http://127.0.0.1:6333 \
     FASTEMBED_CACHE_PATH=/app/data/fastembed_cache \
+    QDRANT__SERVICE__HOST=127.0.0.1 \
     QDRANT__STORAGE__STORAGE_PATH=/app/data/qdrant/storage
 EXPOSE 8080
 ENTRYPOINT ["/bin/bash", "/app/docker/entrypoint.sh"]

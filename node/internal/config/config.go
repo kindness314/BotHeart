@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/kindness314/BotHeart/node/internal/protocol"
 )
+
+var hostHeaderRe = regexp.MustCompile(`^[A-Za-z0-9._-]+(?::[0-9]{1,5})?$`)
 
 type AuthConfig struct {
 	Type      string `json:"type"`       // "bearer" | "none"
@@ -101,6 +104,10 @@ func (c *NodeConfig) Validate() error {
 			return fmt.Errorf("service %q: invalid upstream %q", sid, svc.Upstream)
 		}
 		svc.Upstream = strings.TrimRight(strings.TrimSpace(svc.Upstream), "/")
+		svc.HostHeader = strings.TrimSpace(svc.HostHeader)
+		if svc.HostHeader != "" && !hostHeaderRe.MatchString(svc.HostHeader) {
+			return fmt.Errorf("service %q: invalid host_header %q", sid, svc.HostHeader)
+		}
 		svc.HealthPath = strings.TrimSpace(svc.HealthPath)
 		if svc.HealthPath != "" {
 			if err := protocol.ValidateServicePath(svc.HealthPath); err != nil {
@@ -128,8 +135,21 @@ func (c *NodeConfig) Validate() error {
 				return fmt.Errorf("service %q route %q: invalid method %q", sid, r.ID, r.Method)
 			}
 			r.Path = strings.TrimSpace(r.Path)
-			if r.Path == "" || !strings.HasPrefix(r.Path, "/") || strings.Contains(r.Path, "..") {
+			if r.Path == "" {
 				return fmt.Errorf("service %q route %q: invalid path %q", sid, r.ID, r.Path)
+			}
+			checkPath := r.Path
+			if strings.HasSuffix(checkPath, "/*") {
+				checkPath = strings.TrimSuffix(checkPath, "/*")
+				if checkPath == "" {
+					checkPath = "/"
+				}
+			}
+			if strings.Contains(checkPath, "*") {
+				return fmt.Errorf("service %q route %q: wildcard only allowed as trailing /* in %q", sid, r.ID, r.Path)
+			}
+			if err := protocol.ValidateServicePath(checkPath); err != nil {
+				return fmt.Errorf("service %q route %q: invalid path %q: %w", sid, r.ID, r.Path, err)
 			}
 			if r.Semantics == "" {
 				if r.Method == "GET" || r.Method == "HEAD" {
@@ -160,6 +180,9 @@ func (c *NodeConfig) ResolveNodeToken() (string, error) {
 	tok := strings.TrimSpace(os.Getenv(c.TokenEnv))
 	if tok == "" {
 		return "", fmt.Errorf("environment variable %s is empty", c.TokenEnv)
+	}
+	if strings.ContainsAny(tok, "\r\n") {
+		return "", fmt.Errorf("environment variable %s contains invalid control characters", c.TokenEnv)
 	}
 	return tok, nil
 }

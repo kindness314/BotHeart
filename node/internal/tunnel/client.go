@@ -143,6 +143,34 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 		return conn.WriteMessage(websocket.PingMessage, nil)
 	}
 
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		sessCancel()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}()
+
+	// Wake blocked ReadMessage on either session failure (e.g. heartbeat write error) or parent ctx cancel (R6-04)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-sessCtx.Done()
+		if ctx.Err() != nil {
+			log.Printf("[node:%s] state=Draining", c.cfg.NodeID)
+			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		} else {
+			_ = conn.Close()
+		}
+	}()
+
 	// 1. Handshake: hello -> welcome
 	hello := protocol.HelloMessage{
 		V:            protocol.Version,
@@ -191,12 +219,11 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 	}
 	workerSem := make(chan struct{}, maxWorkers)
 
-	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
-
+	type inflightEntry struct {
+		cancel context.CancelFunc
+	}
 	var inflightMu sync.Mutex
-	inflight := make(map[string]context.CancelFunc)
-	var wg sync.WaitGroup
+	inflight := make(map[string]*inflightEntry)
 
 	// Application heartbeat + WS Ping loop
 	wg.Add(1)
@@ -228,19 +255,6 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 		}
 	}()
 
-	// Wake blocked ReadMessage on either session failure (e.g. heartbeat write error) or parent ctx cancel (R6-04)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-sessCtx.Done()
-		if ctx.Err() != nil {
-			log.Printf("[node:%s] state=Draining", c.cfg.NodeID)
-			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		} else {
-			_ = conn.Close()
-		}
-	}()
-
 	for {
 		_, msgBytes, err := conn.ReadMessage()
 		if err != nil {
@@ -255,8 +269,8 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 		switch env.Type {
 		case "cancel":
 			inflightMu.Lock()
-			if cancelFn, ok := inflight[env.RequestID]; ok {
-				cancelFn()
+			if entry, ok := inflight[env.RequestID]; ok {
+				entry.cancel()
 			}
 			inflightMu.Unlock()
 		case "http_request":
@@ -267,51 +281,52 @@ func (c *Client) runOnce(ctx context.Context, dialer *websocket.Dialer) error {
 			select {
 			case workerSem <- struct{}{}:
 			default:
-				_ = sendJSON(&protocol.ErrorMessage{
+				if err := sendJSON(&protocol.ErrorMessage{
 					V:         protocol.Version,
 					Type:      "error",
 					RequestID: req.RequestID,
 					Code:      "OVERLOADED",
 					Message:   "node worker pool saturated",
-				})
+				}); err != nil {
+					sessCancel()
+					return err
+				}
 				continue
 			}
 			reqCtx, reqCancel := context.WithCancel(sessCtx)
+			entry := &inflightEntry{cancel: reqCancel}
 			inflightMu.Lock()
-			if prevCancel, exists := inflight[req.RequestID]; exists {
-				prevCancel()
+			if prev, exists := inflight[req.RequestID]; exists {
+				prev.cancel()
 			}
-			inflight[req.RequestID] = reqCancel
+			inflight[req.RequestID] = entry
 			inflightMu.Unlock()
 
 			wg.Add(1)
-			go func(r protocol.HttpRequestMessage, cancelFn context.CancelFunc) {
+			go func(r protocol.HttpRequestMessage, ent *inflightEntry, maxRespBytes int) {
 				defer wg.Done()
 				defer func() { <-workerSem }()
 				defer func() {
-					cancelFn()
+					ent.cancel()
 					inflightMu.Lock()
-					delete(inflight, r.RequestID)
+					if inflight[r.RequestID] == ent {
+						delete(inflight, r.RequestID)
+					}
 					inflightMu.Unlock()
 				}()
-				respMsg, errMsg := c.exec.Execute(reqCtx, r)
+				respMsg, errMsg := c.exec.Execute(reqCtx, r, maxRespBytes)
 				if errMsg != nil {
-					_ = sendJSON(errMsg)
+					if err := sendJSON(errMsg); err != nil {
+						sessCancel()
+					}
 				} else if respMsg != nil {
-					_ = sendJSON(respMsg)
+					if err := sendJSON(respMsg); err != nil {
+						sessCancel()
+					}
 				}
-			}(req, reqCancel)
+			}(req, entry, welcome.Limits.MaxResponseBytes)
 		}
 	}
 
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-	}
 	return nil
 }

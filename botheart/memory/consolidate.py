@@ -227,10 +227,11 @@ def generation_fingerprint(llm: Any, prompt: str, model: str | None = None) -> s
 
 
 async def claim_generation(
-    db: DB, llm: Any, kind: str, scope: str, prompt: str, model: str | None = None
+    db: DB, llm: Any, kind: str, scope: str, prompt: str, model: str | None = None,
+    *, fingerprint: str | None = None,
 ) -> bool:
     """Claim a new generation or reclaim one explicitly released after a transient failure."""
-    fingerprint = generation_fingerprint(llm, prompt, model)
+    fingerprint = fingerprint or generation_fingerprint(llm, prompt, model)
     now = time.time()
     if await db.execute_mod(
         "INSERT OR IGNORE INTO memory_generation_attempts(kind,scope,fingerprint,attempted_at)"
@@ -590,9 +591,9 @@ class MemoryConsolidator:
     def _generation_fingerprint(self, prompt: str) -> str:
         return generation_fingerprint(self.llm, prompt)
 
-    async def _claim_generation(self, kind: str, scope: str, prompt: str) -> bool:
+    async def _claim_generation(self, kind: str, scope: str, prompt: str, *, fingerprint: str | None = None) -> bool:
         # 请求前原子登记：崩溃、无效输出和供应商异常都不能无限重付同一输入。
-        return await claim_generation(self.db, self.llm, kind, scope, prompt)
+        return await claim_generation(self.db, self.llm, kind, scope, prompt, fingerprint=fingerprint)
 
     @staticmethod
     def _is_transient_llm_error(exc: Exception) -> bool:
@@ -722,11 +723,11 @@ class MemoryConsolidator:
 
         if not included_user_ids:
             return [], overflow_ids
-        if not await self._claim_generation("summary", scope, prompt):
+        fingerprint = self._generation_fingerprint(prompt)
+        if not await self._claim_generation("summary", scope, prompt, fingerprint=fingerprint):
             # 该分段已尝试过且耗尽/终止：推进分段游标避免永久卡死剩余内容与 500 条候选窗（R4-12）
             await _advance_chunk_cursor()
             return [], overflow_ids
-        fingerprint = self._generation_fingerprint(prompt)
         try:
             raw = await self.llm.chat(
                 [{"role": "user", "content": prompt}],
@@ -734,6 +735,7 @@ class MemoryConsolidator:
                 temperature=settings.llm_temperature,
             )
         except GuardrailBlocked:
+            await release_generation(self.db, "summary", scope, fingerprint)
             raise
         except Exception as exc:
             # 瞬态超时/网络/429/5xx 故障释放指纹并保留未固化状态，允许下一轮重试
@@ -857,9 +859,9 @@ class MemoryConsolidator:
                     input_evidence = json.dumps(records, ensure_ascii=False)
                     if previous:
                         present = {record["source_id"] for record in records}
-                        for source_id in previous["source_ids"]:
-                            if source_id not in present:
-                                records.extend(await service._sources(pid, channel, [source_id]))
+                        missing = [source_id for source_id in previous["source_ids"] if source_id not in present]
+                        if missing:
+                            records.extend(await service._sources(pid, channel, missing))
                     evidence = json.dumps(records, ensure_ascii=False)
                     prompt = _PROFILE_PROMPT.format(name=person["name"], channel=channel,
                         previous=json.dumps(previous["profile"] if previous else {}, ensure_ascii=False), records=evidence,
@@ -890,7 +892,7 @@ class MemoryConsolidator:
                         updated += 1
                         continue
                     scope_key = f"{pid}|{channel}"
-                    if not await self._claim_generation("self_profile", scope_key, _PROFILE_PROMPT + input_evidence):
+                    if not await self._claim_generation("self_profile", scope_key, _PROFILE_PROMPT + input_evidence, fingerprint=fingerprint):
                         continue
                     try:
                         profile_kwargs = {

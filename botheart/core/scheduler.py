@@ -153,6 +153,7 @@ class SchedulerService:
 
     async def add_daily(self, channel_key: str, time_of_day: str, content: str, created_by: str) -> str:
         """登记每日提醒（time_of_day 格式 HH:MM），返回任务 id。"""
+        time_of_day = _clock(time_of_day)
         task_id = uuid.uuid4().hex[:8]
         await self.db.execute(
             "INSERT INTO scheduled_tasks(id, channel_key, kind, time_of_day, content, created_by, created_at)"
@@ -189,6 +190,7 @@ class SchedulerService:
             if row is None:
                 return None
             _require_manual_reminder(row)
+            _observe_creator(row, 'update', actor)
             kind = row["kind"]
             at, hhmm, days, end = row["run_at"], row["time_of_day"], row["weekdays"], row["until_date"]
             recurring_change = any(value is not None for value in (clock, weekdays, until))
@@ -221,7 +223,6 @@ class SchedulerService:
                 "UPDATE scheduled_tasks SET kind=?,run_at=?,time_of_day=?,weekdays=?,until_date=?,content=? WHERE id=?",
                 (kind, at, hhmm, days, end, content, task_id),
             )
-            _observe_creator(row, 'update', actor)
             row.update(kind=kind, run_at=at, time_of_day=hhmm, weekdays=days, until_date=end, content=content)
             row["next_at"] = _pending_at(row, now)
             return row
@@ -234,14 +235,16 @@ class SchedulerService:
             if row is None:
                 return None
             _require_manual_reminder(row)
+            _observe_creator(row, 'skip_next', actor)
             if row["kind"] == "once":
                 raise ValueError("一次性提醒请用取消；跳过适用于循环提醒")
             at = _pending_at(row, now)
+            if at is None:
+                raise ValueError("当前提醒没有待触发的下一次发生时间")
             day = from_ts(at).date().isoformat()
             following = _next_at(row["time_of_day"], row["weekdays"] or _EVERY_DAY,
                                  row["until_date"], now, day)
             await self._record_occurrence(row, at, now, "skipped", following)
-            _observe_creator(row, 'skip_next', actor)
             return at, following
 
     async def delivery_history(self, channel_key: str, start: float, end: float) -> list[dict]:
@@ -299,11 +302,10 @@ class SchedulerService:
             _require_manual_reminder(row)
             if task_id in self._in_flight:
                 return False
+            _observe_creator(row, 'cancel', actor)
             changed = await self.db.execute_mod(
                 "UPDATE scheduled_tasks SET status='cancelled' WHERE id=?", (task_id,),
             ) == 1
-            if changed:
-                _observe_creator(row, 'cancel', actor)
             return changed
 
     # ---- 后台循环 ----
@@ -391,10 +393,13 @@ class SchedulerService:
             (today, now),
         )
         for entry in rows:
-            candidate_at = _pending_at(entry, now)
-            if candidate_at is None or candidate_at > now:
-                continue
-            await self._fire_occurrence(entry['id'], candidate_at, now, today)
+            try:
+                candidate_at = _pending_at(entry, now)
+                if candidate_at is None or candidate_at > now:
+                    continue
+                await self._fire_occurrence(entry['id'], candidate_at, now, today)
+            except Exception:
+                log.exception('提醒触发异常: id=%s', entry.get('id'))
 
     async def _fire_occurrence(self, task_id: str, candidate_at: float, now: float, today: str) -> None:
         dispatch = False
@@ -543,6 +548,9 @@ class SchedulerService:
         if (getattr(response, 'channel', None) == channel and not getattr(response, 'delivery_uncertain', False)
                 and extract_text(getattr(response, 'segments', [])) == text.strip()
                 and (receipt or channel.platform == Platform.CONSOLE)):
-            await record_feature_message(self.db, channel, text, response.segments, str(receipt), origin='reminder')
+            try:
+                await record_feature_message(self.db, channel, text, response.segments, str(receipt), origin='reminder')
+            except Exception:
+                log.warning('提醒已发送但记录回显消息失败: %s', channel.key(), exc_info=True)
             return "sent", receipt
         return "unknown", receipt

@@ -3,6 +3,9 @@ package org.botheart.companion;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Restores ongoing monitoring after boot, app update, or headless revive / Doze idle alarms. */
 public final class BedtimeBootReceiver extends BroadcastReceiver {
@@ -26,8 +29,15 @@ public final class BedtimeBootReceiver extends BroadcastReceiver {
         } else if (FocusService.ACTION_CONFIRM_BEDTIME_IDLE.equals(action)) {
             if (!FocusService.confirmBedtimeIdleIfLive()) {
                 var pending = goAsync();
+                var finished = new AtomicBoolean(false);
+                var main = new Handler(Looper.getMainLooper());
+                Runnable finishOnce = () -> {
+                    if (pending != null && finished.compareAndSet(false, true)) pending.finish();
+                };
+                main.postDelayed(finishOnce, 8_000L);
                 BedtimePresenceReporter.confirmIdleFromBackground(context.getApplicationContext(), () -> {
-                    if (pending != null) pending.finish();
+                    main.removeCallbacks(finishOnce);
+                    finishOnce.run();
                 });
             }
         }

@@ -248,14 +248,18 @@ class MemoryStore:
             if poison[mid] <= now:
                 poison.pop(mid, None)
         cap = min(limit, _VECTOR_WORK_LIMIT)
-        if active_poison:
-            marks = ",".join("?" for _ in active_poison)
+        sql_poison = active_poison[:500]
+        if sql_poison:
+            marks = ",".join("?" for _ in sql_poison)
             rows = await self.db.query(
                 f"SELECT id, person_id, content, source_channel, kind FROM memories"
                 f" WHERE status='active' AND embedded_at=0 AND id NOT IN ({marks})"
                 f" ORDER BY created_at, id LIMIT ?",
-                (*active_poison, cap),
+                (*sql_poison, cap),
             )
+            if len(active_poison) > 500:
+                extra_poison = set(active_poison[500:])
+                rows = [r for r in rows if r["id"] not in extra_poison]
         else:
             rows = await self.db.query(
                 "SELECT id, person_id, content, source_channel, kind FROM memories WHERE status='active' AND embedded_at=0"

@@ -43,6 +43,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -445,9 +446,17 @@ def write_manifest(path: str | os.PathLike[str], report: dict[str, Any]) -> None
         **report,
     }
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.tmp-{os.getpid()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -502,7 +511,7 @@ def _run(path: Path, mapping: list[tuple[str, str]], *, apply: bool) -> dict[str
     if apply:
         conn = sqlite3.connect(path, timeout=30)
     else:
-        conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=30)
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
     try:
         plans = [plan_rewrite(conn, old, new) for old, new in mapping]
         rows: dict[str, int] = {}

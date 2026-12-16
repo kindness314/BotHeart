@@ -52,7 +52,7 @@ class EventBus:
         )
         errors = [result for result in results if isinstance(result, BaseException)]
         for r in errors:
-            log.error('事件 %s 处理器异常: %s', event, r)
+            log.error('事件 %s 处理器异常: %s', event, repr(r), exc_info=r)
         return errors
 
     async def _safe_call(self, handler: Handler, event: str, payload: Any) -> None:

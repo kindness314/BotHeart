@@ -30,13 +30,19 @@ async def _context(ctx: PluginContext, msg: ChatMessage):
 
 
 @plugin.command("关联身份", description="在旧账号私聊申请十分钟有效的一次性关联码")
-async def _request(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
+async def _request(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
     try:
         service, person_id, channel_key = await _context(ctx, msg)
         token = await service.request(person_id, channel_key)
     except ValueError as exc:
-        return str(exc)
-    return f"请在你自己的新账号私聊发送：/确认关联 {token}\n关联码十分钟内有效且只能使用一次，请勿转发给他人。"
+        await ctx.reply(msg, str(exc))
+        raise StopProcessing from None
+    await ctx.reply(
+        msg,
+        f"请在你自己的新账号私聊发送：/确认关联 {token}\n关联码十分钟内有效且只能使用一次，请勿转发给他人。",
+        record_history=False,
+    )
+    raise StopProcessing
 
 
 @plugin.command("确认关联", description="在新账号私聊使用关联码：/确认关联 <关联码>")
@@ -63,9 +69,10 @@ async def _unlink(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
 
 @plugin.command("配对手机", description="申请 BotHeart 安卓客户端的一次性配对码", permission="owner")
 async def _pair_phone(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
-    if (ctx.msg is not msg or msg.channel.channel_type != ChannelType.PRIVATE
+    if (ctx.msg is not msg or msg.is_self or msg.trigger != "message"
+            or msg.channel.channel_type != ChannelType.PRIVATE
             or msg.platform != msg.channel.platform or msg.platform.value not in {'qq', 'qqbot'}
-            or msg.sender_id != msg.channel.channel_id):
+            or msg.sender_id != msg.channel.channel_id or not await ctx.is_owner(msg)):
         await ctx.reply(msg, "请在本人 QQ 私聊申请配对码。")
         return
     try:
@@ -80,9 +87,10 @@ async def _pair_phone(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
 
 @plugin.command("撤销手机配对", description="撤销由当前 QQ 私聊配对的全部设备", permission="owner")
 async def _revoke_phone(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
-    if (ctx.msg is not msg or msg.channel.channel_type != ChannelType.PRIVATE
+    if (ctx.msg is not msg or msg.is_self or msg.trigger != "message"
+            or msg.channel.channel_type != ChannelType.PRIVATE
             or msg.platform != msg.channel.platform or msg.platform.value not in {'qq', 'qqbot'}
-            or msg.sender_id != msg.channel.channel_id):
+            or msg.sender_id != msg.channel.channel_id or not await ctx.is_owner(msg)):
         return "请在本人 QQ 私聊撤销手机配对。"
     count = await CompanionDevices(ctx.db).revoke_from_qq(msg.platform.value, msg.sender_id)
     return f"已撤销 {count} 台设备的访问权限，聊天记录保留。"

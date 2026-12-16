@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ysu_login import _hidden, _save
+from ysu_login import _hidden
 
 
 def main() -> int:
@@ -20,8 +20,9 @@ def main() -> int:
     path = Path.home() / '.config/botheart-ysu/cas-login.cred'
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if path.parent.stat().st_mode & 0o077 or path.is_symlink():
-            parser.error('The credential directory must be private and the target cannot be a symlink.')
+        parent_st = path.parent.stat()
+        if path.parent.is_symlink() or parent_st.st_uid != os.getuid() or parent_st.st_mode & 0o077 or path.is_symlink():
+            parser.error('The credential directory must be private and owned by you, and the target cannot be a symlink.')
         username = _hidden('YSU account: ').strip()
         password = _hidden('YSU password: ')
         if not username or not password:
@@ -36,8 +37,8 @@ def main() -> int:
         fd, tmp_name = tempfile.mkstemp(prefix='.cas-login-', suffix='.tmp', dir=str(path.parent))
         tmp_path = Path(tmp_name)
         try:
-            os.chmod(tmp_path, 0o600)
             with os.fdopen(fd, 'wb') as fh:
+                os.fchmod(fh.fileno(), 0o600)
                 fh.write(encrypted)
                 fh.flush()
                 os.fsync(fh.fileno())

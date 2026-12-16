@@ -20,6 +20,8 @@ public final class QuickActionActivity extends Activity {
     static final String ACTION_CHAT = "chat";
     static final String ACTION_CALENDAR = "calendar";
 
+    private AlertDialog confirmDialog;
+
     static String parseAction(Uri uri) {
         if (uri == null || !"botheart".equalsIgnoreCase(uri.getScheme())) return "";
         if (!"action".equalsIgnoreCase(uri.getHost())) return "";
@@ -98,7 +100,17 @@ public final class QuickActionActivity extends Activity {
                 .setOnCancelListener(d -> finish())
                 .create();
         dialog.setCanceledOnTouchOutside(true);
+        confirmDialog = dialog;
         dialog.show();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (confirmDialog != null && confirmDialog.isShowing()) {
+            confirmDialog.dismiss();
+        }
+        confirmDialog = null;
+        super.onDestroy();
     }
 
     private void executeMutating(String action, FocusStore store) {

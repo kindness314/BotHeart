@@ -13,6 +13,12 @@
     request_body {
         max_size 24MB
     }
+    @bad_path {
+        path_regexp (?i)(\.\.|%2e|%2f|%5c|%00|\\|//)
+    }
+    handle @bad_path {
+        respond "Bad Request" 400
+    }
     @allowed {
         path /companion/v1/*
         path /api/nodes/ws
@@ -20,6 +26,7 @@
     handle @allowed {
         reverse_proxy {{UPSTREAM_ADDR}} {
             flush_interval -1
+            header_down -Server
             header_up -X-Forwarded-For
             header_up -X-Real-IP
             transport http {

@@ -60,7 +60,7 @@ internal class ChatVoicePlayback {
         }
     }
 
-    fun toggle(attachment: ChatAttachment, load: ((File) -> Unit) -> Unit) {
+    fun toggle(attachment: ChatAttachment, load: ((File) -> Unit, () -> Unit) -> Unit) {
         val active = player
         if (selected == attachment && active != null && !preparing) {
             try {
@@ -83,8 +83,12 @@ internal class ChatVoicePlayback {
         }
         stop()
         selected = attachment
+        preparing = true
         val expected = request
-        load { file -> if (request == expected) prepare(file) }
+        load(
+            { file -> if (request == expected) prepare(file) },
+            { if (request == expected) fail() },
+        )
     }
 
     private fun prepare(file: File) {

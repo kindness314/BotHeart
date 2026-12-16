@@ -57,10 +57,13 @@ function Quote-Sh([string]$s) {
 try {
     if ($SinceRef -match '^-' -or $SinceRef -match '\s') { throw "Invalid SinceRef: $SinceRef" }
     if ($Container -notmatch '^[A-Za-z0-9_.-]+$') { throw "Invalid Container name: $Container" }
-    if ($CloudHost -and ($CloudHost -match '^-' -or $CloudHost -match '\s')) { throw "Invalid CloudHost: $CloudHost" }
-    if ($FedoraHost -and ($FedoraHost -match '^-' -or $FedoraHost -match '\s')) { throw "Invalid FedoraHost: $FedoraHost" }
+    if ($CloudHost -and $CloudHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._:@-]*$') { throw "Invalid CloudHost: $CloudHost" }
+    if ($FedoraHost -and $FedoraHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._:@-]*$') { throw "Invalid FedoraHost: $FedoraHost" }
+    if ($FedoraKey -and ($FedoraKey -match '^-' -or -not (Test-Path -LiteralPath $FedoraKey -PathType Leaf))) {
+        throw "Invalid FedoraKey path: $FedoraKey"
+    }
 
-    $changed = @(git diff --name-only --diff-filter=AM $SinceRef HEAD -- botheart/ | Where-Object { $_ })
+    $changed = @(git -c core.quotepath=false diff --name-only --diff-filter=AM $SinceRef HEAD -- botheart/ | Where-Object { $_ })
     if ($changed.Count -eq 0) {
         Write-Host "No changed botheart/ files since $SinceRef."
         return
@@ -80,14 +83,14 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw "tar create failed" }
                 $remoteTar = "/tmp/bh-sync-" + [guid]::NewGuid().ToString("N") + ".tar"
                 $qRemoteTar = Quote-Sh $remoteTar
-                scp -q -o BatchMode=yes -o ConnectTimeout=8 $tarPath "${CloudHost}:${remoteTar}"
+                scp -q -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $tarPath "${CloudHost}:${remoteTar}"
                 if ($LASTEXITCODE -ne 0) { throw "scp cloud tar failed" }
-                $remoteCmd = "set -e; trap 'rm -f $qRemoteTar' EXIT; tar -xf $qRemoteTar -C $qCloudDir; docker cp $qRemoteTar ${Container}:$remoteTar; docker exec $qContainer tar -xf $qRemoteTar -C /app; docker exec $qContainer rm -f $qRemoteTar; docker restart $qContainer >/dev/null"
-                ssh -o BatchMode=yes -o ConnectTimeout=8 -- $CloudHost $remoteCmd
+                $remoteCmd = "set -e; trap ""rm -f $qRemoteTar"" EXIT; tar -xf $qRemoteTar -C $qCloudDir; docker exec -i $qContainer tar -xf - -C /app < $qRemoteTar; docker restart $qContainer >/dev/null"
+                ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost $remoteCmd
                 if ($LASTEXITCODE -ne 0) { throw "cloud unpack/restart failed" }
             }
             $remotePaths = ($changed | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
-            $remoteLines = @(ssh -o BatchMode=yes -o ConnectTimeout=8 -- $CloudHost "docker exec $qContainer sha256sum $remotePaths")
+            $remoteLines = @(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sha256sum $remotePaths")
             if ($LASTEXITCODE -ne 0) { throw "cloud sha256sum failed" }
             $remoteMap = Parse-RemoteHashes $remoteLines "/app/"
             $mismatches = 0
@@ -109,7 +112,7 @@ try {
         $qFedoraDir = Quote-Sh $cleanFedoraDir
         $fedoraFiles = @($changed | Where-Object { $_ -match "^botheart/(douyin_|anyrouter_)" })
         if ($fedoraFiles.Count -gt 0) {
-            $sshOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+            $sshOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes")
             if ($FedoraKey) { $sshOpts += @("-i", $FedoraKey) }
             $ftPath = Join-Path $env:TEMP ("bh-fedora-" + [guid]::NewGuid().ToString("N") + ".tar")
             try {
@@ -118,9 +121,9 @@ try {
                     if ($LASTEXITCODE -ne 0) { throw "fedora tar create failed" }
                     $fRemoteTar = "/tmp/bh-fedora-sync-" + [guid]::NewGuid().ToString("N") + ".tar"
                     $qFRemoteTar = Quote-Sh $fRemoteTar
-                    scp -q @sshOpts $ftPath "${FedoraHost}:${fRemoteTar}"
+                    scp -q @sshOpts -- $ftPath "${FedoraHost}:${fRemoteTar}"
                     if ($LASTEXITCODE -ne 0) { throw "scp fedora tar failed" }
-                    ssh @sshOpts -- $FedoraHost "set -e; trap 'rm -f $qFRemoteTar' EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
+                    ssh @sshOpts -- $FedoraHost "set -e; trap ""rm -f $qFRemoteTar"" EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
                     if ($LASTEXITCODE -ne 0) { throw "fedora unpack/restart failed" }
                 }
                 $fRemotePaths = ($fedoraFiles | ForEach-Object { Quote-Sh "$cleanFedoraDir/$_" }) -join " "

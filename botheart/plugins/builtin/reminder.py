@@ -53,13 +53,16 @@ def _format_rule(row: dict) -> str:
     return f"{rule}下一次 {_format_time(row['next_at'])}{end}"
 
 
-def _require_ctx(ctx: PluginContext):
-    """工具依赖：调度器与当前会话（确定回投通道）。"""
+async def _require_ctx(ctx: PluginContext):
+    """工具依赖：调度器与当前会话（确定回投通道；伴侣端必须校验拥有者身份）。"""
     if ctx.scheduler is None:
         return None, None, "提醒功能还没准备好"
-    if ctx.msg is None:
+    if ctx.msg is None or getattr(ctx.msg, "is_self", False):
         return None, None, "无法确定当前会话"
     if ctx.msg.channel.platform == Platform.COMPANION:
+        is_owner_fn = getattr(ctx, "is_owner", None)
+        if ctx.msg.channel.channel_type != ChannelType.PRIVATE or (is_owner_fn is not None and not await is_owner_fn(ctx.msg)):
+            return None, None, "伴侣端仅拥有者私聊可管理提醒"
         paired = ctx.msg.paired_qq
         if paired is None:
             return None, None, '无法确定配对的 QQ 私聊，请在 App 中检查配对。'
@@ -104,18 +107,21 @@ async def _schedule(
     until_date: str = "",
 ) -> str:
     """登记一条提醒；返回给 LLM 的事实文本（由 LLM 组织成人话回复）。"""
-    scheduler, channel_key, err = _require_ctx(ctx)
+    scheduler, channel_key, err = await _require_ctx(ctx)
     if err:
         return err
     content = (content or "").strip()[:200]
     if not content:
         return "缺少提醒内容"
 
+    run_at_s = (run_at or "").strip() if isinstance(run_at, str) else ""
+    daily_time_s = (daily_time or "").strip() if isinstance(daily_time, str) else ""
+    until_date_s = (until_date or "").strip() if isinstance(until_date, str) else ""
     created_by = ctx.msg.sender_name or ctx.msg.sender_id
-    modes = sum(bool(x) for x in (delay_minutes, run_at.strip(), daily_time.strip()))
+    modes = sum(bool(x) for x in (delay_minutes, run_at_s, daily_time_s))
     if modes != 1:
         return f"时间方式必须且只能填一种（{_TIME_DESC}）"
-    if (weekdays is not None or until_date) and not daily_time.strip():
+    if (weekdays is not None or until_date_s) and not daily_time_s:
         return "weekdays 和 until_date 只用于循环提醒"
 
     try:
@@ -123,8 +129,8 @@ async def _schedule(
             if type(delay_minutes) is not int or not 1 <= delay_minutes <= 60 * 24 * 30:
                 return "delay_minutes 超出范围（1 分钟 ~ 30 天）"
             timestamp = time.time() + delay_minutes * 60
-        elif run_at.strip():
-            timestamp = _parse_run_at(run_at)
+        elif run_at_s:
+            timestamp = _parse_run_at(run_at_s)
             if timestamp <= time.time():
                 return "run_at 是过去的时间，无法登记"
         actor = await _actor(ctx)
@@ -140,9 +146,9 @@ async def _schedule(
             if (creator_id and not is_owner and ctx.msg.channel.channel_type == ChannelType.GROUP
                     and sum(not row['origin'] and row['created_by_id'] == creator_id for row in active) >= 5):
                 return "你在本群的手动提醒已达上限（5 条），请先清理再登记"
-            if daily_time.strip():
-                rid = await scheduler.add_recurring(channel_key, daily_time.strip(), weekdays if weekdays is not None else list(range(1, 8)),
-                                                    until_date, content, created_by, created_by_id=creator_id)
+            if daily_time_s:
+                rid = await scheduler.add_recurring(channel_key, daily_time_s, weekdays if weekdays is not None else list(range(1, 8)),
+                                                    until_date_s, content, created_by, created_by_id=creator_id)
             else:
                 rid = await scheduler.add_once(channel_key, timestamp, content, created_by, created_by_id=creator_id)
             row = next(row for row in await scheduler.list_active(channel_key) if row['id'] == rid)
@@ -159,7 +165,7 @@ async def _schedule(
     parameters={"type": "object", "properties": {}},
 )
 async def _list(ctx: PluginContext) -> str:
-    scheduler, channel_key, err = _require_ctx(ctx)
+    scheduler, channel_key, err = await _require_ctx(ctx)
     if err:
         return err
     rows = await scheduler.list_active(channel_key)
@@ -192,7 +198,7 @@ async def _list(ctx: PluginContext) -> str:
     },
 )
 async def _cancel(ctx: PluginContext, reminder_id: str = "") -> str:
-    scheduler, channel_key, err = _require_ctx(ctx)
+    scheduler, channel_key, err = await _require_ctx(ctx)
     if err:
         return err
     rid = (reminder_id or "").strip()
@@ -222,7 +228,7 @@ async def _cancel(ctx: PluginContext, reminder_id: str = "") -> str:
 async def _manage(ctx: PluginContext, reminder_id: str, action: str, content: str | None = None,
                   run_at: str | None = None, daily_time: str | None = None,
                   weekdays: list[int] | None = None, until_date: str | None = None) -> str:
-    scheduler, channel_key, err = _require_ctx(ctx)
+    scheduler, channel_key, err = await _require_ctx(ctx)
     if err:
         return err
     changed = any(value is not None for value in (content, run_at, daily_time, weekdays, until_date))
@@ -261,11 +267,13 @@ async def _manage(ctx: PluginContext, reminder_id: str, action: str, content: st
     }, "required": ["day"], "additionalProperties": False},
 )
 async def _history(ctx: PluginContext, day: str) -> str:
-    scheduler, channel_key, err = _require_ctx(ctx)
+    scheduler, channel_key, err = await _require_ctx(ctx)
     if err:
         return err
+    if not isinstance(day, str):
+        return "日期须为有效的 YYYY-MM-DD"
     try:
-        start = date.fromisoformat(day)
+        start = date.fromisoformat(day.strip())
         end = start + timedelta(days=1)
     except (ValueError, OverflowError):
         return "日期须为有效的 YYYY-MM-DD"
@@ -280,7 +288,7 @@ async def _history(ctx: PluginContext, day: str) -> str:
     states = {"sent": "适配器已确认完整发送", "unknown": "投递结果未知", "failed": "发送前失败",
               "blocked": "会话未允许发送", "skipped": "按请求跳过", "expired": "已过规则截止日，未补发",
               "stale": "已过有效投递时段，未发送"}
-    lines = [f"- {row['reminder_id']}｜计划 {_format_time(row['scheduled_at'])}｜{states[row['state']]}｜{row['content']}"
+    lines = [f"- {row['reminder_id']}｜计划 {_format_time(row['scheduled_at'])}｜{states.get(row['state'], str(row['state']))}｜{row['content']}"
              + (f"｜回执时间 {_format_time(row['recorded_at'])}，平台回执 {row['receipt']}" if row['receipt'] else "")
              for row in rows[:30]]
     if len(rows) > 30:
@@ -290,7 +298,7 @@ async def _history(ctx: PluginContext, day: str) -> str:
 
 @plugin.command('补发提醒', permission='owner', description='确认原提醒未送达后，手动补发一次')
 async def _resend_reminder(ctx: PluginContext, msg, args: str) -> str:
-    scheduler, channel_key, err = _require_ctx(ctx)
+    scheduler, channel_key, err = await _require_ctx(ctx)
     if err:
         return err
     parts = args.split()

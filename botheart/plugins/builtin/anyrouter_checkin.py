@@ -120,53 +120,52 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> dict[str
     if not _is_configured():
         return {"status": "unconfigured"}
     channel = _owner_channel()
-    assert channel is not None
+    if channel is None:
+        return {"status": "unconfigured"}
     if not await _bg_channel_allowed(ctx, channel):
         return {"status": "unauthorized"}
     today, is_due = _due_for_today(now)
     if not is_due:
         return {"status": "waiting", "date": today}
-    if (await ctx.db.kv_get(_KV_NOTIFIED_DATE)) == today:
-        return {"status": "already_notified", "date": today}
 
     async with _run_lock:
         if (await ctx.db.kv_get(_KV_NOTIFIED_DATE)) == today:
             return {"status": "already_notified", "date": today}
         result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "run")
-    status = str(result.get("status") or "unavailable")
+        status = str(result.get("status") or "unavailable")
 
-    if status in _SUCCESS_STATUSES:
-        result_date = str(result.get("date") or today)
-        if result_date != today:
+        if status in _SUCCESS_STATUSES:
+            result_date = str(result.get("date") or today)
+            if result_date != today:
+                return result
+            if not await _bg_channel_allowed(ctx, channel):
+                return {"status": "unauthorized"}
+            try:
+                await ctx.send_text(channel, format_checkin_notice(result))
+            except GuardrailBlocked:
+                raise
+            except Exception:
+                log.exception("AnyRouter 签到成功通知发送失败")
+                return result
+            await ctx.db.kv_set(_KV_NOTIFIED_DATE, today)
+            await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
             return result
-        if not await _bg_channel_allowed(ctx, channel):
-            return {"status": "unauthorized"}
-        try:
-            await ctx.send_text(channel, format_checkin_notice(result))
-        except GuardrailBlocked:
-            raise
-        except Exception:
-            log.exception("AnyRouter 签到成功通知发送失败")
-            return result
-        await ctx.db.kv_set(_KV_NOTIFIED_DATE, today)
-        await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
-        return result
 
-    if status == "unavailable":
-        return result
-    problem_key = f"{today}:{status}"
-    if (await ctx.db.kv_get(_KV_NOTIFIED_PROBLEM)) != problem_key:
-        if not await _bg_channel_allowed(ctx, channel):
-            return {"status": "unauthorized"}
-        try:
-            await ctx.send_text(channel, format_checkin_notice(result))
-        except GuardrailBlocked:
-            raise
-        except Exception:
-            log.exception("AnyRouter 签到异常通知发送失败: status=%s", status)
+        if status == "unavailable":
             return result
-        await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, problem_key)
-    return result
+        problem_key = f"{today}:{status}"
+        if (await ctx.db.kv_get(_KV_NOTIFIED_PROBLEM)) != problem_key:
+            if not await _bg_channel_allowed(ctx, channel):
+                return {"status": "unauthorized"}
+            try:
+                await ctx.send_text(channel, format_checkin_notice(result))
+            except GuardrailBlocked:
+                raise
+            except Exception:
+                log.exception("AnyRouter 签到异常通知发送失败: status=%s", status)
+                return result
+            await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, problem_key)
+        return result
 
 
 async def _loop(ctx: PluginContext) -> None:
@@ -192,15 +191,25 @@ async def cmd_anyrouter(ctx: PluginContext, msg: ChatMessage, args: str) -> None
     else:
         arg = (args or "").strip().lower()
         if arg in ("run", "check", "now", "立即", "签到"):
-            result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "run")
+            async with _run_lock:
+                result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "run")
+                today, _ = _due_for_today()
+                if str(result.get("status") or "") in _SUCCESS_STATUSES and str(result.get("date") or "") == today:
+                    await ctx.db.kv_set(_KV_NOTIFIED_DATE, today)
+                    await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
         elif arg in ("force", "强制"):
-            result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "force")
+            async with _run_lock:
+                result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "force")
+                today, _ = _due_for_today()
+                if str(result.get("status") or "") in _SUCCESS_STATUSES and str(result.get("date") or "") == today:
+                    await ctx.db.kv_set(_KV_NOTIFIED_DATE, today)
+                    await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
         else:
             result = await request_anyrouter(settings.anyrouter_relay_socket, settings.anyrouter_relay_token, "status")
-        today, _ = _due_for_today()
-        if str(result.get("status") or "") in _SUCCESS_STATUSES and str(result.get("date") or "") == today:
-            await ctx.db.kv_set(_KV_NOTIFIED_DATE, today)
-            await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
+            today, _ = _due_for_today()
+            if str(result.get("status") or "") in _SUCCESS_STATUSES and str(result.get("date") or "") == today:
+                await ctx.db.kv_set(_KV_NOTIFIED_DATE, today)
+                await ctx.db.kv_set(_KV_NOTIFIED_PROBLEM, "")
         reply = format_checkin_notice(result)
     try:
         await ctx.reply(msg, reply)

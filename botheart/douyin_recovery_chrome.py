@@ -250,7 +250,15 @@ _DISMISS_QR_SCRIPT = r"""
 def validate_loopback_cdp_url(cdp_url: str) -> str:
     """Ensure the CDP base URL points only to http://127.0.0.1 or http://localhost."""
     parsed = urlsplit(cdp_url.strip())
-    if parsed.scheme != 'http' or not parsed.hostname or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme != 'http'
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ('', '/')
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError('CDP URL must be a plain loopback http://host:port origin')
     host = parsed.hostname.lower()
     if host != 'localhost':
@@ -263,19 +271,27 @@ def validate_loopback_cdp_url(cdp_url: str) -> str:
     port = parsed.port
     if port is None or not (1 <= port <= 65535):
         raise ValueError('CDP URL must specify an explicit loopback port')
-    return f'http://{parsed.hostname}:{port}'
+    out_host = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+    return f'http://{out_host}:{port}'
 
 
 def _is_douyin_chat_url(url: str) -> bool:
     parsed = urlsplit(url or '')
-    return parsed.scheme == 'https' and parsed.hostname == 'www.douyin.com' and parsed.path == '/chat'
+    return (
+        parsed.scheme == 'https'
+        and parsed.hostname == 'www.douyin.com'
+        and parsed.port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.path == '/chat'
+    )
 
 
 def _normalize_qr_png(raw_b64: str) -> str:
     """Validate and compact a captured QR screenshot into a bounded single-frame PNG."""
     raw = base64.b64decode(raw_b64, validate=True)
     with Image.open(BytesIO(raw), formats=['PNG']) as img:
-        if img.n_frames != 1 or img.width < 1 or img.height < 1:
+        if img.n_frames != 1 or img.width < 1 or img.height < 1 or img.width > 4096 or img.height > 4096:
             raise ValueError('Invalid QR screenshot')
         gray = img.convert('L')
     if gray.width > _MAX_QR_DIM or gray.height > _MAX_QR_DIM:
@@ -324,7 +340,13 @@ class AiohttpCDPClient:
     def _validate_ws_url(self, ws_url: str) -> str:
         parsed = urlsplit(ws_url)
         base = urlsplit(self._base_url)
-        if parsed.scheme != 'ws' or parsed.hostname != base.hostname or parsed.port != base.port:
+        if (
+            parsed.scheme != 'ws'
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.hostname != base.hostname
+            or parsed.port != base.port
+        ):
             raise ValueError('Refusing non-loopback CDP WebSocket target')
         return ws_url
 
@@ -479,7 +501,10 @@ class AiohttpCDPClient:
                     'method': 'Target.createTarget',
                     'params': {'url': url},
                 })
+                deadline = time.monotonic() + float(self._timeout.total or 10.0)
                 while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('CDP Target.createTarget overall deadline exceeded')
                     msg = await self._recv_with_timeout(ws, 'Target.createTarget')
                     if msg.type == aiohttp.WSMsgType.TEXT:
                         payload = json.loads(msg.data)
@@ -506,7 +531,10 @@ class AiohttpCDPClient:
                     'method': 'Target.closeTarget',
                     'params': {'targetId': target_id},
                 })
+                deadline = time.monotonic() + float(self._timeout.total or 10.0)
                 while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('CDP Target.closeTarget overall deadline exceeded')
                     msg = await self._recv_with_timeout(ws, 'Target.closeTarget')
                     if msg.type == aiohttp.WSMsgType.TEXT:
                         payload = json.loads(msg.data)
@@ -673,7 +701,10 @@ class AiohttpCDPClient:
                     f" if (u.err) return false;"
                     f" if (verifyEditorConv(u.ed, {expected_conv_json}) !== 'ok') return false;"
                     f" const raw = String(u.ed.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
-                    f" return raw === {json.dumps(text)};"
+                    f" if (raw !== {json.dumps(text)}) return false;"
+                    f" u.ed.focus();"
+                    f" const ae = document.activeElement;"
+                    f" return Boolean(ae && (ae === u.ed || u.ed.contains(ae)));"
                     f"}})()",
                 )
                 if can_clear is True:

@@ -19,12 +19,23 @@ class _NoopGuardrails:
         yield SimpleNamespace()
 
 
+class _FakeContent:
+    def __init__(self, raw: bytes):
+        self._raw = raw
+
+    async def iter_chunked(self, size: int):
+        for i in range(0, len(self._raw), size):
+            yield self._raw[i : i + size]
+
+
 class _FakeResponse:
     def __init__(self, status: int, payload=None, headers=None, text_body: str = ""):
         self.status = status
         self._payload = payload
         self.headers = headers or {}
         self._text = text_body
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else text_body.encode("utf-8")
+        self.content = _FakeContent(raw)
 
     def raise_for_status(self):
         if self.status >= 400:
@@ -47,7 +58,7 @@ class _FakeSession:
     def __init__(self, handler):
         self._handler = handler
 
-    def get(self, url, headers=None, params=None):
+    def get(self, url, headers=None, params=None, **_kwargs):
         return self._handler(url, headers or {}, params or {})
 
     async def __aenter__(self):

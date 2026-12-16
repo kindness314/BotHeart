@@ -98,10 +98,17 @@ async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, rece
                 for _hop in range(4):
                     async with client.stream("GET", target_url, headers=headers) as response:
                         if response.status_code in (301, 302, 307, 308):
-                            loc = response.headers.get("location", "")
-                            if loc.startswith(_API + "/"):
-                                target_url = loc
-                                continue
+                            loc = response.headers.get("location", "").strip()
+                            if loc:
+                                next_u = httpx.URL(target_url).join(loc)
+                                if (
+                                    next_u.scheme == "https"
+                                    and (next_u.host or "").lower() == "api.github.com"
+                                    and next_u.port in (None, 443)
+                                    and not next_u.userinfo
+                                ):
+                                    target_url = str(next_u)
+                                    continue
                         if response.status_code != 200:
                             return _result(source=url, error=f"GitHub API HTTP {response.status_code} {response.reason_phrase}")
                         body = bytearray()
@@ -129,7 +136,7 @@ async def _lookup(ctx: PluginContext, owner: str, repo: str, release: bool, rece
     except GuardrailBlocked:
         raise
     except (httpx.HTTPError, ValueError, UnicodeError) as exc:
-        return _result(source=url, error=f"GitHub API 请求失败：{type(exc).__name__}: {exc}")
+        return _result(source=url, error=f"GitHub API 请求失败：{type(exc).__name__}")
 
 
 @plugin.tool(

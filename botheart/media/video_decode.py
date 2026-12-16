@@ -76,10 +76,13 @@ def _probe(source: Path) -> tuple[float, dict | None, dict | None]:
 
 
 def _frame(source: Path, stream: dict, target: float, *, timeout: int) -> tuple[float, bytes] | None:
+    idx = stream.get("index")
+    if type(idx) is not int or idx < 0:
+        raise ValueError("视频流索引无效。")
     result = _run([
         "ffmpeg", *_PROCESS_OPTIONS, "-nostdin", "-nostats", "-v", "info", "-filter_threads", "1",
         "-copyts", "-start_at_zero", "-ss", f"{target:.6f}", *_INPUT_OPTIONS,
-        "-max_pixels", str(_MAX_PIXELS), "-i", str(source), "-map", f"0:{stream['index']}",
+        "-max_pixels", str(_MAX_PIXELS), "-i", str(source), "-map", f"0:{idx}",
         "-vf", f"scale=w='min(iw,{_MAX_FRAME_EDGE})':h='min(ih,{_MAX_FRAME_EDGE})':"
         "force_original_aspect_ratio=decrease:force_divisible_by=2,showinfo=checksum=0",
         "-frames:v", "1", "-threads", "1", "-c:v", "mjpeg",
@@ -95,15 +98,15 @@ def _frame(source: Path, stream: dict, target: float, *, timeout: int) -> tuple[
 
 
 def _frames(source: Path, stream: dict, duration: float, target: float | None) -> list[tuple[float, bytes]]:
-    if stream.get("width", 0) * stream.get("height", 0) > _MAX_PIXELS:
+    if int(stream.get("width") or 0) * int(stream.get("height") or 0) > _MAX_PIXELS:
         raise ValueError("视频分辨率超过本机画面提取限制，请降低分辨率后重试。")
     if target is not None:
         frame = _frame(source, stream, target, timeout=8)
         if frame is None:
             # The final picture can still be displayed after its presentation timestamp.
             try:
-                rate = Fraction(stream.get("avg_frame_rate", "0/0"))
-                frame_interval = float(1 / rate)
+                rate = Fraction(stream.get("avg_frame_rate") or "0/0")
+                frame_interval = float(1 / rate) if rate > 0 else 1.0
             except (ValueError, ZeroDivisionError, OverflowError):
                 frame_interval = 1.0
             frame = _frame(source, stream, max(0.0, target - max(frame_interval, 0.000001)), timeout=8)
@@ -123,9 +126,12 @@ def _frames(source: Path, stream: dict, duration: float, target: float | None) -
 
 
 def _extract_audio(source: Path, stream: dict, audio: Path, duration: float) -> float:
+    idx = stream.get("index")
+    if type(idx) is not int or idx < 0:
+        raise ValueError("音频流索引无效。")
     _run([
         "ffmpeg", *_PROCESS_OPTIONS, "-nostdin", "-v", "error", "-filter_threads", "1",
-        *_INPUT_OPTIONS, "-i", str(source), "-map", f"0:{stream['index']}",
+        *_INPUT_OPTIONS, "-i", str(source), "-map", f"0:{idx}",
         "-t", f"{min(duration, _AUDIO_SECONDS):.6f}", "-ac", "1", "-ar", str(_SAMPLE_RATE),
         "-threads", "1", "-c:a", "pcm_s16le", "-f", "wav", str(audio),
     ], stage="FFmpeg 音轨提取", timeout=25)

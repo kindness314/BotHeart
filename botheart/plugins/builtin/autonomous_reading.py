@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 
@@ -33,14 +34,15 @@ CREATE INDEX IF NOT EXISTS idx_reading_discussions_ts ON reading_discussions(cre
 """
 
 
-_DISCUSSION_INIT_DBS: set[int] = set()
+import weakref
+
+_DISCUSSION_INIT_DBS: weakref.WeakSet = weakref.WeakSet()
 
 
 async def _ensure_discussion_table(db) -> None:
     if db is None:
         return
-    db_id = id(db)
-    if db_id in _DISCUSSION_INIT_DBS:
+    if db in _DISCUSSION_INIT_DBS:
         return
     if hasattr(db, "execute_schema"):
         await db.execute_schema(_DISCUSSION_SCHEMA)
@@ -50,7 +52,8 @@ async def _ensure_discussion_table(db) -> None:
     cols = {row["name"] for row in await db.query("PRAGMA table_info(reading_discussions)")}
     if "person_id" not in cols:
         await db.execute("ALTER TABLE reading_discussions ADD COLUMN person_id TEXT NOT NULL DEFAULT ''")
-    _DISCUSSION_INIT_DBS.add(db_id)
+    with contextlib.suppress(TypeError):
+        _DISCUSSION_INIT_DBS.add(db)
 
 
 @plugin.setup
@@ -310,9 +313,9 @@ async def _autonomous_reading(
 
 
 @plugin.command("coread", aliases=("共读",), description="抽取一张心最近的共读思辨卡片，开启读书讨论", permission="owner")
-async def _cmd_coread(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
+async def _cmd_coread(ctx: PluginContext, msg: ChatMessage, args: str) -> str | None:
     if msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
-        return ""
+        return None
     raw = json.loads(await _run_reading_action(ctx, action="share_card", question=(args or "").strip(), trusted_internal=True))
     if "error" in raw:
         return raw["error"]

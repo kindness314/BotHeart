@@ -137,6 +137,7 @@ final class BedtimePresenceReporter {
         Handler main = new Handler(Looper.getMainLooper());
         PowerManager.WakeLock wl = acquireShortWakeLock(app, "botheart:bedtime_manual_sleep");
         WORKER.execute(() -> {
+            refreshShortWakeLock(wl);
             SleepReportResult outcome;
             try {
                 var connection = expectedGen.isEmpty() ? null : ChatConnection.load(app);
@@ -183,6 +184,7 @@ final class BedtimePresenceReporter {
         Handler main = new Handler(Looper.getMainLooper());
         PowerManager.WakeLock wl = acquireShortWakeLock(app, "botheart:bedtime_manual_wake");
         WORKER.execute(() -> {
+            refreshShortWakeLock(wl);
             WakeReportResult outcome;
             try {
                 var connection = expectedGen.isEmpty() ? null : ChatConnection.load(app);
@@ -225,6 +227,7 @@ final class BedtimePresenceReporter {
         String expectedGen = ChatConnection.ensureLegacyPairingGen(app);
         PowerManager.WakeLock wl = acquireShortWakeLock(app, "botheart:bedtime_idle_bg");
         WORKER.execute(() -> {
+            refreshShortWakeLock(wl);
             try {
                 var store = new FocusStore(app);
                 long now = System.currentTimeMillis();
@@ -257,6 +260,14 @@ final class BedtimePresenceReporter {
             return wl;
         } catch (RuntimeException ignored) {
             return null;
+        }
+    }
+
+    private static void refreshShortWakeLock(PowerManager.WakeLock wl) {
+        if (wl == null) return;
+        try {
+            wl.acquire(25_000L);
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -327,15 +338,14 @@ final class BedtimePresenceReporter {
                         releaseDrainWakeLockLocked();
                         return;
                     }
+                    acquireDrainWakeLockLocked(next.app);
                 }
                 sendNow(next.app, next.pairingGen, next.enabled, next.inUse, next.screenOffSinceMs, next.startMin, next.endMin);
             }
         } finally {
             synchronized (BedtimePresenceReporter.class) {
-                if (pendingReport == null) {
-                    draining = false;
-                    releaseDrainWakeLockLocked();
-                }
+                draining = false;
+                releaseDrainWakeLockLocked();
             }
         }
     }

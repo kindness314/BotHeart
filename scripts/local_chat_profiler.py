@@ -21,6 +21,7 @@ import re
 import sys
 import time
 from typing import Any
+import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
@@ -71,15 +72,26 @@ class _HTMLTextExtractor(HTMLParser):
         return html.unescape("".join(self._parts))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
 def validate_loopback_ollama_url(url: str) -> str:
     """安全红线：只允许 127.0.0.1 / localhost，绝不把隐私记录发送到任何外部主机。"""
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"非法 Ollama 地址协议：{url}")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError(f"安全拦截：Ollama 地址不得含凭据、查询参数或片段：{url}")
+    if parsed.path not in ("", "/"):
+        raise ValueError(f"安全拦截：Ollama 地址不得包含自定义路径：{url}")
     host = (parsed.hostname or "").lower()
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError(f"安全拦截：禁止向非本机地址 ({host}) 发送聊天记录！")
-    return url.rstrip("/")
+    port = parsed.port
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{parsed.scheme}://{host_fmt}:{port}" if port is not None else f"{parsed.scheme}://{host_fmt}"
 
 
 def is_noise_text(text: str) -> bool:
@@ -309,8 +321,8 @@ def ollama_chat_local(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    # 显式禁用系统代理，确保零外网泄露风险
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # 显式禁用系统代理与 3xx 重定向，确保零外网泄露风险
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     with opener.open(req, timeout=timeout_s) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     raw = str(((data.get("message") or {}).get("content")) or "").strip()

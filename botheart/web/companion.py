@@ -490,6 +490,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         result['messages'] = list(reversed(rows))
         if before is None:
             result['sync_state'] = await _build_sync_state(device, channel_key)
+            await require_authorized(token)
         return result
 
     @router.get('/study')
@@ -652,8 +653,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
     async def is_device_owner(device) -> bool:
         row = await db.query_one(
-            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
-            (device['platform'], device['account']),
+            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? AND person_id=? LIMIT 1",
+            (device['platform'], device['account'], device['person_id']),
         )
         return bool(row and row.get('is_owner'))
 
@@ -1256,7 +1257,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 yield _ndjson({'type': 'done', **early_payload})
                 return
 
-            queue: asyncio.Queue[dict | None] = asyncio.Queue()
+            queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=256)
             partial = {'text': '', 'plugin_derived': False}
 
             async def _on_chunk(kind: str, content: str) -> None:
@@ -1380,6 +1381,6 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
     @router.delete('/device', status_code=204)
     async def revoke(auth=Depends(current_device)):
         await devices.revoke(auth[0])
-        return Response(status_code=204)
+        return Response(status_code=204, headers={'Cache-Control': 'no-store'})
 
     return router

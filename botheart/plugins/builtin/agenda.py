@@ -205,8 +205,14 @@ async def _set_reminders(scheduler, channel: str, events: dict, now: float) -> N
 
 
 async def _can_deliver(ctx: PluginContext, key: str) -> bool:
-    platform, kind, recipient = key.split(':', 2)
-    channel = ChatChannel(platform=Platform(platform), channel_type=ChannelType(kind), channel_id=recipient)
+    parts = (key or '').split(':', 2)
+    if len(parts) != 3:
+        return False
+    platform, kind, recipient = parts
+    try:
+        channel = ChatChannel(platform=Platform(platform), channel_type=ChannelType(kind), channel_id=recipient)
+    except ValueError:
+        return False
     if channel.channel_type != ChannelType.PRIVATE or (ctx.send_permission and not ctx.send_permission(channel)):
         return False
     sender = 'console_user' if channel.platform == Platform.CONSOLE and recipient == 'console' else recipient
@@ -434,6 +440,10 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
     channel, channel_err = _resolve_agenda_channel(msg)
     if channel_err or not channel:
         return {'error': channel_err or '无法确定当前日程通道。'}
+    title = title if isinstance(title, str) else ''
+    starts_at = starts_at if isinstance(starts_at, str) else ''
+    until = until if isinstance(until, str) else ''
+    event_id = event_id if isinstance(event_id, str) else ''
     key = f'agenda:personal:{channel}'
     now = time.time()
     try:
@@ -616,7 +626,7 @@ async def agenda_tool(ctx: PluginContext, action: str, **kwargs) -> str:
 
 @plugin.on_message(pattern=r'^\s*/?确认日程(?:\s|$|[。！!])', priority=60)
 async def confirm_message(ctx: PluginContext, msg: ChatMessage) -> str | None:
-    if msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
+    if msg.is_self or msg.trigger != 'message' or msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
         return None
     match = re.fullmatch(r'\s*/?确认日程(?:\s+([a-f0-9]{12}))?[。！!]?\s*', msg.raw_text)
     if not match:

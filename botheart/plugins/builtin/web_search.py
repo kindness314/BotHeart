@@ -92,18 +92,42 @@ async def _read_bounded_httpx_text(resp: httpx.Response) -> str:
     return b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
 
 
+def _is_allowed_bing_url(url: httpx.URL) -> bool:
+    host = (url.host or "").lower()
+    return (
+        url.scheme == "https"
+        and not url.userinfo
+        and url.port in (None, 443)
+        and (host == "bing.com" or host.endswith(".bing.com"))
+    )
+
+
 async def _search_bing(ctx: PluginContext, query: str) -> list[tuple[str, str, str]]:
-    """免 key 抓取必应结果页；免费请求仍检查全局暂停。"""
+    """免 key 抓取必应结果页；仅允许同域 HTTPS *.bing.com 重定向（防地区 302 失败且杜绝跨站 SSRF）。"""
     async with ctx.guardrails.request("https://www.bing.com", operation="search", billable=False):
         async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False) as client:
-            async with client.stream(
-                "GET",
-                "https://www.bing.com/search",
-                params={"q": query, "setlang": "zh-CN"},
-                headers={"User-Agent": _UA},
-            ) as resp:
-                resp.raise_for_status()
-                html_text = await _read_bounded_httpx_text(resp)
+            target = httpx.URL("https://www.bing.com/search", params={"q": query, "setlang": "zh-CN"})
+            html_text = ""
+            for _hop in range(4):
+                if hasattr(client, "stream"):
+                    async with client.stream("GET", target, headers={"User-Agent": _UA}) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location", "").strip()
+                            if not loc or _hop == 3:
+                                resp.raise_for_status()
+                            next_url = target.join(loc)
+                            if not _is_allowed_bing_url(next_url):
+                                raise ValueError(f"已拒绝必应非同域重定向: {next_url.host}")
+                            target = next_url
+                            continue
+                        resp.raise_for_status()
+                        html_text = await _read_bounded_httpx_text(resp)
+                        break
+                else:
+                    resp = await client.get(str(target), headers={"User-Agent": _UA})
+                    resp.raise_for_status()
+                    html_text = str(getattr(resp, "text", "") or "")[:_MAX_SEARCH_BYTES]
+                    break
     out = []
     for block in _BING_BLOCK_RE.findall(html_text):
         m = _BING_TITLE_RE.search(block)

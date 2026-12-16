@@ -23,8 +23,9 @@ defaults
 frontend botheart_tls_in
     bind *:{{LISTEN_PORT}} ssl crt {{TLS_PEM_PATH}} alpn h2,http/1.1
     # 拒绝包含未规范化路径穿越或双斜杠的原始请求，防 /companion/v1/../../api/* 绕过 ACL
-    acl bad_path_chars url_reg -i (\.\.|%2e|%2f|%5c|\\|//)
+    acl bad_path_chars path_reg -i (\.\.|%2e|%2f|%5c|%00|\\|//)
     http-request deny if bad_path_chars
+    http-request deny deny_status 413 if { req.hdr(content-length) -m int gt 25165824 }
     http-request normalize-uri path-merge-slashes
     http-request normalize-uri path-dotdot
 
@@ -56,12 +57,14 @@ frontend botheart_tls_in
 backend botheart_companion
     # 伴侣流式回复与长工具调用客户端读超时为 180s，服务端超时须覆盖防 60s 提前断流（R10-07）
     timeout server 210s
-    option httpchk GET /api/panel/meta
+    option httpchk
+    http-check send meth GET uri /api/panel/meta ver HTTP/1.1 hdr Host localhost
     http-check expect status 200
     server hub {{UPSTREAM_ADDR}} check
 
 backend botheart_node_ws
     timeout tunnel 1h
-    option httpchk GET /api/panel/meta
+    option httpchk
+    http-check send meth GET uri /api/panel/meta ver HTTP/1.1 hdr Host localhost
     http-check expect status 200
     server hub {{UPSTREAM_ADDR}} check

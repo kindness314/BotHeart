@@ -11,6 +11,7 @@ from datetime import datetime
 from botheart.config import settings
 from botheart.core.clock import local_tz
 from botheart.core.outbound_history import record_safe_plugin_event
+from botheart.guardrails import GuardrailBlocked
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext, PluginSendError, StopProcessing
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
@@ -319,6 +320,11 @@ async def _send_patrol_alert(
     try:
         await ctx.send_text(channel, text)
         return 'qq', set()
+    except GuardrailBlocked:
+        raise
+    except PermissionError:
+        log.warning('燕大主动巡检 QQ 提醒被权限拒绝，放弃发送与降级')
+        return 'failed', set()
     except Exception:
         log.warning('燕大主动巡检 QQ 提醒发送失败，将按条目降级记录至伴侣通知条')
     # 降级路径按伴侣同步窗口上限（5 条）分批单条落库，避免超出 5 条窗口导致早期成绩永久不可见（R5-04）
@@ -489,12 +495,18 @@ async def _snapshot() -> dict:
 async def _source_allowed(ctx: PluginContext, channel_key: str, *, check_channel_switch: bool = False) -> bool:
     if not channel_key or channel_key != settings.ysu_owner_channel:
         return False
-    platform, kind, external = channel_key.split(':', 2)
+    parts = channel_key.split(':', 2)
+    if len(parts) != 3:
+        return False
+    platform, kind, external = parts
     if kind != 'private' or not external:
         return False
     if check_channel_switch and ctx.db is not None and await ctx.db.kv_get(channel_key) != '0':
         return False
-    channel = ChatChannel(platform=Platform(platform), channel_type=ChannelType.PRIVATE, channel_id=external)
+    try:
+        channel = ChatChannel(platform=Platform(platform), channel_type=ChannelType.PRIVATE, channel_id=external)
+    except ValueError:
+        return False
     sender = 'console_user' if platform == 'console' and external == 'console' else external
     actor = ChatMessage(platform=channel.platform, channel=channel, sender_id=sender, sender_name='')
     is_owner_fn = getattr(ctx, 'is_owner', None)
@@ -591,14 +603,14 @@ async def _notify_cas_expired_once(ctx: PluginContext, channel_key: str) -> None
     today = datetime.now(local_tz()).date().isoformat()
     if (await ctx.db.kv_get(_KV_AUTH_ALERT_DATE)) == today:
         return
+    if not await _source_allowed(ctx, channel_key, check_channel_switch=True):
+        return
     parts = (channel_key or "").split(":", 2)
     if len(parts) != 3 or parts[1] != "private":
         return
     try:
         ch = ChatChannel(platform=Platform(parts[0]), channel_type=ChannelType.PRIVATE, channel_id=parts[2])
     except ValueError:
-        return
-    if await ctx.db.kv_get(ch.key()) not in (None, "0"):
         return
     notice = (
         "⚠️ 燕大教务 CAS 登录已失效，后台课表自动同步已暂停（超过 6 小时未同步后上课提醒将过期）。\n"
@@ -607,6 +619,10 @@ async def _notify_cas_expired_once(ctx: PluginContext, channel_key: str) -> None
     try:
         await ctx.send_text(ch, notice)
         await ctx.db.kv_set(_KV_AUTH_ALERT_DATE, today)
+    except GuardrailBlocked:
+        raise
+    except PermissionError:
+        log.warning("燕大 CAS 失效通知被权限拒绝，不降级")
     except Exception:
         with contextlib.suppress(Exception):
             await record_safe_plugin_event(ctx.db, ch, "ysu", notice)
@@ -665,6 +681,11 @@ async def _refresh_loop(ctx: PluginContext) -> None:
 @plugin.setup
 async def _setup_reminders(ctx: PluginContext) -> None:
     global _refresh_task
+    if _refresh_task is not None and not _refresh_task.done():
+        _refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _refresh_task
+        _refresh_task = None
     if ctx.scheduler is not None and settings.ysu_owner_channel:
         ctx.scheduler.source_permissions[reminders.ORIGIN] = lambda channel: _source_allowed(ctx, channel)
         ctx.scheduler.source_permissions[campus_agenda.ORIGIN] = lambda channel: _source_allowed(ctx, channel)

@@ -27,6 +27,10 @@ _MAX_URL = 4096
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z", re.ASCII)
 
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
 def _public_ip(value: str) -> bool:
     try:
         address = ipaddress.ip_address(value)
@@ -34,6 +38,8 @@ def _public_ip(value: str) -> bool:
         return False
     if isinstance(address, ipaddress.IPv6Address):
         if address.scope_id is not None or address.sixtofour or address.teredo:
+            return False
+        if address in _NAT64_WELL_KNOWN or address in _NAT64_LOCAL:
             return False
         if address.ipv4_mapped:
             return _public_ip(str(address.ipv4_mapped))

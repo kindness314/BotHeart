@@ -119,7 +119,10 @@ def _alert_message(state: str) -> str:
 def format_streak_notice(result: dict[str, Any]) -> str:
     status = str(result.get("status") or "unavailable")
     target = str(result.get("target") or "目标会话")
-    days = int(result.get("days") or 0)
+    try:
+        days = int(result.get("days") or 0)
+    except (TypeError, ValueError):
+        days = 0
     msg = str(result.get("message") or "").strip()
     day_note = f"（当前 {days} 天）" if days > 0 else ""
     if status == "renewed_confirmed":
@@ -276,7 +279,8 @@ async def poll_evening_safety_checks(
     if not _is_configured() or not settings.douyin_streak_enabled:
         return
     channel = _owner_channel()
-    assert channel is not None
+    if channel is None:
+        return
     ts = time.time() if now is None else now
     local = datetime.fromtimestamp(ts, SHANGHAI_TZ)
     today = local.date().isoformat()
@@ -346,7 +350,8 @@ async def poll_once(ctx: PluginContext, *, now: float | None = None) -> str:
     if not _is_configured():
         return "unconfigured"
     channel = _owner_channel()
-    assert channel is not None
+    if channel is None:
+        return "unconfigured"
     ts = time.time() if now is None else now
     result = await request_recovery(
         settings.douyin_recovery_socket,
@@ -414,43 +419,44 @@ async def poll_streak_once(ctx: PluginContext, *, now: float | None = None) -> d
     if not _is_configured() or not settings.douyin_streak_enabled:
         return {"status": "disabled"}
     channel = _owner_channel()
-    assert channel is not None
+    if channel is None:
+        return {"status": "disabled"}
     today, is_due = _streak_due_today(now)
     if not is_due:
         return {"status": "waiting", "date": today}
-    if (await ctx.db.kv_get(_KV_STREAK_NOTIFIED_DATE)) == today:
-        return {"status": "already_notified", "date": today}
-    if (await ctx.db.kv_get(_KV_STREAK_SETTLED_DATE)) == today:
-        # 当日已进入待人工确认/不可自动重发终态，不再每 10 分钟重复向 Fedora 发 op=renew（R4-01）
-        return {"status": "already_settled", "date": today}
 
     async with _streak_lock:
+        if (await ctx.db.kv_get(_KV_STREAK_NOTIFIED_DATE)) == today:
+            return {"status": "already_notified", "date": today}
+        if (await ctx.db.kv_get(_KV_STREAK_SETTLED_DATE)) == today:
+            # 当日已进入待人工确认/不可自动重发终态，不再每 10 分钟重复向 Fedora 发 op=renew（R4-01）
+            return {"status": "already_settled", "date": today}
         result = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "renew")
-    status = str(result.get("status") or "unavailable")
+        status = str(result.get("status") or "unavailable")
 
-    if status in _STREAK_DONE_STATUSES:
-        if await _notify_owner(ctx, channel, format_streak_notice(result), reason="抖音续火花结果提醒"):
-            await ctx.db.kv_set(_KV_STREAK_NOTIFIED_DATE, today)
-            await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, "")
+        if status in _STREAK_DONE_STATUSES:
+            if await _notify_owner(ctx, channel, format_streak_notice(result), reason="抖音续火花结果提醒"):
+                await ctx.db.kv_set(_KV_STREAK_NOTIFIED_DATE, today)
+                await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, "")
+                await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
+            return result
+
+        if status == "scheduled_future":
+            await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
+            return result
+
+        # Unavailable / login_required / account_mismatch / disabled stay silent on background polls and may retry later.
+        if status in ("unavailable", "login_required", "account_mismatch", "disabled", "unconfigured"):
+            return result
+
+        broken_sig = ",".join(sorted(str(x) for x in (result.get("broken_targets") or [])))
+        problem_key = f"{today}:{status}:{broken_sig}"
+        if (await ctx.db.kv_get(_KV_STREAK_NOTIFIED_PROBLEM)) != problem_key:
+            if await _notify_owner(ctx, channel, format_streak_notice(result), reason=f"抖音续火花异常提醒({status})"):
+                await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, problem_key)
+        if status in _STREAK_SETTLED_NON_RETRYABLE:
             await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
         return result
-
-    if status == "scheduled_future":
-        await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
-        return result
-
-    # Unavailable / login_required / account_mismatch / disabled stay silent on background polls and may retry later.
-    if status in ("unavailable", "login_required", "account_mismatch", "disabled", "unconfigured"):
-        return result
-
-    broken_sig = ",".join(sorted(str(x) for x in (result.get("broken_targets") or [])))
-    problem_key = f"{today}:{status}:{broken_sig}"
-    if (await ctx.db.kv_get(_KV_STREAK_NOTIFIED_PROBLEM)) != problem_key:
-        if await _notify_owner(ctx, channel, format_streak_notice(result), reason=f"抖音续火花异常提醒({status})"):
-            await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, problem_key)
-    if status in _STREAK_SETTLED_NON_RETRYABLE:
-        await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
-    return result
 
 
 async def _format_health_report(ctx: PluginContext) -> str:

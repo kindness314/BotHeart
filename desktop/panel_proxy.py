@@ -142,6 +142,16 @@ def _drop_headers(source, extra: Sequence[str] = ()) -> set[str]:
     return drop
 
 
+async def _block_redirect(_session, _trace_config_ctx, _params) -> None:
+    raise aiohttp.ClientError("上游 3xx 重定向已阻断")
+
+
+def _no_redirect_trace_config() -> aiohttp.TraceConfig:
+    tc = aiohttp.TraceConfig()
+    tc.on_request_redirect.append(_block_redirect)
+    return tc
+
+
 class _ProxyStream(StreamingResponse):
     """流式回传上游响应，并保留原始响应头（含重复 `Set-Cookie`）。
 
@@ -647,7 +657,16 @@ class PanelProxy:
                         except (ValueError, UnicodeDecodeError):
                             return JSONResponse({"ok": False, "detail": "中心元数据格式无效"}, status_code=502)
                         if isinstance(data, dict) and data.get("product") == "BotHeart":
-                            min_bridge = int(data.get("bridge_min_version") or 1)
+                            raw_min = data.get("bridge_min_version")
+                            if raw_min is None:
+                                min_bridge = 1
+                            elif isinstance(raw_min, bool):
+                                return JSONResponse({"ok": False, "detail": "中心元数据版本号无效"}, status_code=502)
+                            else:
+                                try:
+                                    min_bridge = int(raw_min)
+                                except (TypeError, ValueError):
+                                    return JSONResponse({"ok": False, "detail": "中心元数据版本号无效"}, status_code=502)
                             if min_bridge > 1:
                                 return JSONResponse(
                                     {"ok": False, "detail": f"中心要求桌面 Bridge v{min_bridge}，请更新 BotHeart.exe"},
@@ -668,6 +687,8 @@ class PanelProxy:
             err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
+            if self._recovery_state:
+                return RedirectResponse("/__desktop/recovery", status_code=302, headers={"Cache-Control": "no-store"})
             if self.server_first:
                 resp = await self._forward(request, inject_auth=False, fallback_recovery=True)
                 return resp
@@ -679,6 +700,8 @@ class PanelProxy:
             err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
+            if self._recovery_state:
+                return JSONResponse({"detail": "中心未通过身份校验，已阻断转发"}, status_code=503)
             return await self._forward(request, inject_auth=True)
 
         @app.api_route("/api/{path:path}", methods=PROXY_METHODS)
@@ -686,6 +709,8 @@ class PanelProxy:
             err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
+            if self._recovery_state:
+                return JSONResponse({"detail": "中心未通过身份校验，已阻断转发"}, status_code=503)
             if not self._is_safe_prefix_path(request, "/api"):
                 return JSONResponse({"detail": "拒绝非法路径穿越"}, status_code=400)
             return await self._forward(request, inject_auth=True)
@@ -705,6 +730,9 @@ class PanelProxy:
                 if not supplied or not hmac.compare_digest(supplied, self._session_id):
                     await ws.close(code=1008)
                     return
+            if self._recovery_state:
+                await ws.close(code=1008)
+                return
             if not self._is_safe_prefix_path(ws, "/ext-console"):
                 await ws.close(code=1008)
                 return
@@ -715,6 +743,8 @@ class PanelProxy:
             err = self._check_gateway_security(request, require_session=True)
             if err is not None:
                 return err
+            if self._recovery_state:
+                return JSONResponse({"detail": "中心未通过身份校验，已阻断转发"}, status_code=503)
             if not self._is_safe_prefix_path(request, "/ext-console"):
                 return JSONResponse({"detail": "拒绝非法路径穿越"}, status_code=400)
             # /ext-console/* 明确不注入全局管理员 Authorization（与主面板认证隔离，只走其受限 bh_ext_console Cookie）
@@ -726,6 +756,8 @@ class PanelProxy:
                 err = self._check_gateway_security(request, require_session=True)
                 if err is not None:
                     return err
+                if self._recovery_state:
+                    return JSONResponse({"detail": "中心未通过身份校验，已阻断转发"}, status_code=503)
                 if not self._is_safe_prefix_path(request, "/static"):
                     return JSONResponse({"detail": "拒绝非法路径穿越"}, status_code=400)
                 # 静态资源绝不附带管理员令牌
@@ -747,6 +779,8 @@ class PanelProxy:
             auto_decompress=False,
             # 上游 Cookie 不落本地会话，避免跨请求/跨用户污染。
             cookie_jar=aiohttp.DummyCookieJar(),
+            # 拦截 aiohttp（含 ws_connect）的任意 3xx 重定向，防止 SSRF 与凭据跨站泄露。
+            trace_configs=[_no_redirect_trace_config()],
         )
         try:
             yield
@@ -794,6 +828,7 @@ class PanelProxy:
         drop = _drop_headers(request.headers, extra=("host",))
         out: dict[str, str] = {}
         has_auth = False
+        cookie_parts: list[str] = []
         for name, value in request.headers.items():
             low = name.lower()
             if low in drop:
@@ -801,11 +836,13 @@ class PanelProxy:
             if low == "cookie":
                 cleaned = _strip_cookie_key(value, _DESKTOP_SESSION_COOKIE)
                 if cleaned:
-                    out[name] = cleaned
+                    cookie_parts.append(cleaned)
                 continue
             if low == "authorization":
                 has_auth = True
             out[name] = value
+        if cookie_parts:
+            out["Cookie"] = "; ".join(cookie_parts)
         if inject_auth and self._upstream_token and not has_auth:
             out["Authorization"] = f"Bearer {self._upstream_token}"
         return out
@@ -864,8 +901,8 @@ class PanelProxy:
             low = name.lower()
             if low in drop:
                 continue
-            # 严禁上游通过 Set-Cookie 覆盖桌面网关本地会话 Cookie（防 Cookie 固定攻击）
-            if low == "set-cookie" and value.lstrip().lower().startswith(f"{_DESKTOP_SESSION_COOKIE.lower()}="):
+            # 严禁上游通过 Set-Cookie 覆盖桌面网关本地会话 Cookie（防 Cookie 固定攻击，含 `name = val` 变体）
+            if low == "set-cookie" and value.split("=", 1)[0].strip().lower() == _DESKTOP_SESSION_COOKIE.lower():
                 continue
             # 204/304/1xx 无响应体，长度头不可透传；分组编码由本层重新决定。
             if low == "content-length" and (status < 200 or status in (204, 304)):
@@ -913,7 +950,10 @@ class PanelProxy:
                 return HTMLResponse(
                     content=html,
                     status_code=503,
-                    headers={"Cache-Control": "no-store"},
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Security-Policy": "default-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'",
+                    },
                 )
             return JSONResponse(
                 {"detail": f"远程服务不可用（{type(exc).__name__}）"}, status_code=502
@@ -964,16 +1004,16 @@ class PanelProxy:
             encoded=True,
         )
         fwd_headers: dict[str, str] = {}
-        for key in ("cookie", "authorization"):
-            val = ws.headers.get(key)
-            if not val:
-                continue
-            if key == "cookie":
-                cleaned = _strip_cookie_key(val, _DESKTOP_SESSION_COOKIE)
-                if cleaned:
-                    fwd_headers[key] = cleaned
-            else:
-                fwd_headers[key] = val
+        cookie_parts: list[str] = []
+        for raw_cookie in ws.headers.getlist("cookie"):
+            cleaned = _strip_cookie_key(raw_cookie, _DESKTOP_SESSION_COOKIE)
+            if cleaned:
+                cookie_parts.append(cleaned)
+        if cookie_parts:
+            fwd_headers["cookie"] = "; ".join(cookie_parts)
+        auth_val = ws.headers.get("authorization")
+        if auth_val:
+            fwd_headers["authorization"] = auth_val
         try:
             async with session.ws_connect(
                 target, headers=fwd_headers, max_msg_size=16 * 1024 * 1024

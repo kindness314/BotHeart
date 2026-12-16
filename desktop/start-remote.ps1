@@ -79,39 +79,34 @@ function Test-ApiReachable {
 
 function Test-BotHeartIdentity {
     param([string]$BaseUrl, [int]$TimeoutMs = 10000)
-    # 轻量身份确证：只读首页前 4 KiB 即可匹配 <title>...BotHeart...</title>，
-    # 避免跨 Tailscale SSH 隧道下载整份 75 KB index.html 在 3 秒内超时误判。
-    $probes = @(
-        @{ Path = "/api/panel/meta"; Marker = '"BotHeart"' },
-        @{ Path = "/"; Marker = "BotHeart" }
-    )
-    foreach ($probe in $probes) {
-        $resp = $null
-        $reader = $null
-        try {
-            $req = [System.Net.HttpWebRequest]::Create($BaseUrl + $probe.Path)
-            $req.Method = "GET"
-            $req.Timeout = $TimeoutMs
-            $req.ReadWriteTimeout = $TimeoutMs
-            $req.AllowAutoRedirect = $false
-            $req.UserAgent = "BotHeart-start-remote"
-            $req.Proxy = $null
-            $resp = $req.GetResponse()
-            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-            $buf = New-Object char[] 4096
-            $n = $reader.ReadBlock($buf, 0, $buf.Length)
-            $head = if ($n -gt 0) { New-Object string($buf, 0, $n) } else { "" }
-            if (-not [string]::IsNullOrEmpty($head) -and $head.Contains($probe.Marker)) {
-                return $true
-            }
-        } catch {
-            # 认证失败 / 404 / 连接异常都不足以确证身份，继续下一个探针
-        } finally {
-            if ($null -ne $reader) { $reader.Close() }
-            if ($null -ne $resp) { $resp.Close() }
+    # 严格身份确证：仅校验 /api/panel/meta 返回 HTTP 200 且 JSON product 精确等于 "BotHeart"
+    $resp = $null
+    $reader = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($BaseUrl + "/api/panel/meta")
+        $req.Method = "GET"
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "BotHeart-start-remote"
+        $req.Proxy = $null
+        $resp = $req.GetResponse()
+        if ([int]([System.Net.HttpWebResponse]$resp).StatusCode -ne 200) {
+            return $false
         }
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $buf = New-Object char[] 8192
+        $n = $reader.ReadBlock($buf, 0, $buf.Length)
+        $body = if ($n -gt 0) { New-Object string($buf, 0, $n) } else { "" }
+        if ([string]::IsNullOrWhiteSpace($body)) { return $false }
+        $meta = $body | ConvertFrom-Json
+        return ($null -ne $meta -and $meta.product -ceq "BotHeart")
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $reader) { $reader.Close() }
+        if ($null -ne $resp) { $resp.Close() }
     }
-    return $false
 }
 
 function Stop-StaleBotHeartTunnel {
@@ -128,7 +123,10 @@ function Stop-StaleBotHeartTunnel {
             $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
             if ($null -eq $proc -or $proc.Name -ne "ssh.exe") { continue }
             $cmd = [string]$proc.CommandLine
-            if ($cmd -like "*$forwardSpec*" -and $cmd -like "*$TargetHost*") {
+            if (
+                $cmd.IndexOf($forwardSpec, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+                $cmd.IndexOf($TargetHost, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+            ) {
                 Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
                 $stopped = $true
             }
@@ -141,6 +139,10 @@ function Stop-StaleBotHeartTunnel {
 }
 
 # ---------- 0. 前置检查 ----------
+if ($LocalPort -lt 1 -or $LocalPort -gt 65535) {
+    Write-Host "[错误] -LocalPort 超出有效范围 (1-65535)：$LocalPort" -ForegroundColor Red
+    exit 1
+}
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
     $ExePath = Join-Path $PSScriptRoot "dist\BotHeart.exe"
 }
@@ -154,8 +156,24 @@ $ExePath = (Resolve-Path $ExePath).Path
 # ---------- 0b. 直连模式（Tailscale / HTTPS，免建 SSH 隧道，禁止非回环 HTTP 降级） ----------
 if (-not [string]::IsNullOrWhiteSpace($DirectUrl)) {
     $cleanDirect = $DirectUrl.Trim().TrimEnd("/")
-    if ($cleanDirect -notmatch '^https://' -and $cleanDirect -notmatch '^http://(127\.0\.0\.1|localhost)(:\d+)?$') {
-        Write-Host "[错误] -DirectUrl 仅允许 https:// 或本机回环 http://127.0.0.1，拒绝不安全降级：$cleanDirect" -ForegroundColor Red
+    $directUri = $null
+    $isValidUri = [System.Uri]::TryCreate($cleanDirect, [System.UriKind]::Absolute, [ref]$directUri)
+    $isAllowedScheme = $false
+    if ($isValidUri -and $null -ne $directUri) {
+        $scheme = $directUri.Scheme.ToLowerInvariant()
+        $hostLower = $directUri.Host.ToLowerInvariant()
+        $hasNoExtras = [string]::IsNullOrEmpty($directUri.UserInfo) -and
+            ($directUri.AbsolutePath -eq "" -or $directUri.AbsolutePath -eq "/") -and
+            [string]::IsNullOrEmpty($directUri.Query) -and
+            [string]::IsNullOrEmpty($directUri.Fragment)
+        if ($hasNoExtras -and $scheme -eq "https" -and -not [string]::IsNullOrWhiteSpace($hostLower)) {
+            $isAllowedScheme = $true
+        } elseif ($hasNoExtras -and $scheme -eq "http" -and ($hostLower -eq "127.0.0.1" -or $hostLower -eq "localhost")) {
+            $isAllowedScheme = $true
+        }
+    }
+    if (-not $isAllowedScheme) {
+        Write-Host "[错误] -DirectUrl 仅允许无路径/凭据的 https:// 或本机回环 http://127.0.0.1，拒绝：$cleanDirect" -ForegroundColor Red
         exit 1
     }
     $env:BOTHEART_API_URL = $cleanDirect
@@ -197,15 +215,15 @@ $sshLogDir = Join-Path $PSScriptRoot "..\.tmp\remote-panel"
 New-Item -ItemType Directory -Path $sshLogDir -Force | Out-Null
 $sshErrorLog = Join-Path $sshLogDir ("botheart-ssh-" + [guid]::NewGuid().ToString("N") + ".log")
 $exeExitCode = 0
-if ($SshHost -match '^-' -or $SshHost -match '\s') {
+if ($SshHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._:@-]*$') {
     Write-Host "[错误] 非法 SSH 主机名参数：$SshHost" -ForegroundColor Red
     exit 1
 }
-if ($SshConnectHost -and ($SshConnectHost -match '^-' -or $SshConnectHost -match '\s')) {
+if ($SshConnectHost -and $SshConnectHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._:-]*$') {
     Write-Host "[错误] 非法 SshConnectHost 参数：$SshConnectHost" -ForegroundColor Red
     exit 1
 }
-if ($SshHostKeyAlias -and ($SshHostKeyAlias -match '^-' -or $SshHostKeyAlias -match '\s')) {
+if ($SshHostKeyAlias -and $SshHostKeyAlias -notmatch '^[A-Za-z0-9][A-Za-z0-9._:-]*$') {
     Write-Host "[错误] 非法 SshHostKeyAlias 参数：$SshHostKeyAlias" -ForegroundColor Red
     exit 1
 }

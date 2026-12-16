@@ -102,7 +102,7 @@ public final class StudyInboxJob extends JobService {
         long startedGeneration = generation;
         // P1-10：请求前先捕获配对代际与本机复习任务快照，防止旧响应回来误停请求期间新启动的任务
         var snapshot = new LocalStudySnapshot(
-                ChatConnection.activePairingGen(this),
+                ChatConnection.ensureLegacyPairingGen(this),
                 initialStore.studyId(),
                 initialStore.studyEnd()
         );

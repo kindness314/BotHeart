@@ -400,7 +400,7 @@ async def _task_page(ctx: PluginContext, status: str = "", page: int = 1,
             tasks=tasks, total=total, page=page, pages=pages, limit=limit,
             next_page=page + 1 if page < pages else None,
         ), ensure_ascii=False)
-    if reader is not None:
+    if reader is not None or (msg is not None and msg.channel.channel_type == ChannelType.GROUP):
         head = f"任务板：当前可见 {total} 条"
     else:
         stats = await store.stats()
@@ -508,6 +508,9 @@ async def _cmd_task(ctx: PluginContext, msg: ChatMessage, args: str) -> str | No
         tid, _ = _parse_id(rest)
         if not tid:
             return "用法：/任务 删除 <编号>"
+        task = await store.get(tid)
+        if task is None or not _is_task_visible_in_context(task, msg, None):
+            return f"找不到任务 {tid}"
         pid, name = await _actor(ctx, msg)
         ok, result = await store.delete(tid, pid, name)
         return result
@@ -579,6 +582,9 @@ async def _assign(ctx: PluginContext, msg: ChatMessage, task_id: str, assignee: 
     if not task_id or not assignee.strip():
         return "用法：/任务 指派 <编号> <qq:账号|person_id|姓名>"
     store = await _store(ctx)
+    task = await store.get(task_id)
+    if task is None or not _is_task_visible_in_context(task, msg, None):
+        return f"找不到任务 {task_id}"
     pid, name = await _actor(ctx, msg)
     ok, result = await store.assign(task_id, assignee.strip(), pid, name)
     return result

@@ -286,17 +286,28 @@ async function mountActiveExtension() {
     const scriptUrl = String(ext.custom_panel.script_url || "");
     if (scriptUrl) {
       try {
+        const parsedScript = new URL(scriptUrl, window.location.origin);
+        if (parsedScript.origin !== window.location.origin || !parsedScript.pathname.startsWith("/api/extensions/")) {
+          throw new Error("已拦截非同源或越界扩展脚本地址");
+        }
         const tok = P().getToken();
         const hdr = tok ? { Authorization: "Bearer " + tok } : {};
-        const resp = await fetch(scriptUrl, { headers: hdr, cache: "no-store" });
+        const resp = await fetch(parsedScript.pathname + parsedScript.search, { headers: hdr, cache: "no-store" });
         if (!resp.ok || mySeq !== mountSeq || myGen !== authGen) return;
         const code = await resp.text();
         if (mySeq !== mountSeq || myGen !== authGen) return;
         const blobUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+        let revoked = false;
+        const revokeBlob = () => {
+          if (revoked) return;
+          revoked = true;
+          URL.revokeObjectURL(blobUrl);
+        };
+        activeCleanups.push(revokeBlob);
         const s = document.createElement("script");
         s.src = blobUrl;
-        s.onload = () => URL.revokeObjectURL(blobUrl);
-        s.onerror = () => URL.revokeObjectURL(blobUrl);
+        s.onload = revokeBlob;
+        s.onerror = revokeBlob;
         stage.appendChild(s);
       } catch (e) {
         if (mySeq === mountSeq && myGen === authGen) {

@@ -65,10 +65,19 @@ _ALREADY_HINTS = ('已签到', '已经签到', 'already', 'duplicate', '重复�
 
 def validate_site_origin(site: str) -> str:
     parsed = urlsplit(site.strip())
-    if parsed.scheme != 'https' or not parsed.hostname or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme != 'https'
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ('', '/')
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError('AnyRouter site must be a clean https://host origin')
+    host = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
     port = f':{parsed.port}' if parsed.port else ''
-    return f'https://{parsed.hostname}{port}'
+    return f'https://{host}{port}'
 
 
 def _format_quota(user_data: Any) -> str:
@@ -115,6 +124,8 @@ def _today_str(now: float | None = None) -> str:
 
 def load_state(path: Path) -> dict[str, Any] | None:
     try:
+        if path.is_symlink():
+            return None
         raw = path.read_text(encoding='utf-8')
         data = json.loads(raw)
         if isinstance(data, dict) and data.get('status') in VALID_STATUSES:
@@ -175,6 +186,8 @@ def _state_lock(path: Path | None):
 
 def save_state(path: Path, record: dict[str, Any]) -> None:
     """Atomically persist check-in state without clobbering a same-day success with transient errors."""
+    if path.is_symlink():
+        raise ValueError('Refusing to overwrite symlink state file')
     existing = load_state(path)
     if (existing and existing.get('date') == record.get('date')
             and existing.get('status') in _SUCCESS_STATUSES
@@ -223,9 +236,10 @@ def _make_record(*, date_str: str, status: str, message: str, mode: str, site: s
 
 def _build_browser_checkin_script(expected_origin: str, configured_api_user: str,
                                   checkin_path: str = DEFAULT_CHECKIN_PATH) -> str:
+    safe_path = _validate_checkin_path(checkin_path.strip() or DEFAULT_CHECKIN_PATH)
     origin_json = json.dumps(expected_origin)
     api_user_json = json.dumps(configured_api_user.strip())
-    checkin_json = json.dumps(checkin_path.strip() or DEFAULT_CHECKIN_PATH)
+    checkin_json = json.dumps(safe_path)
     return f"""
 (async () => {{
   const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -1191,15 +1205,25 @@ def _pick_free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
-async def _bidi_call(ws: aiohttp.ClientWebSocketResponse, msg_id: int, method: str,
-                     params: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _bidi_call(
+    ws: aiohttp.ClientWebSocketResponse,
+    msg_id: int,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
     await ws.send_json({'id': msg_id, 'method': method, 'params': params or {}})
-    async for msg in ws:
+    while True:
+        remaining = max(0.2, deadline - time.monotonic()) if deadline is not None else 30.0
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f'BiDi timed out waiting for {method}')
+        msg = await asyncio.wait_for(ws.receive(), timeout=remaining)
         if msg.type == aiohttp.WSMsgType.TEXT:
             payload = json.loads(msg.data)
             if payload.get('id') == msg_id:
                 return payload
-        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
             break
     raise OSError(f'BiDi closed before response to {method}')
 
@@ -1215,44 +1239,51 @@ async def _execute_firefox_bidi(profile_dir: Path, dashboard_url: str, expressio
     try:
         deadline = time.monotonic() + timeout
         last_err: Exception | None = None
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise OSError(f'Firefox exited prematurely (code {proc.returncode})')
-            try:
-                async with aiohttp.ClientSession(
-                    timeout=aiohttp.ClientTimeout(total=max(5.0, deadline - time.monotonic())),
-                    trust_env=False,
-                    cookie_jar=aiohttp.DummyCookieJar(),
-                ) as session:
-                    async with session.ws_connect(f'ws://127.0.0.1:{port}/session') as ws:
-                        await _bidi_call(ws, 1, 'session.new', {'capabilities': {}})
-                        tree = await _bidi_call(ws, 2, 'browsingContext.getTree', {})
-                        contexts = (tree.get('result') or {}).get('contexts') or []
-                        if not contexts:
-                            raise RuntimeError('Firefox BiDi returned no browsing context')
-                        ctx = contexts[0]['context']
-                        await _bidi_call(ws, 3, 'browsingContext.navigate', {
-                            'context': ctx,
-                            'url': dashboard_url,
-                            'wait': 'complete',
-                        })
-                        ev = await _bidi_call(ws, 4, 'script.evaluate', {
-                            'expression': expression,
-                            'target': {'context': ctx},
-                            'awaitPromise': True,
-                            'resultOwnership': 'none',
-                        })
-                        try:
-                            await _bidi_call(ws, 5, 'session.end', {})
-                        except Exception:
-                            pass
-                        result = ev.get('result') or {}
-                        remote = result.get('result') if isinstance(result, dict) else None
-                        return remote.get('value') if isinstance(remote, dict) else None
-            except (aiohttp.ClientError, OSError) as exc:
-                last_err = exc
-                await asyncio.sleep(0.35)
-        raise OSError(f'Firefox BiDi did not become ready: {last_err}')
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=max(5.0, timeout)),
+            trust_env=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
+        ) as session:
+            ws: aiohttp.ClientWebSocketResponse | None = None
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise OSError(f'Firefox exited prematurely (code {proc.returncode})')
+                try:
+                    ws = await session.ws_connect(
+                        f'ws://127.0.0.1:{port}/session',
+                        max_msg_size=4 * 1024 * 1024,
+                    )
+                    break
+                except (aiohttp.ClientError, OSError) as exc:
+                    last_err = exc
+                    await asyncio.sleep(0.35)
+            if ws is None:
+                raise OSError(f'Firefox BiDi did not become ready: {last_err}')
+            async with ws:
+                await _bidi_call(ws, 1, 'session.new', {'capabilities': {}}, deadline=deadline)
+                tree = await _bidi_call(ws, 2, 'browsingContext.getTree', {}, deadline=deadline)
+                contexts = (tree.get('result') or {}).get('contexts') or []
+                if not contexts:
+                    raise RuntimeError('Firefox BiDi returned no browsing context')
+                ctx = contexts[0]['context']
+                await _bidi_call(ws, 3, 'browsingContext.navigate', {
+                    'context': ctx,
+                    'url': dashboard_url,
+                    'wait': 'complete',
+                }, deadline=deadline)
+                ev = await _bidi_call(ws, 4, 'script.evaluate', {
+                    'expression': expression,
+                    'target': {'context': ctx},
+                    'awaitPromise': True,
+                    'resultOwnership': 'none',
+                }, deadline=deadline)
+                try:
+                    await _bidi_call(ws, 5, 'session.end', {}, deadline=min(deadline, time.monotonic() + 2.0))
+                except Exception:
+                    pass
+                result = ev.get('result') or {}
+                remote = result.get('result') if isinstance(result, dict) else None
+                return remote.get('value') if isinstance(remote, dict) else None
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -1278,39 +1309,40 @@ async def run_firefox_checkin(
     """Run check-in using a persistent headless Firefox profile via WebDriver BiDi."""
     origin = validate_site_origin(site)
     today = _today_str(now)
-    if state_file is not None and not force:
-        existing = load_state(state_file)
-        if existing and existing.get('date') == today and existing.get('status') in _SUCCESS_STATUSES:
-            return existing
+    async with _async_state_lock(state_file):
+        if state_file is not None and not force:
+            existing = load_state(state_file)
+            if existing and existing.get('date') == today and existing.get('status') in _SUCCESS_STATUSES:
+                return existing
 
-    if not profile_dir.is_dir():
-        record = _make_record(
-            date_str=today, status='unavailable',
-            message=f'Fedora Firefox 档案目录不存在：{profile_dir.name}',
-            mode='firefox', site=origin, now=now,
-        )
+        if not profile_dir.is_dir():
+            record = _make_record(
+                date_str=today, status='unavailable',
+                message=f'Fedora Firefox 档案目录不存在：{profile_dir.name}',
+                mode='firefox', site=origin, now=now,
+            )
+            if state_file is not None:
+                save_state(state_file, record)
+            return record
+
+        expression = _build_browser_checkin_script(origin, api_user, checkin_path)
+        executor = bidi_executor or _execute_firefox_bidi
+        try:
+            raw = await executor(profile_dir, f'{origin}/dashboard', expression)
+        except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+            record = _make_record(
+                date_str=today, status='unavailable',
+                message='Fedora 无头 Firefox 签到执行失败（可能档案正在占用或网络异常）',
+                mode='firefox', site=origin, now=now,
+            )
+            if state_file is not None:
+                save_state(state_file, record)
+            return record
+
+        record = _interpret_browser_result(raw, today=today, mode='firefox', origin=origin, now=now)
         if state_file is not None:
             save_state(state_file, record)
         return record
-
-    expression = _build_browser_checkin_script(origin, api_user, checkin_path)
-    executor = bidi_executor or _execute_firefox_bidi
-    try:
-        raw = await executor(profile_dir, f'{origin}/dashboard', expression)
-    except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
-        record = _make_record(
-            date_str=today, status='unavailable',
-            message='Fedora 无头 Firefox 签到执行失败（可能档案正在占用或网络异常）',
-            mode='firefox', site=origin, now=now,
-        )
-        if state_file is not None:
-            save_state(state_file, record)
-        return record
-
-    record = _interpret_browser_result(raw, today=today, mode='firefox', origin=origin, now=now)
-    if state_file is not None:
-        save_state(state_file, record)
-    return record
 
 
 def _validate_checkin_path(checkin_path: str) -> str:
@@ -1328,6 +1360,7 @@ def load_cookie_credential(path: Path) -> tuple[str, str]:
         raise ValueError('Credential file must not be a symlink')
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(str(path), flags)
+    fd_owned = True
     try:
         st = os.fstat(fd)
         if not _stat.S_ISREG(st.st_mode):
@@ -1336,13 +1369,14 @@ def load_cookie_credential(path: Path) -> tuple[str, str]:
             raise PermissionError('Credential file permissions must be 0600 or stricter')
         if st.st_size > 64 * 1024:
             raise ValueError('Credential file too large')
-        with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+        fh = os.fdopen(fd, 'r', encoding='utf-8')
+        fd_owned = False
+        with fh:
             data = json.load(fh)
     except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         raise
     if not isinstance(data, dict):
         raise ValueError('Credential file must contain a JSON object')
@@ -1366,15 +1400,16 @@ def _save_rotated_session(path: Path, new_session: str, api_user: str) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
     tmp = Path(tmp_name)
     try:
-        if hasattr(os, 'chmod'):
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
         with os.fdopen(fd, 'wb') as fh:
+            if hasattr(os, 'fchmod'):
+                with contextlib.suppress(OSError):
+                    os.fchmod(fh.fileno(), 0o600)
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        if hasattr(os, 'chmod'):
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -1393,113 +1428,124 @@ async def run_http_checkin(
 ) -> dict[str, Any]:
     origin = validate_site_origin(site)
     today = _today_str(now)
-    if state_file is not None and not force:
-        existing = load_state(state_file)
-        if existing and existing.get('date') == today and existing.get('status') in _SUCCESS_STATUSES:
-            return existing
+    async with _async_state_lock(state_file):
+        if state_file is not None and not force:
+            existing = load_state(state_file)
+            if existing and existing.get('date') == today and existing.get('status') in _SUCCESS_STATUSES:
+                return existing
 
-    try:
-        session_cookie, api_user = load_cookie_credential(credential_file)
-    except (OSError, ValueError):
-        record = _make_record(
-            date_str=today, status='login_required',
-            message='AnyRouter 凭证文件缺失或格式无效，请配置后重试',
-            mode='http', site=origin, now=now,
-        )
-        if state_file is not None:
-            save_state(state_file, record)
-        return record
-
-    headers = {
-        'Cookie': f'session={session_cookie}',
-        'New-Api-User': api_user,
-        'Accept': 'application/json, text/plain, */*',
-        'X-Requested-With': 'XMLHttpRequest',
-        'Accept-Encoding': 'identity',
-    }
-    rotated_session = session_cookie
-
-    def _capture_rotation(resp) -> None:
-        nonlocal rotated_session
-        morsel = resp.cookies.get('session')
-        if morsel is not None and morsel.value and morsel.value != rotated_session:
-            rotated_session = morsel.value
-            headers['Cookie'] = f'session={rotated_session}'
-
-    async def _read_resp(resp) -> dict[str, Any]:
-        _capture_rotation(resp)
-        raw_bytes = await resp.content.read(64 * 1024)
-        text = raw_bytes.decode('utf-8', errors='replace')
-        parsed = None
         try:
-            parsed = json.loads(text)
-        except ValueError:
-            pass
-        return {
-            'status': resp.status,
-            'contentType': resp.headers.get('Content-Type', ''),
-            'json': parsed if isinstance(parsed, dict) else None,
-            'body': '' if isinstance(parsed, dict) else text[:500],
-        }
+            session_cookie, api_user = load_cookie_credential(credential_file)
+        except (OSError, ValueError):
+            record = _make_record(
+                date_str=today, status='login_required',
+                message='AnyRouter 凭证文件缺失或格式无效，请配置后重试',
+                mode='http', site=origin, now=now,
+            )
+            if state_file is not None:
+                save_state(state_file, record)
+            return record
 
-    client_cm = (
-        session_factory() if session_factory is not None
-        else aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=15),
-            trust_env=False,
-            cookie_jar=aiohttp.DummyCookieJar(),
+        headers = {
+            'Cookie': f'session={session_cookie}',
+            'New-Api-User': api_user,
+            'Accept': 'application/json, text/plain, */*',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Accept-Encoding': 'identity',
+        }
+        rotated_session = session_cookie
+
+        def _capture_rotation(resp) -> None:
+            nonlocal rotated_session
+            if getattr(resp, 'status', 0) != 200:
+                return
+            morsel = resp.cookies.get('session')
+            if morsel is None:
+                return
+            if str(morsel.get('max-age') or '').strip() == '0':
+                return
+            val = (morsel.value or '').strip()
+            if not val or any(ch in val for ch in ('\r', '\n', ';')):
+                return
+            if val != rotated_session:
+                rotated_session = val
+                headers['Cookie'] = f'session={rotated_session}'
+
+        async def _read_resp(resp) -> dict[str, Any]:
+            raw_bytes = await resp.content.read(64 * 1024)
+            text = raw_bytes.decode('utf-8', errors='replace')
+            parsed = None
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                pass
+            if resp.status == 200 and isinstance(parsed, dict):
+                _capture_rotation(resp)
+            return {
+                'status': resp.status,
+                'contentType': resp.headers.get('Content-Type', ''),
+                'json': parsed if isinstance(parsed, dict) else None,
+                'body': '' if isinstance(parsed, dict) else text[:500],
+            }
+
+        client_cm = (
+            session_factory() if session_factory is not None
+            else aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=15),
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
         )
-    )
-    try:
-        async with client_cm as client:
-            async with client.get(f'{origin}/api/user/self', headers=headers, allow_redirects=False) as resp:
-                self_resp = await _read_resp(resp)
-            if self_resp['status'] != 200 or not self_resp['json'] or self_resp['json'].get('success') is not True:
-                status, msg = _evaluate_http_exchange(self_resp, step='self')
-                record = _make_record(date_str=today, status=status, message=msg, mode='http', site=origin, now=now)
-            else:
-                user_data = self_resp['json'].get('data') or {}
-                safe_checkin_path = _validate_checkin_path(checkin_path)
-                async with client.post(
-                    f'{origin}{safe_checkin_path}',
-                    headers={**headers, 'Content-Type': 'application/json'},
-                    data=b'{}',
-                    allow_redirects=False,
-                ) as resp:
-                    sign_resp = await _read_resp(resp)
-                if sign_resp['status'] == 404 and checkin_path != '/api/user/sign_in':
+        try:
+            async with client_cm as client:
+                async with client.get(f'{origin}/api/user/self', headers=headers, allow_redirects=False) as resp:
+                    self_resp = await _read_resp(resp)
+                if self_resp['status'] != 200 or not self_resp['json'] or self_resp['json'].get('success') is not True:
+                    status, msg = _evaluate_http_exchange(self_resp, step='self')
+                    record = _make_record(date_str=today, status=status, message=msg, mode='http', site=origin, now=now)
+                else:
+                    user_data = self_resp['json'].get('data') or {}
+                    safe_checkin_path = _validate_checkin_path(checkin_path)
                     async with client.post(
-                        f'{origin}/api/user/sign_in',
+                        f'{origin}{safe_checkin_path}',
                         headers={**headers, 'Content-Type': 'application/json'},
                         data=b'{}',
                         allow_redirects=False,
                     ) as resp:
                         sign_resp = await _read_resp(resp)
-                if sign_resp['status'] == 200 and sign_resp['json'] and sign_resp['json'].get('success') is True:
-                    async with client.get(f'{origin}/api/user/self', headers=headers, allow_redirects=False) as resp:
-                        after_resp = await _read_resp(resp)
-                    if after_resp['status'] == 200 and after_resp['json'] and after_resp['json'].get('success') is True:
-                        user_data = after_resp['json'].get('data') or user_data
-                status, msg = _evaluate_http_exchange(sign_resp, step='sign_in', user_data=user_data)
-                record = _make_record(
-                    date_str=today, status=status, message=msg,
-                    quota_text=_format_quota(user_data), mode='http', site=origin, now=now,
-                )
-    except (aiohttp.ClientError, OSError, TimeoutError):
-        record = _make_record(
-            date_str=today, status='unavailable',
-            message='连接 AnyRouter 网络失败，稍后重试',
-            mode='http', site=origin, now=now,
-        )
+                    if sign_resp['status'] == 404 and safe_checkin_path != '/api/user/sign_in':
+                        async with client.post(
+                            f'{origin}/api/user/sign_in',
+                            headers={**headers, 'Content-Type': 'application/json'},
+                            data=b'{}',
+                            allow_redirects=False,
+                        ) as resp:
+                            sign_resp = await _read_resp(resp)
+                    if sign_resp['status'] == 200 and sign_resp['json'] and sign_resp['json'].get('success') is True:
+                        async with client.get(f'{origin}/api/user/self', headers=headers, allow_redirects=False) as resp:
+                            after_resp = await _read_resp(resp)
+                        if after_resp['status'] == 200 and after_resp['json'] and after_resp['json'].get('success') is True:
+                            user_data = after_resp['json'].get('data') or user_data
+                    status, msg = _evaluate_http_exchange(sign_resp, step='sign_in', user_data=user_data)
+                    record = _make_record(
+                        date_str=today, status=status, message=msg,
+                        quota_text=_format_quota(user_data), mode='http', site=origin, now=now,
+                    )
+        except (aiohttp.ClientError, OSError, TimeoutError):
+            record = _make_record(
+                date_str=today, status='unavailable',
+                message='连接 AnyRouter 网络失败，稍后重试',
+                mode='http', site=origin, now=now,
+            )
 
-    if rotated_session != session_cookie:
-        try:
-            _save_rotated_session(credential_file, rotated_session, api_user)
-        except OSError:
-            pass
-    if state_file is not None:
-        save_state(state_file, record)
-    return record
+        if rotated_session != session_cookie and record['status'] in _SUCCESS_STATUSES:
+            try:
+                _save_rotated_session(credential_file, rotated_session, api_user)
+            except OSError:
+                pass
+        if state_file is not None:
+            save_state(state_file, record)
+        return record
 
 
 async def run_configured(*, force: bool = False, environ: dict[str, str] | None = None) -> dict[str, Any]:

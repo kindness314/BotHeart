@@ -558,7 +558,7 @@ private fun InlineExtensionCard(
         } catch (_: IllegalArgumentException) {
             if (seq == reqSeq && (!silent || view.state == "loading")) view = ExtensionCardDetail("offline")
         } finally {
-            if (!silent && seq == reqSeq) refreshing = false
+            if (seq == reqSeq) refreshing = false
         }
     }
 

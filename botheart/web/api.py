@@ -16,6 +16,7 @@ import contextlib
 import json
 import math
 import os
+import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -307,17 +308,28 @@ def _env_write(path: Path, env: dict[str, str]) -> None:
         if key not in seen:
             out.append(f"{key}={_env_quote(val)}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    text_payload = "\n".join(out) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    try:
-        tmp.replace(path)
-    except OSError:
-        # Docker 挂载（如 bind mount）不支持原子替换（Device busy）→ 直接覆盖写
-        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text_payload)
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        try:
+            tmp.replace(path)
+        except OSError:
+            # Docker 挂载（如 bind mount）不支持原子替换（Device busy）→ 直接覆盖写并删除临时文件
+            path.write_text(text_payload, encoding="utf-8")
+            tmp.unlink(missing_ok=True)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -388,9 +400,10 @@ async def _memory_ids_by_source_messages(db: Any, message_ids: list[str]) -> lis
 
 
 def _read_log_tail(path: Path, lines: int) -> str:
-    """逆向分块读取日志文件尾部若干行（文件不存在或读取失败返回空串，避免全量读入大文件）。"""
+    """逆向分块读取日志文件尾部若干行（限制最大 2 MiB，O(N) 拼接，避免全量读入大文件）。"""
     if lines <= 0 or not path.exists():
         return ""
+    max_bytes = 2 * 1024 * 1024
     try:
         with path.open("rb") as f:
             f.seek(0, os.SEEK_END)
@@ -398,17 +411,20 @@ def _read_log_tail(path: Path, lines: int) -> str:
             if pos == 0:
                 return ""
             chunk_size = 8192
-            buf = b""
+            chunks: list[bytes] = []
+            read_total = 0
             newline_count = 0
-            while pos > 0 and newline_count <= lines:
-                step = min(chunk_size, pos)
+            while pos > 0 and newline_count <= lines and read_total < max_bytes:
+                step = min(chunk_size, pos, max_bytes - read_total)
                 pos -= step
                 f.seek(pos)
                 chunk = f.read(step)
-                buf = chunk + buf
-                newline_count = buf.count(b"\n")
+                chunks.append(chunk)
+                read_total += len(chunk)
+                newline_count += chunk.count(b"\n")
     except OSError:
         return ""
+    buf = b"".join(reversed(chunks))
     parts = buf.decode("utf-8", errors="replace").splitlines()
     return "\n".join(parts[-lines:])
 
@@ -541,7 +557,11 @@ def _pinned_http_get_json(
         class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             def connect(self) -> None:
                 raw_sock = socket.create_connection((pinned_ip, port), self.timeout)
-                self.sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=host)
+                try:
+                    self.sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=host)
+                except BaseException:
+                    raw_sock.close()
+                    raise
 
         conn: http.client.HTTPConnection = _PinnedHTTPSConnection(host, port, timeout=timeout)
     else:
@@ -637,11 +657,11 @@ async def _fetch_llm_models(base_url: str, api_key: str, *, allow_loopback: bool
 
 
 async def _probe_napcat(ws_url: str, token: str) -> tuple[bool, str]:
-    """探测 NapCat：连 WebSocket 并调用 get_login_info（验证连通 + token + 登录态）。"""
+    """探测 NapCat：连 WebSocket 并调用 get_login_info（禁重定向/禁环境代理/固定已校验 IP，防 SSRF）。"""
     import websockets
 
-    ok_url, err_msg = await asyncio.to_thread(
-        _validate_probe_url,
+    ok_url, err_msg, pinned_ip = await asyncio.to_thread(
+        _resolve_and_validate_probe_url,
         ws_url,
         allowed_schemes={"ws", "wss"},
         allow_loopback=True,
@@ -652,9 +672,17 @@ async def _probe_napcat(ws_url: str, token: str) -> tuple[bool, str]:
 
     try:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        async with websockets.connect(
-            ws_url, additional_headers=headers, open_timeout=5, close_timeout=2
-        ) as ws:
+        conn = websockets.connect(
+            ws_url,
+            additional_headers=headers,
+            open_timeout=5,
+            close_timeout=2,
+            proxy=None,
+            host=pinned_ip or None,
+        )
+        # 显式禁止 WS 3xx 重定向，防止公开跳板把 Authorization 头与连接重定向至内网/元数据
+        conn.process_redirect = lambda exc: exc  # type: ignore[method-assign]
+        async with conn as ws:
             await ws.send(json.dumps({"action": "get_login_info", "params": {}, "echo": "probe"}))
             data: dict | None = None
             async with asyncio.timeout(8):
@@ -2748,7 +2776,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 yield _line({"type": "done", "reply": "(未就绪)"})
                 return
 
-            queue: asyncio.Queue[dict | None] = asyncio.Queue()
+            queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=256)
 
             async def _on_chunk(kind: str, content: str) -> None:
                 if kind == "preview":
@@ -3281,8 +3309,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         kv_map: dict[str, str] = {}
         if keys:
             placeholders = ",".join("?" for _ in keys)
-            kv_rows = await deps.db.query(f"SELECT k, v FROM kv WHERE k IN ({placeholders})", tuple(keys))
-            kv_map = {str(kr["k"]): str(kr["v"]) for kr in kv_rows}
+            kv_rows = await deps.db.query(f"SELECT key, value FROM kv WHERE key IN ({placeholders})", tuple(keys))
+            kv_map = {str(kr["key"]): str(kr["value"]) for kr in kv_rows}
         out = []
         for r in rows:
             item = dict(r)
@@ -3734,23 +3762,32 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     @api.get("/sandbox/outputs/{file_id}")
     async def download_sandbox_output(file_id: str) -> Response:
         """下载 Web 对话中沙盒生成的图表/文档产物（需管理员鉴权）。"""
+        from fastapi.responses import FileResponse
         import re as _re
         from urllib.parse import quote
 
         if not _re.fullmatch(r"[0-9a-f]{32}", file_id or ""):
             raise HTTPException(status_code=400, detail="非法文件编号")
         out_dir = (Path(deps.settings.data_dir) / "sandbox_outputs").resolve()
-        meta_path = (out_dir / f"{file_id}.json").resolve()
-        bin_path = (out_dir / f"{file_id}.bin").resolve()
-        if meta_path.parent != out_dir or not meta_path.is_file() or not bin_path.is_file():
+        raw_meta = out_dir / f"{file_id}.json"
+        raw_bin = out_dir / f"{file_id}.bin"
+        if raw_meta.is_symlink() or raw_bin.is_symlink():
             raise HTTPException(status_code=404, detail="产物不存在或已过期")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        fname = str(meta.get("name") or f"{file_id}.bin")
+        meta_path = raw_meta.resolve()
+        bin_path = raw_bin.resolve()
+        if meta_path.parent != out_dir or bin_path.parent != out_dir or not meta_path.is_file() or not bin_path.is_file():
+            raise HTTPException(status_code=404, detail="产物不存在或已过期")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise HTTPException(status_code=404, detail="产物元数据无效")
+        fname = _re.sub(r"[/\\\x00-\x1f\x7f]+", "_", str(meta.get("name") or f"{file_id}.bin")).strip() or f"{file_id}.bin"
         mime = str(meta.get("mime") or "application/octet-stream").split(";", 1)[0].strip().lower()
         is_safe_inline = mime in _SAFE_INLINE_IMAGE_MIMES
-        disposition = f"inline; filename*=UTF-8''{quote(fname)}" if is_safe_inline else f"attachment; filename*=UTF-8''{quote(fname)}"
-        return Response(
-            content=bin_path.read_bytes(),
+        quoted = quote(fname, safe="")
+        disposition = f"inline; filename*=UTF-8''{quoted}" if is_safe_inline else f"attachment; filename*=UTF-8''{quoted}"
+        return FileResponse(
+            path=bin_path,
             media_type=mime if is_safe_inline else "application/octet-stream",
             headers={
                 "Content-Disposition": disposition,

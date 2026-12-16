@@ -89,15 +89,20 @@ final class UsageReportRequests {
                 return;
             }
             var requests = response.getJSONArray("requests");
-            for (int i = 0; i < requests.length(); i++) {
+            int limit = Math.min(requests.length(), 20);
+            for (int i = 0; i < limit; i++) {
                 if (!canRespond(context, connection, state)) return;
-                var request = requests.getJSONObject(i);
-                String id = request.getString("id");
-                var start = LocalDate.parse(request.getString("start"));
-                var end = LocalDate.parse(request.getString("end"));
-                if (id.isEmpty() || !UsageReport.validCustomRange(start, end, LocalDate.now())) continue;
-                var report = UsageReportJob.custom(context, start, end);
-                deliver(context, connection, report, id, state);
+                try {
+                    var request = requests.getJSONObject(i);
+                    String id = request.getString("id");
+                    var start = LocalDate.parse(request.getString("start"));
+                    var end = LocalDate.parse(request.getString("end"));
+                    if (id.isEmpty() || !UsageReport.validCustomRange(start, end, LocalDate.now())) continue;
+                    var report = UsageReportJob.custom(context, start, end);
+                    deliver(context, connection, report, id, state);
+                } catch (Exception itemFailure) {
+                    Log.w("UsageReportRequests", "Skipped malformed or failed QQ report request: " + itemFailure.getClass().getSimpleName());
+                }
             }
         } catch (Exception failure) {
             Log.w("UsageReportRequests", "QQ report request sync failed: " + failure.getClass().getSimpleName());

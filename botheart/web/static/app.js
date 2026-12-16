@@ -4420,7 +4420,7 @@ $("#btnPluginsRefresh").addEventListener("click", () => {
 async function loadApprovals() {
   const status = $("#apprStatus").value;
   const list = await readPanelList($("#apprRows"), $("#apprEmpty"),
-    "/api/approvals?limit=100" + (status ? "&status=" + status : ""));
+    "/api/approvals?limit=100" + (status ? "&status=" + encodeURIComponent(status) : ""));
   if (!list) return;
   const tbody = $("#apprRows");
   tbody.innerHTML = "";
@@ -5553,7 +5553,7 @@ function renderQqChatList() {
     cb.checked = !chat.denied;
     cb.addEventListener("change", async () => {
       try {
-        const r = await api(`/api/qq/chats/${chat.type}/${chat.id}/permission`, {
+        const r = await api(`/api/qq/chats/${encodeURIComponent(chat.type)}/${encodeURIComponent(chat.id)}/permission`, {
           method: "PUT",
           body: { denied: !cb.checked },
         });
@@ -5617,7 +5617,7 @@ async function loadQqHistory(older) {
   }
   more.disabled = true;
   try {
-    const r = await api(`/api/qq/chats/${chat.type}/${chat.id}/history${qs}`, {}, { background: true });
+    const r = await api(`/api/qq/chats/${encodeURIComponent(chat.type)}/${encodeURIComponent(chat.id)}/history${qs}`, {}, { background: true });
     if (!isCurrent()) return;
     // NapCat 返回顺序不按新旧保证（实测旧→新），统一按 seq 升序排列；翻页锚点取最旧一条
     const msgs = (r.messages || [])
@@ -5727,7 +5727,7 @@ async function sendQqMessage() {
   qqSending = true;
   btn.disabled = true;
   try {
-    const result = await api(`/api/qq/chats/${target.type}/${target.id}/send`, {
+    const result = await api(`/api/qq/chats/${encodeURIComponent(target.type)}/${encodeURIComponent(target.id)}/send`, {
       method: "POST",
       body,
     });

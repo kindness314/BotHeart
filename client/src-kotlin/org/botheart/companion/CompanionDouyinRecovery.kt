@@ -119,7 +119,12 @@ private fun DouyinRecoveryDialog(connection: ChatConnection, dismiss: () -> Unit
         else -> null
     }
     AlertDialog(
-        onDismissRequest = { if (!busy && state != "qr") dismiss() },
+        onDismissRequest = {
+            if (state == "qr") {
+                Thread { runCatching { readRecovery(connection, "cancel") } }.apply { isDaemon = true }.start()
+            }
+            dismiss()
+        },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("抖音登录") },
         text = {
@@ -167,9 +172,11 @@ private fun DouyinRecoveryDialog(connection: ChatConnection, dismiss: () -> Unit
             }) { Text(primary.first) }
         },
         dismissButton = {
-            TextButton(enabled = !busy, onClick = {
-                if (state == "qr") scope.launch { update("cancel"); dismiss() }
-                else dismiss()
+            TextButton(onClick = {
+                if (state == "qr") {
+                    Thread { runCatching { readRecovery(connection, "cancel") } }.apply { isDaemon = true }.start()
+                }
+                dismiss()
             }) { Text(if (state == "qr") "取消扫码" else "关闭") }
         },
     )

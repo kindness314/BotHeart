@@ -28,13 +28,14 @@ public final class StudyStopSyncJob extends JobService {
     }
 
     static boolean shouldClearAfterFailure(Throwable failure) {
-        return failure instanceof ChatConnection.Failure denied && StudyLifecycle.startRejected(denied.code);
+        return (failure instanceof ChatConnection.Failure denied && StudyLifecycle.startRejected(denied.code))
+                || failure instanceof ChatConnection.Corrupt;
     }
 
     static boolean enqueueStop(Context context, String studyId) {
         if (studyId == null || studyId.isBlank()) return false;
         Context app = context.getApplicationContext();
-        String pairingGen = ChatConnection.activePairingGen(app);
+        String pairingGen = ChatConnection.ensureLegacyPairingGen(app);
         if (pairingGen.isEmpty()) return false;
         synchronized (LOCK) {
             prefs(app).edit()

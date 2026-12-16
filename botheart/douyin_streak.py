@@ -505,6 +505,8 @@ def _today_str(now: float | None = None) -> str:
 
 def load_streak_state(path: Path) -> dict[str, Any] | None:
     try:
+        if path.is_symlink():
+            return None
         data = json.loads(path.read_text(encoding='utf-8'))
         if isinstance(data, dict):
             return data
@@ -539,7 +541,8 @@ def _state_file_lock(path: Path):
         yield
         return
     lock_path = path.with_name(f'.{path.name}.lock')
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(lock_path), flags, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -551,6 +554,8 @@ def _state_file_lock(path: Path):
 
 
 def save_streak_state(path: Path, record: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise ValueError('Refusing to overwrite symlink streak state file')
     path.parent.mkdir(parents=True, exist_ok=True)
     if hasattr(os, 'chmod'):
         try:
@@ -801,8 +806,9 @@ class DouyinStreakService:
             if err is not None:
                 return err
 
-            streak = evaluate_streak_data(str(probe.get('consecutiveChatData') or ''), now=now)
-            today = _today_str(now)
+            now_probe = self._wall()
+            streak = evaluate_streak_data(str(probe.get('consecutiveChatData') or ''), now=now_probe)
+            today = _today_str(now_probe)
             saved_today = _get_conv_record(load_streak_state(self._cfg.state_file), self._cfg.conv_id, today)
             msg_ok = bool(saved_today and saved_today.get('message_confirmed'))
             streak_ok = streak['status'] == 'already_renewed' or bool(saved_today and saved_today.get('streak_confirmed'))
@@ -878,7 +884,14 @@ class DouyinStreakService:
             if err is not None:
                 return err
 
-            streak = evaluate_streak_data(str(probe.get('consecutiveChatData') or ''), now=now)
+            now_probe = self._wall()
+            if _today_str(now_probe) != today:
+                return self._base_view(
+                    status='unavailable',
+                    message='执行期间已跨北京时间自然日，已中止旧日发送尝试',
+                    now=now_probe,
+                )
+            streak = evaluate_streak_data(str(probe.get('consecutiveChatData') or ''), now=now_probe)
             state_snapshot = load_streak_state(self._cfg.state_file)
             recover_approved = _is_recover_approved(state_snapshot, self._cfg.conv_id)
             if streak['status'] == 'already_renewed':
@@ -969,6 +982,13 @@ class DouyinStreakService:
                     now=self._wall(),
                 )
             editor = pre_editor
+            if _today_str(self._wall()) != today:
+                return self._base_view(
+                    status='unavailable',
+                    message='执行期间已跨北京时间自然日，已中止旧日发送尝试',
+                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
+                    now=self._wall(),
+                )
             # 用发送前最新探针刷新基线，避免发送前收到新消息造成 before_* 陈旧（R2-05）
             if isinstance(pre_send_probe, dict):
                 pre_sort = str(pre_send_probe.get('sortOrder') or '')
@@ -993,13 +1013,19 @@ class DouyinStreakService:
                         days=pre_streak['days'], state_code=pre_streak['state_code'], level=pre_streak['level'],
                         streak_confirmed=True, now=self._wall(),
                     )
-            if _today_str(self._wall()) != today:
-                return self._base_view(
-                    status='unavailable',
-                    message='执行期间已跨北京时间自然日，已中止旧日发送尝试',
-                    days=streak['days'], state_code=streak['state_code'], level=streak['level'],
-                    now=self._wall(),
-                )
+                pre_allow_recover = recover_approved and pre_streak['status'] in ('broken_to_recover', 'unknown')
+                if pre_streak['status'] != 'due' and not pre_allow_recover:
+                    pre_msg = (
+                        f"发送前复核发现火花已中断待确认（回复 /douyin 确认续火花 {self._cfg.display_title} 后将继续自动续火）"
+                        if pre_streak['status'] == 'broken_to_recover'
+                        else '发送前复核今日火花状态不明确，已停止发送'
+                    )
+                    return self._base_view(
+                        status=pre_streak['status'],
+                        message=pre_msg,
+                        days=pre_streak['days'], state_code=pre_streak['state_code'], level=pre_streak['level'],
+                        now=self._wall(),
+                    )
 
             # Atomic cross-process claim-before-send gate.
             with _state_file_lock(self._cfg.state_file):
@@ -1363,36 +1389,49 @@ class MultiDouyinStreakService:
             confirmed_recover_names: list[str] = []
             problem_names: list[str] = []
             other_names: list[str] = []
+            midnight_crossed = _today_str(self._wall()) != today
             max_days = 0
-            for cfg in self._targets:
-                if _today_str(self._wall()) != today:
-                    break
-                entry = scanned.get(cfg.conv_id)
-                st = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now) if isinstance(entry, dict) else {'status': 'unknown', 'days': 0}
-                max_days = max(max_days, int(st.get('days') or 0))
-                saved = _get_conv_record(state_store, cfg.conv_id, today)
-                recover_ok = _is_recover_approved(state_store, cfg.conv_id)
-                if recover_ok:
-                    confirmed_recover_names.append(cfg.display_title)
-                if st['status'] == 'already_renewed' or (saved and saved.get('status') == 'renewed_confirmed'):
-                    renewed_n += 1
-                    if st['status'] == 'already_renewed' and recover_ok:
-                        _clear_recover_approved(self._state_file, cfg.conv_id)
-                elif saved and saved.get('status') == 'sent_confirmed':
-                    sent_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
-                elif saved and saved.get('status') in TERMINAL_ATTEMPT_STATUSES:
-                    problem_names.append(f"{cfg.display_title}({saved.get('status')})")
-                elif st['status'] == 'due':
-                    due_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
-                elif st['status'] == 'broken_to_recover':
+            if not midnight_crossed:
+                for cfg in self._targets:
+                    if _today_str(self._wall()) != today:
+                        midnight_crossed = True
+                        break
+                    entry = scanned.get(cfg.conv_id)
+                    st = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now) if isinstance(entry, dict) else {'status': 'unknown', 'days': 0}
+                    max_days = max(max_days, int(st.get('days') or 0))
+                    saved = _get_conv_record(state_store, cfg.conv_id, today)
+                    recover_ok = _is_recover_approved(state_store, cfg.conv_id)
                     if recover_ok:
-                        due_names.append(f"{cfg.display_title}(断火重续)")
+                        confirmed_recover_names.append(cfg.display_title)
+                    if st['status'] == 'already_renewed' or (saved and saved.get('status') == 'renewed_confirmed'):
+                        renewed_n += 1
+                        if st['status'] == 'already_renewed' and recover_ok:
+                            _clear_recover_approved(self._state_file, cfg.conv_id)
+                    elif saved and saved.get('status') == 'sent_confirmed':
+                        sent_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
+                    elif saved and saved.get('status') in TERMINAL_ATTEMPT_STATUSES:
+                        problem_names.append(f"{cfg.display_title}({saved.get('status')})")
+                    elif st['status'] == 'due':
+                        due_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
+                    elif st['status'] == 'broken_to_recover':
+                        if recover_ok:
+                            due_names.append(f"{cfg.display_title}(断火重续)")
+                        else:
+                            broken_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
+                    elif recover_ok:
+                        due_names.append(f"{cfg.display_title}(重建中)")
                     else:
-                        broken_names.append(f"{cfg.display_title}({st.get('days', 0)}天)")
-                elif recover_ok:
-                    due_names.append(f"{cfg.display_title}(重建中)")
-                else:
-                    other_names.append(cfg.display_title)
+                        other_names.append(cfg.display_title)
+
+            if midnight_crossed:
+                return {
+                    'date': today, 'target': f'{len(self._targets)} 个火花会话',
+                    'status': 'unavailable', 'days': max_days, 'state_code': 0, 'level': '',
+                    'message_confirmed': False, 'streak_confirmed': False,
+                    'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(self._wall()),
+                    'chat_tabs': max(0, chat_tabs), 'due_targets': [], 'unreplied_targets': [],
+                    'message': '查询期间已跨北京时间自然日，请重试',
+                }
 
             if self._not_before_date and today < self._not_before_date:
                 status = 'scheduled_future'

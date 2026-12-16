@@ -220,12 +220,13 @@ public record ChatConnection(String origin, String token, String identity) {
     private static String readBoundedLine(BufferedReader reader, int maxChars) throws IOException {
         var sb = new StringBuilder();
         int ch;
+        int rawChars = 0;
         boolean sawAny = false;
         while ((ch = reader.read()) != -1) {
             sawAny = true;
             if (ch == '\n') break;
+            if (++rawChars > maxChars) throw new IOException("Stream line too long");
             if (ch == '\r') continue;
-            if (sb.length() >= maxChars) throw new IOException("Stream line too long");
             sb.append((char) ch);
         }
         return sawAny ? sb.toString() : null;

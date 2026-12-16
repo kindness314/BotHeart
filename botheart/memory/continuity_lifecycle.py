@@ -54,6 +54,15 @@ async def drain_growth_retirements(db: DB, growth, *, ids: list[str] | None = No
     return retired
 
 
+def _safe_json_loads(raw) -> object:
+    if not raw or not isinstance(raw, (str, bytes, bytearray)):
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 async def forget_continuity(db: DB, channel_key: str, message_ids: list[str],
                             experience_ids: list[str]) -> None:
     """任一版本引用已删除来源，就物理清除该记录的整条历史，避免旧版复活。"""
@@ -68,7 +77,7 @@ async def forget_continuity(db: DB, channel_key: str, message_ids: list[str],
         for table, key in (("self_notes", "id"), ("self_note_revisions", "note_id")):
             if table in present:
                 for row in await db.query(f"SELECT * FROM {table}"):
-                    if _references(json.loads(row["source_ids_json"]), sources):
+                    if _references(_safe_json_loads(row["source_ids_json"]), sources):
                         note_ids.add(row[key])
         for note_id in sorted(note_ids):
             if "self_notes" in present:
@@ -88,7 +97,7 @@ async def forget_continuity(db: DB, channel_key: str, message_ids: list[str],
                 continue
             rows = await db.query(f"SELECT * FROM {table}")
             ids = {row["id"] for row in rows
-                   if any(_references(json.loads(row[field]), sources) for field in fields)}
+                   if any(_references(_safe_json_loads(row[field]), sources) for field in fields)}
             # 所有版本的会话都可能产生联系记录，不能只取命中的那个版本。
             affected_channels.update(row["channel_key"] for row in rows if row["id"] in ids)
             for ident in sorted(ids):
@@ -96,23 +105,25 @@ async def forget_continuity(db: DB, channel_key: str, message_ids: list[str],
 
         if "person_profile_versions" in present:
             profiles = await db.query("SELECT * FROM person_profile_versions")
-            profile_ids = {row["id"] for row in profiles
-                           if _references(json.loads(row["source_ids_json"]), sources)
-                           or (row["channel_key"] == channel_key and not json.loads(row["source_ids_json"]))}
+            profile_ids = set()
+            for row in profiles:
+                parsed_ids = _safe_json_loads(row["source_ids_json"])
+                if _references(parsed_ids, sources) or (row["channel_key"] == channel_key and not parsed_ids):
+                    profile_ids.add(row["id"])
             affected_channels.update(row["channel_key"] for row in profiles if row["id"] in profile_ids)
             for ident in sorted(profile_ids):
                 await db.execute("DELETE FROM person_profile_versions WHERE id=?", (ident,))
 
         if "profile_generation_cache" in present:
             for row in await db.query("SELECT person_id,fingerprint,profile_json FROM profile_generation_cache"):
-                if _references(json.loads(row["profile_json"]), sources):
+                if _references(_safe_json_loads(row["profile_json"]), sources):
                     await db.execute("DELETE FROM profile_generation_cache WHERE person_id=? AND fingerprint=?",
                                      (row["person_id"], row["fingerprint"]))
 
         if "self_reviews" in present:
             messages = set(message_ids)
             for row in await db.query("SELECT * FROM self_reviews"):
-                if row["message_id"] in messages or _references(json.loads(row["evidence_json"]), sources):
+                if row["message_id"] in messages or _references(_safe_json_loads(row["evidence_json"]), sources):
                     affected_channels.add(row["channel_key"])
                     await db.execute("DELETE FROM self_reviews WHERE id=?", (row["id"],))
 

@@ -49,11 +49,11 @@ async def _notes(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     if ctx.memory_store is None:
         return "记忆服务还没准备好，稍后再试吧~"
     person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
-    is_group = msg.channel.channel_type == ChannelType.GROUP
+    is_private = msg.channel.channel_type == ChannelType.PRIVATE
     entries = await ctx.memory_store.query(
         person_id=person_id, kind=MemoryKind.CORE, limit=_MAX_NOTES,
-        source_channel=msg.channel.key() if is_group else None,
-        include_global=not is_group and await ctx.is_owner(msg),
+        source_channel=None if is_private else msg.channel.key(),
+        include_global=is_private and await ctx.is_owner(msg),
     )
     if not entries:
         return "你还没有便签，用 /note <内容> 记一条吧~"

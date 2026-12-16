@@ -95,7 +95,7 @@ class MemoryRecallService:
         return len(parts) >= 2 and parts[1] == "group"
 
     async def _sqlite_candidates(
-        self, r: MemoryRecall, limit: int, channel_key: str = ""
+        self, r: MemoryRecall, limit: int, channel_key: str = "", terms: list[str] | None = None
     ) -> list[MemoryEntry]:
         """SQLite 候选：最近创建或访问 + 高重要性两组查询的并集（按 id 去重）。"""
         where: list[str] = []
@@ -142,17 +142,16 @@ class MemoryRecallService:
             (*params, limit),
         )
         lexical: list[dict] = []
-        terms = _extract_query_terms(r.query or "")
+        terms = _extract_query_terms(r.query or "") if terms is None else terms
         if terms:
-            like_clauses = " OR ".join("(LOWER(content) LIKE ? OR LOWER(subject) LIKE ?)" for _ in terms)
-            like_params: list[Any] = []
+            instr_clauses = " OR ".join("(INSTR(LOWER(content), ?) > 0 OR INSTR(LOWER(subject), ?) > 0)" for _ in terms)
+            instr_params: list[Any] = []
             for t in terms:
-                pat = f"%{t}%"
-                like_params.extend([pat, pat])
+                instr_params.extend([t, t])
             lexical = await self.db.query(
-                f"SELECT * FROM memories WHERE {cond} AND ({like_clauses})"
+                f"SELECT * FROM memories WHERE {cond} AND ({instr_clauses})"
                 " ORDER BY importance DESC, created_at DESC LIMIT ?",
-                (*params, *like_params, limit),
+                (*params, *instr_params, limit),
             )
         merged: dict[str, MemoryEntry] = {}
         for row in [*lexical, *recent, *important]:
@@ -253,7 +252,7 @@ class MemoryRecallService:
                 log.warning("向量召回失败，退化为 SQLite 候选", exc_info=True)
 
         query_terms = _extract_query_terms(query_text)
-        for entry in await self._sqlite_candidates(r, k, channel_key):
+        for entry in await self._sqlite_candidates(r, k, channel_key, terms=query_terms):
             if entry.id not in pool:
                 pool[entry.id] = (entry, _lexical_score(entry, query_terms))
             elif query_terms and pool[entry.id][1] == 0.0:

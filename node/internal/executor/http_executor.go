@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kindness314/BotHeart/node/internal/config"
@@ -62,7 +63,7 @@ func New(cfg *config.NodeConfig) *HttpExecutor {
 	}
 }
 
-func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMessage) (*protocol.HttpResponseMessage, *protocol.ErrorMessage) {
+func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMessage, hubMaxRespBytes int) (*protocol.HttpResponseMessage, *protocol.ErrorMessage) {
 	select {
 	case e.sem <- struct{}{}:
 		defer func() { <-e.sem }()
@@ -100,6 +101,9 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 
 	var matched *config.RouteConfig
 	for i := range svc.Routes {
+		if req.RouteID != "" && svc.Routes[i].ID != req.RouteID {
+			continue
+		}
 		if protocol.MatchRoute(svc.Routes[i].Path, svc.Routes[i].Method, req.Method, req.Path) {
 			matched = &svc.Routes[i]
 			break
@@ -117,7 +121,7 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 
 	var bodyBytes []byte
 	if req.BodyB64 != "" {
-		if base64.StdEncoding.DecodedLen(len(req.BodyB64)) > MaxRequestBytes {
+		if len(req.BodyB64) > base64.StdEncoding.EncodedLen(MaxRequestBytes) {
 			return nil, &protocol.ErrorMessage{
 				V:         protocol.Version,
 				Type:      "error",
@@ -192,10 +196,18 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 	if svc.HostHeader != "" {
 		httpReq.Host = svc.HostHeader
 	}
-	if strings.EqualFold(svc.Auth.Type, "bearer") && svc.Auth.SecretEnv != "" {
-		if sec := strings.TrimSpace(os.Getenv(svc.Auth.SecretEnv)); sec != "" {
-			httpReq.Header.Set("Authorization", "Bearer "+sec)
+	if strings.EqualFold(svc.Auth.Type, "bearer") {
+		sec := strings.TrimSpace(os.Getenv(svc.Auth.SecretEnv))
+		if svc.Auth.SecretEnv == "" || sec == "" || strings.ContainsAny(sec, "\r\n") {
+			return nil, &protocol.ErrorMessage{
+				V:         protocol.Version,
+				Type:      "error",
+				RequestID: req.RequestID,
+				Code:      "UPSTREAM_ERROR",
+				Message:   "upstream bearer secret missing or invalid",
+			}
 		}
+		httpReq.Header.Set("Authorization", "Bearer "+sec)
 	}
 
 	resp, err := e.client.Do(httpReq)
@@ -218,6 +230,9 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 	defer resp.Body.Close()
 
 	limit := int64(matched.MaxResponseBytes)
+	if hubMaxRespBytes > 0 && int64(hubMaxRespBytes) < limit {
+		limit = int64(hubMaxRespBytes)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		code := "UPSTREAM_ERROR"
@@ -264,44 +279,57 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 // ProbeServices runs fast local health probes reported in application heartbeats.
 func (e *HttpExecutor) ProbeServices(ctx context.Context) map[string]string {
 	statuses := make(map[string]string, len(e.cfg.Services))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for sid, svc := range e.cfg.Services {
-		hp := svc.HealthPath
-		if hp == "" && len(svc.Routes) > 0 && svc.Routes[0].Method == "GET" && !strings.Contains(svc.Routes[0].Path, "*") {
-			hp = svc.Routes[0].Path
-		}
-		if hp == "" {
-			statuses[sid] = "unknown"
-			continue
-		}
-		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		req, err := http.NewRequestWithContext(pCtx, http.MethodGet, svc.Upstream+hp, nil)
-		if err != nil {
-			cancel()
-			statuses[sid] = "unavailable"
-			continue
-		}
-		if svc.HostHeader != "" {
-			req.Host = svc.HostHeader
-		}
-		if strings.EqualFold(svc.Auth.Type, "bearer") && svc.Auth.SecretEnv != "" {
-			if sec := strings.TrimSpace(os.Getenv(svc.Auth.SecretEnv)); sec != "" {
+		wg.Add(1)
+		go func(id string, sc config.ServiceConfig) {
+			defer wg.Done()
+			setStatus := func(st string) {
+				mu.Lock()
+				statuses[id] = st
+				mu.Unlock()
+			}
+			hp := sc.HealthPath
+			if hp == "" && len(sc.Routes) > 0 && sc.Routes[0].Method == "GET" && !strings.Contains(sc.Routes[0].Path, "*") {
+				hp = sc.Routes[0].Path
+			}
+			if hp == "" {
+				setStatus("unknown")
+				return
+			}
+			pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(pCtx, http.MethodGet, sc.Upstream+hp, nil)
+			if err != nil {
+				setStatus("unavailable")
+				return
+			}
+			if sc.HostHeader != "" {
+				req.Host = sc.HostHeader
+			}
+			if strings.EqualFold(sc.Auth.Type, "bearer") {
+				sec := strings.TrimSpace(os.Getenv(sc.Auth.SecretEnv))
+				if sc.Auth.SecretEnv == "" || sec == "" || strings.ContainsAny(sec, "\r\n") {
+					setStatus("unavailable")
+					return
+				}
 				req.Header.Set("Authorization", "Bearer "+sec)
 			}
-		}
-		resp, err := e.client.Do(req)
-		if err != nil {
-			cancel()
-			statuses[sid] = "unavailable"
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		cancel()
-		if resp.StatusCode >= 200 && resp.StatusCode < 500 {
-			statuses[sid] = "healthy"
-		} else {
-			statuses[sid] = "unavailable"
-		}
+			resp, err := e.client.Do(req)
+			if err != nil {
+				setStatus("unavailable")
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+				setStatus("healthy")
+			} else {
+				setStatus("unavailable")
+			}
+		}(sid, svc)
 	}
+	wg.Wait()
 	return statuses
 }

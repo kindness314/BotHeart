@@ -215,7 +215,10 @@ class VectorStore:
                 vector=vector,
                 payload={"person_id": payload["person_id"], "memory_id": id},
             )
-            result = await client.upsert(collection_name=self.collection, points=[point], wait=True)
+            result = await asyncio.wait_for(
+                client.upsert(collection_name=self.collection, points=[point], wait=True),
+                timeout=_QDRANT_TIMEOUT,
+            )
             return result.status == UpdateStatus.COMPLETED
         except Exception as exc:
             log.warning("向量写入失败")
@@ -248,21 +251,27 @@ class VectorStore:
             query_filter = Filter(must=must) if must else None
             # 新版客户端用 query_points，旧版用 search，二者过滤参数相同。
             if hasattr(client, "query_points"):
-                resp = await client.query_points(
-                    collection_name=self.collection,
-                    query=vector,
-                    query_filter=query_filter,
-                    limit=limit,
-                    with_payload=["memory_id"],
+                resp = await asyncio.wait_for(
+                    client.query_points(
+                        collection_name=self.collection,
+                        query=vector,
+                        query_filter=query_filter,
+                        limit=limit,
+                        with_payload=["memory_id"],
+                    ),
+                    timeout=_QDRANT_TIMEOUT,
                 )
                 hits = resp.points
             else:
-                hits = await client.search(
-                    collection_name=self.collection,
-                    query_vector=vector,
-                    query_filter=query_filter,
-                    limit=limit,
-                    with_payload=["memory_id"],
+                hits = await asyncio.wait_for(
+                    client.search(
+                        collection_name=self.collection,
+                        query_vector=vector,
+                        query_filter=query_filter,
+                        limit=limit,
+                        with_payload=["memory_id"],
+                    ),
+                    timeout=_QDRANT_TIMEOUT,
                 )
             return [
                 {"id": (hit.payload or {}).get("memory_id", str(hit.id)), "score": float(hit.score or 0.0)}
@@ -281,10 +290,13 @@ class VectorStore:
         if not self.available or client is None:
             return False
         try:
-            result = await client.delete(
-                collection_name=self.collection,
-                points_selector=[str(_point_id(id)) for id in ids],
-                wait=True,
+            result = await asyncio.wait_for(
+                client.delete(
+                    collection_name=self.collection,
+                    points_selector=[str(_point_id(id)) for id in ids],
+                    wait=True,
+                ),
+                timeout=_QDRANT_TIMEOUT,
             )
             return result.status == UpdateStatus.COMPLETED
         except Exception as exc:

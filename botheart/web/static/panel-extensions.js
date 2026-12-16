@@ -332,16 +332,23 @@
         window.open(url, "_blank", "noopener,noreferrer");
         return;
       }
-      if (!url.startsWith("/ext-console/") || url.startsWith("//")) {
+      let safeInlineUrl = "";
+      try {
+        const parsedInline = new URL(url, window.location.origin);
+        if (parsedInline.origin === window.location.origin && parsedInline.pathname.startsWith("/ext-console/")) {
+          safeInlineUrl = parsedInline.pathname + parsedInline.search + parsedInline.hash;
+        }
+      } catch (_) {}
+      if (!safeInlineUrl || url.startsWith("//")) {
         P().toast("已拦截非法内嵌控制台地址", true);
         return;
       }
-      extConsoleUrl = url;
+      extConsoleUrl = safeInlineUrl;
       const modal = $("#extConsoleModal");
       const frame = $("#extConsoleFrame");
       const heading = $("#extConsoleTitle");
       if (heading) heading.textContent = title || "扩展控制台";
-      if (frame) frame.src = url;
+      if (frame) frame.src = safeInlineUrl;
       if (modal) modal.classList.remove("hidden");
     } catch (e) {
       P().toast("打开控制台失败：" + P().reasonOf(e), true);

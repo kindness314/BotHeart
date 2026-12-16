@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -119,6 +120,7 @@ def find_visible_weixin_window_rect() -> tuple[int, int, int, int] | None:
             out = subprocess.check_output(
                 ["tasklist", "/FI", f"IMAGENAME eq {img_name}", "/FO", "CSV", "/NH"],
                 stderr=subprocess.DEVNULL,
+                timeout=5,
             ).decode("gbk", errors="ignore")
             for line in out.splitlines():
                 parts = [p.strip('"') for p in line.split(",")]
@@ -961,10 +963,20 @@ def frame_diff_mae(prev_rgb: np.ndarray, curr_rgb: np.ndarray) -> float:
     return float(np.mean(np.abs(p - c)))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
+def _default_desktop_report(name: str) -> Path:
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (name or "").strip()).strip(". ")[:48] or "TA"
+    return (Path.home() / "Desktop").resolve() / f"人物喜好与性格分析_{safe_name}.md"
+
+
 def ensure_local_ollama_running(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
     """若本机 Ollama 未启动，自动以 D:\\Ollama\\models 配置在后台拉起。"""
     base = validate_loopback_ollama_url(ollama_url)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def _alive() -> bool:
         try:
@@ -1268,7 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
         priv_in = input("4. 是否开启【全屏防窥黑幕】（旁人看是黑屏，抓取照常穿透；按 F8 可随时开关）？(Y/n，默认 Y): ").strip().lower()
         if priv_in == "n":
             args.no_privacy_screen = True
-        default_out = Path.home() / "Desktop" / f"人物喜好与性格分析_{args.name}.md"
+        default_out = _default_desktop_report(args.name)
         if default_out.is_file():
             merge_in = input("5. 桌面已存在同名报告，是否把本次抓到的更早记录【合并补充】进旧报告？(Y/n，默认 Y): ").strip().lower()
             if merge_in != "n":
@@ -1361,9 +1373,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[已保存纯文本] {out_txt}（提示：分析完后可用 local_chat_profiler.py 自动粉碎）")
             return 0
 
-        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (args.name or "").strip()).strip(". ")[:48] or "TA"
-        desktop = (Path.home() / "Desktop").resolve()
-        out_md = Path(args.output) if args.output else (desktop / f"人物喜好与性格分析_{safe_name}.md")
+        out_md = Path(args.output) if args.output else _default_desktop_report(args.name)
         print(f"[步骤 3/3] 启动本机离线模型（{args.model}）分析，原始聊天全程仅驻留内存不落盘…", flush=True)
         if curtain is not None:
             curtain.set_status(

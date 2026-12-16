@@ -105,6 +105,7 @@ public final class FocusService extends Service {
     private String studyId;
     private boolean measuring, destroyed, stopping;
     private boolean foregroundRequested;
+    private boolean idleAlarmArmed;
 
     static void channels(Context context) {
         var manager = context.getSystemService(NotificationManager.class);
@@ -364,10 +365,14 @@ public final class FocusService extends Service {
     static boolean confirmBedtimeIdleIfLive() {
         FocusService current = live;
         if (current == null || current.destroyed) return false;
-        current.main.post(() -> {
-            if (current.destroyed) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             current.reportBedtimePresence(System.currentTimeMillis(), true);
-        });
+        } else {
+            current.main.post(() -> {
+                if (current.destroyed) return;
+                current.reportBedtimePresence(System.currentTimeMillis(), true);
+            });
+        }
         return true;
     }
 
@@ -736,6 +741,7 @@ public final class FocusService extends Service {
     }
 
     private void cancelIdleConfirmation() {
+        idleAlarmArmed = false;
         main.removeCallbacks(confirmBedtimeIdle);
         var alarms = getSystemService(AlarmManager.class);
         if (alarms != null) alarms.cancel(idleConfirmIntent());
@@ -758,6 +764,7 @@ public final class FocusService extends Service {
             return;
         }
         long delayMs = Math.max(5_000L, targetMs - now);
+        idleAlarmArmed = true;
         main.postDelayed(confirmBedtimeIdle, delayMs);
         var alarms = getSystemService(AlarmManager.class);
         if (alarms != null) {
@@ -779,6 +786,10 @@ public final class FocusService extends Service {
             long persisted = store.bedtimeScreenOffSince();
             screenOffSinceMs = (persisted > 0L && persisted <= now) ? persisted : (bedtimeResetAt > 0L ? bedtimeResetAt : now);
             store.setBedtimeScreenOffSince(screenOffSinceMs);
+        }
+        if (!inUse && !idleAlarmArmed
+                && (now - screenOffSinceMs) < BedtimePresenceReporter.SUPPRESS_AFTER_SEC * 1000L) {
+            scheduleIdleConfirmation(now);
         }
         BedtimePresenceReporter.reportIfNeeded(
                 this,
@@ -962,7 +973,12 @@ public final class FocusService extends Service {
 
     @Override public void onDestroy() {
         destroyed = true;
-        cancelIdleConfirmation();
+        if (store == null || !store.bedtimeEnabled() || !store.bedtimeQqLinkage()) {
+            cancelIdleConfirmation();
+        } else {
+            idleAlarmArmed = false;
+            main.removeCallbacks(confirmBedtimeIdle);
+        }
         clearBedtimeAlert();
         dismissPopup();
         if (live == this) {

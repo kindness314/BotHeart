@@ -21,15 +21,19 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 internal data class YsuLogin(
@@ -117,18 +121,22 @@ internal fun YsuLoginPanel(
         if (challenge != null) {
             var code by remember(challenge.challengeId) { mutableStateOf("") }
             if (state == "captcha") {
-                val image = remember(challenge.image) {
-                    runCatching {
-                        val bytes = Base64.decode(challenge.image, Base64.DEFAULT)
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        if (bounds.outWidth !in 1..2048 || bounds.outHeight !in 1..2048) null
-                        else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                    }.getOrNull()
+                val image by produceState<ImageBitmap?>(null, challenge.image) {
+                    value = null
+                    if (challenge.image.length !in 1..262_144) return@produceState
+                    value = withContext(Dispatchers.Default) {
+                        runCatching {
+                            val bytes = Base64.decode(challenge.image, Base64.DEFAULT)
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            if (bounds.outWidth !in 1..2048 || bounds.outHeight !in 1..2048) null
+                            else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                        }.getOrNull()
+                    }
                 }
-                if (image != null) {
+                image?.let { bmp ->
                     Surface(color = Color.White, shape = RoundedCornerShape(10.dp)) {
-                        Image(image, contentDescription = "燕大图形验证码", modifier = Modifier.padding(8.dp))
+                        Image(bmp, contentDescription = "燕大图形验证码", modifier = Modifier.padding(8.dp))
                     }
                 }
             }

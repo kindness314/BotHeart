@@ -40,7 +40,7 @@ _INTENT_PROMPT = (
 def _invalid_approval_command_context(ctx, msg) -> str | None:
     if getattr(ctx, "approval", None) is None:
         return "审批服务当前不可用"
-    if msg is None or getattr(msg, "is_self", False):
+    if msg is None or getattr(msg, "is_self", False) or getattr(msg, "trigger", "message") != "message":
         return "审批操作请在本人私聊里进行哦"
     channel = getattr(msg, "channel", None)
     if channel is None or channel.channel_type != ChannelType.PRIVATE:
@@ -48,10 +48,11 @@ def _invalid_approval_command_context(ctx, msg) -> str | None:
     platform = getattr(msg, "platform", None)
     if platform is not None and platform != channel.platform:
         return "审批操作请在本人私聊里进行哦"
-    sender_id = getattr(msg, "sender_id", None)
     platform_val = getattr(platform or channel.platform, "value", "")
-    if sender_id is not None and platform_val != "console" and sender_id != channel.channel_id:
-        return "审批操作请在本人私聊里进行哦"
+    if hasattr(msg, "sender_id") and platform_val != "console":
+        sender_id = getattr(msg, "sender_id", None)
+        if not sender_id or sender_id != channel.channel_id:
+            return "审批操作请在本人私聊里进行哦"
     return None
 
 
@@ -59,6 +60,8 @@ def _invalid_approval_command_context(ctx, msg) -> str | None:
 async def allow(ctx, msg, args: str) -> str:
     if err := _invalid_approval_command_context(ctx, msg):
         return err
+    if hasattr(ctx, "is_owner") and not await ctx.is_owner(msg):
+        return "只有主人才可以操作审批"
     aid = args.strip()
     if not aid:
         return "用法：/允许 <审批号>（如 /允许 ap_xxxx）"
@@ -157,6 +160,8 @@ async def _explicit_consent(ctx, text: str) -> bool:
 async def reject(ctx, msg, args: str) -> str:
     if err := _invalid_approval_command_context(ctx, msg):
         return err
+    if hasattr(ctx, "is_owner") and not await ctx.is_owner(msg):
+        return "只有主人才可以操作审批"
     aid = args.strip()
     if not aid:
         return "用法：/拒绝 <审批号>"
@@ -168,6 +173,8 @@ async def reject(ctx, msg, args: str) -> str:
 async def pending(ctx, msg, args: str) -> str:
     if err := _invalid_approval_command_context(ctx, msg):
         return err
+    if hasattr(ctx, "is_owner") and not await ctx.is_owner(msg):
+        return "只有主人才可以操作审批"
     if aid := args.strip():
         item = await ctx.approval.get(aid)
         if item is None:

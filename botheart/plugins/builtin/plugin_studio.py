@@ -221,14 +221,20 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
         errors.append(f"`BotPlugin(name='{declared_plugin_name}')` 与参数 name='{name}' 不一致。")
 
     existing_tools: set[str] = set()
+    existing_commands: set[str] = set()
     if loader is not None:
         for pname, other in getattr(loader, "_plugins", {}).items():
             if pname == name:
                 continue
             for t in getattr(other, "tools", ()):
                 existing_tools.add(t.name)
+            for c in getattr(other, "commands", ()):
+                existing_commands.add(c.name.lower())
+                for alias in getattr(c, "aliases", ()):
+                    existing_commands.add(alias.lower())
 
     seen_tools: set[str] = set()
+    seen_commands: set[str] = set()
 
     def _is_allowed_import(mod_name: str) -> bool:
         cleaned = (mod_name or "").strip()
@@ -266,15 +272,14 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
                 errors.append(f"安全限制：禁止访问危险双下划线属性 `.{node.attr}`（第 {node.lineno} 行）。")
             elif node.attr in _FORBIDDEN_MODULE_ATTRS:
                 errors.append(f"安全限制：禁止访问受限模块属性 `.{node.attr}`（第 {node.lineno} 行）。")
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "plugin"
-                    and target.attr == "name"
-                ):
-                    errors.append(f"安全限制：禁止运行期篡改 `plugin.name`（第 {node.lineno} 行）。")
+            elif node.attr in ("format", "format_map"):
+                errors.append(f"安全限制：禁止使用 `.{node.attr}()`（可用 f-string 替代，第 {node.lineno} 行）。")
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Attribute) and target.attr == "name":
+                    if isinstance(target.value, ast.Name) and target.value.id == "plugin":
+                        errors.append(f"安全限制：禁止运行期篡改 `plugin.name`（第 {node.lineno} 行）。")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
                 dec_call = dec if isinstance(dec, ast.Call) else None
@@ -282,13 +287,26 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
                 if isinstance(dec_fn, ast.Attribute) and isinstance(dec_fn.value, ast.Name) and dec_fn.value.id == "plugin":
                     if dec_fn.attr == "command" and dec_call is not None:
                         cname = _const_str(dec_call.args[0]) if dec_call.args else None
+                        aliases_list: list[str] = []
                         for kw in dec_call.keywords:
                             if kw.arg == "name":
                                 cname = _const_str(kw.value)
+                            elif kw.arg == "aliases" and isinstance(kw.value, (ast.Tuple, ast.List)):
+                                for elt in kw.value.elts:
+                                    aval = _const_str(elt)
+                                    if aval:
+                                        aliases_list.append(aval)
                         if not cname:
                             errors.append(f"`@plugin.command(...)` 必须使用静态字符串常量声明命令名（第 {node.lineno} 行）。")
                         else:
                             detected["commands"].append(f"/{cname}")
+                            for nm in (cname, *aliases_list):
+                                low = nm.lower()
+                                if low in existing_commands:
+                                    errors.append(f"命令名冲突：`/{nm}` 已被其他已加载插件占用。")
+                                if low in seen_commands:
+                                    errors.append(f"命令名重复：`/{nm}` 在当前插件中定义了多次。")
+                                seen_commands.add(low)
                     elif dec_fn.attr == "tool" and dec_call is not None:
                         tname = _const_str(dec_call.args[0]) if dec_call.args else None
                         for kw in dec_call.keywords:
@@ -475,11 +493,8 @@ async def plugin_uninstall(ctx: PluginContext, name: str, reason: str = "") -> s
     except ValueError as exc:
         return _json({"ok": False, "error": str(exc)})
 
-    unloaded = await loader.unload_user_plugin(name)
-    removed_file = False
-    if target.is_file():
-        target.unlink()
-        removed_file = True
+    res = await loader.unload_user_plugin(name, remove_file=target)
+    unloaded, removed_file = res if isinstance(res, tuple) else (bool(res), False)
     if not unloaded and not removed_file:
         return _json({"ok": False, "error": f"未找到用户插件 '{name}'。"})
     return _json({"ok": True, "name": name, "unloaded": unloaded, "removed_file": removed_file, "reason": reason.strip()})

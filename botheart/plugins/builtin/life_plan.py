@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -214,7 +215,14 @@ async def command(ctx: PluginContext, msg: ChatMessage, args: str) -> None:
 )
 async def daily_brief_tool(ctx: PluginContext, day: str = 'today') -> str:
     msg = ctx.msg
-    if msg is None or msg.is_self or msg.channel.channel_type != ChannelType.PRIVATE or not await ctx.is_owner(msg):
+    if (
+        msg is None
+        or msg.is_self
+        or msg.channel.channel_type != ChannelType.PRIVATE
+        or msg.platform != msg.channel.platform
+        or (msg.platform.value not in ('console', 'companion') and msg.sender_id != msg.channel.channel_id)
+        or not await ctx.is_owner(msg)
+    ):
         return json.dumps({'error': '仅拥有者私聊可查看个人综合简报。'}, ensure_ascii=False)
     if msg.platform == Platform.COMPANION:
         if msg.paired_qq is None:
@@ -253,7 +261,12 @@ async def _prepare_briefs(ctx, now):
             # 检查今天与次日，确保 00:00 这类跨午夜计划时间也能在 23:55–23:59 被准备并触发
             matched_scheduled = None
             for shift in (0, 1):
-                candidate = _clock(local.date() + timedelta(days=shift), row['value'])
+                try:
+                    candidate = _clock(local.date() + timedelta(days=shift), row['value'])
+                except ValueError:
+                    log.warning('跳过格式损坏的简报时间配置：%s=%r', row['key'], row['value'])
+                    matched_scheduled = None
+                    break
                 at_candidate = int(candidate.timestamp())
                 if now < at_candidate <= now + 300:
                     matched_scheduled = (candidate, at_candidate)
@@ -283,6 +296,11 @@ async def _brief_loop(ctx):
 @plugin.setup
 async def _start(ctx):
     global _briefs
+    if _briefs is not None and not _briefs.done():
+        _briefs.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _briefs
+        _briefs = None
     if ctx.scheduler is not None:
         ctx.scheduler.source_permissions[ORIGIN] = lambda channel: _allowed(ctx, channel)
         ctx.scheduler.source_permissions[ORIGIN_MORNING] = lambda channel: _allowed(ctx, channel)

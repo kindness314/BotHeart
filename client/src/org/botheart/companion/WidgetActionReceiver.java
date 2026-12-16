@@ -3,7 +3,10 @@ package org.botheart.companion;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.Toast;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 内部非导出广播接收器（#28）：专供桌面微件「我睡了」按钮直连，
@@ -18,6 +21,12 @@ public final class WidgetActionReceiver extends BroadcastReceiver {
         Context app = context.getApplicationContext();
         var store = new FocusStore(app);
         PendingResult pending = goAsync();
+        var finished = new AtomicBoolean(false);
+        var main = new Handler(Looper.getMainLooper());
+        Runnable finishOnce = () -> {
+            if (pending != null && finished.compareAndSet(false, true)) pending.finish();
+        };
+        main.postDelayed(finishOnce, 8_000L);
         Toast.makeText(app, "正在同步入睡状态…", Toast.LENGTH_SHORT).show();
         BedtimePresenceReporter.reportSleepNow(app, store.bedtimeStart(), store.bedtimeEnd(), result -> {
             try {
@@ -30,7 +39,8 @@ public final class WidgetActionReceiver extends BroadcastReceiver {
                 };
                 Toast.makeText(app, msg, Toast.LENGTH_SHORT).show();
             } finally {
-                if (pending != null) pending.finish();
+                main.removeCallbacks(finishOnce);
+                finishOnce.run();
             }
         });
     }

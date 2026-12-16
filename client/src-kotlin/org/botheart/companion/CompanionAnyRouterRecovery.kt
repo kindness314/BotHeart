@@ -119,7 +119,7 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
     }
 
     AlertDialog(
-        onDismissRequest = { if (!busy) { password = ""; dismiss() } },
+        onDismissRequest = { password = ""; dismiss() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("AnyRouter 登录与签到") },
         text = {
@@ -184,7 +184,7 @@ private fun AnyRouterRecoveryDialog(connection: ChatConnection, dismiss: () -> U
             }
         },
         dismissButton = {
-            TextButton(enabled = !busy, onClick = { password = ""; dismiss() }) {
+            TextButton(onClick = { password = ""; dismiss() }) {
                 Text("关闭")
             }
         },

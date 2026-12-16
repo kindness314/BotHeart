@@ -3,34 +3,13 @@
 
 Option Explicit
 
-Function PsQuote(ByVal s)
-    PsQuote = "'" & Replace(s, "'", "''") & "'"
-End Function
-
-Function ReadUtf8File(ByVal path)
-    On Error Resume Next
-    Dim stm
-    Set stm = CreateObject("ADODB.Stream")
-    stm.Type = 2
-    stm.Charset = "utf-8"
-    stm.Open
-    stm.LoadFromFile path
-    ReadUtf8File = stm.ReadText(-1)
-    stm.Close
-    If Err.Number <> 0 Then
-        Err.Clear
-        ReadUtf8File = ""
-    End If
-End Function
-
-Dim fso, shell, scriptDir, psScript, exePath, logPath
+Dim fso, shell, scriptDir, psScript, exePath
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 psScript = fso.BuildPath(scriptDir, "start-remote.ps1")
 exePath = fso.BuildPath(scriptDir, "dist\BotHeart.exe")
-logPath = fso.BuildPath(fso.GetSpecialFolder(2), "botheart-launch-" & Replace(fso.GetTempName(), ".tmp", "") & ".log")
 
 If Not fso.FileExists(psScript) Then
     MsgBox "Missing launcher script:" & vbCrLf & psScript, vbCritical, "BotHeart"
@@ -46,7 +25,33 @@ Function IsSafeSwitch(ByVal s)
 End Function
 
 Function CmdQuote(ByVal s)
-    CmdQuote = """" & Replace(s, """", "\""") & """"
+    ' Quote per Windows CommandLineToArgvW rules; reject control characters (CR/LF/NUL).
+    If InStr(s, vbCr) > 0 Or InStr(s, vbLf) > 0 Or InStr(s, Chr(0)) > 0 Then
+        MsgBox "Invalid control character in launch argument.", vbCritical, "BotHeart"
+        WScript.Quit 1
+    End If
+    Dim out, idx, ch, backslashes
+    out = """"
+    backslashes = 0
+    For idx = 1 To Len(s)
+        ch = Mid(s, idx, 1)
+        If ch = "\" Then
+            backslashes = backslashes + 1
+        ElseIf ch = """" Then
+            out = out & String(backslashes * 2 + 1, "\") & """"
+            backslashes = 0
+        Else
+            If backslashes > 0 Then
+                out = out & String(backslashes, "\")
+                backslashes = 0
+            End If
+            out = out & ch
+        End If
+    Next
+    If backslashes > 0 Then
+        out = out & String(backslashes * 2, "\")
+    End If
+    CmdQuote = out & """"
 End Function
 
 Dim psArgs, i, arg, hasExePath

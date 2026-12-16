@@ -147,6 +147,24 @@ class PluginLoader:
             seen_in_self.add(t.name)
         return None
 
+    def _conflicting_command_name(self, plugin: BotPlugin, *, ignore_plugin: str = "") -> str | None:
+        existing: set[str] = set()
+        for pname, other in self._plugins.items():
+            if pname == ignore_plugin:
+                continue
+            for c in other.commands:
+                existing.add(c.name.lower())
+                for alias in c.aliases:
+                    existing.add(alias.lower())
+        seen_in_self: set[str] = set()
+        for c in plugin.commands:
+            for nm in (c.name, *c.aliases):
+                low = nm.lower()
+                if low in existing or low in seen_in_self:
+                    return nm
+                seen_in_self.add(low)
+        return None
+
     async def _load_one(self, import_name: str, path: Path) -> None:
         """导入单个模块并注册其中的 plugin 实例。"""
         try:
@@ -171,6 +189,10 @@ class PluginLoader:
             return
         if dup := self._conflicting_tool_name(plugin, ignore_plugin=plugin.name):
             log.error("拒绝加载插件 %s（%s）：工具名 '%s' 与已加载插件冲突", plugin.name, path, dup)
+            sys.modules.pop(import_name, None)
+            return
+        if not is_builtin and (dup_cmd := self._conflicting_command_name(plugin, ignore_plugin=plugin.name)):
+            log.error("拒绝加载用户插件 %s（%s）：命令名/别名 '/%s' 与已加载插件冲突", plugin.name, path, dup_cmd)
             sys.modules.pop(import_name, None)
             return
         # 首次登记 plugin_state（默认启用）
@@ -432,25 +454,30 @@ class PluginLoader:
                         pass
                 raise
 
-    async def unload_user_plugin(self, name: str) -> bool:
-        """热卸载一个已加载的用户插件（拒绝内置插件）。"""
+    async def unload_user_plugin(self, name: str, *, remove_file: Path | None = None) -> tuple[bool, bool] | bool:
+        """热卸载一个已加载的用户插件（拒绝内置插件）；可选在锁内同步删除源文件防 watch 竞态。"""
         if name in self._builtin_names:
             raise ValueError(f"不允许卸载内置插件 '{name}'")
         async with self._reload_lock:
             plugin = self._plugins.pop(name, None)
-            if plugin is None:
-                return False
-            was_enabled = self._enabled.pop(name, True)
-            had_err = self._setup_errors.pop(name, None) is not None
-            if was_enabled and not had_err:
-                await self._teardown_plugin(plugin)
-            self._modules.pop(name, None)
-            imp_path = self._paths.pop(name, None)
-            if imp_path is not None:
-                sys.modules.pop(imp_path[0], None)
-            await self._emit(EVENT_PLUGIN_UNLOADED, name)
-            log.info("用户插件已卸载: %s", name)
-            return True
+            unloaded = False
+            if plugin is not None:
+                was_enabled = self._enabled.pop(name, True)
+                had_err = self._setup_errors.pop(name, None) is not None
+                if was_enabled and not had_err:
+                    await self._teardown_plugin(plugin)
+                self._modules.pop(name, None)
+                imp_path = self._paths.pop(name, None)
+                if imp_path is not None:
+                    sys.modules.pop(imp_path[0], None)
+                await self._emit(EVENT_PLUGIN_UNLOADED, name)
+                log.info("用户插件已卸载: %s", name)
+                unloaded = True
+            removed = False
+            if remove_file is not None and not remove_file.is_symlink() and remove_file.is_file():
+                remove_file.unlink(missing_ok=True)
+                removed = True
+            return (unloaded, removed) if remove_file is not None else unloaded
 
     async def watch(self) -> None:
         """监听用户插件目录，文件变更自动重载对应插件（watchfiles，可选）。"""
@@ -468,7 +495,10 @@ class PluginLoader:
             try:
                 async for changes in awatch(str(user_dir)):
                     for _change, path in changes:
-                        p = Path(path).resolve()
+                        raw_p = Path(path)
+                        if raw_p.is_symlink():
+                            continue
+                        p = raw_p.resolve()
                         if p.suffix != ".py":
                             continue
                         matched = False
@@ -747,7 +777,7 @@ class PluginLoader:
         ctx = self._build_ctx(plugin_name, msg)
         try:
             result = await cmd.fn(ctx, msg, args)
-            if isinstance(result, str):
+            if isinstance(result, str) and result:
                 await ctx.reply(msg, result)
         except StopProcessing:
             return True
@@ -787,7 +817,7 @@ class PluginLoader:
         return [p for name, p in self._plugins.items() if self._enabled.get(name, True)]
 
     _OWNER_ONLY_TOOL_PLUGINS = frozenset({"agenda", "github_watch", "ysu", "plugin_studio", "agentmeter", "life_plan"})
-    _OWNER_PRIVATE_ONLY_TOOL_PLUGINS = frozenset({"github_watch", "ysu", "plugin_studio"})
+    _OWNER_PRIVATE_ONLY_TOOL_PLUGINS = frozenset({"agenda", "github_watch", "ysu", "plugin_studio", "agentmeter", "life_plan"})
 
     @staticmethod
     def _ysu_channel_allowed(channel_key: str | None, msg: ChatMessage | None = None) -> bool:

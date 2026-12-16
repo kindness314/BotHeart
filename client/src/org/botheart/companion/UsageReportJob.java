@@ -107,10 +107,12 @@ public final class UsageReportJob extends JobService {
 
     static JSONObject report(Context context, boolean weekly, String date) {
         String raw = prefs(context).getString(REPORT + kind(weekly) + "." + date, null);
+        if (raw == null) return null;
         try {
-            return raw == null ? null : new JSONObject(raw);
+            return new JSONObject(raw);
         } catch (org.json.JSONException invalid) {
-            throw new IllegalStateException("Invalid stored usage report", invalid);
+            Log.w("UsageReportJob", "Ignored corrupt stored usage report");
+            return null;
         }
     }
 

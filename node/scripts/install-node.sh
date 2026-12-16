@@ -9,9 +9,13 @@ ENV_PATH="${3:-}"
 
 BIN_PATH="$(realpath "$BIN_PATH")"
 CFG_PATH="$(realpath "$CFG_PATH")"
+if [[ -n "$ENV_PATH" ]]; then
+  ENV_PATH="$(realpath "$ENV_PATH")"
+fi
 for p in "$BIN_PATH" "$CFG_PATH" "$ENV_PATH"; do
-  if [[ "$p" == *$'\n'* || "$p" == *$'\r'* || "$p" == *'"'* ]]; then
-    echo "Refusing unsafe path containing control characters or quotes" >&2
+  [[ -z "$p" ]] && continue
+  if [[ "$p" =~ [[:space:]\"\'\\\$%] || "$p" == *$'\n'* || "$p" == *$'\r'* ]]; then
+    echo "Refusing unsafe path containing whitespace, quotes, or systemd specifiers" >&2
     exit 1
   fi
 done
@@ -23,9 +27,8 @@ mkdir -p "$UNIT_DIR"
 
 ENV_LINE=""
 if [[ -n "$ENV_PATH" ]]; then
-  ENV_PATH="$(realpath "$ENV_PATH")"
   chmod 0600 "$ENV_PATH"
-  ENV_LINE="EnvironmentFile=\"$ENV_PATH\""
+  ENV_LINE="EnvironmentFile=$ENV_PATH"
 fi
 
 cat > "$UNIT_DIR/botheart-node.service" <<EOF

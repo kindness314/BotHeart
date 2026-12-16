@@ -55,10 +55,12 @@ async def _forget(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     if ctx.memory_store is None:
         return "记忆服务还没准备好，稍后再试吧~"
     person_id = await ctx.person_id_of(msg) if ctx.person_id_of else msg.sender_id
-    is_group = msg.channel.channel_type == ChannelType.GROUP
-    owner_private = not is_group and await ctx.is_owner(msg)
+    is_private = msg.channel.channel_type == ChannelType.PRIVATE
+    owner_private = is_private and await ctx.is_owner(msg)
     pending_key = f"forget_preview:{msg.channel.key()}:{person_id}"
     if content == "确认" and owner_private:
+        if ctx.db is None:
+            return "存储服务尚未就绪，稍后再试吧~"
         async with ctx.db.transaction():
             pending = json.loads(await ctx.db.kv_get(pending_key) or '{}')
             await ctx.db.kv_set(pending_key, '{}')
@@ -72,12 +74,14 @@ async def _forget(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     else:
         entries = await ctx.memory_store.query(
             person_id=person_id, kind=MemoryKind.CORE, limit=_MAX_SCAN,
-            source_channel=msg.channel.key() if is_group else None, include_global=owner_private,
+            source_channel=None if is_private else msg.channel.key(), include_global=owner_private,
         )
         matched = [entry for entry in entries if content in entry.content]
         if len(matched) > 5:
             return "匹配超过五条，请提供更精确的关键词。"
         if any(entry.person_id == 'global' for entry in matched):
+            if ctx.db is None:
+                return "存储服务尚未就绪，稍后再试吧~"
             await ctx.db.kv_set(pending_key, json.dumps({
                 'ids': [entry.id for entry in matched], 'expires': time.time() + 120,
             }))

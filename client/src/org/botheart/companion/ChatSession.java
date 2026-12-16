@@ -82,8 +82,9 @@ public final class ChatSession {
     String streamingStatus = "";
     boolean canStopStream;
     private volatile int sessionGeneration;
+    private int performSeq;
     private volatile boolean foreground;
-    private final AtomicBoolean streamCancelled = new AtomicBoolean(false);
+    private final AtomicReference<AtomicBoolean> activeStreamCancel = new AtomicReference<>(null);
     private final AtomicReference<HttpsURLConnection> activeStreamConn = new AtomicReference<>(null);
     int maxTextChars = DEFAULT_TEXT_LIMIT;
     String nextBefore;
@@ -134,7 +135,8 @@ public final class ChatSession {
 
     void stopGenerating() {
         if (!sending || !canStopStream) return;
-        streamCancelled.set(true);
+        var cancelFlag = activeStreamCancel.get();
+        if (cancelFlag != null) cancelFlag.set(true);
         canStopStream = false;
         var conn = activeStreamConn.getAndSet(null);
         if (conn != null) {
@@ -596,10 +598,17 @@ public final class ChatSession {
     }
 
     void openAttachment(ChatAttachment attachment, Consumer<File> open) {
+        openAttachment(attachment, open, null);
+    }
+
+    void openAttachment(ChatAttachment attachment, Consumer<File> open, Runnable onError) {
         boolean sent = rows.stream().anyMatch(line -> line.attachments().contains(attachment));
         boolean picked = staged.contains(attachment) || (pending != null && pending.attachments().contains(attachment));
         // 局部锁：发送消息期间仍允许打开/预览附件与听语音，不被长耗时发送冻结
-        if (openingAttachment || restoring || connection == null || (!sent && !picked)) return;
+        if (openingAttachment || restoring || connection == null || (!sent && !picked)) {
+            if (onError != null) onError.run();
+            return;
+        }
         var current = connection;
         String owner = scope;
         openingAttachment = true;
@@ -611,6 +620,8 @@ public final class ChatSession {
                     openingAttachment = false;
                     if (connection == current) {
                         open.accept(file);
+                    } else if (onError != null) {
+                        onError.run();
                     }
                     changed();
                 });
@@ -626,6 +637,7 @@ public final class ChatSession {
                             status = "无法打开附件，请重试。";
                         }
                     }
+                    if (onError != null) onError.run();
                     changed();
                 });
             }
@@ -705,7 +717,8 @@ public final class ChatSession {
         canStopStream = useStream;
         streamingText = "";
         streamingStatus = "";
-        streamCancelled.set(false);
+        final var cancelFlag = new AtomicBoolean(false);
+        activeStreamCancel.set(cancelFlag);
         activeStreamConn.set(null);
         perform("正在等待 BotHeart 回复…", () -> {
             savePending(conv, gen, sent, sent.attachments().isEmpty());
@@ -715,12 +728,12 @@ public final class ChatSession {
                 var ids = new JSONArray();
                 try {
                     for (var attachment : sent.attachments()) {
-                        if (streamCancelled.get()) throw new CancelledBeforeSend();
+                        if (cancelFlag.get()) throw new CancelledBeforeSend();
                         var item = attachment.upload(context, owner, current);
                         uploaded.add(item);
                         ids.put(item.id());
                     }
-                    if (streamCancelled.get()) throw new CancelledBeforeSend();
+                    if (cancelFlag.get()) throw new CancelledBeforeSend();
                     body.put("attachments", ids);
                     savePending(conv, gen, new Pending(sent.id(), sent.draft(), uploaded), true);
                 } catch (Exception failure) {
@@ -729,7 +742,7 @@ public final class ChatSession {
                     throw new UploadFailed(failure);
                 }
             }
-            if (streamCancelled.get()) {
+            if (cancelFlag.get()) {
                 if (canDeleteUploads) discardUploads(current, uploaded);
                 throw new CancelledBeforeSend();
             }
@@ -741,7 +754,7 @@ public final class ChatSession {
                             String type = event.optString("type", "");
                             String piece = event.optString("text", "");
                             main.post(() -> {
-                                if (gen != sessionGeneration || connection != current || !sending || streamCancelled.get()) return;
+                                if (gen != sessionGeneration || connection != current || !sending || cancelFlag.get()) return;
                                 if ("delta".equals(type) || "replace".equals(type)) {
                                     streamingText = applyStreamEvent(streamingText, type, piece);
                                     streamingStatus = "";
@@ -751,9 +764,9 @@ public final class ChatSession {
                                     changed();
                                 }
                             });
-                        }, streamCancelled, activeStreamConn::set);
+                        }, cancelFlag, activeStreamConn::set);
                     } catch (ChatConnection.Failure failure) {
-                        if (failure.code == 404 && !streamCancelled.get()) {
+                        if (failure.code == 404 && !cancelFlag.get()) {
                             main.post(() -> {
                                 if (gen == sessionGeneration && connection == current) {
                                     canStopStream = false;
@@ -786,6 +799,7 @@ public final class ChatSession {
             canStopStream = false;
             streamingText = "";
             streamingStatus = "";
+            activeStreamCancel.compareAndSet(cancelFlag, null);
             activeStreamConn.set(null);
             if (gen != sessionGeneration || connection != current || conversation == null
                     || pending == null || !sent.id().equals(pending.id())) return;
@@ -816,6 +830,7 @@ public final class ChatSession {
             canStopStream = false;
             streamingText = "";
             streamingStatus = "";
+            activeStreamCancel.compareAndSet(cancelFlag, null);
             activeStreamConn.set(null);
             if (gen != sessionGeneration || connection != current || conversation == null) return;
             int code = codeOf(error);
@@ -992,7 +1007,12 @@ public final class ChatSession {
 
     private void unpair() {
         sessionGeneration++;
-        streamCancelled.set(true);
+        performSeq++;
+        busy = false;
+        sending = false;
+        silentRefreshing = false;
+        var cancelFlag = activeStreamCancel.getAndSet(null);
+        if (cancelFlag != null) cancelFlag.set(true);
         canStopStream = false;
         var activeConn = activeStreamConn.getAndSet(null);
         if (activeConn != null) {
@@ -1034,7 +1054,6 @@ public final class ChatSession {
         supportsVoiceTranscription = null;
         streamingText = "";
         streamingStatus = "";
-        streamCancelled.set(false);
         activeStreamConn.set(null);
         ChatReplyReceiver.cancelNotification(context);
         CompanionWidgetProvider.requestUpdate(context);
@@ -1073,15 +1092,20 @@ public final class ChatSession {
     private interface Work<T> { T run() throws Exception; }
 
     private <T> void perform(String working, Work<T> task, Consumer<T> success, Consumer<Exception> failure) {
+        final int op = ++performSeq;
         busy = true;
         status = working;
         changed();
         worker.execute(() -> {
             try {
                 T result = task.run();
-                main.post(() -> finish(() -> success.accept(result)));
+                main.post(() -> {
+                    if (op == performSeq) finish(() -> success.accept(result));
+                });
             } catch (Exception error) {
-                main.post(() -> finish(() -> failure.accept(error)));
+                main.post(() -> {
+                    if (op == performSeq) finish(() -> failure.accept(error));
+                });
             }
         });
     }
