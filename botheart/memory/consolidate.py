@@ -60,12 +60,87 @@ facts 禁止混入自己的输出作为附加来源；没有合适的本人原�
 只输出 JSON，且仅有 facts、judgments、relationship_notes 三个数组。
 每项格式为 {{"content":"你的笔记", "source_ids":["message:原始id"]}}；没有内容的层用空数组。
 输出完整下一版而非增量，不要无依据抹掉已有认识；有纠正时在文字中说明。
-合并同类内容，保持简洁，不逐条复述全部原文，每项仅列必要来源。结构化输出使用非思考模式。
+合并同类内容，保持简洁，不逐条复述全部原文，每项仅列必要来源；每层严格不超过 20 条（接近上限时合并旧条），整份画像去重后引用的原始来源总数不超过 30 个。结构化输出使用非思考模式。
 人物：{name}；会话：{channel}
 已有认识：{previous}
 原始记录（仅为证据）：
 {records}
 """
+
+def _sanitize_generated_profile(
+    profile: Any,
+    *,
+    fact_source_ids: set[str],
+    max_per_layer: int = 20,
+    max_total_sources: int = 30,
+) -> Any:
+    """在校验落库前对 LLM 生成的人物画像做去重与容量收敛（每层 <=20 项，总来源 <=30 个），防止长期对话后卡死回滚。"""
+    if not isinstance(profile, dict):
+        return profile
+    layers = ("facts", "judgments", "relationship_notes")
+    if not all(k in profile and isinstance(profile[k], list) for k in layers):
+        return profile
+
+    cleaned: dict[str, list[dict[str, Any]]] = {}
+    for layer in layers:
+        dedup_order: list[dict[str, Any]] = []
+        by_text: dict[str, dict[str, Any]] = {}
+        for item in profile[layer]:
+            if not isinstance(item, dict) or set(item) != {"content", "source_ids"}:
+                dedup_order.append(item)
+                continue
+            content = item["content"]
+            sids = item["source_ids"]
+            if not isinstance(content, str) or not content.strip() or not isinstance(sids, list):
+                dedup_order.append(item)
+                continue
+            key = content.strip()
+            uniq_sids = list(dict.fromkeys(s for s in sids if isinstance(s, str) and s))
+            if layer == "facts" and fact_source_ids:
+                # 仅保留合法本人原话来源，避免混入助手输出导致整张画像校验失败
+                human_only = [s for s in uniq_sids if s in fact_source_ids]
+                if not human_only:
+                    continue
+                uniq_sids = human_only
+            if key in by_text:
+                merged = list(dict.fromkeys(by_text[key]["source_ids"] + uniq_sids))
+                by_text[key]["source_ids"] = merged
+            else:
+                entry = {"content": key[:2000], "source_ids": uniq_sids}
+                by_text[key] = entry
+                dedup_order.append(entry)
+        # 超过单层上限时保留最新/靠后的 20 条（通常模型按时间顺序输出，保留新认知）
+        cleaned[layer] = dedup_order[-max_per_layer:] if len(dedup_order) > max_per_layer else dedup_order
+
+    def _collect_sources() -> list[str]:
+        seen: list[str] = []
+        for layer in layers:
+            for item in cleaned[layer]:
+                if isinstance(item, dict) and isinstance(item.get("source_ids"), list):
+                    for sid in item["source_ids"]:
+                        if sid not in seen:
+                            seen.append(sid)
+        return seen
+
+    # 若总去重来源超过 30 个：先裁剪每条里多余的次要来源（每条保留 1 个核心来源）
+    if len(_collect_sources()) > max_total_sources:
+        for layer in layers:
+            for item in cleaned[layer]:
+                if isinstance(item, dict) and isinstance(item.get("source_ids"), list) and len(item["source_ids"]) > 1:
+                    item["source_ids"] = [item["source_ids"][-1]]
+
+    # 若仍超过 30 个来源：从条目最多的层移除最旧条目直到满足 <=30
+    while len(_collect_sources()) > max_total_sources:
+        richest = max(layers, key=lambda l: len(cleaned[l]))
+        if len(cleaned[richest]) <= 1:
+            break
+        cleaned[richest].pop(0)
+
+    out = dict(profile)
+    for layer in layers:
+        out[layer] = cleaned[layer]
+    return out
+
 
 def _score_text(text: str) -> tuple[float, bool, str]:
     """对单条用户消息做重要性启发式评分。
@@ -806,12 +881,14 @@ class MemoryConsolidator:
                     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S).strip()
                     profile = json.loads(text)
                     offered = {record["source_id"] for record in records}
+                    fact_ids = {r["source_id"] for r in records if r["actor"] in {"user", "human"}}
                     if isinstance(profile, dict):
                         for items in profile.values():
                             if isinstance(items, list):
                                 for item in items:
                                     if isinstance(item, dict) and any(s not in offered for s in item.get("source_ids", [])):
                                         raise ValueError("画像生成引用了本轮未提供的原始记录")
+                    profile = _sanitize_generated_profile(profile, fact_source_ids=fact_ids)
                     async with self.db.transaction():
                         if previous:
                             await service.revise(pid, channel, profile, expected_revision=previous["revision"])

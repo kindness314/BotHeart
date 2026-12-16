@@ -1808,8 +1808,9 @@ class AgentOrchestrator:
                         final_reply += f'\n共确认 {len(confirmed_writes)} 项变更。'
             if turn is not None and stop_reason:
                 turn['tool_stop_reason'] = stop_reason
-            if stop_reason and stop_reason not in final_reply:
-                final_reply = f'{final_reply}\n\n{stop_reason}。'.strip()
+            # 模型已给出完整自然语言说明时，不再把机械内部提示（如「工具调用没有新进展。」）硬拼到回复末尾
+            if stop_reason and not final_reply.strip():
+                final_reply = f'{stop_reason}。'
             await feed(final_reply)
         if pending.strip() and on_part is not None:
             flushed.append(pending.strip())

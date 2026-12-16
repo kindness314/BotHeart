@@ -1235,3 +1235,26 @@ def test_agenda_title_boundary_blocks_fullwidth_digits_and_chinese_zero():
     assert agenda_plugin._title_matches_text("实验一", "完成日程 实验一〇") is False
     assert agenda_plugin._title_matches_text("作业一", "完成日程 作业一零") is False
     assert agenda_plugin._title_matches_text("作业一", "完成日程 作业一") is True
+
+
+def test_profile_sanitizer_caps_overlong_layers_and_total_sources():
+    from botheart.memory.consolidate import _sanitize_generated_profile
+
+    fact_ids = {f"message:m{i}" for i in range(40)}
+    raw = {
+        "facts": [{"content": f"事实条目{i}", "source_ids": [f"message:m{i}", f"message:m{(i + 1) % 40}"]} for i in range(25)],
+        "judgments": [{"content": f"判断条目{i}", "source_ids": [f"message:m{i + 10}"]} for i in range(22)],
+        "relationship_notes": [{"content": "重复笔记", "source_ids": ["message:m1"]}, {"content": "重复笔记", "source_ids": ["message:m2"]}],
+    }
+    cleaned = _sanitize_generated_profile(raw, fact_source_ids=fact_ids)
+    assert len(cleaned["facts"]) <= 20
+    assert len(cleaned["judgments"]) <= 20
+    assert len(cleaned["relationship_notes"]) == 1
+    uniq_sources = {
+        sid
+        for layer in ("facts", "judgments", "relationship_notes")
+        for item in cleaned[layer]
+        for sid in item["source_ids"]
+    }
+    assert len(uniq_sources) <= 30
+

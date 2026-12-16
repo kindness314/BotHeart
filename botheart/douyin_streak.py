@@ -1122,7 +1122,13 @@ class DouyinStreakService:
             try:
                 info = await heal_douyin_chat_targets(self._cdp, force_reload=force_reload)
                 if info.get('created_tab') or info.get('reloaded'):
-                    await asyncio.sleep(2.0)
+                    for _ in range(8):
+                        await asyncio.sleep(1.0)
+                        t = resolve_douyin_chat_target(await self._cdp.list_targets())
+                        if t:
+                            p = await self._probe_selected(t)
+                            if p.get('pageState') in ('authenticated', 'login_required'):
+                                break
             except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
                 return self._base_view(status='unavailable', message='浏览器自愈失败：无法连接 Fedora Chrome', now=now)
             return self._base_view(
@@ -1203,7 +1209,11 @@ class MultiDouyinStreakService:
             try:
                 info = await heal_douyin_chat_targets(self._cdp, force_reload=force_reload)
                 if info.get('created_tab') or info.get('reloaded'):
-                    await asyncio.sleep(2.0)
+                    for _ in range(8):
+                        await asyncio.sleep(1.0)
+                        st, _, _, _ = await self._scan_list()
+                        if st in ('authenticated', 'login_required'):
+                            break
                 targets_after = await self._cdp.list_targets()
                 chat_tabs_after = len(list_douyin_chat_targets(targets_after))
             except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
