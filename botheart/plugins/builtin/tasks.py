@@ -528,6 +528,9 @@ def _is_task_visible_in_context(
     reader: _MemberRead | None,
 ) -> bool:
     src = task.get("source_channel") or ""
+    channel = getattr(msg, "channel", None) if msg is not None else None
+    if channel is not None and getattr(channel, "channel_type", None) == ChannelType.GROUP and ":private:" in src:
+        return False
     if reader is None:
         return True
     if ":private:" not in src:

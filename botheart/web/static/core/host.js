@@ -35,13 +35,13 @@
       };
       return cachedInfo;
     }
-    cachedInfo = {
+    // 未检测到 pywebview 时不永久固化 browser 缓存，避免 pywebviewready 晚于 defer 脚本时错失桌面模式识别
+    return {
       mode: "browser",
       bridge_version: 0,
       desktop_version: "",
       capabilities: [],
     };
-    return cachedInfo;
   }
 
   async function hasCapability(cap) {
@@ -96,10 +96,18 @@
   };
 
   // Phase 2 安全收口：桌面薄壳模式下管理员令牌改由本地安全网关独占托管，自动清理历史残留的 localStorage 令牌
-  getInfo().then((info) => {
-    if (info && info.mode === "desktop" && info.desktop_version !== "legacy") {
-      window.__BH_DESKTOP_MODE__ = true;
-      try { localStorage.removeItem("botheart_admin_token"); } catch (_) {}
-    }
-  }).catch(() => {});
+  function syncDesktopMode() {
+    getInfo().then((info) => {
+      if (info && info.mode === "desktop" && info.desktop_version !== "legacy") {
+        window.__BH_DESKTOP_MODE__ = true;
+        try { localStorage.removeItem("botheart_admin_token"); } catch (_) {}
+        try { document.dispatchEvent(new CustomEvent("bh:desktop-mode")); } catch (_) {}
+      }
+    }).catch(() => {});
+  }
+  syncDesktopMode();
+  window.addEventListener("pywebviewready", () => {
+    cachedInfo = null;
+    syncDesktopMode();
+  });
 })();

@@ -214,7 +214,7 @@ class BotPlugin:
     """插件基类：通过装饰器注册命令、规则、工具与生命周期钩子。"""
 
     def __init__(self, name, description="", version="1.0", author=""):
-        self.name = name
+        self._name = name
         self.description = description
         self.version = version
         self.author = author
@@ -223,6 +223,10 @@ class BotPlugin:
         self.tools: list[Tool] = []
         self._setup = None
         self._teardown = None
+
+    @property
+    def name(self) -> str:
+        return self._name
 
     def command(self, name, aliases=(), description="", permission="any"):
         """注册斜杠命令：fn: async (ctx, msg: ChatMessage, args: str) -> str | None。"""

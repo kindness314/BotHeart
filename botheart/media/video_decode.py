@@ -147,7 +147,14 @@ def _transcribe(audio: Path, model: str) -> str:
     # faster-whisper can fetch a tokenizer when the model directory lacks one.
     if not model or not all((model_path / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json")):
         raise ValueError("本地语音识别模型缺失，请配置包含 model.bin、config.json 和 tokenizer.json 的模型目录。")
-    env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "1",
+    base_env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() in {
+            "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
+            "HOME", "USERPROFILE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+        }
+    }
+    env = {**base_env, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "1",
            "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
     result = _run([
         sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(model_path), str(audio),

@@ -516,8 +516,9 @@ class QQBotAdapter(Adapter):
             if url.startswith("//"):
                 url = f"https:{url}"
             if mime.startswith("video/"):
-                if url:
-                    segments.append(Segment(type=SegmentType.VIDEO, data={"url": url}))
+                approved_vid = _attachment_url(url)
+                if approved_vid is not None:
+                    segments.append(Segment(type=SegmentType.VIDEO, data={"url": str(approved_vid)}))
                 continue
             if mime.startswith("image/"):
                 kind = SegmentType.IMAGE
@@ -536,14 +537,16 @@ class QQBotAdapter(Adapter):
                 SegmentType.IMAGE: "图片", SegmentType.VOICE: "语音", SegmentType.FILE: "文件",
             }[kind]
             metadata = {"name": name, "mime": mime}
+            approved_url = _attachment_url(url)
             if not analyze or analyzed_count >= 4:
-                if kind == SegmentType.IMAGE and url:
-                    metadata['url'] = url
-                if kind != SegmentType.IMAGE or url:
+                if kind == SegmentType.IMAGE and approved_url is not None:
+                    metadata['url'] = str(approved_url)
+                if analyzed_count >= 4:
+                    metadata['attachment_context'] = '未能读取附件：单条消息附件数量超出上限。'
+                if kind != SegmentType.IMAGE or approved_url is not None:
                     segments.append(Segment(type=kind, data=metadata))
                 continue
             analyzed_count += 1
-            approved_url = _attachment_url(url)
             size = item.get("size")
             size = size if type(size) is int else None
             if kind == SegmentType.IMAGE and approved_url is not None:

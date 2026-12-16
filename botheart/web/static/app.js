@@ -5330,10 +5330,16 @@ function hideLogin() {
   $("#loginToken").value = "";
 }
 
+document.addEventListener("bh:desktop-mode", () => {
+  token = "";
+  try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
+});
+
 $("#btnLoginOk").addEventListener("click", () => {
   const t = $("#loginToken").value.trim();
-  token = t;
-  if (!window.__BH_DESKTOP_MODE__) {
+  const isDesktop = Boolean(window.__BH_DESKTOP_MODE__ || (window.pywebview && window.pywebview.api));
+  token = isDesktop ? "" : t;
+  if (!isDesktop) {
     if (t) localStorage.setItem(TOKEN_KEY, t);
     else localStorage.removeItem(TOKEN_KEY);
   } else {

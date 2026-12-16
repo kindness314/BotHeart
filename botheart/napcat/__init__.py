@@ -34,7 +34,7 @@ _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _QQ_ACCOUNT_RE = re.compile(r"^\d{5,15}$")
 _MAX_NAPCAT_ZIP_BYTES = 200 * 1024 * 1024
 _MAX_NAPCAT_EXTRACT_BYTES = 400 * 1024 * 1024
-_SECRET_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_SECRET_KEY", "_TOKEN", "_PASSWORD", "_PASSPHRASE", "_COOKIE")
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_KEY", "_SECRET", "_SECRET_KEY", "_TOKEN", "_PASSWORD", "_PWD", "_PASS", "_PASSPHRASE", "_COOKIE", "_CREDENTIAL")
 
 
 def _sanitized_napcat_env() -> dict[str, str]:
@@ -42,7 +42,7 @@ def _sanitized_napcat_env() -> dict[str, str]:
     clean: dict[str, str] = {}
     for key, val in os.environ.items():
         up = key.upper()
-        if up.startswith(("BOTHEART_", "QDRANT__", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "GITHUB_", "GEMINI_", "SILICONFLOW_")):
+        if up.startswith(("BOTHEART_", "QDRANT__", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "GITHUB_", "GEMINI_", "SILICONFLOW_", "AWS_")):
             continue
         if any(up.endswith(suf) for suf in _SECRET_ENV_SUFFIXES) and not up.startswith("NAPCAT_"):
             continue
@@ -177,8 +177,7 @@ class NapCatManager:
             import tempfile
             self._napcat_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory() as tmp:
-                with zipfile.ZipFile(self._shell_zip, "r") as zf:
-                    zf.extractall(tmp)
+                _safe_extract_zip(self._shell_zip, Path(tmp))
                 # zip 内可能有一层目录（如 NapCat.Shell/），展平到 /app/napcat
                 src = Path(tmp)
                 entries = list(src.iterdir())
@@ -476,6 +475,8 @@ class NapCatManager:
         # 启动进程（cwd 设为 napcat 目录，index.js 会加载 napcat/napcat.mjs）
         log.info("启动 NapCat: node %s", napcat_main)
         env = _sanitized_napcat_env()
+        env.pop("NAPCAT_QUICK_PASSWORD", None)
+        env.pop("NAPCAT_QUICK_PASSWORD_MD5", None)
         env["NAPCAT_CONFIG_PATH"] = str(config_path)
         env["NAPCAT_WORKDIR"] = str(self.install_dir)  # 缓存/日志/配置统一放这里
 

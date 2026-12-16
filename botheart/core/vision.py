@@ -47,14 +47,18 @@ def _sniff_image_mime(head: bytes) -> str:
 
 
 def _local_image_data_url(url: str) -> str:
-    """file:// 图片 → data URL。只读 data_dir 之下且非符号链接的文件；越界/过大/非图片返回空串。"""
+    """file:// 图片 → data URL。只读 data_dir 之下且非符号链接/非 UNC 的文件；越界/过大/非图片返回空串。"""
     parsed = urlparse(url)
     if parsed.netloc not in ("", "localhost"):
         return ""
     try:
-        raw_path = Path(url2pathname(parsed.path))
-        if raw_path.is_symlink():
-            log.warning("拒绝读取符号链接本地图片: %s", raw_path)
+        local_str = url2pathname(parsed.path)
+        if not local_str or local_str.startswith(("\\\\", "//")):
+            log.warning("拒绝读取 UNC 网络共享本地图片路径")
+            return ""
+        raw_path = Path(local_str)
+        if raw_path.drive.startswith("\\\\") or raw_path.is_symlink():
+            log.warning("拒绝读取 UNC 或符号链接本地图片: %s", raw_path)
             return ""
         path = raw_path.resolve()
         root = Path(settings.data_dir).resolve()
@@ -93,10 +97,14 @@ async def _fetch_public_image_data_url(raw_url: str) -> str:
             connector=connector,
             timeout=timeout,
             trust_env=False,
+            auto_decompress=False,
             cookie_jar=aiohttp.DummyCookieJar(),
+            headers={"Accept-Encoding": "identity"},
         ) as session:
             async with session.get(raw_url, allow_redirects=False) as resp:
                 if resp.status != 200:
+                    return ""
+                if resp.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
                     return ""
                 if resp.content_length is not None and resp.content_length > _LOCAL_IMAGE_MAX_BYTES:
                     return ""
@@ -115,9 +123,9 @@ async def _fetch_public_image_data_url(raw_url: str) -> str:
 
 
 def _is_local_or_private_endpoint(raw_url: str) -> bool:
-    """判断视觉模型后端是否指向本机/内网地址（Ollama/vLLM 等）；无法解析的占位主机返回 False。"""
-    import ipaddress
+    """判断视觉模型后端是否指向本机/内网/NAT64 地址（Ollama/vLLM 等）；无法解析的占位主机返回 False。"""
     import socket
+    from botheart.core.asr import _is_public_ip
 
     parsed = urlsplit((raw_url or "").strip())
     host = (parsed.hostname or "").strip().lower()
@@ -126,11 +134,9 @@ def _is_local_or_private_endpoint(raw_url: str) -> bool:
     if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith((".local", ".internal", ".ts.net")):
         return True
     try:
-        ip = ipaddress.ip_address(host.split("%", 1)[0])
-        mapped = getattr(ip, "ipv4_mapped", None)
-        if mapped is not None:
-            ip = mapped
-        return not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local
+        import ipaddress
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return not _is_public_ip(host)
     except ValueError:
         pass
     try:
@@ -138,16 +144,67 @@ def _is_local_or_private_endpoint(raw_url: str) -> bool:
     except OSError:
         return False
     for info in infos:
-        try:
-            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            if mapped is not None:
-                ip = mapped
-            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local:
-                return True
-        except ValueError:
-            continue
+        if not _is_public_ip(str(info[4][0])):
+            return True
     return False
+
+
+def _is_safe_http_image_syntax(raw_url: str) -> bool:
+    """同步拦截明显不安全的 http(s) 图片 URL（凭据、控制字符、非标准数字/十六进制/八进制 IP、非公网字面量 IP）。"""
+    import ipaddress
+    import re as _re
+    from botheart.core.asr import _is_public_ip
+
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw_url):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "0.0.0.0") or host.endswith((".local", ".internal")):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if _re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9a-fx]+))*", host):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return _is_public_ip(host)
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return _is_public_ip(host)
+    except ValueError:
+        return True
+
+
+def _validate_data_image_url(cleaned: str) -> bool:
+    """校验内联 data:image/* URL 大小上限与魔数，阻断伪造或超大 data URL。"""
+    low = cleaned.lower()
+    matched_prefix = next((p for p in _ALLOWED_DATA_IMAGE_PREFIXES if low.startswith(p)), None)
+    if matched_prefix is None:
+        return False
+    max_len = 64 + (_LOCAL_IMAGE_MAX_BYTES + 2) // 3 * 4
+    if len(cleaned) > max_len:
+        return False
+    expected_mime = matched_prefix[5:].split(";", 1)[0]
+    encoded = cleaned[len(matched_prefix):]
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except Exception:
+        return False
+    if not raw or len(raw) > _LOCAL_IMAGE_MAX_BYTES:
+        return False
+    return _sniff_image_mime(raw[:12]) == expected_mime
 
 
 async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT, allow_local: bool = False) -> str:
@@ -157,14 +214,15 @@ async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT, allow_loca
     api_key = settings.vision_api_key or settings.llm_api_key
     if not api_key:
         return ""
+    get_guardrails().check_open()
     base_url = settings.vision_base_url or settings.llm_base_url
     cleaned = (url or "").strip()
     if not cleaned:
         return ""
     scheme = urlsplit(cleaned).scheme.lower()
     if scheme == "data":
-        if not cleaned.lower().startswith(_ALLOWED_DATA_IMAGE_PREFIXES):
-            log.warning("拒绝非图片白名单 data URL 送入视觉模型")
+        if not _validate_data_image_url(cleaned):
+            log.warning("拒绝非法或魔数不匹配的 data URL 送入视觉模型")
             return ""
         url = cleaned
     elif scheme == "file":
@@ -175,6 +233,9 @@ async def describe_image(url: str, *, prompt: str = _DESCRIBE_PROMPT, allow_loca
         if not url:
             return ""
     elif scheme in ("http", "https"):
+        if not _is_safe_http_image_syntax(cleaned):
+            log.warning("拒绝明显不安全的图片 URL 送入视觉模型")
+            return ""
         # 若视觉接口部署在本地/内网（如 Ollama/vLLM），由本侧经公网解析器先拉取并转 data URL，防重定向/DNS 重绑定 SSRF
         from botheart.core.asr import _is_public_http_url
         if await asyncio.to_thread(_is_local_or_private_endpoint, base_url):

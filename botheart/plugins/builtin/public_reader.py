@@ -62,7 +62,7 @@ def _url(value: str) -> URL:
     try:
         url = URL(value, encoded=True) if value.isascii() else URL(value)
         host = url.raw_host
-        if url.scheme != "https" or not host or url.user is not None:
+        if url.scheme != "https" or not host or url.user is not None or url.password is not None or "@" in url.raw_authority:
             raise ValueError("只允许不含凭据的 HTTPS URL")
         if any(key.lower().replace('-', '_') in {
             'token', 'access_token', 'api_key', 'apikey', 'pwd', 'pass' + 'word', 'secret', 'authorization', 'rkey',

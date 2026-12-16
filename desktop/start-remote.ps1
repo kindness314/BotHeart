@@ -138,6 +138,41 @@ function Stop-StaleBotHeartTunnel {
     return $stopped
 }
 
+function Test-BotHeartTunnelOwner {
+    param(
+        [int]$Port,
+        [int]$RemotePort,
+        [string]$TargetHost,
+        [string]$ConnectHost = "",
+        [int]$ExpectedPid = 0
+    )
+    # Fail-closed：任何异常、空监听列表或 0.0.0.0 伪装进程均返回 $false
+    try {
+        $conns = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object {
+            $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::", "::1")
+        })
+        if ($conns.Count -eq 0) { return $false }
+        $ownerPids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique)
+        if ($ExpectedPid -gt 0) {
+            return ($ownerPids.Count -eq 1 -and $ownerPids[0] -eq $ExpectedPid)
+        }
+        $forwardSpec = "127.0.0.1:${Port}:127.0.0.1:${RemotePort}"
+        foreach ($opid in $ownerPids) {
+            if (-not $opid) { continue }
+            $pinfo = Get-CimInstance Win32_Process -Filter "ProcessId=$opid" -ErrorAction SilentlyContinue
+            if ($null -eq $pinfo -or $pinfo.Name -ne "ssh.exe") { continue }
+            $cmd = [string]$pinfo.CommandLine
+            $hasFwd = $cmd.IndexOf($forwardSpec, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+            $hasHost = $cmd.IndexOf($TargetHost, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+            $hasConnect = [string]::IsNullOrWhiteSpace($ConnectHost) -or ($cmd.IndexOf($ConnectHost, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            if ($hasFwd -and $hasHost -and $hasConnect) { return $true }
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
 # ---------- 0. 前置检查 ----------
 if ($LocalPort -lt 1 -or $LocalPort -gt 65535) {
     Write-Host "[错误] -LocalPort 超出有效范围 (1-65535)：$LocalPort" -ForegroundColor Red
@@ -247,10 +282,10 @@ try {
         }
     }
     if (Test-ApiReachable -Status $existingStatus) {
-        if (Test-BotHeartIdentity -BaseUrl $apiBase) {
-            Write-Host "[1/3] 复用已有隧道：$apiBase（已确证是 BotHeart 面板，/api/status 返回 $existingStatus）" -ForegroundColor Green
+        if ((Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost) -and (Test-BotHeartIdentity -BaseUrl $apiBase)) {
+            Write-Host "[1/3] 复用已有隧道：$apiBase（已核验属主 ssh.exe 与 BotHeart 身份，/api/status 返回 $existingStatus）" -ForegroundColor Green
         } else {
-            Write-Host "[错误] 端口 $LocalPort 可达，但未能识别为 BotHeart；请换端口重试（-LocalPort 18081）。" -ForegroundColor Red
+            Write-Host "[错误] 端口 $LocalPort 可达，但未能确认属于发往 $SshHost 的 BotHeart SSH 隧道；请换端口重试（-LocalPort 18081）。" -ForegroundColor Red
             exit 1
         }
     } elseif ($existingStatus -ne 0) {
@@ -331,28 +366,8 @@ try {
         if ((Get-Date) -lt $nextTunnelCheck) { continue }
         $nextTunnelCheck = (Get-Date).AddSeconds(5)
         $status = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 5000
-        $ownerMatches = $true
-        try {
-            $listenConns = @(Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue)
-            if ($listenConns.Count -gt 0) {
-                $ownerPids = @($listenConns | Select-Object -ExpandProperty OwningProcess -Unique)
-                if ($createdTunnel -and $null -ne $sshProcess -and -not $sshProcess.HasExited) {
-                    $ownerMatches = ($ownerPids -contains $sshProcess.Id)
-                } else {
-                    $forwardSpecCheck = "127.0.0.1:${LocalPort}:127.0.0.1:${RemoteApiPort}"
-                    $ownerMatches = $false
-                    foreach ($opid in $ownerPids) {
-                        $pinfo = Get-CimInstance Win32_Process -Filter "ProcessId=$opid" -ErrorAction SilentlyContinue
-                        if ($null -ne $pinfo -and $pinfo.Name -eq "ssh.exe" -and ([string]$pinfo.CommandLine).IndexOf($forwardSpecCheck, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                            $ownerMatches = $true
-                            break
-                        }
-                    }
-                }
-            }
-        } catch {
-            $ownerMatches = $true
-        }
+        $expectedPid = if ($createdTunnel -and $null -ne $sshProcess -and -not $sshProcess.HasExited) { $sshProcess.Id } else { 0 }
+        $ownerMatches = Test-BotHeartTunnelOwner -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -ExpectedPid $expectedPid
         if ((Test-ApiReachable -Status $status) -and $ownerMatches) {
             if ($connectionLost -and -not (Test-BotHeartIdentity -BaseUrl $apiBase)) {
                 Write-Warning "重连探测端口未通过 BotHeart 身份校验，暂不标记恢复。"

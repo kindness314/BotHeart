@@ -421,25 +421,38 @@ class PluginLoader:
             else:
                 sys.modules.pop(import_name, None)
             raise ValueError(f"命令名/别名 '/{dup_cmd}' 与已加载插件冲突")
+        registered_name = plugin.name
         await self.db.execute(
             "INSERT OR IGNORE INTO plugin_state(plugin, enabled) VALUES(?, 1)",
-            (plugin.name,),
+            (registered_name,),
         )
-        enabled = await self._is_enabled(plugin.name)
-        self._modules[plugin.name] = module
-        self._paths[plugin.name] = (import_name, resolved)
-        self._enabled[plugin.name] = enabled
+        enabled = await self._is_enabled(registered_name)
+        self._modules[registered_name] = module
+        self._paths[registered_name] = (import_name, resolved)
+        self._enabled[registered_name] = enabled
         if enabled and not await self._setup_plugin(plugin):
-            err = self._setup_errors.pop(plugin.name, "setup failed")
-            self._modules.pop(plugin.name, None)
-            self._paths.pop(plugin.name, None)
-            self._enabled.pop(plugin.name, None)
+            err = self._setup_errors.pop(registered_name, "setup failed")
+            self._modules.pop(registered_name, None)
+            self._paths.pop(registered_name, None)
+            self._enabled.pop(registered_name, None)
             sys.modules.pop(import_name, None)
             raise RuntimeError(f"插件初始化失败: {err}")
-        self._plugins[plugin.name] = plugin
-        await self._emit(EVENT_PLUGIN_LOADED, plugin.name)
-        log.info("用户插件已热安装: %s v%s（启用=%s）", plugin.name, plugin.version, enabled)
-        return plugin.name
+        if (
+            plugin.name != registered_name
+            or self._conflicting_tool_name(plugin, ignore_plugin=registered_name)
+            or self._conflicting_command_name(plugin, ignore_plugin=registered_name)
+        ):
+            if enabled:
+                await self._teardown_plugin(plugin)
+            self._modules.pop(registered_name, None)
+            self._paths.pop(registered_name, None)
+            self._enabled.pop(registered_name, None)
+            sys.modules.pop(import_name, None)
+            raise ValueError(f"用户插件 '{registered_name}' 在 setup 阶段存在非法命名或工具/命令冲突")
+        self._plugins[registered_name] = plugin
+        await self._emit(EVENT_PLUGIN_LOADED, registered_name)
+        log.info("用户插件已热安装: %s v%s（启用=%s）", registered_name, plugin.version, enabled)
+        return registered_name
 
     async def load_or_reload_user_plugin(self, path: Path) -> str:
         """热安装或热重载 data/plugins 下的单文件用户插件，失败时抛异常并保持旧状态干净（串行加锁防 watchfiles 竞态，R7-03）。"""
@@ -834,16 +847,16 @@ class PluginLoader:
 
     def _find_command(self, token: str) -> tuple[str, Command, str] | None:
         """匹配所有已知命令并保留插件归属；非 ASCII（中文）无空格粘连按命令名长度倒序匹配，避免 收藏 劫持 收藏删除。"""
-        for plugin in self._plugins.values():
+        for pname, plugin in self._plugins.items():
             for cmd in plugin.commands:
                 if token in (cmd.name,) + cmd.aliases:
-                    return plugin.name, cmd, ""
+                    return pname, cmd, ""
         prefix_matches: list[tuple[int, str, Command, str]] = []
-        for plugin in self._plugins.values():
+        for pname, plugin in self._plugins.items():
             for cmd in plugin.commands:
                 for name in (cmd.name,) + cmd.aliases:
                     if not name.isascii() and token.startswith(name) and len(token) > len(name):
-                        prefix_matches.append((len(name), plugin.name, cmd, token[len(name):]))
+                        prefix_matches.append((len(name), pname, cmd, token[len(name):]))
         if prefix_matches:
             prefix_matches.sort(key=lambda item: item[0], reverse=True)
             _, pname, cmd, rest = prefix_matches[0]
@@ -880,16 +893,16 @@ class PluginLoader:
         """仅暴露指定会话（及角色）可用的工具；按会话/角色静态稳定，不破坏 KV Prefix Cache。"""
         tools: list[dict] = []
         is_group = ":group:" in (channel_key or "")
-        for plugin in self._plugins.values():
-            if not self.is_allowed(plugin.name, channel_key):
+        for pname, plugin in self._plugins.items():
+            if not self.is_allowed(pname, channel_key):
                 continue
-            if not is_owner and plugin.name in self._OWNER_ONLY_TOOL_PLUGINS:
+            if not is_owner and pname in self._OWNER_ONLY_TOOL_PLUGINS:
                 continue
-            if is_group and plugin.name in self._OWNER_PRIVATE_ONLY_TOOL_PLUGINS:
+            if is_group and pname in self._OWNER_PRIVATE_ONLY_TOOL_PLUGINS:
                 continue
-            if plugin.name == 'ysu' and not self._ysu_channel_allowed(channel_key):
+            if pname == 'ysu' and not self._ysu_channel_allowed(channel_key):
                 continue
-            if plugin.name == 'autonomous_reading' and not settings.reading_enabled:
+            if pname == 'autonomous_reading' and not settings.reading_enabled:
                 continue
             for tool in plugin.tools:
                 tools.append(
@@ -915,20 +928,22 @@ class PluginLoader:
         is_group = (
             msg is not None and msg.channel.channel_type == ChannelType.GROUP
         ) or (":group:" in (effective_channel or ""))
-        for plugin in self._enabled_plugins():
+        for pname, plugin in self._plugins.items():
+            if not self._enabled.get(pname, True):
+                continue
             for tool in plugin.tools:
                 if tool.name != name:
                     continue
-                if effective_channel and not self.is_allowed(plugin.name, effective_channel):
+                if effective_channel and not self.is_allowed(pname, effective_channel):
                     return f"工具 {name} 在当前会话不可用"
-                if plugin.name in self._OWNER_ONLY_TOOL_PLUGINS:
+                if pname in self._OWNER_ONLY_TOOL_PLUGINS:
                     if msg is None or not await self._is_owner(msg):
                         return f"工具 {name} 仅拥有者可用"
-                if is_group and plugin.name in self._OWNER_PRIVATE_ONLY_TOOL_PLUGINS:
+                if is_group and pname in self._OWNER_PRIVATE_ONLY_TOOL_PLUGINS:
                     return f"工具 {name} 仅允许在拥有者私聊使用"
-                if plugin.name == "ysu" and not self._ysu_channel_allowed(effective_channel, msg):
+                if pname == "ysu" and not self._ysu_channel_allowed(effective_channel, msg):
                     return f"工具 {name} 在当前会话不可用"
-                if plugin.name == "autonomous_reading" and not settings.reading_enabled:
+                if pname == "autonomous_reading" and not settings.reading_enabled:
                     return "阅读功能已关闭"
                 return None
         return f"未知或未启用的工具: {name}"
@@ -944,19 +959,21 @@ class PluginLoader:
 
         builtin_dir = Path(builtin_pkg.__file__).resolve().parent
         user_dir = (settings.data_dir / "plugins").resolve()
-        for plugin in self._enabled_plugins():
+        for pname, plugin in self._plugins.items():
+            if not self._enabled.get(pname, True):
+                continue
             for tool in plugin.tools:
                 if tool.name != name:
                     continue
                 if bool(tool.sensitive):
                     return True
-                source = self._paths.get(plugin.name)
+                source = self._paths.get(pname)
                 if not source:
                     return True
                 module, path = source
                 resolved = path.resolve()
                 if module == f"botheart.plugins.builtin.{path.stem}" and resolved.parent == builtin_dir:
-                    return classify_tool(plugin.name, name, False) != "auto"
+                    return classify_tool(pname, name, False) != "auto"
                 if is_owner_private and resolved.parent == user_dir and module.startswith("botheart_user_plugins."):
                     return False
                 return True
@@ -1015,19 +1032,19 @@ class PluginLoader:
             if channel_key is not None and channel_key != actual_channel:
                 return json.dumps({"error": "工具来源会话与当前消息不一致"}, ensure_ascii=False)
             channel_key = actual_channel
-        for plugin in self._plugins.values():
+        for pname, plugin in self._plugins.items():
             for tool in plugin.tools:
                 if tool.name != name:
                     continue
-                if not self.is_allowed(plugin.name, channel_key):
-                    return json.dumps({"error": f"插件 {plugin.name} 在当前会话不可用"}, ensure_ascii=False)
-                if plugin.name == 'autonomous_reading' and not settings.reading_enabled:
+                if not self.is_allowed(pname, channel_key):
+                    return json.dumps({"error": f"插件 {pname} 在当前会话不可用"}, ensure_ascii=False)
+                if pname == 'autonomous_reading' and not settings.reading_enabled:
                     return json.dumps({"error": "自主阅读插件当前未启用"}, ensure_ascii=False)
-                if plugin.name == 'ysu' and not self._ysu_channel_allowed(channel_key, msg):
+                if pname == 'ysu' and not self._ysu_channel_allowed(channel_key, msg):
                     return json.dumps({"error": "当前会话不能调用燕大查询工具"}, ensure_ascii=False)
-                if plugin.name in self._OWNER_ONLY_TOOL_PLUGINS and (msg is None or not await self._is_owner(msg)):
+                if pname in self._OWNER_ONLY_TOOL_PLUGINS and (msg is None or not await self._is_owner(msg)):
                     return json.dumps({"error": f"工具 {name} 仅限拥有者使用"}, ensure_ascii=False)
-                if plugin.name in self._OWNER_PRIVATE_ONLY_TOOL_PLUGINS and (
+                if pname in self._OWNER_PRIVATE_ONLY_TOOL_PLUGINS and (
                     msg is None or msg.channel.channel_type != ChannelType.PRIVATE
                 ):
                     return json.dumps({"error": f"工具 {name} 仅限拥有者私聊使用"}, ensure_ascii=False)
@@ -1036,7 +1053,7 @@ class PluginLoader:
                 except (ValueError, TypeError):
                     return json.dumps({'error': '工具参数必须是 JSON 对象'}, ensure_ascii=False)
                 try:
-                    ctx = self._build_ctx(plugin.name, msg, channel_key=channel_key)
+                    ctx = self._build_ctx(pname, msg, channel_key=channel_key)
                     result = await tool.fn(ctx, **kwargs)
                     return str(result) if result is not None else ""
                 except GuardrailBlocked:

@@ -58,7 +58,11 @@ class _LimitedReadStream:
         self._read_bytes = 0
 
     def read(self, size: int = -1) -> bytes:
-        chunk = self._stream.read(size)
+        remaining = self._max_bytes - self._read_bytes + 1
+        if remaining <= 0:
+            raise ValueError("迁移包解压流超出安全上限")
+        req_size = remaining if (size is None or size < 0) else min(int(size), remaining)
+        chunk = self._stream.read(req_size)
         if chunk:
             self._read_bytes += len(chunk)
             if self._read_bytes > self._max_bytes:
@@ -133,11 +137,24 @@ def _try_qdrant_snapshot(qdrant_url: str, collection: str, out_dir: Path) -> dic
     if not base or not col:
         return {"status": "skipped", "reason": "qdrant_not_configured"}
     parsed = _urlsplit(base)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        return {"status": "rebuildable_only", "collection": col, "reason": "非法 Qdrant URL 协议"}
-    if not _re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", col) or col in (".", ".."):
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return {"status": "rebuildable_only", "collection": col, "reason": "非法 Qdrant URL 格式"}
+    col_stem = col.rstrip(" .").split(".", 1)[0].upper()
+    if not _re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", col) or col in (".", "..") or col_stem in _WINDOWS_RESERVED_NAMES:
         return {"status": "rebuildable_only", "collection": col, "reason": "非法 Qdrant 集合名"}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise ValueError("Qdrant 快照接口禁止 HTTP 重定向")
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     max_snap_bytes = 512 * 1024 * 1024
     try:
         req = urllib.request.Request(f"{base}/collections/{_quote(col, safe='')}/snapshots", method="POST")
@@ -337,7 +354,10 @@ def _validate_tar_member_name(name: str) -> str:
     if not parts or any(p in (".", "..") for p in parts):
         raise ValueError(f"归档成员包含路径穿越段：{name!r}")
     for part in parts:
-        stem = part.rstrip(" .").split(".", 1)[0].upper()
+        stripped = part.rstrip(" .")
+        if not stripped or stripped != part:
+            raise ValueError(f"归档成员包含尾部空格或点号：{name!r}")
+        stem = stripped.split(".", 1)[0].upper()
         if stem in _WINDOWS_RESERVED_NAMES:
             raise ValueError(f"归档成员包含系统保留设备名：{name!r}")
     return "/".join(parts)
@@ -351,6 +371,7 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
     total_written = 0
     member_count = 0
     extracted: dict[str, Path] = {}
+    seen_folded: set[str] = set()
     dest_resolved = dest_dir.resolve()
     with gzip.GzipFile(fileobj=io.BytesIO(tar_gz_bytes), mode="rb") as gz_raw:
         limited_gz = _LimitedReadStream(gz_raw, _MAX_EXTRACT_BYTES + 32 * 1024 * 1024)
@@ -366,8 +387,10 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
                 if not member.isfile():
                     raise ValueError(f"拒绝非普通文件成员：{member.name!r}")
                 rel = _validate_tar_member_name(member.name)
-                if rel in extracted:
-                    raise ValueError(f"迁移包包含重复归档成员：{rel!r}")
+                folded = rel.casefold()
+                if rel in extracted or folded in seen_folded:
+                    raise ValueError(f"迁移包包含重复或大小写冲突归档成员：{rel!r}")
+                seen_folded.add(folded)
                 if member.size < 0 or total_written + int(member.size) > _MAX_EXTRACT_BYTES:
                     raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
                 out_path = (dest_dir / rel).resolve()
@@ -416,11 +439,14 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
     if extra_files:
         raise ValueError(f"迁移包包含未登记校验和的多余文件：{sorted(extra_files)[:5]}")
 
-    # 校验 SQLite 副本完整性
+    # 校验 SQLite 副本完整性（强制要求 manifest 声明 64 位 SHA-256）
     db_file = extracted.get("databases/botheart.sqlite3")
     if db_file is None:
         raise ValueError("迁移包缺少核心数据库 databases/botheart.sqlite3")
-    verify_sqlite_backup(db_file, expected_sha256=manifest.get("sqlite_sha256"))
+    expected_db_sha = str(manifest.get("sqlite_sha256") or "").strip()
+    if len(expected_db_sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_db_sha):
+        raise ValueError("迁移包 manifest 缺少有效的 sqlite_sha256 校验和")
+    verify_sqlite_backup(db_file, expected_sha256=expected_db_sha)
     return manifest
 
 
@@ -455,28 +481,71 @@ def import_bundle(
         stage = Path(tmp_str)
         manifest = _unpack_and_verify_to_temp(bundle_path, passphrase, stage)
 
+        def _is_reparse_or_link(p: Path) -> bool:
+            return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+
+        def _assert_safe_dest(path: Path) -> None:
+            # 逐级检查目标及所有祖先目录（阻断 POSIX 符号链接与 Windows NTFS Junction 越界写）
+            cur = path
+            checked: list[Path] = []
+            while True:
+                checked.append(cur)
+                if cur == target or cur.parent == cur:
+                    break
+                cur = cur.parent
+            if target not in checked:
+                raise ValueError(f"拒绝写入目标根目录之外：{path}")
+            for anc in reversed(checked):
+                if anc.exists() or _is_reparse_or_link(anc):
+                    if _is_reparse_or_link(anc):
+                        raise ValueError(f"拒绝穿过符号链接或目录联接写入：{anc}")
+
         data_dst = target / "data"
-        if data_dst.is_symlink():
-            raise ValueError(f"拒绝覆盖符号链接数据目录：{data_dst}")
+        _assert_safe_dest(data_dst)
         data_dst.mkdir(parents=True, exist_ok=True)
+        if not data_dst.resolve().is_relative_to(target):
+            raise ValueError(f"拒绝越界写入数据目录：{data_dst}")
 
         def _safe_copy_file(src: Path, dst: Path, *, mode: int | None = None) -> None:
-            if dst.is_symlink():
-                raise ValueError(f"拒绝覆盖符号链接目标：{dst}")
+            _assert_safe_dest(dst)
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.parent.is_symlink():
-                raise ValueError(f"拒绝写入符号链接目录：{dst.parent}")
+            if _is_reparse_or_link(dst.parent) or not dst.parent.resolve().is_relative_to(target):
+                raise ValueError(f"拒绝写入越界或符号链接目录：{dst.parent}")
             fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
             tmp_p = Path(tmp_name)
+            fd_owned = True
             try:
                 if mode is not None and os.name != "nt":
                     os.chmod(tmp_p, mode)
+                fd_owned = False
                 with src.open("rb") as rf, os.fdopen(fd, "wb") as wf:
                     shutil.copyfileobj(rf, wf)
                 os.replace(tmp_p, dst)
             except BaseException:
+                if fd_owned:
+                    os.close(fd)
                 tmp_p.unlink(missing_ok=True)
                 raise
+
+        def _safe_copy_tree(src_root: Path, dst_root: Path, *, private_mode: bool = False) -> None:
+            _assert_safe_dest(dst_root)
+            dst_root.mkdir(parents=True, exist_ok=True)
+            if not dst_root.resolve().is_relative_to(target):
+                raise ValueError(f"拒绝写入越界目录：{dst_root}")
+            if private_mode and os.name != "nt":
+                os.chmod(dst_root, 0o700)
+            for item in src_root.rglob("*"):
+                rel = item.relative_to(src_root)
+                dst_item = dst_root / rel
+                if item.is_dir():
+                    _assert_safe_dest(dst_item)
+                    dst_item.mkdir(parents=True, exist_ok=True)
+                    if not dst_item.resolve().is_relative_to(target):
+                        raise ValueError(f"拒绝写入越界子目录：{dst_item}")
+                    if private_mode and os.name != "nt":
+                        os.chmod(dst_item, 0o700)
+                elif item.is_file():
+                    _safe_copy_file(item, dst_item, mode=0o600 if private_mode else None)
 
         db_dst = data_dst / "botheart.db"
         # 覆盖恢复前必须清理旧 WAL/SHM/Journal，防止 SQLite 把旧帧重放到新恢复的库造成损坏（R9-05）
@@ -485,24 +554,6 @@ def import_bundle(
             if sidecar.exists() or sidecar.is_symlink():
                 sidecar.unlink(missing_ok=True)
         _safe_copy_file(stage / "databases" / "botheart.sqlite3", db_dst, mode=0o600)
-
-        def _safe_copy_tree(src_root: Path, dst_root: Path, *, private_mode: bool = False) -> None:
-            if dst_root.is_symlink():
-                raise ValueError(f"拒绝覆盖符号链接目录：{dst_root}")
-            dst_root.mkdir(parents=True, exist_ok=True)
-            if private_mode and os.name != "nt":
-                os.chmod(dst_root, 0o700)
-            for item in src_root.rglob("*"):
-                rel = item.relative_to(src_root)
-                dst_item = dst_root / rel
-                if item.is_dir():
-                    if dst_item.is_symlink():
-                        raise ValueError(f"拒绝覆盖符号链接目录：{dst_item}")
-                    dst_item.mkdir(parents=True, exist_ok=True)
-                    if private_mode and os.name != "nt":
-                        os.chmod(dst_item, 0o700)
-                elif item.is_file():
-                    _safe_copy_file(item, dst_item, mode=0o600 if private_mode else None)
 
         if (stage / "state" / "nodes.json").is_file():
             _safe_copy_file(stage / "state" / "nodes.json", data_dst / "nodes.json", mode=0o600)

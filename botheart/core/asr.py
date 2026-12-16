@@ -122,12 +122,12 @@ def _is_allowed_local_audio(raw_path: str) -> Path | None:
     cleaned = raw_path.strip()
     if cleaned.lower().startswith("file://"):
         cleaned = cleaned[7:]
-    if not cleaned:
+    if not cleaned or cleaned.startswith(("\\\\", "//")):
         return None
     try:
         candidate = Path(cleaned)
-        if candidate.is_symlink():
-            log.warning("拒绝读取符号链接本地音频路径: %s", candidate)
+        if candidate.drive.startswith("\\\\") or candidate.is_symlink():
+            log.warning("拒绝读取 UNC 或符号链接本地音频路径: %s", candidate)
             return None
         resolved = candidate.resolve()
         allowed_root = Path(settings.data_dir).resolve()
@@ -206,6 +206,7 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
                     connector=connector,
                     trust_env=False,
                     auto_decompress=False,
+                    cookie_jar=aiohttp.DummyCookieJar(),
                 ) as s:
                     async with s.get(
                         remote_url,
@@ -214,12 +215,19 @@ async def _fetch_audio(client, file_id: str) -> bytes | None:
                         timeout=aiohttp.ClientTimeout(total=15),
                     ) as r:
                         if r.status == 200:
+                            if r.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+                                return None
+                            if r.content_length is not None and r.content_length > _MAX_AUDIO_BYTES:
+                                return None
                             # 流式读取并硬性截断，避免全量读入超大文件。
                             buf = bytearray()
                             async for chunk in r.content.iter_chunked(65536):
                                 buf.extend(chunk)
                                 if len(buf) > _MAX_AUDIO_BYTES:
                                     return None
+                            if not _looks_like_audio(bytes(buf[:16])):
+                                log.warning("拒绝上传非音频魔数的远端文件到 ASR: %s", file_id)
+                                return None
                             return bytes(buf)
     except GuardrailBlocked:
         raise

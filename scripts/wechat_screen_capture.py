@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -988,13 +989,24 @@ def ensure_local_ollama_running(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
     if _alive():
         return
 
-    candidates = []
-    which_ollama = shutil.which("ollama")
-    if which_ollama:
-        candidates.append(Path(which_ollama))
+    candidates: list[Path] = []
     local_app_data = os.environ.get("LOCALAPPDATA", "")
     if local_app_data:
         candidates.append(Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe")
+    prog_files = os.environ.get("ProgramFiles", "")
+    if prog_files:
+        candidates.append(Path(prog_files) / "Ollama" / "ollama.exe")
+    # 剔除空项与当前工作目录后再查找 PATH，防止 Windows CWD/PATHEXT 劫持
+    cwd_resolved = Path.cwd().resolve()
+    safe_path_entries = [
+        entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+        if entry.strip() and entry.strip() != "." and Path(entry).resolve() != cwd_resolved
+    ]
+    which_ollama = shutil.which("ollama", path=os.pathsep.join(safe_path_entries)) if safe_path_entries else None
+    if which_ollama:
+        p = Path(which_ollama).resolve()
+        if p.parent != cwd_resolved and (os.name != "nt" or p.suffix.lower() == ".exe"):
+            candidates.append(p)
     exe = next((p for p in candidates if p.is_file()), None)
     if exe is None:
         raise RuntimeError("本机 Ollama 服务未运行且未找到 ollama.exe，请先启动 Ollama。")

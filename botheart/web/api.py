@@ -2458,8 +2458,19 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             results["online_status"] = await qq.set_online_status(body.online_status)
         if body.avatar:
             avatar_url = body.avatar.strip()
-            if not avatar_url.lower().startswith(("http://", "https://")):
-                raise HTTPException(status_code=400, detail="头像仅支持 http(s):// 图片链接，禁止使用本地文件路径")
+            if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in avatar_url):
+                raise HTTPException(status_code=400, detail="头像链接包含非法控制字符")
+            parsed_avatar = urlsplit(avatar_url)
+            if parsed_avatar.username is not None or parsed_avatar.password is not None:
+                raise HTTPException(status_code=400, detail="头像链接禁止包含凭据")
+            ok_url, err_msg = await asyncio.to_thread(
+                _validate_probe_url,
+                avatar_url,
+                allowed_schemes={"http", "https"},
+                allow_loopback=False,
+            )
+            if not ok_url:
+                raise HTTPException(status_code=400, detail=err_msg)
             results["avatar"] = await qq.set_avatar(avatar_url)
         if not results:
             raise HTTPException(status_code=400, detail="没有要修改的字段")

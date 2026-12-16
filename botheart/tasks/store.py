@@ -187,17 +187,21 @@ class TaskStore:
             params.append(STATUS_CANCELLED)
         if visible_for is not None:
             channel_key, person_id = visible_for
-            # 隔离一切私聊/控制台来源任务（*:private:*），仅允许本会话或任务创建者/负责人可见；
-            # 共享群看板任务与无私聊归属的任务仍由 _MemberRead 脱敏展示。
-            sub = ["COALESCE(source_channel,'') NOT LIKE '%:private:%'"]
-            if channel_key:
-                sub.append("source_channel=?")
-                params.append(channel_key)
-            if person_id:
-                sub.append("(COALESCE(assignee_person_id,'')<>'' AND assignee_person_id=?)")
-                sub.append("(COALESCE(created_by,'')<>'' AND created_by=?)")
-                params.extend([person_id, person_id])
-            clauses.append("(" + " OR ".join(sub) + ")")
+            if ":group:" in (channel_key or ""):
+                # 公开群聊绝不展示任何 *:private:* 私聊/控制台任务（即使归属发言者本人）
+                clauses.append("COALESCE(source_channel,'') NOT LIKE '%:private:%'")
+            else:
+                # 隔离私聊/控制台来源任务（*:private:*），仅允许本会话或任务创建者/负责人可见；
+                # 共享群看板任务与无私聊归属的任务仍由 _MemberRead 脱敏展示。
+                sub = ["COALESCE(source_channel,'') NOT LIKE '%:private:%'"]
+                if channel_key:
+                    sub.append("source_channel=?")
+                    params.append(channel_key)
+                if person_id:
+                    sub.append("(COALESCE(assignee_person_id,'')<>'' AND assignee_person_id=?)")
+                    sub.append("(COALESCE(created_by,'')<>'' AND created_by=?)")
+                    params.extend([person_id, person_id])
+                clauses.append("(" + " OR ".join(sub) + ")")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 

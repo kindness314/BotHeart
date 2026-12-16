@@ -30,31 +30,47 @@ _MAX_CODE_BYTES = 32_768
 
 _ALLOWED_STDLIB_IMPORTS = frozenset({
     "__future__", "time", "datetime", "math", "json", "re", "typing",
-    "collections", "dataclasses", "itertools", "functools", "decimal",
-    "fractions", "random", "statistics", "uuid", "hashlib", "hmac",
-    "base64", "html", "textwrap", "enum", "calendar",
+    "collections", "collections.abc", "dataclasses", "itertools", "functools",
+    "decimal", "fractions", "random", "statistics", "uuid", "hashlib", "hmac",
+    "base64", "html", "html.parser", "textwrap", "enum", "calendar", "urllib.parse",
 })
 _ALLOWED_INTERNAL_MODULES = frozenset({
     "botheart.plugins.base",
     "botheart.schemas.message",
     "botheart.schemas.memory",
 })
+_ALLOWED_INTERNAL_SYMBOLS: dict[str, frozenset[str]] = {
+    "botheart.plugins.base": frozenset({"BotPlugin", "PluginContext", "StopProcessing"}),
+    "botheart.schemas.message": frozenset({
+        "ChannelType", "ChatChannel", "ChatMessage", "OutgoingMessage", "Platform",
+        "Segment", "SegmentType", "extract_text", "text_segment",
+    }),
+    "botheart.schemas.memory": frozenset({"MemoryEntry", "MemoryKind", "MemoryRecall"}),
+}
 _FORBIDDEN_NAMES = frozenset({
     "eval", "exec", "compile", "__import__", "open", "breakpoint", "input",
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "type", "object",
     "__builtins__", "register_extensions", "unregister_extensions",
+    "get_type_hints", "get_annotations", "update_wrapper", "wraps",
+    "namedtuple", "make_dataclass", "get_guardrails",
 })
 _FORBIDDEN_MODULE_ATTRS = frozenset({
     "os", "sys", "_os", "_sys", "bltns", "builtins", "subprocess", "importlib",
     "socket", "shutil", "ctypes", "pathlib", "posix", "nt", "ntpath", "posixpath",
-    "codecs", "operator", "types", "warnings", "Formatter", "ForwardRef",
+    "codecs", "operator", "types", "warnings", "argparse", "gettext", "io",
+    "Formatter", "ForwardRef", "annotationlib",
+    "get_type_hints", "get_annotations", "call_evaluate_function", "call_annotate_function",
+    "update_wrapper", "wraps", "file_digest", "namedtuple", "make_dataclass", "main",
     "orchestrator", "adapters", "approval", "sandbox", "consolidator",
+    "bus", "guardrails", "llm", "send_permission", "is_owner_fn", "person_id_of",
+    "memory_store", "get_guardrails", "reconfigure", "set_cost_enabled", "set_prices",
     "gi_frame", "cr_frame", "ag_frame", "tb_frame", "tb_next",
     "f_builtins", "f_globals", "f_locals", "f_back", "f_code",
     "gi_code", "cr_code", "ag_code",
     "register_extensions", "unregister_extensions",
 })
-_SAFE_DUNDER_ATTRS = frozenset({"__annotations__", "__doc__", "__name__", "__init__", "__post_init__"})
+_SAFE_DUNDER_ATTRS = frozenset({"__doc__", "__name__", "__init__", "__post_init__"})
+_SAFE_DUNDER_METHODS = frozenset({"__init__", "__post_init__", "__str__", "__repr__"})
 
 _PLUGIN_GUIDE = """# BotHeart 用户插件开发规范（data/plugins/<name>.py）
 
@@ -248,12 +264,7 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
             return False
         if cleaned in _ALLOWED_INTERNAL_MODULES:
             return True
-        if cleaned == "urllib.parse":
-            return True
-        if cleaned.startswith("urllib."):
-            return False
-        root = cleaned.split(".", 1)[0]
-        return root in _ALLOWED_STDLIB_IMPORTS
+        return cleaned in _ALLOWED_STDLIB_IMPORTS
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -265,10 +276,13 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
             if node.level or not _is_allowed_import(mod):
                 errors.append(f"安全限制：不允许从模块 `{mod}` 导入（第 {node.lineno} 行）。数据持久化请改用 `ctx.db`。")
             else:
+                internal_allow = _ALLOWED_INTERNAL_SYMBOLS.get(mod)
                 for alias in node.names:
                     aname = (alias.name or "").strip()
                     if aname == "*" or aname in _FORBIDDEN_NAMES or aname in _FORBIDDEN_MODULE_ATTRS:
                         errors.append(f"安全限制：不允许从 `{mod}` 导入 `{aname}`（第 {node.lineno} 行）。")
+                    elif internal_allow is not None and aname not in internal_allow:
+                        errors.append(f"安全限制：不允许从内部模块 `{mod}` 导入未授权符号 `{aname}`（第 {node.lineno} 行）。")
                     elif mod not in _ALLOWED_INTERNAL_MODULES and aname.startswith("_"):
                         errors.append(f"安全限制：不允许从标准库 `{mod}` 导入内部符号 `{aname}`（第 {node.lineno} 行）。")
         elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
@@ -297,6 +311,8 @@ def validate_plugin_code(name: str, code: str, loader=None) -> dict[str, Any]:
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name in ("register_extensions", "unregister_extensions"):
                 errors.append(f"安全限制：用户插件禁止定义 `{node.name}` 扩展注册钩子（第 {node.lineno} 行）。")
+            elif node.name.startswith("__") and node.name.endswith("__") and node.name not in _SAFE_DUNDER_METHODS:
+                errors.append(f"安全限制：用户插件禁止定义魔术方法 `{node.name}`（第 {node.lineno} 行）。")
             for dec in node.decorator_list:
                 dec_call = dec if isinstance(dec, ast.Call) else None
                 dec_fn = dec_call.func if dec_call else dec

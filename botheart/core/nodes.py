@@ -134,12 +134,14 @@ class NodeRouteRule:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> NodeRouteRule:
-        sem = str(raw.get("semantics") or "read_only").strip().lower()
+        method = str(raw.get("method") or "GET").strip().upper()
+        default_sem = "read_only" if method in ("GET", "HEAD") else "non_idempotent"
+        sem = str(raw.get("semantics") or default_sem).strip().lower()
         if sem not in ("read_only", "idempotent", "non_idempotent"):
             sem = "non_idempotent"
         return cls(
             id=str(raw.get("id") or "default").strip(),
-            method=str(raw.get("method") or "GET").strip().upper(),
+            method=method,
             path=str(raw.get("path") or "/").strip(),
             semantics=sem,  # type: ignore[arg-type]
         )
@@ -449,44 +451,40 @@ def _validate_direct_url(raw_url: str) -> str:
     is_ts = host.endswith(".ts.net") and len(host) > len(".ts.net")
     if parts.scheme == "https":
         if not (is_loopback or is_ts):
-            # 拦截八进制/十六进制/纯整数 IP 字面量绕过，并对 IP 字面量执行严格 is_global 判定
-            if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9a-fx]+)*)", host):
+            nat64_wk = ipaddress.IPv6Network("64:ff9b::/96")
+            nat64_local = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+            def _check_public_literal(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+                if isinstance(ip_obj, ipaddress.IPv6Address):
+                    if ip_obj.scope_id is not None or ip_obj.sixtofour or ip_obj.teredo or ip_obj in nat64_wk or ip_obj in nat64_local:
+                        raise ValueError("direct_url 禁止指向内网、NAT64/6to4/Teredo 或元数据 IP")
+                    if ip_obj.ipv4_mapped:
+                        ip_obj = ip_obj.ipv4_mapped
+                if (
+                    not ip_obj.is_global
+                    or ip_obj.is_private
+                    or ip_obj.is_loopback
+                    or ip_obj.is_link_local
+                    or ip_obj.is_multicast
+                    or ip_obj.is_reserved
+                    or ip_obj.is_unspecified
+                ):
+                    raise ValueError("direct_url 禁止指向内网、链路本地、组播或元数据 IP")
+
+            # 拦截点分/纯整数八进制与十六进制 IP 字面量绕过（如 0x7f.0.0.1 / 0177.0.0.1 / 2130706433）
+            if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9a-fx]+))*", host):
                 try:
                     ip = ipaddress.ip_address(host.split("%", 1)[0])
                 except ValueError:
                     raise ValueError("direct_url 禁止使用非标准数字 IP 字面量") from None
-                mapped = getattr(ip, "ipv4_mapped", None)
-                if mapped is not None:
-                    ip = mapped
-                if (
-                    not ip.is_global
-                    or ip.is_private
-                    or ip.is_loopback
-                    or ip.is_link_local
-                    or ip.is_multicast
-                    or ip.is_reserved
-                    or ip.is_unspecified
-                ):
-                    raise ValueError("direct_url 禁止指向内网、链路本地、组播或元数据 IP")
+                _check_public_literal(ip)
             else:
                 try:
                     ip = ipaddress.ip_address(host.split("%", 1)[0])
-                    mapped = getattr(ip, "ipv4_mapped", None)
-                    if mapped is not None:
-                        ip = mapped
-                    if (
-                        not ip.is_global
-                        or ip.is_private
-                        or ip.is_loopback
-                        or ip.is_link_local
-                        or ip.is_multicast
-                        or ip.is_reserved
-                        or ip.is_unspecified
-                    ):
-                        raise ValueError("direct_url 禁止指向内网、链路本地、组播或元数据 IP")
-                except ValueError as exc:
-                    if "direct_url" in str(exc):
-                        raise
+                except ValueError:
+                    ip = None
+                if ip is not None:
+                    _check_public_literal(ip)
         return cleaned
     if parts.scheme == "http" and (is_loopback or is_ts):
         return cleaned
@@ -845,11 +843,13 @@ class NodeHub:
             raise NodeCallError("NODE_OFFLINE", f"节点 {nid} 未注册或已禁用")
 
         clean_query = {str(k): str(v) for k, v in (query or {}).items()}
-        clean_hdrs = {
-            str(k).lower(): str(v)
-            for k, v in (headers or {}).items()
-            if str(k).lower() not in _HOP_BY_HOP
-        }
+        clean_hdrs: dict[str, str] = {}
+        for k, v in (headers or {}).items():
+            lk = str(k).strip().lower()
+            sv = str(v)
+            if lk in _HOP_BY_HOP or "\r" in lk or "\n" in lk or "\r" in sv or "\n" in sv:
+                continue
+            clean_hdrs[lk] = sv
         payload = body
         if json_body is not None:
             payload = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
@@ -879,13 +879,16 @@ class NodeHub:
         if rec.transport_mode == "unix_socket":
             import stat as _stat
             try:
-                st = os.lstat(rec.unix_socket) if rec.unix_socket else None
-            except OSError:
+                _validate_unix_socket(rec.unix_socket)
+                real_sock = os.path.realpath(rec.unix_socket)
+                st = os.lstat(real_sock)
+            except (OSError, ValueError):
+                real_sock = ""
                 st = None
-            if st is None or not _stat.S_ISSOCK(st.st_mode):
-                raise NodeCallError("NODE_OFFLINE", f"节点 {nid} Unix Socket 不可达")
+            if not real_sock or st is None or not _stat.S_ISSOCK(st.st_mode):
+                raise NodeCallError("NODE_OFFLINE", f"节点 {nid} Unix Socket 不可达或路径校验失败")
             base_url = "http://localhost"
-            skw: dict[str, Any] = {"connector": aiohttp.UnixConnector(path=rec.unix_socket)}
+            skw: dict[str, Any] = {"connector": aiohttp.UnixConnector(path=real_sock)}
             if rec.direct_host_header:
                 clean_hdrs["host"] = rec.direct_host_header
             transport_name = "unix_socket"
@@ -905,8 +908,9 @@ class NodeHub:
 
         if rec.direct_token_env:
             tok_val = os.environ.get(rec.direct_token_env, "").strip()
-            if tok_val:
-                clean_hdrs["authorization"] = f"Bearer {tok_val}"
+            if not tok_val or "\r" in tok_val or "\n" in tok_val:
+                raise NodeCallError("UPSTREAM_ERROR", f"节点 {nid} 环境变量 {rec.direct_token_env} 缺失或包含非法换行")
+            clean_hdrs["authorization"] = f"Bearer {tok_val}"
 
         qs = urlencode(clean_query) if clean_query else ""
         url = f"{base_url}{clean_path}" + (f"?{qs}" if qs else "")

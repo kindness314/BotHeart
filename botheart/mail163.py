@@ -62,19 +62,22 @@ def configured_account() -> Account:
                 raise MailError('邮箱授权码文件禁止为符号链接，请检查服务配置。')
             flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
             fd = os.open(str(p), flags)
+            fd_owned = True
             try:
                 st = os.fstat(fd)
                 if not _stat.S_ISREG(st.st_mode):
                     raise MailError('邮箱授权码文件必须是普通文件。')
                 if os.name != 'nt' and (st.st_mode & 0o077):
                     raise MailError('邮箱授权码文件权限过宽（需为 0600）。')
+                fd_owned = False
                 with os.fdopen(fd, 'rb') as file:
                     password = file.read(1027).decode('ascii').removesuffix('\n').removesuffix('\r')
             except BaseException:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 raise
         except MailError:
             raise

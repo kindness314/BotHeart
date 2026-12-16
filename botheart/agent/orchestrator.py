@@ -1112,15 +1112,25 @@ class AgentOrchestrator:
             return ""
 
     async def _profile_generation_context(self, person_id: str, channel_key: str) -> str:
-        """自动固化与实时表达使用同一个完整人格/情绪构建入口。"""
+        """自动固化与实时表达使用同一个完整人格/情绪构建入口（拥有者阅读笔记仅限拥有者私聊）。"""
         parts = channel_key.split(":", 2)
         channel = ChatChannel(platform=Platform(parts[0]), channel_type=ChannelType(parts[1]), channel_id=parts[2])
+        is_owner_private = False
+        if channel.channel_type == ChannelType.PRIVATE:
+            if settings.matches_owner(channel.platform.value, channel.channel_id) or channel.platform == Platform.CONSOLE:
+                is_owner_private = True
+            elif person_id and person_id != "global":
+                row = await self.db.query_one(
+                    "SELECT 1 FROM bindings WHERE person_id=? AND is_owner=1 LIMIT 1",
+                    (person_id,),
+                )
+                is_owner_private = row is not None
         return self.persona.build_system_prompt(
             self.persona.get(), self.emotion.get_state(channel_key), clock.format_current_time_block(datetime.now(clock.local_tz())),
             await self.person_profiles.context(person_id, channel_key),
             growth_context=await self._growth_context(channel_key, person_id),
-            reading_context=await self._reading_context(channel),
-            reading_notes=await self._reading_notes(channel))
+            reading_context=await self._reading_context(channel) if is_owner_private else "",
+            reading_notes=await self._reading_notes(channel) if is_owner_private else "")
 
     async def _generate_reply_inner(self, msg: ChatMessage, person, on_part=None, on_chunk=None) -> AgentResult:
         """构建上下文并驱动 LLM（流式 + 工具循环）。
@@ -2787,7 +2797,21 @@ class AgentOrchestrator:
         args = payload.get("args") or {}
         if self.approval is None or not channel_key or not tool_name:
             return
-        approval_id = payload['id']
+        approval_id = payload.get('id')
+        if not approval_id:
+            return
+        # 复核数据库中真实审批记录，拦截通过事件总线伪造的 approval.decided 事件
+        if hasattr(self.approval, "get"):
+            db_item = await self.approval.get(approval_id)
+            if (
+                not isinstance(db_item, dict)
+                or db_item.get("tool_name") != tool_name
+                or db_item.get("channel_key") != channel_key
+                or db_item.get("status") != status
+                or (status == "approved" and db_item.get("dispatch_state") != "claimed")
+            ):
+                log.warning("拒绝未通过数据库核验的审批决策事件: id=%s tool=%s", approval_id, tool_name)
+                return
         action_key = f'approval:{approval_id}'
         try:
             platform_s, ctype_s, cid = channel_key.split(":", 2)
@@ -2995,12 +3019,15 @@ class AgentOrchestrator:
         if oversized:
             actions = f'/拒绝 {aid}'
         elif is_group_origin:
-            actions = f'「审核通过 {aid}」或 /拒绝 {aid}（群聊来源审批必须携带审批号）。'
+            actions = f'「审核通过 {aid}」或 /拒绝 {aid}（建议携带审批号以避免误批）。'
         else:
             actions = f'「审核通过 {aid}」或 /拒绝 {aid}。只有一项待审时可直接说「审核通过」。'
+        from botheart.core.approval import _sanitize_preview_text
         raw_who = str(payload.get("requester_name") or payload.get("requester_id") or "")
-        safe_who = self._speaker_label(raw_who) if hasattr(self, "_speaker_label") else re.sub(r"[\r\n\t]+", " ", raw_who)[:64]
-        safe_reason = re.sub(r"[\r\n\t]+", " ", str(payload.get("reason") or ""))[:160]
+        safe_who = _sanitize_preview_text(
+            self._speaker_label(raw_who) if hasattr(self, "_speaker_label") else re.sub(r"[\r\n\t]+", " ", raw_who)[:64]
+        )
+        safe_reason = _sanitize_preview_text(re.sub(r"[\r\n\t]+", " ", str(payload.get("reason") or ""))[:160])
         text = (
             f"🔔 审批请求 {payload.get('id')}\n"
             f"工具: {payload.get('tool_name')}\n"
@@ -3561,7 +3588,11 @@ class AgentOrchestrator:
                 )
                 is_owner_private = any(bool(r.get("is_owner")) for r in rows)
             if not is_owner_private and msg.platform == Platform.COMPANION and msg.paired_qq is not None:
-                is_owner_private = True
+                # 复用 PluginLoader._is_owner 精确校验伴侣设备授权状态与配对 QQ 的 owner 身份
+                if self.plugins is not None and hasattr(self.plugins, "_is_owner"):
+                    is_owner_private = await self.plugins._is_owner(msg)
+                else:
+                    is_owner_private = settings.matches_owner(msg.paired_qq.platform.value, msg.paired_qq.channel_id)
             if not is_owner_private and msg.platform == Platform.CONSOLE:
                 rows = await self.db.query(
                     "SELECT platform, external_id, is_owner FROM bindings "

@@ -349,6 +349,9 @@ class QQBotGateway:
         control = self._event_lanes.get(None) if key is not None else None
         lane = self._event_lanes.get(key)
         if lane is None:
+            if len(self._event_lanes) >= 512:
+                log.warning("QQ 网关活跃会话通道达到上限（512），丢弃过载事件: %s", event_type)
+                return
             lane = self._event_lanes[key] = _EventLane()
         lane.events.append((event_type, data, control.worker if control is not None else None))
         if lane.worker is None:

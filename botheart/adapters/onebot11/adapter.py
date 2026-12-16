@@ -32,33 +32,68 @@ log = logging.getLogger(__name__)
 
 _MAX_INBOUND_SEGMENTS = 64
 _MAX_VOICE_SEGMENTS_PER_MSG = 3
+_ONEBOT_TRUSTED_IMAGE_SUFFIXES = (
+    ".qpic.cn",
+    ".qlogo.cn",
+    ".gtimg.cn",
+    ".qq.com",
+    ".qq.com.cn",
+)
 
 
-def _sanitize_onebot_image_ref(raw: str) -> str:
-    """校验入站 OneBot 图片引用：拦截 file://、base64://、本地绝对/穿越路径及明显内网地址。"""
+def _sanitize_onebot_image_ref(raw: str, *, require_cdn: bool = False) -> str:
+    """校验入站 OneBot 图片引用：拦截 file://、本地路径、非标准数字 IP、NAT64/私网；require_cdn=True 时仅放行可信 QQ CDN。"""
+    import ipaddress
+    import re
+    from urllib.parse import urlsplit
+    from botheart.core.asr import _is_public_ip
+
     val = (raw or "").strip()
-    if not val:
+    if not val or len(val) > 2048:
+        return ""
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in val):
         return ""
     low = val.lower()
     if low.startswith(("file:", "base64:", "data:", "ftp:", "gopher:")):
         return ""
     if low.startswith(("http://", "https://")):
-        from urllib.parse import urlsplit
-        import ipaddress
-        parsed = urlsplit(val)
-        host = (parsed.hostname or "").strip().lower()
-        if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"):
+        if "\\" in val:
             return ""
         try:
-            ip = ipaddress.ip_address(host.split("%", 1)[0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            if mapped is not None:
-                ip = mapped
-            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local:
+            parsed = urlsplit(val)
+        except ValueError:
+            return ""
+        if parsed.username is not None or parsed.password is not None:
+            return ""
+        try:
+            port = parsed.port
+        except ValueError:
+            return ""
+        if port is not None and port not in (80, 443):
+            return ""
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "0.0.0.0") or host.endswith((".local", ".internal")):
+            return ""
+        # 拦截纯整数、八进制、十六进制及点分非标准 IP 字面量
+        if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9a-fx]+))*", host):
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
                 return ""
+            return val if _is_public_ip(host) else ""
+        try:
+            ipaddress.ip_address(host.split("%", 1)[0])
+            return val if _is_public_ip(host) else ""
         except ValueError:
             pass
-        return val
+        if not require_cdn:
+            return val
+        # 仅放行可信 QQ/腾讯图片 CDN 域名，防止恶意群成员诱使 NapCat 侧请求任意内网/重定向域名
+        if host in ("multimedia.nt.qq.com.cn", "multimedia.nt.qq.com", "gchat.qpic.cn", "c2cpicdw.qpic.cn") or any(
+            host.endswith(suf) for suf in _ONEBOT_TRUSTED_IMAGE_SUFFIXES
+        ):
+            return val
+        return ""
     # 非 URL 的 QQ 文件名/缓存键禁止包含路径分隔符或驱动器前缀
     if "/" in val or "\\" in val or ".." in val or ":" in val:
         return ""
@@ -329,11 +364,13 @@ class OneBot11Adapter(Adapter):
         cached = self._name_cache.get(user_id)
         if cached and now - cached[1] < 600:
             return cached[0]
-        # 防无界增长：缓存超 500 条时清理过期项
+        # 防无界增长：缓存超 500 条时先清过期项，仍超限则按 FIFO 淘汰最旧项
         if len(self._name_cache) > 500:
             stale = [k for k, (_, t) in self._name_cache.items() if now - t >= 600]
             for k in stale:
                 self._name_cache.pop(k, None)
+            while len(self._name_cache) > 500:
+                self._name_cache.pop(next(iter(self._name_cache)))
         name = user_id
         try:
             resp = await self.client.call_action("get_stranger_info", {"user_id": user_id})
@@ -416,8 +453,8 @@ class OneBot11Adapter(Adapter):
         return out
 
     async def ocr_image(self, image_ref: str) -> str:
-        """NapCat OCR：识别图中文字；仅接受已校验的图片引用，失败/无文字返回空串。"""
-        safe_ref = _sanitize_onebot_image_ref(image_ref)
+        """NapCat OCR：识别图中文字；仅接受可信 CDN URL 或纯文件名缓存键，防 NapCat 侧 SSRF。"""
+        safe_ref = _sanitize_onebot_image_ref(image_ref, require_cdn=True)
         if not safe_ref:
             log.warning("拒绝向 NapCat OCR 传递不安全图片引用")
             return ""
@@ -585,9 +622,15 @@ class OneBot11Adapter(Adapter):
             return False
 
     async def set_avatar(self, file_ref: str) -> bool:
-        """修改头像（set_qq_avatar，file 为图片 URL 或路径）。"""
+        """修改头像（set_qq_avatar，仅允许安全 http(s) 图片链接，防本地文件/内网 SSRF）。"""
+        from botheart.core.vision import _is_safe_http_image_syntax
+
+        cleaned = (file_ref or "").strip()
+        if not cleaned or not _is_safe_http_image_syntax(cleaned):
+            log.warning("拒绝向 NapCat set_qq_avatar 传递不安全图片地址")
+            return False
         try:
-            resp = await self.client.call_action("set_qq_avatar", {"file": file_ref})
+            resp = await self.client.call_action("set_qq_avatar", {"file": cleaned})
             return bool(resp and resp.get("status") == "ok")
         except Exception:
             log.warning("修改头像失败", exc_info=True)

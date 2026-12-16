@@ -45,7 +45,7 @@ def is_pro_model(name: str) -> bool:
     import unicodedata
     norm = unicodedata.normalize("NFKC", str(name)).lower()
     parts = [p for p in re.split(r"[^a-z0-9]+", norm) if p]
-    return any(p == "pro" or bool(re.fullmatch(r"[a-z]*\d+pro", p)) for p in parts)
+    return any(p == "pro" or bool(re.fullmatch(r"(?:[a-z]*\d+)?pro(?:\d+)?", p)) for p in parts)
 
 
 def _now() -> str:
@@ -199,13 +199,24 @@ class UsageCall:
                     counts["cached_tokens"] = _count(details["cached_tokens"])
             if not counts and new_reported_cost is None and (self.usage is not None or self.reported_cost is not None):
                 return
+            # 防止尾片残缺或回退计数覆盖此前已采集的更高费用，静默绕过熔断
+            prev_usage, prev_cost_val, prev_basis = self.usage, self.reported_cost, self.reported_basis
+            prev_computed = self.cost()
             self.reported_cost = new_reported_cost
             self.reported_basis = new_reported_basis
             self.usage = counts
+            if prev_computed is not None:
+                new_computed = self.cost()
+                if new_computed is None or new_computed < prev_computed:
+                    self.usage = prev_usage
+                    self.reported_cost = prev_cost_val
+                    self.reported_basis = prev_basis
         except (TypeError, ValueError, InvalidOperation, OverflowError):
-            self.reported_cost = None
-            self.reported_basis = None
-            self.usage = None
+            # 异常尾片绝不清空此前已采集的有效计费数据
+            if self.usage is None and self.reported_cost is None:
+                self.reported_cost = None
+                self.reported_basis = None
+                self.usage = None
 
     def audit(self, status: str, cost: Decimal | None = None, basis: str = "unknown") -> dict:
         return {"id": self.id, "created_at": self.created_at, "provider": self.provider, "model": self.model, "operation": self.operation, "billable": self.billable, "status": status, "cost_cny": str(cost) if cost is not None else None, "basis": basis, "usage": self.usage, "price": self.price, "cancel_requested": self.cancel_requested, "incident_id": self.incident_id}

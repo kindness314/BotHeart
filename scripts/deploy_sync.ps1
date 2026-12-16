@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Sync changed BotHeart files to Cloud Docker container and/or Fedora relay host with SHA-256 verification.
 .DESCRIPTION
@@ -51,14 +51,17 @@ function Parse-RemoteHashes([string[]]$Lines, [string]$StripPrefix) {
 }
 
 function Quote-Sh([string]$s) {
-    return "'" + ($s -replace "'", "'""'""'") + "'"
+    # 不含双引号的 POSIX 单引号转义，避免 Windows PowerShell 5.1 向原生 ssh.exe 传参时剥离双引号
+    return "'" + ($s -replace "'", "'\''") + "'"
 }
 
 try {
     if ($SinceRef -match '^-' -or $SinceRef -match '\s') { throw "Invalid SinceRef: $SinceRef" }
     if ($Container -notmatch '^[A-Za-z0-9_.-]+$') { throw "Invalid Container name: $Container" }
     if ($CloudHost -and $CloudHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._:@-]*$') { throw "Invalid CloudHost: $CloudHost" }
+    if ($CloudDir -and $CloudDir -notmatch '^/[A-Za-z0-9_./-]+$') { throw "Invalid CloudDir: $CloudDir" }
     if ($FedoraHost -and $FedoraHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._:@-]*$') { throw "Invalid FedoraHost: $FedoraHost" }
+    if ($FedoraDir -and $FedoraDir -notmatch '^/[A-Za-z0-9_./-]+$') { throw "Invalid FedoraDir: $FedoraDir" }
     if ($FedoraKey -and ($FedoraKey -match '^-' -or -not (Test-Path -LiteralPath $FedoraKey -PathType Leaf))) {
         throw "Invalid FedoraKey path: $FedoraKey"
     }
@@ -123,8 +126,9 @@ try {
                     $qFRemoteTar = Quote-Sh $fRemoteTar
                     scp -q @sshOpts -- $ftPath "${FedoraHost}:${fRemoteTar}"
                     if ($LASTEXITCODE -ne 0) { throw "scp fedora tar failed" }
-                    $fedoraScript = "set -e; trap 'rm -f $qFRemoteTar' EXIT; tar -xf $qFRemoteTar -C $qFedoraDir; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service"
-                    ssh @sshOpts -- $FedoraHost "sh -c $(Quote-Sh $fedoraScript)"
+                    # 通过位置参数传入远端路径，彻底避免单引号嵌套与 fish login shell 语法差异
+                    $fedoraScript = 'set -e; tar_path="$1"; dest_dir="$2"; cleanup() { rm -f "$tar_path"; }; trap cleanup EXIT; tar -xf "$tar_path" -C "$dest_dir"; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service'
+                    ssh @sshOpts -- $FedoraHost "sh -c $(Quote-Sh $fedoraScript) _ $qFRemoteTar $qFedoraDir"
                     if ($LASTEXITCODE -ne 0) { throw "fedora unpack/restart failed" }
                 }
                 $fRemotePaths = ($fedoraFiles | ForEach-Object { Quote-Sh "$cleanFedoraDir/$_" }) -join " "

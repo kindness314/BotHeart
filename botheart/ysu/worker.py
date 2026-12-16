@@ -56,7 +56,15 @@ def _run_process(payload: bytes, deadline: float, reply_limit: int = 64 * 1024) 
     try:
         if monotonic() >= deadline:
             return _TIMEOUT
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("BOTHEART_")}
+        secret_suffixes = ('_API_KEY', '_KEY', '_SECRET', '_SECRET_KEY', '_TOKEN', '_PASSWORD', '_PWD', '_PASS', '_PASSPHRASE', '_COOKIE', '_CREDENTIAL')
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.upper().startswith((
+                "BOTHEART_", "QDRANT__", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_",
+                "GITHUB_", "GEMINI_", "SILICONFLOW_", "AWS_",
+            ))
+            and not any(key.upper().endswith(s) for s in secret_suffixes)
+        }
         with subprocess.Popen(_COMMAND, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, env=env) as process:
             try:

@@ -1230,11 +1230,11 @@ async def _bidi_call(
 
 def _sanitized_browser_env() -> dict[str, str]:
     """清理传给无头浏览器的环境变量，防 BOTHEART_* 与模型密钥泄露。"""
-    secret_suffixes = ('_API_KEY', '_SECRET', '_SECRET_KEY', '_TOKEN', '_PASSWORD', '_PASSPHRASE')
+    secret_suffixes = ('_API_KEY', '_KEY', '_SECRET', '_SECRET_KEY', '_TOKEN', '_PASSWORD', '_PWD', '_PASS', '_PASSPHRASE', '_COOKIE', '_CREDENTIAL')
     clean: dict[str, str] = {}
     for k, v in os.environ.items():
         up = k.upper()
-        if up.startswith(('BOTHEART_', 'QDRANT__', 'OPENAI_', 'ANTHROPIC_', 'DEEPSEEK_', 'GITHUB_', 'GEMINI_')):
+        if up.startswith(('BOTHEART_', 'QDRANT__', 'OPENAI_', 'ANTHROPIC_', 'DEEPSEEK_', 'GITHUB_', 'GEMINI_', 'SILICONFLOW_', 'AWS_')):
             continue
         if any(up.endswith(s) for s in secret_suffixes):
             continue

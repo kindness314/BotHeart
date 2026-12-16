@@ -142,9 +142,14 @@ def verify_sqlite_backup(
         raise FileNotFoundError(f"缺少备份校验清单：{mpath}")
 
     actual_sha = _sha256_file(bp)
-    target_sha = expected_sha256 or (manifest_data.get("sha256") if isinstance(manifest_data, dict) else None)
-    if target_sha and actual_sha.lower() != str(target_sha).strip().lower():
-        raise RuntimeError(f"备份文件 SHA-256 校验失败：期望 {target_sha}，实际 {actual_sha}")
+    if expected_sha256 is not None:
+        exp_clean = str(expected_sha256).strip().lower()
+        if not exp_clean or actual_sha.lower() != exp_clean:
+            raise RuntimeError(f"备份文件 SHA-256 校验失败：期望 {expected_sha256!r}，实际 {actual_sha}")
+    else:
+        target_sha = manifest_data.get("sha256") if isinstance(manifest_data, dict) else None
+        if target_sha and actual_sha.lower() != str(target_sha).strip().lower():
+            raise RuntimeError(f"备份文件 SHA-256 校验失败：期望 {target_sha}，实际 {actual_sha}")
 
     schema_ver, ic_ok, fk_count = _inspect_sqlite_file(bp)
     if not ic_ok:

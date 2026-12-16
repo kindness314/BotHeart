@@ -201,12 +201,15 @@ async def pending(ctx, msg, args: str) -> str:
     items = await ctx.approval.list(status="pending", limit=10)
     if not items:
         return "目前没有待审批的操作"
+    from botheart.core.approval import _sanitize_preview_text
     lines = ["待审批列表："]
     for it in items:
         when = time.strftime("%m-%d %H:%M", time.localtime(it["created_at"]))
-        lines.append(f"{it['id']} [{it['tool_name']}] {when} 来自 {it['requester_name']}")
+        who = _sanitize_preview_text(str(it.get("requester_name") or ""))[:64]
+        lines.append(f"{it['id']} [{it['tool_name']}] {when} 来自 {who}")
         if it.get("reason"):
-            lines.append(f"  原因: {it['reason'][:200]}")
+            reason = _sanitize_preview_text(str(it["reason"]))[:200]
+            lines.append(f"  原因: {reason}")
         preview, _ = approval_args_preview(it['args'])
         lines.append(preview)
     return "\n".join(lines)

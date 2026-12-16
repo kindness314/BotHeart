@@ -418,6 +418,9 @@ def _read_xlsx(data: bytes, result: _Extraction) -> None:
             and PurePath(n).suffix.lower().removeprefix('.') in _IMAGE_EXTENSIONS
         ]
         for index, name in enumerate(media_names, 1):
+            if result.visuals >= _MAX_VISUALS:
+                result.note(f'最多识别 {_MAX_VISUALS} 张图片或页面，其余视觉内容已省略。')
+                break
             raw_bytes = package.read(name)
             result.visual(f'工作簿图片 {index}', lambda b=raw_bytes: b)
 
@@ -651,7 +654,9 @@ def _normalize_audio(data: bytes, is_silk: bool, *, wav: bool = False) -> tuple[
     try:
         result = subprocess.run([
             'ffmpeg', '-nostdin', '-v', 'error', '-nostats', '-progress', 'pipe:2',
-            '-protocol_whitelist', 'pipe', '-threads', '1', *input_format, '-i', 'pipe:0',
+            '-protocol_whitelist', 'pipe', '-threads', '1',
+            '-max_alloc', '67108864', '-probesize', '5000000', '-analyzeduration', '5000000',
+            *input_format, '-i', 'pipe:0',
             '-map', '0:a:0', '-vn', '-t', str(_MAX_AUDIO_SECONDS),
             '-ac', '1', '-ar', '16000',
             *(['-c:a', 'pcm_s16le', '-f', 'wav'] if wav else ['-b:a', '48k', '-f', 'mp3']), 'pipe:1',

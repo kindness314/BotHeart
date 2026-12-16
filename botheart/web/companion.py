@@ -319,11 +319,25 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
     @router.post('/pair')
     async def pair(body: Pairing, request: Request, response: Response):
+        import ipaddress as _ipaddress
+
         now = time.monotonic()
         peer = request.client.host if request.client is not None else ''
-        real_ip = (request.headers.get('x-real-ip') or '').strip()[:64]
-        # 仅当直连来自本机反代回环且存在反代注入的 X-Real-IP 时，按真实客户端 IP 细分单源配对桶（不用于任何鉴权）
-        origin = f'proxy:{real_ip}' if (peer in {'127.0.0.1', '::1'} and real_ip) else peer
+        real_ip_raw = (request.headers.get('x-real-ip') or '').strip()[:64]
+        origin = peer
+        # 仅当直连来自本机反代回环且 X-Real-IP 为合法 IP 地址时按规范化地址（IPv6 按 /64）细分限流桶（绝不用于鉴权）
+        if peer in {'127.0.0.1', '::1'} and real_ip_raw:
+            try:
+                parsed_ip = _ipaddress.ip_address(real_ip_raw.split('%', 1)[0])
+                if isinstance(parsed_ip, _ipaddress.IPv6Address):
+                    if parsed_ip.ipv4_mapped is not None:
+                        origin = f'proxy:{parsed_ip.ipv4_mapped}'
+                    else:
+                        origin = f'proxy:{_ipaddress.ip_network(f"{parsed_ip}/64", strict=False)}'
+                else:
+                    origin = f'proxy:{parsed_ip}'
+            except ValueError:
+                origin = peer
         while pairing_attempts and pairing_attempts[0][0] <= now - 60:
             pairing_attempts.popleft()
         source = [at for at, host, _ in pairing_attempts if host == origin]

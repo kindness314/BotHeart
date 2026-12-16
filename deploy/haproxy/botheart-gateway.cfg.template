@@ -22,16 +22,19 @@ defaults
 
 frontend botheart_tls_in
     bind *:{{LISTEN_PORT}} ssl crt {{TLS_PEM_PATH}} alpn h2,http/1.1
-    # 拒绝包含未规范化路径穿越或双斜杠的原始请求，防 /companion/v1/../../api/* 绕过 ACL
+    # 拒绝包含未规范化路径穿越或双斜杠的原始请求，并规范化非保留百分号编码（防 /companion/v1/%70air 绕过配对限流）
     acl bad_path_chars path_reg -i (\.\.|%2e|%2f|%5c|%00|\\|//)
+    http-request deny if bad_path_chars
+    http-request normalize-uri percent-decode-unreserved
+    http-request normalize-uri path-merge-slashes
+    http-request normalize-uri path-strip-dot
+    http-request normalize-uri path-strip-dotdot
     http-request deny if bad_path_chars
     acl is_companion path_beg /companion/v1/
     acl is_pair      path /companion/v1/pair
     acl is_node_ws   path /api/nodes/ws
     http-request deny deny_status 413 if { req.hdr(content-length) -m int gt 25165824 }
     http-request deny deny_status 411 if { method POST PUT PATCH } !{ req.hdr(content-length) -m found } !is_node_ws
-    http-request normalize-uri path-merge-slashes
-    http-request normalize-uri path-dotdot
 
     # 清除客户端伪造的代理头后再注入真实源 IP，防 X-Forwarded-For / X-Real-IP 欺骗
     http-request del-header X-Forwarded-For

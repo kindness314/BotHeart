@@ -64,7 +64,10 @@ public final class QuickActionActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (getWindow() != null) {
-            getWindow().setHideOverlayWindows(true);
+            try {
+                getWindow().setHideOverlayWindows(true);
+            } catch (SecurityException ignored) {
+            }
         }
         handle(getIntent());
     }
@@ -106,7 +109,10 @@ public final class QuickActionActivity extends Activity {
         confirmDialog = dialog;
         dialog.show();
         if (dialog.getWindow() != null) {
-            dialog.getWindow().setHideOverlayWindows(true);
+            try {
+                dialog.getWindow().setHideOverlayWindows(true);
+            } catch (SecurityException ignored) {
+            }
         }
         var positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         if (positive != null) {
