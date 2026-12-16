@@ -365,6 +365,13 @@ class AiohttpCDPClient:
                     enriched.append(copy)
                 return enriched
 
+    async def _recv_with_timeout(self, ws: aiohttp.ClientWebSocketResponse, method: str) -> aiohttp.WSMessage:
+        read_timeout = float(self._timeout.total or 15.0) if self._timeout else 15.0
+        try:
+            return await asyncio.wait_for(ws.receive(), timeout=max(5.0, min(read_timeout, 25.0)))
+        except TimeoutError as exc:
+            raise TimeoutError(f'CDP {method} timed out waiting for browser response') from exc
+
     async def _send_cdp_commands(
         self,
         target: str | CDPTargetRef,
@@ -386,7 +393,8 @@ class AiohttpCDPClient:
                     })
                     attach_id = next_id
                     next_id += 1
-                    async for msg in ws:
+                    while True:
+                        msg = await self._recv_with_timeout(ws, 'Target.attachToTarget')
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             payload = json.loads(msg.data)
                             if payload.get('id') == attach_id:
@@ -394,7 +402,7 @@ class AiohttpCDPClient:
                                     raise RuntimeError('CDP Target.attachToTarget failed')
                                 session_id = str((payload.get('result') or {}).get('sessionId') or '')
                                 break
-                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
                             raise OSError('CDP closed during attach')
                     if not session_id:
                         raise RuntimeError('CDP attach did not return sessionId')
@@ -407,7 +415,8 @@ class AiohttpCDPClient:
                         req['sessionId'] = session_id
                     await ws.send_json(req)
                     got = False
-                    async for msg in ws:
+                    while True:
+                        msg = await self._recv_with_timeout(ws, method)
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             payload = json.loads(msg.data)
                             if payload.get('id') == cmd_id:
@@ -417,7 +426,7 @@ class AiohttpCDPClient:
                                 results.append(res if isinstance(res, dict) else {})
                                 got = True
                                 break
-                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
                             break
                     if not got:
                         raise OSError(f'CDP {method} closed before response')
@@ -464,7 +473,8 @@ class AiohttpCDPClient:
                     'method': 'Target.createTarget',
                     'params': {'url': url},
                 })
-                async for msg in ws:
+                while True:
+                    msg = await self._recv_with_timeout(ws, 'Target.createTarget')
                     if msg.type == aiohttp.WSMsgType.TEXT:
                         payload = json.loads(msg.data)
                         if payload.get('id') == 1:
@@ -474,7 +484,7 @@ class AiohttpCDPClient:
                             if not tid:
                                 raise RuntimeError('CDP Target.createTarget returned empty targetId')
                             return CDPTargetRef(ws_url=browser_ws, target_id=tid)
-                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
                         break
         raise OSError('CDP closed during Target.createTarget')
 
@@ -490,12 +500,13 @@ class AiohttpCDPClient:
                     'method': 'Target.closeTarget',
                     'params': {'targetId': target_id},
                 })
-                async for msg in ws:
+                while True:
+                    msg = await self._recv_with_timeout(ws, 'Target.closeTarget')
                     if msg.type == aiohttp.WSMsgType.TEXT:
                         payload = json.loads(msg.data)
                         if payload.get('id') == 1:
                             return
-                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
                         break
 
     async def clear_and_type(self, target: str | CDPTargetRef, x: float, y: float, text: str) -> None:
@@ -562,16 +573,20 @@ class AiohttpCDPClient:
             " if (!exp) return 'ok';"
             " let cur = ed;"
             " const found = new Set();"
+            " const addIfConv = v => {"
+            "   if (typeof v !== 'string') return;"
+            "   if (v.startsWith('0:1:')) found.add(v);"
+            " };"
             " for (let d = 0; cur && d < 24; d++, cur = cur.parentElement) {"
             "   const fk = Object.keys(cur).find(k => k.startsWith('__reactFiber'));"
             "   if (!fk) continue;"
             "   let f = cur[fk];"
             "   for (let s = 0; f && s < 28; s++, f = f.return) {"
             "     const p = f.memoizedProps || {};"
-            "     const c = p.curConversation || p.conversation || p.conv || p.currentConversation || p.data;"
-            "     const cid = c && (c.id || c.conversationId || c.convId);"
-            "     if (cid) found.add(String(cid));"
-            "     if (p.conversationId) found.add(String(p.conversationId));"
+            "     const c = p.curConversation || p.conversation || p.conv || p.currentConversation;"
+            "     if (c && typeof c === 'object') addIfConv(c.id || c.conversationId || c.convId);"
+            "     if (p.data && typeof p.data === 'object') addIfConv(p.data.id || p.data.conversationId || p.data.convId);"
+            "     addIfConv(p.conversationId);"
             "   }"
             " }"
             " if (found.size === 0) return 'conv_missing';"
@@ -596,8 +611,11 @@ class AiohttpCDPClient:
             f" const guard = verifyEditorConv(u.ed, {expected_conv_json});"
             f" if (guard !== 'ok') return {{ ok: false, reason: guard }};"
             f" const curText = String(u.ed.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
-            f" if (curText.length > 0) return {{ ok: false, reason: 'draft_not_empty' }};"
-            f" const r0 = u.ed.getBoundingClientRect();"
+            f" const hasMediaDraft = !!(u.ed.querySelector && u.ed.querySelector('img,video,canvas,[data-e2e*=\"image\"],[data-e2e*=\"file\"]'));"
+            f" if (curText.length > 0 || hasMediaDraft) return {{ ok: false, reason: 'draft_not_empty' }};"
+            f" const focusEl = (u.ed.querySelector && u.ed.querySelector('[contenteditable=\"true\"], [contenteditable=\"plaintext-only\"], [contenteditable=\"\"]')) || u.ed;"
+            f" const boxEl = (() => {{ const fr = focusEl.getBoundingClientRect ? focusEl.getBoundingClientRect() : null; return (fr && fr.width > 0 && fr.height > 0) ? focusEl : u.ed; }})();"
+            f" const r0 = boxEl.getBoundingClientRect();"
             f" if (!r0 || r0.width <= 0 || r0.height <= 0) return {{ ok: false, reason: 'editor_hidden' }};"
             f" const checkPt = (r) => {{"
             f"   const cx = Math.round(r.left + Math.min(40, r.width / 2));"
@@ -608,7 +626,6 @@ class AiohttpCDPClient:
             f" }};"
             f" const p0 = checkPt(r0);"
             f" if (!p0.owned) return {{ ok: false, reason: 'editor_obscured' }};"
-            f" const focusEl = (u.ed.querySelector && u.ed.querySelector('[contenteditable=\"true\"]')) || u.ed;"
             f" if (typeof focusEl.focus === 'function') focusEl.focus();"
             f" if (!u.ed.isConnected) return {{ ok: false, reason: 'editor_detached' }};"
             f" let ae = document.activeElement;"
@@ -617,7 +634,7 @@ class AiohttpCDPClient:
             f"   ae = document.activeElement;"
             f" }}"
             f" if (!ae || (ae !== u.ed && !u.ed.contains(ae))) return {{ ok: false, reason: 'focus_failed' }};"
-            f" const r1 = u.ed.getBoundingClientRect();"
+            f" const r1 = boxEl.getBoundingClientRect();"
             f" if (!r1 || r1.width <= 0 || r1.height <= 0) return {{ ok: false, reason: 'editor_hidden' }};"
             f" const p1 = checkPt(r1);"
             f" if (!p1.owned) return {{ ok: false, reason: 'editor_obscured' }};"
@@ -639,13 +656,53 @@ class AiohttpCDPClient:
         fx = float(focus_res['x'])
         fy = float(focus_res['y'])
         _check_sh_date()
+        async def _cleanup_unsubmitted_draft() -> None:
+            """若刚键入的固定文本因跨午夜/无发布按钮未发出，仅在确认输入框内容仍完全等于该文本时安全退格清空，避免次日永久 draft_not_empty。"""
+            try:
+                can_clear = await self.evaluate(
+                    target,
+                    f"(() => {{"
+                    f" {panel_guard_fn}"
+                    f" const u = findUniqueVisibleEditor();"
+                    f" if (u.err) return false;"
+                    f" if (verifyEditorConv(u.ed, {expected_conv_json}) !== 'ok') return false;"
+                    f" const raw = String(u.ed.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();"
+                    f" return raw === {json.dumps(text)};"
+                    f"}})()",
+                )
+                if can_clear is True:
+                    await self._send_cdp_commands(target, [
+                        ('Input.dispatchKeyEvent', {
+                            'type': 'rawKeyDown', 'key': 'a', 'code': 'KeyA',
+                            'windowsVirtualKeyCode': 65, 'nativeVirtualKeyCode': 65, 'modifiers': 2,
+                        }),
+                        ('Input.dispatchKeyEvent', {
+                            'type': 'keyUp', 'key': 'a', 'code': 'KeyA',
+                            'windowsVirtualKeyCode': 65, 'nativeVirtualKeyCode': 65, 'modifiers': 2,
+                        }),
+                        ('Input.dispatchKeyEvent', {
+                            'type': 'rawKeyDown', 'key': 'Backspace', 'code': 'Backspace',
+                            'windowsVirtualKeyCode': 8, 'nativeVirtualKeyCode': 8,
+                        }),
+                        ('Input.dispatchKeyEvent', {
+                            'type': 'keyUp', 'key': 'Backspace', 'code': 'Backspace',
+                            'windowsVirtualKeyCode': 8, 'nativeVirtualKeyCode': 8,
+                        }),
+                    ])
+            except Exception:
+                pass
+
         await self._send_cdp_commands(target, [
             ('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': fx, 'y': fy}),
             ('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': fx, 'y': fy, 'button': 'left', 'buttons': 1, 'clickCount': 1}),
             ('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': fx, 'y': fy, 'button': 'left', 'buttons': 0, 'clickCount': 1}),
             ('Input.insertText', {'text': text}),
         ])
-        _check_sh_date()
+        try:
+            _check_sh_date()
+        except MidnightCrossedBeforePublish:
+            await _cleanup_unsubmitted_draft()
+            raise
         expected_json = json.dumps(text)
         expected_date_json = json.dumps(expected_date)
         # 在同一次浏览器异步 JS 执行中轮询等待 React 渲染正文与发布按钮（最多 ~960ms），再原子完成身份/正文/按钮/UTC+8日期核验与发布点击（R4-03 / R5-07）
@@ -685,12 +742,15 @@ class AiohttpCDPClient:
         if res == 'clicked_btn':
             return
         if res in ('midnight_crossed', 'date_check_failed'):
+            await _cleanup_unsubmitted_draft()
             raise MidnightCrossedBeforePublish(f'Browser Shanghai date guard rejected publish: {res}')
         if res == 'text_mismatch':
+            await _cleanup_unsubmitted_draft()
             raise RuntimeError('Editor did not receive expected text before send')
         if res in ('conv_mismatch', 'conv_missing', 'panel_ambiguous'):
             raise RuntimeError(f'Active conversation guard failed before publish: {res}')
         if expected_conv_id:
+            await _cleanup_unsubmitted_draft()
             # 受白名单身份约束的自动发送禁止在缺少发布按钮时走无原子守卫的 Enter 降级
             raise RuntimeError('Publish button unavailable; refusing unguarded Enter fallback')
         await self._send_cdp_commands(target, [

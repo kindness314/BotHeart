@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import re
 import time
 from datetime import datetime
 from typing import Any
@@ -19,7 +20,13 @@ from botheart.douyin_recovery import request_recovery, request_streak
 from botheart.douyin_streak import SHANGHAI_TZ
 from botheart.guardrails import GuardrailBlocked
 from botheart.logging import get_logger
-from botheart.plugins.base import BotPlugin, PluginContext, PluginSendError, StopProcessing
+from botheart.plugins.base import (
+    BotPlugin,
+    PluginContext,
+    PluginSendError,
+    StopProcessing,
+    is_owner_private_or_paired,
+)
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
 
 log = get_logger(__name__)
@@ -45,8 +52,17 @@ _KV_UNAVAILABLE_ALERT_DATE = "douyin:watch:unavailable_alert_date"
 _KV_LAST_HEAL_TS = "douyin:watch:last_heal_ts"
 _KV_STREAK_NOTIFIED_DATE = "douyin:streak:notified_date"
 _KV_STREAK_NOTIFIED_PROBLEM = "douyin:streak:notified_problem"
+_KV_STREAK_SETTLED_DATE = "douyin:streak:settled_date"
+_KV_COMPANION_MIRROR_KEY = "douyin:watch:companion_mirror_key"
 _KV_EVENING_CHECK_DATE = "douyin:streak:evening_check_date"
 _KV_GRAY_REMINDER_DATE = "douyin:streak:gray_reminder_date"
+_STREAK_SETTLED_NON_RETRYABLE = frozenset({
+    "uncertain",
+    "broken_to_recover",
+    "draft_not_empty",
+    "editor_obscured",
+    "scheduled_future",
+})
 
 _UNAVAILABLE_ALERT_SECONDS = 30 * 60
 _HEAL_COOLDOWN_SECONDS = 30 * 60
@@ -91,14 +107,7 @@ def _streak_due_today(now: float | None = None) -> tuple[str, bool]:
 
 
 async def _authorized(ctx: PluginContext, msg: ChatMessage) -> bool:
-    channel = msg.channel
-    if (ctx is None or ctx.msg is not msg or msg.is_self or msg.trigger != "message"
-            or msg.platform != channel.platform or channel.channel_type != ChannelType.PRIVATE
-            or not settings.douyin_recovery_owner_channel
-            or channel.key() != settings.douyin_recovery_owner_channel):
-        return False
-    expected_sender = "console_user" if (msg.platform == Platform.CONSOLE and channel.channel_id == "console") else channel.channel_id
-    return bool(msg.sender_id and msg.sender_id == expected_sender and await ctx.is_owner(msg))
+    return await is_owner_private_or_paired(ctx, msg, settings.douyin_recovery_owner_channel)
 
 
 def _alert_message(state: str) -> str:
@@ -127,7 +136,12 @@ def format_streak_notice(result: dict[str, Any]) -> str:
         return f"⚠️ 抖音续火花暂停（{target}）：{msg or '检测到输入框被弹窗遮挡，已停止发送'}"
     if status == "broken_to_recover":
         broken_list = result.get("broken_targets") or []
-        hint = f"（回复 /douyin 确认续火花 {broken_list[0]} 或 /douyin 确认续火花 全部 后将继续自动续火）" if broken_list else "（回复 /douyin 确认续火花 后将继续自动续火）"
+        first_clean = re.sub(r"\s*[（(]\s*\d+\s*天\s*[）)]\s*$", "", str(broken_list[0])).strip() if broken_list else ""
+        hint = (
+            f"（回复 /douyin 确认续火花 {first_clean} 或 /douyin 确认续火花 全部 后将继续自动续火）"
+            if first_clean
+            else "（回复 /douyin 确认续火花 后将继续自动续火）"
+        )
         return f"⚠️ 抖音火花已中断（{target}）：{msg or '已进入待重燃' + hint}"
     if status == "uncertain":
         return f"⚠️ 抖音续火花结果不明（{target}）：{msg or '页面确认超时，同日不自动补发，请人工核对'}"
@@ -187,7 +201,10 @@ async def _notify_owner(
     except Exception:
         log.exception("%s发送失败，已降级同步到伴侣 App 提醒条", reason)
         with contextlib.suppress(Exception):
-            await record_safe_plugin_event(ctx.db, channel, "douyin_watch", f"[QQ未送达] {text}")
+            mirror_sig = hashlib.sha256(f"{reason}|{text}".encode("utf-8")).hexdigest()[:24]
+            if (await ctx.db.kv_get(_KV_COMPANION_MIRROR_KEY)) != mirror_sig:
+                await record_safe_plugin_event(ctx.db, channel, "douyin_watch", f"[QQ未送达] {text}")
+                await ctx.db.kv_set(_KV_COMPANION_MIRROR_KEY, mirror_sig)
         return False
 
 
@@ -268,12 +285,17 @@ async def poll_evening_safety_checks(
     if hm < _EVENING_REDLINE_HHMM:
         return
 
+    need_evening = (await ctx.db.kv_get(_KV_EVENING_CHECK_DATE)) != today
+    need_gray = hm >= _EVENING_GRAY_HHMM and (await ctx.db.kv_get(_KV_GRAY_REMINDER_DATE)) != today
+    if not need_evening and not need_gray:
+        return
+
     streak_status: dict[str, Any] | None = None
     if state == "ready":
         streak_status = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "status")
 
     # 1. 21:00 晚间红线终检：只要链路异常、掉线、还有待续(due)或结果不明/草稿阻断，立刻发紧急告警
-    if (await ctx.db.kv_get(_KV_EVENING_CHECK_DATE)) != today:
+    if need_evening:
         urgent_text = ""
         if state != "ready":
             urgent_text = (
@@ -282,8 +304,10 @@ async def poll_evening_safety_checks(
             )
         elif streak_status is not None:
             st = str(streak_status.get("status") or "unavailable")
-            if st not in ("already_renewed", "sent_confirmed", "disabled", "scheduled_future", "unconfigured"):
-                due_list = streak_status.get("due_targets") or []
+            due_list = streak_status.get("due_targets") or []
+            # 已续/已发/已确认点亮/未启用/次日生效/仅有已断待确认且无待续目标时不炸紧急告警（R4-02）
+            safe_statuses = ("already_renewed", "renewed_confirmed", "sent_confirmed", "disabled", "scheduled_future", "unconfigured")
+            if st not in safe_statuses and not (st == "broken_to_recover" and not due_list):
                 extra = f"（待续：{'、'.join(due_list[:6])}）" if due_list else ""
                 urgent_text = (
                     f"🚨 21:00 抖音火花晚间终检告警：仍有未完成会话（{st}）{extra}。"
@@ -297,9 +321,13 @@ async def poll_evening_safety_checks(
             await ctx.db.kv_set(_KV_EVENING_CHECK_DATE, today)
 
     # 2. 21:30 灰火花温和提醒：今天已发「1」但对方至今未回复（火花仍灰）
-    if hm >= _EVENING_GRAY_HHMM and state == "ready" and (await ctx.db.kv_get(_KV_GRAY_REMINDER_DATE)) != today:
+    if need_gray and state == "ready":
         if streak_status is None:
             streak_status = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "status")
+        st_gray = str(streak_status.get("status") or "unavailable")
+        if st_gray in ("unavailable", "login_required", "account_mismatch"):
+            # 瞬态不可达绝不写死当日灰火花提醒日期，留待下轮重试（R4-02）
+            return
         unreplied = streak_status.get("unreplied_targets") or []
         if unreplied:
             msg_text = (
@@ -392,6 +420,9 @@ async def poll_streak_once(ctx: PluginContext, *, now: float | None = None) -> d
         return {"status": "waiting", "date": today}
     if (await ctx.db.kv_get(_KV_STREAK_NOTIFIED_DATE)) == today:
         return {"status": "already_notified", "date": today}
+    if (await ctx.db.kv_get(_KV_STREAK_SETTLED_DATE)) == today:
+        # 当日已进入待人工确认/不可自动重发终态，不再每 10 分钟重复向 Fedora 发 op=renew（R4-01）
+        return {"status": "already_settled", "date": today}
 
     async with _streak_lock:
         result = await request_streak(settings.douyin_recovery_socket, settings.douyin_recovery_token, "renew")
@@ -401,16 +432,24 @@ async def poll_streak_once(ctx: PluginContext, *, now: float | None = None) -> d
         if await _notify_owner(ctx, channel, format_streak_notice(result), reason="抖音续火花结果提醒"):
             await ctx.db.kv_set(_KV_STREAK_NOTIFIED_DATE, today)
             await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, "")
+            await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
         return result
 
-    # Unavailable / login_required / future schedule stay silent on background polls.
-    if status in ("unavailable", "login_required", "account_mismatch", "disabled", "unconfigured", "scheduled_future"):
+    if status == "scheduled_future":
+        await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
         return result
 
-    problem_key = f"{today}:{status}"
+    # Unavailable / login_required / account_mismatch / disabled stay silent on background polls and may retry later.
+    if status in ("unavailable", "login_required", "account_mismatch", "disabled", "unconfigured"):
+        return result
+
+    broken_sig = ",".join(sorted(str(x) for x in (result.get("broken_targets") or [])))
+    problem_key = f"{today}:{status}:{broken_sig}"
     if (await ctx.db.kv_get(_KV_STREAK_NOTIFIED_PROBLEM)) != problem_key:
         if await _notify_owner(ctx, channel, format_streak_notice(result), reason=f"抖音续火花异常提醒({status})"):
             await ctx.db.kv_set(_KV_STREAK_NOTIFIED_PROBLEM, problem_key)
+    if status in _STREAK_SETTLED_NON_RETRYABLE:
+        await ctx.db.kv_set(_KV_STREAK_SETTLED_DATE, today)
     return result
 
 

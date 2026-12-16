@@ -12,7 +12,13 @@ from botheart.anyrouter_relay import request_anyrouter
 from botheart.config import settings
 from botheart.guardrails import GuardrailBlocked
 from botheart.logging import get_logger
-from botheart.plugins.base import BotPlugin, PluginContext, PluginSendError, StopProcessing
+from botheart.plugins.base import (
+    BotPlugin,
+    PluginContext,
+    PluginSendError,
+    StopProcessing,
+    is_owner_private_or_paired,
+)
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
 
 log = get_logger(__name__)
@@ -58,14 +64,7 @@ def _due_for_today(now: float | None = None) -> tuple[str, bool]:
 
 
 async def _authorized(ctx: PluginContext, msg: ChatMessage) -> bool:
-    channel = msg.channel
-    if (ctx is None or ctx.msg is not msg or msg.is_self or msg.trigger != "message"
-            or msg.platform != channel.platform or channel.channel_type != ChannelType.PRIVATE
-            or not settings.anyrouter_owner_channel
-            or channel.key() != settings.anyrouter_owner_channel):
-        return False
-    expected_sender = "console_user" if (msg.platform == Platform.CONSOLE and channel.channel_id == "console") else channel.channel_id
-    return bool(msg.sender_id and msg.sender_id == expected_sender and await ctx.is_owner(msg))
+    return await is_owner_private_or_paired(ctx, msg, settings.anyrouter_owner_channel)
 
 
 def format_checkin_notice(result: dict[str, Any]) -> str:

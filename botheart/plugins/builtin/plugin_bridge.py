@@ -20,12 +20,12 @@ plugin = BotPlugin(
     author="BotHeart",
 )
 
-# 永久禁止通过 LLM 桥接调用的管理/安全命令（防止自批、绕过配对或修改身份归属）
-_BLOCKED_PLUGINS = frozenset({"approval", "identity_link", "github_invite"})
+# 永久禁止通过 LLM 桥接调用的管理/安全/私密邮箱命令（防止自批、绕过配对、越权修改或读取私密邮件正文）
+_BLOCKED_PLUGINS = frozenset({"approval", "identity_link", "github_invite", "mail163"})
 _BLOCKED_COMMANDS = frozenset({
     "允许", "approve", "拒绝", "reject", "审批", "pending",
     "配对手机", "撤销手机配对", "关联身份", "确认关联", "解除关联",
-    "加入开发部",
+    "加入开发部", "邮箱",
 })
 
 
@@ -126,14 +126,25 @@ async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -
     if loader is None or msg is None:
         return json.dumps({"ok": False, "error": "缺少插件加载器或当前会话上下文"}, ensure_ascii=False)
 
-    token = (command or "").strip().lstrip("/")
-    if not token:
+    raw_cmd = (command or "").strip().lstrip("/")
+    if not raw_cmd:
         return json.dumps({"ok": False, "error": "命令名不能为空"}, ensure_ascii=False)
+    cmd_parts = raw_cmd.split(None, 1)
+    token = cmd_parts[0]
+    merged_args = f"{cmd_parts[1]} {(args or '').strip()}".strip() if len(cmd_parts) > 1 else (args or "").strip()
     if token.lower() in _BLOCKED_COMMANDS:
         return json.dumps({"ok": False, "error": f"安全限制：命令 /{token} 必须由本人手动触发，禁止代理执行。"}, ensure_ascii=False)
 
     found = loader._find_command(token)
     if found is None:
+        # 若模型误传了插件模块名（如 douyin_watch），直接提示该插件实际注册的命令名，避免盲目重试（R3-03）
+        mod_plugin = getattr(loader, "_plugins", {}).get(token)
+        if mod_plugin is not None and getattr(mod_plugin, "commands", None):
+            actual = "、".join(f"/{c.name}" for c in mod_plugin.commands[:4])
+            return json.dumps({
+                "ok": False,
+                "error": f"'{token}' 是插件模块名而非命令名，请改用命令：{actual}。",
+            }, ensure_ascii=False)
         return json.dumps({
             "ok": False,
             "error": f"未找到命令 /{token}，请先调用 plugin_commands_catalog 查看可用命令名。",
@@ -143,7 +154,7 @@ async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -
     if _is_bridge_blocked(plugin_name, cmd.name, cmd.aliases):
         return json.dumps({
             "ok": False,
-            "error": f"安全限制：命令 /{cmd.name} 涉及审批、配对或外部授权，禁止代理执行。",
+            "error": f"安全限制：命令 /{cmd.name} 涉及审批、配对、私密邮箱或外部授权，禁止代理执行。",
         }, ensure_ascii=False)
     if cmd.permission == "owner" and msg.channel.channel_type != ChannelType.PRIVATE:
         return json.dumps({
@@ -151,11 +162,11 @@ async def run_plugin_command(ctx: PluginContext, command: str, args: str = "") -
             "error": f"命令 /{cmd.name} 仅支持在拥有者私聊中代理执行。",
         }, ensure_ascii=False)
 
-    ok, output = await loader.execute_command_captured(msg, token, args or "")
+    ok, output = await loader.execute_command_captured(msg, token, merged_args)
     return json.dumps({
         "ok": ok,
         "plugin": plugin_name,
         "command": f"/{cmd.name}",
-        "args": (args or "").strip(),
+        "args": merged_args,
         "output": output,
     }, ensure_ascii=False)

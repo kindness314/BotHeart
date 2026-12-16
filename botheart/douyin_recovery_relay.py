@@ -98,7 +98,7 @@ def create_app(token, session, *, streak_service=None) -> web.Application:
     async def cleanup(_):
         await session.shutdown()
 
-    app = web.Application(client_max_size=512)
+    app = web.Application(client_max_size=2048)
     app.router.add_post('/douyin/recovery', recover)
     app.router.add_post('/douyin/streak', streak)
     app.on_cleanup.append(cleanup)
@@ -157,9 +157,10 @@ def build_configured_app(environ: dict[str, str] | None = None) -> web.Applicati
         lifetime = int(lifetime_raw)
     except ValueError as exc:
         raise ValueError('Invalid BOTHEART_DOUYIN_RECOVERY_LIFETIME') from exc
+    browser_lock = asyncio.Lock()
     cdp = AiohttpCDPClient(cdp_url)
     browser = ChromeDouyinBrowser(cdp, expected_account=expected_account)
-    session = RecoverySession(browser, lifetime=lifetime)
+    session = RecoverySession(browser, lifetime=lifetime, lock=browser_lock)
 
     streak_service = None
     state_raw = env.get('BOTHEART_DOUYIN_STREAK_STATE_FILE', '').strip()
@@ -173,6 +174,7 @@ def build_configured_app(environ: dict[str, str] | None = None) -> web.Applicati
             state_file=state_file,
             auto_send_enabled=auto_send,
             not_before_date=not_before,
+            lock=browser_lock,
         )
     else:
         conv_id = env.get('BOTHEART_DOUYIN_STREAK_CONV_ID', '').strip()
@@ -193,6 +195,7 @@ def build_configured_app(environ: dict[str, str] | None = None) -> web.Applicati
                     auto_send_enabled=auto_send,
                     not_before_date=not_before,
                 ),
+                lock=browser_lock,
             )
     return create_app(token, session, streak_service=streak_service)
 

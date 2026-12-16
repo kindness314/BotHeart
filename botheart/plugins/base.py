@@ -12,7 +12,40 @@ from botheart.core.outbound_history import record_feature_message
 from botheart.guardrails import GuardrailBlocked, get_guardrails
 from botheart.schemas.memory import MemoryEntry, MemoryKind
 from botheart.memory.experience import redact_secrets
-from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Segment, SegmentType, text_segment
+from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform, Segment, SegmentType, text_segment
+
+
+async def is_owner_private_or_paired(
+    ctx: PluginContext | None,
+    msg: ChatMessage,
+    owner_channel_key: str,
+) -> bool:
+    """严格核验当前消息来自指定拥有者私聊，或来自已配对到该拥有者通道的伴侣 App 私聊。"""
+    owner_key = (owner_channel_key or "").strip()
+    channel = msg.channel
+    if (
+        ctx is None
+        or ctx.msg is not msg
+        or msg.is_self
+        or msg.trigger != "message"
+        or msg.platform != channel.platform
+        or channel.channel_type != ChannelType.PRIVATE
+        or not owner_key
+    ):
+        return False
+    channel_matches = channel.key() == owner_key or (
+        msg.platform == Platform.COMPANION
+        and msg.paired_qq is not None
+        and msg.paired_qq.key() == owner_key
+    )
+    if not channel_matches:
+        return False
+    expected_sender = (
+        "console_user"
+        if (msg.platform == Platform.CONSOLE and channel.channel_id == "console")
+        else channel.channel_id
+    )
+    return bool(msg.sender_id and msg.sender_id == expected_sender and await ctx.is_owner(msg))
 
 
 class PluginSendError(RuntimeError):

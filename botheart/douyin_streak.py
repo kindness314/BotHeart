@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -143,8 +144,9 @@ _STREAK_PROBE_SCRIPT = r"""
             const mt = Number(lm.createdAt || lm.createTime || lm.serverCreateTime || 0);
             if (Number.isFinite(mt) && mt > lastMsgTime) lastMsgTime = mt;
           }
-          const ext = conv.ext || (conv.coreInfo && conv.coreInfo.innerExt);
-          if (ext && typeof ext === 'object') {
+          const extCandidates = [conv.ext, conv.coreInfo && conv.coreInfo.innerExt];
+          for (const ext of extCandidates) {
+            if (!ext || typeof ext !== 'object') continue;
             if (!consecutiveChat && ext['a:consecutive_chat']) consecutiveChat = String(ext['a:consecutive_chat']);
             if (ext['a:consecutive_chat_data']) {
               const cand = String(ext['a:consecutive_chat_data']);
@@ -173,14 +175,15 @@ _STREAK_PROBE_SCRIPT = r"""
   if (editor && visible(editor)) {
     const raw = String(editor.textContent || '');
     const stripped = raw.replace(/[\u200B-\u200D\uFEFF\s]/g, '');
+    const hasMedia = Boolean(editor.querySelector && editor.querySelector('img,video,canvas,[data-e2e*="image"],[data-e2e*="file"]'));
     const r = editor.getBoundingClientRect();
     const cx = Math.round(r.x + Math.min(40, r.width / 2));
     const cy = Math.round(r.y + r.height / 2);
     const hit = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : editor;
     const obscured = Boolean(hit && hit !== editor && !editor.contains(hit));
     editorInfo = {
-      isEmpty: stripped.length === 0,
-      isSingleOne: stripped === '1',
+      isEmpty: stripped.length === 0 && !hasMedia,
+      isSingleOne: stripped === '1' && !hasMedia,
       obscured,
       x: cx,
       y: cy,
@@ -251,8 +254,9 @@ _LIST_STREAKS_SCRIPT = r"""
     if (!conv || typeof conv !== 'object') return;
     const id = String(conv.id || '');
     if (!id.startsWith('0:1:')) return;
-    const ext = conv.ext || (conv.coreInfo && conv.coreInfo.innerExt) || {};
-    const raw = ext['a:consecutive_chat_data'] || '';
+    const ext1 = conv.ext && typeof conv.ext === 'object' ? conv.ext : null;
+    const ext2 = conv.coreInfo && conv.coreInfo.innerExt && typeof conv.coreInfo.innerExt === 'object' ? conv.coreInfo.innerExt : null;
+    const raw = (ext1 && ext1['a:consecutive_chat_data']) || (ext2 && ext2['a:consecutive_chat_data']) || '';
     if (!raw) return;
     const rawStr = String(raw);
     const newMs = parseUpdateMs(rawStr);
@@ -413,6 +417,20 @@ def _conv_contains_uid(conv_id: str, owner_uid: str) -> bool:
     return len(parts) >= 4 and parts[0] == '0' and parts[1] == '1' and owner_uid in parts[2:4]
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        if isinstance(value, bool) or value is None or value == '':
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _strip_days_suffix(query: str) -> str:
+    """去除展示文案中附带的 (144天) / （144天） 后缀，确保按提醒文案复制昵称时准确匹配。"""
+    return re.sub(r'\s*[（(]\s*\d+\s*天\s*[）)]\s*$', '', (query or '').strip()).strip()
+
+
 def evaluate_streak_data(raw_json: str, *, now: float | None = None) -> dict[str, Any]:
     """Classify today's authoritative streak status from Douyin's a:consecutive_chat_data."""
     ts = time.time() if now is None else now
@@ -425,7 +443,7 @@ def evaluate_streak_data(raw_json: str, *, now: float | None = None) -> dict[str
     if not isinstance(data, dict):
         return {'status': 'unknown', 'days': 0, 'state_code': 0, 'level': '', 'update_time_ms': 0}
     infos = data.get('flame_infos')
-    update_time_ms = int(data.get('update_time_ms') or 0) if isinstance(data.get('update_time_ms'), (int, float)) else 0
+    update_time_ms = _safe_int(data.get('update_time_ms'), 0)
     if not isinstance(infos, list) or not infos:
         return {'status': 'unknown', 'days': 0, 'state_code': 0, 'level': '', 'update_time_ms': update_time_ms}
 
@@ -439,7 +457,7 @@ def evaluate_streak_data(raw_json: str, *, now: float | None = None) -> dict[str
         end = item.get('end')
         if isinstance(end, (int, float)) and end > max_end:
             max_end = float(end)
-            last_days = int(item.get('days') or item.get('real_days') or last_days or 0)
+            last_days = _safe_int(item.get('days') or item.get('real_days'), last_days)
         if isinstance(start, (int, float)) and isinstance(end, (int, float)) and start <= ts < end:
             matched = item
             break
@@ -458,8 +476,8 @@ def evaluate_streak_data(raw_json: str, *, now: float | None = None) -> dict[str
             }
         return {'status': 'unknown', 'days': 0, 'state_code': 0, 'level': '', 'update_time_ms': update_time_ms}
 
-    state_code = int(matched.get('state') or 0)
-    days = int(matched.get('days') or matched.get('real_days') or 0)
+    state_code = _safe_int(matched.get('state'), 0)
+    days = _safe_int(matched.get('days') or matched.get('real_days'), 0)
     level = str(matched.get('level') or '')
     level_low = level.lower()
     if state_code == 3 or 'to_recover' in level_low or 'broken' in level_low:
@@ -656,6 +674,7 @@ class DouyinStreakService:
         wall=time.time,
         multi_state: bool = False,
         verified_owner_sec_uid: str = '',
+        lock: asyncio.Lock | None = None,
     ) -> None:
         config.validate()
         self._cdp = cdp
@@ -665,7 +684,7 @@ class DouyinStreakService:
         self._verified_owner_sec_uid = verified_owner_sec_uid.strip()
         self.last_owner_sec_uid = ''
         self.renamed_to = ''
-        self._lock = asyncio.Lock()
+        self._lock = lock if lock is not None else asyncio.Lock()
 
     def _base_view(self, *, status: str, message: str, days: int = 0, state_code: int = 0,
                    level: str = '', message_confirmed: bool = False, streak_confirmed: bool = False,
@@ -682,7 +701,7 @@ class DouyinStreakService:
             'streak_confirmed': bool(streak_confirmed),
             'auto_send_enabled': bool(self._cfg.auto_send_enabled),
             'checked_at': int(ts),
-            'message': message[:200],
+            'message': message[:360],
         }
 
     async def _probe_selected(self, target: str | CDPTargetRef) -> dict[str, Any]:
@@ -950,6 +969,30 @@ class DouyinStreakService:
                     now=self._wall(),
                 )
             editor = pre_editor
+            # 用发送前最新探针刷新基线，避免发送前收到新消息造成 before_* 陈旧（R2-05）
+            if isinstance(pre_send_probe, dict):
+                pre_sort = str(pre_send_probe.get('sortOrder') or '')
+                if pre_sort:
+                    before_sort = pre_sort
+                pre_mid = str(pre_send_probe.get('lastMsgId') or '')
+                if pre_mid:
+                    before_msg_id = pre_mid
+                if isinstance(pre_send_probe.get('lastMsgTime'), (int, float)):
+                    before_msg_time = max(before_msg_time, int(pre_send_probe['lastMsgTime']))
+                if isinstance(pre_send_probe.get('msgDomCount'), (int, float)):
+                    before_msg_dom = int(pre_send_probe['msgDomCount'])
+                pre_streak = evaluate_streak_data(str(pre_send_probe.get('consecutiveChatData') or ''), now=self._wall())
+                if pre_streak['update_time_ms'] > before_update:
+                    before_update = pre_streak['update_time_ms']
+                if pre_streak['status'] == 'already_renewed':
+                    if recover_approved:
+                        _clear_recover_approved(self._cfg.state_file, self._cfg.conv_id)
+                    return self._base_view(
+                        status='already_renewed',
+                        message=f"发送前复核发现今日火花已续（{pre_streak['days']} 天），无需发送",
+                        days=pre_streak['days'], state_code=pre_streak['state_code'], level=pre_streak['level'],
+                        streak_confirmed=True, now=self._wall(),
+                    )
             if _today_str(self._wall()) != today:
                 return self._base_view(
                     status='unavailable',
@@ -1027,11 +1070,21 @@ class DouyinStreakService:
                     now=self._wall(),
                 )
             except PreSendAbortedError as exc:
-                # 严格在键入/发布前中止（零发送副作用），回退为可重试状态而非锁死 uncertain
-                attempt_record.update(status='unavailable', message=f'发送前校验未就绪（确认未发送，将自动重试）：{exc}')
+                # 严格在键入/发布前中止（零发送副作用）：草稿/遮挡保留真实状态避免无效重试，其他瞬态回退为 unavailable
+                err_text = str(exc)
+                if 'draft_not_empty' in err_text:
+                    abort_status = 'draft_not_empty'
+                    abort_msg = '发送前检测到输入框内有未发送草稿，已停止发送'
+                elif 'editor_obscured' in err_text:
+                    abort_status = 'editor_obscured'
+                    abort_msg = '发送前检测到输入框被遮挡，已停止发送'
+                else:
+                    abort_status = 'unavailable'
+                    abort_msg = f'发送前校验未就绪（确认未发送，将自动重试）：{exc}'
+                attempt_record.update(status=abort_status, message=abort_msg)
                 _save_conv_record(self._cfg.state_file, attempt_record, multi=self._multi_state)
                 return self._base_view(
-                    status='unavailable', message=attempt_record['message'],
+                    status=abort_status, message=attempt_record['message'],
                     days=streak['days'], state_code=streak['state_code'], level=streak['level'],
                     now=self._wall(),
                 )
@@ -1046,6 +1099,7 @@ class DouyinStreakService:
 
             deadline = time.monotonic() + self._cfg.verify_timeout_s
             msg_confirmed = False
+            msg_confirmed_at: float | None = None
             streak_confirmed = False
             leftover_single_one = False
             latest_streak = streak
@@ -1072,12 +1126,18 @@ class DouyinStreakService:
                         or (after_msg_dom > before_msg_dom)
                     )
                     if isinstance(after_ed, dict) and after_ed.get('isEmpty') is True and delivery_signal:
-                        msg_confirmed = True
+                        if not msg_confirmed:
+                            msg_confirmed = True
+                            msg_confirmed_at = time.monotonic()
                     if latest_streak['status'] == 'already_renewed':
                         streak_confirmed = True
                         msg_confirmed = True
                         break
-                if time.monotonic() >= deadline:
+                now_mono = time.monotonic()
+                if now_mono >= deadline:
+                    break
+                # 消息已确认发出后再多等最多 3s 看火花是否即时翻亮，不必死等满 12s（R1-02）
+                if msg_confirmed and msg_confirmed_at is not None and (now_mono - msg_confirmed_at) >= min(3.0, max(self._cfg.verify_interval_s, 1.5)):
                     break
 
             if streak_confirmed:
@@ -1145,7 +1205,7 @@ class DouyinStreakService:
 
     async def confirm_recover(self, *, target_query: str = '') -> dict[str, Any]:
         """主人明确确认已断火花继续续后，记录授权并立即尝试今日续火。"""
-        q = (target_query or '').strip()
+        q = _strip_days_suffix(target_query)
         if q and q.lower() not in ('all', '全部') and q != self._cfg.display_title and q not in self._cfg.display_title:
             return self._base_view(
                 status='target_mismatch',
@@ -1170,6 +1230,7 @@ class MultiDouyinStreakService:
         not_before_date: str = '',
         between_targets_s: float = 1.5,
         wall=time.time,
+        lock: asyncio.Lock | None = None,
     ) -> None:
         if not targets:
             raise ValueError('Configure at least one Douyin streak target')
@@ -1182,7 +1243,19 @@ class MultiDouyinStreakService:
         self._not_before_date = not_before_date.strip()
         self._between_targets_s = max(0.0, between_targets_s)
         self._wall = wall
-        self._lock = asyncio.Lock()
+        self._lock = lock if lock is not None else asyncio.Lock()
+
+    async def _probe_page_state(self) -> str:
+        """轻量探测 /chat 页面登录态（不滚列表），用于 heal_reload 刷新等待（R1-03）。"""
+        try:
+            targets = await self._cdp.list_targets()
+            target = resolve_douyin_chat_target(targets)
+            if not target:
+                return 'unavailable'
+            raw = await self._cdp.evaluate(target, _STREAK_PROBE_SCRIPT)
+        except (aiohttp.ClientError, OSError, TimeoutError, RuntimeError, ValueError):
+            return 'unavailable'
+        return str(raw.get('pageState') or 'unavailable') if isinstance(raw, dict) else 'unavailable'
 
     async def _scan_list(self) -> tuple[str, dict[str, Any], str, int]:
         try:
@@ -1211,7 +1284,7 @@ class MultiDouyinStreakService:
                 if info.get('created_tab') or info.get('reloaded'):
                     for _ in range(8):
                         await asyncio.sleep(1.0)
-                        st, _, _, _ = await self._scan_list()
+                        st = await self._probe_page_state()
                         if st in ('authenticated', 'login_required'):
                             break
                 targets_after = await self._cdp.list_targets()
@@ -1244,7 +1317,7 @@ class MultiDouyinStreakService:
         async with self._lock:
             now = self._wall()
             today = _today_str(now)
-            page_state, scanned, _, chat_tabs = await self._scan_list()
+            page_state, scanned, page_owner_sec_uid, chat_tabs = await self._scan_list()
             if page_state == 'login_required':
                 return {
                     'date': today, 'target': f'{len(self._targets)} 个火花会话',
@@ -1256,6 +1329,8 @@ class MultiDouyinStreakService:
                 }
             if page_state != 'authenticated':
                 tab_hint = (
+                    '（无法连接 Fedora Chrome CDP）'
+                    if chat_tabs < 0 else
                     f'（检测到 {chat_tabs} 个 /chat 标签页，需唯一标签）'
                     if chat_tabs > 1 else
                     '（未找到 /chat 标签页）'
@@ -1268,6 +1343,16 @@ class MultiDouyinStreakService:
                     'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
                     'chat_tabs': max(0, chat_tabs), 'due_targets': [], 'unreplied_targets': [],
                     'message': f'无法读取 Fedora 抖音消息列表{tab_hint}',
+                }
+            expected_owner_sec = self._targets[0].owner_sec_uid
+            if expected_owner_sec and page_owner_sec_uid and page_owner_sec_uid != expected_owner_sec:
+                return {
+                    'date': today, 'target': f'{len(self._targets)} 个火花会话',
+                    'status': 'account_mismatch', 'days': 0, 'state_code': 0, 'level': '',
+                    'message_confirmed': False, 'streak_confirmed': False,
+                    'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                    'chat_tabs': max(0, chat_tabs), 'due_targets': [], 'unreplied_targets': [],
+                    'message': '当前登录的抖音账号与预期不符',
                 }
 
             state_store = load_streak_state(self._state_file)
@@ -1364,249 +1449,328 @@ class MultiDouyinStreakService:
         return await self.inspect_status()
 
     async def confirm_recover(self, *, target_query: str = '') -> dict[str, Any]:
-        """主人明确确认已断火花继续续：支持单个昵称（模糊匹配）或 全部/all/留空（匹配所有已断会话）。"""
-        now = self._wall()
-        today = _today_str(now)
-        q = (target_query or '').strip()
-        matched: list[StreakTargetConfig] = []
-        if not q or q.lower() in ('all', '全部'):
-            # 未指定具体名字时，优先匹配当前已断/未知会话；若无法读取列表则对全部白名单授权
-            page_state, scanned, _, _ = await self._scan_list()
-            if page_state == 'authenticated':
-                for cfg in self._targets:
-                    entry = scanned.get(cfg.conv_id)
-                    st = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now) if isinstance(entry, dict) else {'status': 'unknown'}
-                    if st['status'] in ('broken_to_recover', 'unknown'):
-                        matched.append(cfg)
-            if not matched:
-                matched = list(self._targets)
-        else:
-            exact = [cfg for cfg in self._targets if cfg.display_title == q]
-            matched = exact or [cfg for cfg in self._targets if q in cfg.display_title]
-
-        if not matched:
-            known = '、'.join(c.display_title for c in self._targets[:8])
-            return {
-                'date': today,
-                'target': f'{len(self._targets)} 个火花会话',
-                'status': 'target_mismatch',
-                'days': 0,
-                'state_code': 0,
-                'level': '',
-                'message_confirmed': False,
-                'streak_confirmed': False,
-                'auto_send_enabled': self._auto_send_enabled,
-                'checked_at': int(now),
-                'message': f'未找到匹配会话「{q}」（当前已纳管：{known}）',
-            }
-
-        _set_recover_approved(
-            self._state_file,
-            [(c.conv_id, c.display_title) for c in matched],
-            now=now,
-        )
-        res = await self.renew_once(manual=True)
-        res['confirmed_recover_targets'] = [c.display_title for c in matched[:12]]
-        return res
-
-    async def renew_once(self, *, manual: bool = False) -> dict[str, Any]:
-        """Check all allowlisted targets and send at most once per due target per day."""
+        """主人明确确认已断火花继续续：支持单个昵称（精准或唯一模糊匹配）或 全部/all/留空（仅匹配真实已断会话，绝不兜底全量授权）。"""
         async with self._lock:
             now = self._wall()
             today = _today_str(now)
-            if not self._auto_send_enabled and not manual:
-                return {
-                    'date': today, 'target': f'{len(self._targets)} 个火花会话',
-                    'status': 'disabled', 'days': 0, 'state_code': 0, 'level': '',
-                    'message_confirmed': False, 'streak_confirmed': False,
-                    'auto_send_enabled': False, 'checked_at': int(now),
-                    'message': '抖音自动续火花未启用',
-                }
-            if self._not_before_date and today < self._not_before_date:
-                return {
-                    'date': today, 'target': f'{len(self._targets)} 个火花会话',
-                    'status': 'scheduled_future', 'days': 0, 'state_code': 0, 'level': '',
-                    'message_confirmed': False, 'streak_confirmed': False,
-                    'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
-                    'message': f'已纳管 {len(self._targets)} 个火花会话，将于 {self._not_before_date} 起自动续火花（今日不发）',
-                }
-
-            page_state, scanned, page_owner_sec_uid, chat_tabs = await self._scan_list()
-            if page_state == 'login_required':
-                return {
-                    'date': today, 'target': f'{len(self._targets)} 个火花会话',
-                    'status': 'login_required', 'days': 0, 'state_code': 0, 'level': '',
-                    'message_confirmed': False, 'streak_confirmed': False,
-                    'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
-                    'message': '抖音已掉线，请先恢复登录',
-                }
-            if page_state != 'authenticated':
-                return {
-                    'date': today, 'target': f'{len(self._targets)} 个火花会话',
-                    'status': 'unavailable', 'days': 0, 'state_code': 0, 'level': '',
-                    'message_confirmed': False, 'streak_confirmed': False,
-                    'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
-                    'message': '无法连接 Fedora 抖音消息页',
-                }
-
-            expected_owner_sec = self._targets[0].owner_sec_uid
-            verified_owner_sec = ''
-            if expected_owner_sec and page_owner_sec_uid:
-                if page_owner_sec_uid != expected_owner_sec:
+            q = _strip_days_suffix(target_query)
+            matched: list[StreakTargetConfig] = []
+            if not q or q.lower() in ('all', '全部'):
+                page_state, scanned, page_owner_sec_uid, _ = await self._scan_list()
+                if page_state == 'login_required':
+                    return {
+                        'date': today, 'target': f'{len(self._targets)} 个火花会话',
+                        'status': 'login_required', 'days': 0, 'state_code': 0, 'level': '',
+                        'message_confirmed': False, 'streak_confirmed': False,
+                        'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                        'message': '抖音已掉线，无法确认断火会话，请先恢复登录',
+                    }
+                if page_state != 'authenticated':
+                    return {
+                        'date': today, 'target': f'{len(self._targets)} 个火花会话',
+                        'status': 'unavailable', 'days': 0, 'state_code': 0, 'level': '',
+                        'message_confirmed': False, 'streak_confirmed': False,
+                        'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                        'message': '无法读取 Fedora 抖音消息列表，未写入任何断火确认授权',
+                    }
+                expected_owner_sec = self._targets[0].owner_sec_uid
+                if expected_owner_sec and page_owner_sec_uid and page_owner_sec_uid != expected_owner_sec:
                     return {
                         'date': today, 'target': f'{len(self._targets)} 个火花会话',
                         'status': 'account_mismatch', 'days': 0, 'state_code': 0, 'level': '',
                         'message_confirmed': False, 'streak_confirmed': False,
                         'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
-                        'message': '当前登录的抖音账号与预期不符',
+                        'message': '当前登录的抖音账号与预期不符，未写入断火确认授权',
                     }
-                verified_owner_sec = page_owner_sec_uid
-
-            already_n = 0
-            renewed_names: list[str] = []
-            sent_names: list[str] = []
-            broken_names: list[str] = []
-            problem_notes: list[str] = []
-            retryable_notes: list[str] = []
-            renamed_notes: list[str] = []
-            deferred_retry: list[StreakTargetConfig] = []
-            account_mismatch = False
-            max_days = 0
-            did_send = False
-
-            async def _run_target(cfg: StreakTargetConfig, *, allow_defer: bool) -> None:
-                nonlocal already_n, max_days, did_send, verified_owner_sec, account_mismatch
-                if did_send and self._between_targets_s > 0:
-                    await asyncio.sleep(self._between_targets_s)
-                if _today_str(self._wall()) != today:
-                    return
-                single = DouyinStreakService(
-                    self._cdp, cfg, wall=self._wall, multi_state=True,
-                    verified_owner_sec_uid=verified_owner_sec,
-                )
-                res = await single.renew_once(manual=manual, expected_date=today)
-                if single.renamed_to:
-                    renamed_notes.append(f"{cfg.display_title}→{single.renamed_to}")
-                if single.last_owner_sec_uid:
-                    if cfg.owner_sec_uid and single.last_owner_sec_uid != cfg.owner_sec_uid:
-                        account_mismatch = True
-                    elif cfg.owner_sec_uid and single.last_owner_sec_uid == cfg.owner_sec_uid:
-                        verified_owner_sec = single.last_owner_sec_uid
-                max_days = max(max_days, int(res.get('days') or 0))
-                st = str(res.get('status') or 'unavailable')
-                if st == 'account_mismatch':
-                    account_mismatch = True
-                    problem_notes.append(f"{cfg.display_title}:账号不符")
-                elif st == 'already_renewed':
-                    already_n += 1
-                elif st == 'renewed_confirmed':
-                    renewed_names.append(cfg.display_title)
-                    did_send = True
-                elif st == 'sent_confirmed':
-                    sent_names.append(cfg.display_title)
-                    did_send = True
-                elif st == 'draft_not_empty':
-                    problem_notes.append(f"{cfg.display_title}:有草稿")
-                elif st == 'broken_to_recover':
-                    broken_names.append(cfg.display_title)
-                    problem_notes.append(f"{cfg.display_title}:已断待确认")
-                elif st in ('unavailable', 'target_mismatch', 'editor_obscured'):
-                    if allow_defer:
-                        deferred_retry.append(cfg)
-                    else:
-                        note = f"{cfg.display_title}:{st}"
-                        problem_notes.append(note)
-                        retryable_notes.append(note)
+                state_snap = load_streak_state(self._state_file)
+                for cfg in self._targets:
+                    entry = scanned.get(cfg.conv_id)
+                    st = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now) if isinstance(entry, dict) else {'status': 'unknown'}
+                    if st['status'] == 'broken_to_recover' or (
+                        st['status'] == 'unknown' and _is_recover_approved(state_snap, cfg.conv_id)
+                    ):
+                        matched.append(cfg)
+                if not matched:
+                    return {
+                        'date': today,
+                        'target': f'{len(self._targets)} 个火花会话',
+                        'status': 'already_renewed',
+                        'days': 0,
+                        'state_code': 1,
+                        'level': '',
+                        'message_confirmed': False,
+                        'streak_confirmed': False,
+                        'auto_send_enabled': self._auto_send_enabled,
+                        'checked_at': int(now),
+                        'confirmed_recover_targets': [],
+                        'message': '当前没有处于已断待确认状态的会话，无需确认续火花',
+                    }
+            else:
+                exact = [cfg for cfg in self._targets if cfg.display_title == q]
+                if exact:
+                    matched = exact
                 else:
-                    problem_notes.append(f"{cfg.display_title}:{st}")
+                    fuzzy = [cfg for cfg in self._targets if q in cfg.display_title]
+                    if len(fuzzy) > 1:
+                        cand = '、'.join(c.display_title for c in fuzzy[:8])
+                        return {
+                            'date': today,
+                            'target': f'{len(self._targets)} 个火花会话',
+                            'status': 'target_mismatch',
+                            'days': 0,
+                            'state_code': 0,
+                            'level': '',
+                            'message_confirmed': False,
+                            'streak_confirmed': False,
+                            'auto_send_enabled': self._auto_send_enabled,
+                            'checked_at': int(now),
+                            'message': f'「{q}」同时命中多个会话（{cand}），请提供更精确的昵称',
+                        }
+                    matched = fuzzy
 
-            for cfg in self._targets:
-                if _today_str(self._wall()) != today:
-                    break
-                entry = scanned.get(cfg.conv_id)
-                if isinstance(entry, dict):
-                    pre = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now)
-                    max_days = max(max_days, int(pre.get('days') or 0))
-                    if pre['status'] == 'already_renewed':
-                        if _is_recover_approved(load_streak_state(self._state_file), cfg.conv_id):
-                            _clear_recover_approved(self._state_file, cfg.conv_id)
-                        already_n += 1
-                        continue
-                saved = _get_conv_record(load_streak_state(self._state_file), cfg.conv_id, today)
-                if saved and saved.get('status') in TERMINAL_ATTEMPT_STATUSES:
-                    if saved.get('status') == 'renewed_confirmed':
-                        renewed_names.append(cfg.display_title)
-                    elif saved.get('status') == 'sent_confirmed':
-                        sent_names.append(cfg.display_title)
-                    else:
-                        problem_notes.append(f"{cfg.display_title}:结果不明")
+            if not matched:
+                known = '、'.join(c.display_title for c in self._targets[:8])
+                return {
+                    'date': today,
+                    'target': f'{len(self._targets)} 个火花会话',
+                    'status': 'target_mismatch',
+                    'days': 0,
+                    'state_code': 0,
+                    'level': '',
+                    'message_confirmed': False,
+                    'streak_confirmed': False,
+                    'auto_send_enabled': self._auto_send_enabled,
+                    'checked_at': int(now),
+                    'message': f'未找到匹配会话「{q}」（当前已纳管：{known}）',
+                }
+
+            _set_recover_approved(
+                self._state_file,
+                [(c.conv_id, c.display_title) for c in matched],
+                now=now,
+            )
+            only_ids = {c.conv_id for c in matched}
+            res = await self._renew_once_locked(manual=True, only_conv_ids=only_ids)
+            res['confirmed_recover_targets'] = [c.display_title for c in matched[:12]]
+            return res
+
+    async def renew_once(self, *, manual: bool = False, only_conv_ids: set[str] | None = None) -> dict[str, Any]:
+        """Check all allowlisted targets (or a confirmed subset) and send at most once per due target per day."""
+        async with self._lock:
+            return await self._renew_once_locked(manual=manual, only_conv_ids=only_conv_ids)
+
+    async def _renew_once_locked(self, *, manual: bool = False, only_conv_ids: set[str] | None = None) -> dict[str, Any]:
+        now = self._wall()
+        today = _today_str(now)
+        active_targets = [c for c in self._targets if only_conv_ids is None or c.conv_id in only_conv_ids]
+        target_label = f'{len(active_targets)} 个火花会话'
+        if not self._auto_send_enabled and not manual:
+            return {
+                'date': today, 'target': target_label,
+                'status': 'disabled', 'days': 0, 'state_code': 0, 'level': '',
+                'message_confirmed': False, 'streak_confirmed': False,
+                'auto_send_enabled': False, 'checked_at': int(now),
+                'message': '抖音自动续火花未启用',
+            }
+        if self._not_before_date and today < self._not_before_date:
+            return {
+                'date': today, 'target': target_label,
+                'status': 'scheduled_future', 'days': 0, 'state_code': 0, 'level': '',
+                'message_confirmed': False, 'streak_confirmed': False,
+                'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                'message': f'已纳管 {len(active_targets)} 个火花会话，将于 {self._not_before_date} 起自动续火花（今日不发）',
+            }
+
+        page_state, scanned, page_owner_sec_uid, chat_tabs = await self._scan_list()
+        if page_state == 'login_required':
+            return {
+                'date': today, 'target': target_label,
+                'status': 'login_required', 'days': 0, 'state_code': 0, 'level': '',
+                'message_confirmed': False, 'streak_confirmed': False,
+                'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                'message': '抖音已掉线，请先恢复登录',
+            }
+        if page_state != 'authenticated':
+            return {
+                'date': today, 'target': target_label,
+                'status': 'unavailable', 'days': 0, 'state_code': 0, 'level': '',
+                'message_confirmed': False, 'streak_confirmed': False,
+                'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                'message': '无法连接 Fedora 抖音消息页',
+            }
+
+        expected_owner_sec = self._targets[0].owner_sec_uid
+        verified_owner_sec = ''
+        if expected_owner_sec and page_owner_sec_uid:
+            if page_owner_sec_uid != expected_owner_sec:
+                return {
+                    'date': today, 'target': target_label,
+                    'status': 'account_mismatch', 'days': 0, 'state_code': 0, 'level': '',
+                    'message_confirmed': False, 'streak_confirmed': False,
+                    'auto_send_enabled': self._auto_send_enabled, 'checked_at': int(now),
+                    'message': '当前登录的抖音账号与预期不符',
+                }
+            verified_owner_sec = page_owner_sec_uid
+
+        already_n = 0
+        renewed_names: list[str] = []
+        sent_names: list[str] = []
+        broken_names: list[str] = []
+        problem_notes: list[str] = []
+        retryable_notes: list[str] = []
+        renamed_notes: list[str] = []
+        deferred_retry: list[StreakTargetConfig] = []
+        account_mismatch = False
+        midnight_aborted = False
+        max_days = 0
+        did_send = False
+
+        async def _run_target(cfg: StreakTargetConfig, *, allow_defer: bool) -> None:
+            nonlocal already_n, max_days, did_send, verified_owner_sec, account_mismatch, midnight_aborted
+            if did_send and self._between_targets_s > 0:
+                await asyncio.sleep(self._between_targets_s)
+            if _today_str(self._wall()) != today:
+                midnight_aborted = True
+                return
+            single = DouyinStreakService(
+                self._cdp, cfg, wall=self._wall, multi_state=True,
+                verified_owner_sec_uid=verified_owner_sec,
+            )
+            res = await single.renew_once(manual=manual, expected_date=today)
+            if single.renamed_to:
+                renamed_notes.append(f"{cfg.display_title}→{single.renamed_to}")
+            if single.last_owner_sec_uid:
+                if cfg.owner_sec_uid and single.last_owner_sec_uid != cfg.owner_sec_uid:
+                    account_mismatch = True
+                elif cfg.owner_sec_uid and single.last_owner_sec_uid == cfg.owner_sec_uid:
+                    verified_owner_sec = single.last_owner_sec_uid
+            max_days = max(max_days, int(res.get('days') or 0))
+            st = str(res.get('status') or 'unavailable')
+            if st == 'account_mismatch':
+                account_mismatch = True
+                problem_notes.append(f"{cfg.display_title}:账号不符")
+            elif st == 'already_renewed':
+                already_n += 1
+            elif st == 'renewed_confirmed':
+                renewed_names.append(cfg.display_title)
+                did_send = True
+            elif st == 'sent_confirmed':
+                sent_names.append(cfg.display_title)
+                did_send = True
+            elif st == 'draft_not_empty':
+                problem_notes.append(f"{cfg.display_title}:有草稿")
+            elif st == 'broken_to_recover':
+                broken_names.append(cfg.display_title)
+                problem_notes.append(f"{cfg.display_title}:已断待确认")
+            elif st in ('unavailable', 'target_mismatch', 'editor_obscured'):
+                if allow_defer:
+                    deferred_retry.append(cfg)
+                else:
+                    note = f"{cfg.display_title}:{st}"
+                    problem_notes.append(note)
+                    retryable_notes.append(note)
+            else:
+                problem_notes.append(f"{cfg.display_title}:{st}")
+
+        for cfg in active_targets:
+            if _today_str(self._wall()) != today:
+                midnight_aborted = True
+                break
+            entry = scanned.get(cfg.conv_id)
+            if isinstance(entry, dict):
+                pre = evaluate_streak_data(str(entry.get('consecutiveChatData') or ''), now=now)
+                max_days = max(max_days, int(pre.get('days') or 0))
+                if pre['status'] == 'already_renewed':
+                    if _is_recover_approved(load_streak_state(self._state_file), cfg.conv_id):
+                        _clear_recover_approved(self._state_file, cfg.conv_id)
+                    already_n += 1
                     continue
-                await _run_target(cfg, allow_defer=True)
+            saved = _get_conv_record(load_streak_state(self._state_file), cfg.conv_id, today)
+            if saved and saved.get('status') in TERMINAL_ATTEMPT_STATUSES:
+                if saved.get('status') == 'renewed_confirmed':
+                    renewed_names.append(cfg.display_title)
+                elif saved.get('status') == 'sent_confirmed':
+                    sent_names.append(cfg.display_title)
+                else:
+                    problem_notes.append(f"{cfg.display_title}:结果不明")
+                continue
+            await _run_target(cfg, allow_defer=True)
+            if account_mismatch:
+                break
+
+        # 最多 2 轮自动延迟重试（应对首次切换会话/聚焦慢/瞬态遮挡，避免用户手动再续）
+        for retry_round in range(2):
+            if not deferred_retry or account_mismatch or midnight_aborted:
+                break
+            batch = list(deferred_retry)
+            deferred_retry.clear()
+            if retry_round == 1 and self._between_targets_s > 0:
+                await asyncio.sleep(min(2.0, self._between_targets_s))
+            for cfg in batch:
+                if _today_str(self._wall()) != today:
+                    midnight_aborted = True
+                    break
+                await _run_target(cfg, allow_defer=(retry_round == 0))
                 if account_mismatch:
                     break
 
-            # 最多 2 轮自动延迟重试（应对首次切换会话/聚焦慢/瞬态遮挡，避免用户手动再续）
-            for retry_round in range(2):
-                if not deferred_retry or account_mismatch:
-                    break
-                batch = list(deferred_retry)
-                deferred_retry.clear()
-                if retry_round == 1 and self._between_targets_s > 0:
-                    await asyncio.sleep(min(2.0, self._between_targets_s))
-                for cfg in batch:
-                    if _today_str(self._wall()) != today:
-                        break
-                    await _run_target(cfg, allow_defer=(retry_round == 0))
-                    if account_mismatch:
-                        break
+        parts = []
+        if renewed_names:
+            parts.append(f"新续点亮 {len(renewed_names)}（{'、'.join(renewed_names[:4])}）")
+        if sent_names:
+            parts.append(f"已发「1」待回复 {len(sent_names)}（{'、'.join(sent_names[:4])}）")
+        if already_n:
+            parts.append(f"原已续 {already_n}")
+        if broken_names:
+            parts.append(f"已断待确认 {len(broken_names)}（{'、'.join(broken_names[:4])}，回复 /douyin 确认续火花 可继续续）")
+        other_problems = [n for n in problem_notes if not n.endswith(':已断待确认')]
+        if other_problems:
+            parts.append(f"未发 {len(other_problems)}（{'、'.join(other_problems[:4])}）")
+        if midnight_aborted:
+            parts.append("跨零点中止剩余会话")
+        if renamed_notes:
+            parts.append(f"改名 {len(renamed_notes)}（{'、'.join(renamed_notes[:3])}）")
+        summary = f"共 {len(active_targets)} 个会话：" + "；".join(parts)
 
-            parts = []
-            if renewed_names:
-                parts.append(f"新续点亮 {len(renewed_names)}（{'、'.join(renewed_names[:4])}）")
-            if sent_names:
-                parts.append(f"已发「1」待回复 {len(sent_names)}（{'、'.join(sent_names[:4])}）")
-            if already_n:
-                parts.append(f"原已续 {already_n}")
-            if broken_names:
-                parts.append(f"已断待确认 {len(broken_names)}（{'、'.join(broken_names[:4])}，回复 /douyin 确认续火花 可继续续）")
-            other_problems = [n for n in problem_notes if not n.endswith(':已断待确认')]
-            if other_problems:
-                parts.append(f"未发 {len(other_problems)}（{'、'.join(other_problems[:4])}）")
-            if renamed_notes:
-                parts.append(f"改名 {len(renamed_notes)}（{'、'.join(renamed_notes[:3])}）")
-            summary = f"共 {len(self._targets)} 个会话：" + "；".join(parts)
+        if account_mismatch:
+            overall = 'account_mismatch'
+        elif midnight_aborted:
+            overall = 'unavailable'
+        elif retryable_notes:
+            overall = 'due'
+        elif other_problems:
+            overall = 'uncertain'
+        elif broken_names:
+            overall = 'broken_to_recover'
+        elif renewed_names and not sent_names:
+            overall = 'renewed_confirmed'
+        elif sent_names or renewed_names:
+            overall = 'sent_confirmed'
+        elif already_n == len(active_targets):
+            overall = 'already_renewed'
+        else:
+            overall = 'uncertain'
 
-            if account_mismatch:
-                overall = 'account_mismatch'
-            elif retryable_notes:
-                overall = 'due'
-            elif other_problems:
-                overall = 'uncertain'
-            elif broken_names:
-                overall = 'broken_to_recover'
-            elif renewed_names and not sent_names:
-                overall = 'renewed_confirmed'
-            elif sent_names or renewed_names:
-                overall = 'sent_confirmed'
-            elif already_n == len(self._targets):
-                overall = 'already_renewed'
-            else:
-                overall = 'uncertain'
-
-            return {
-                'date': today,
-                'target': f'{len(self._targets)} 个火花会话',
-                'status': overall,
-                'days': max_days,
-                'state_code': 1 if overall in ('already_renewed', 'renewed_confirmed') else 3 if overall == 'broken_to_recover' else 2,
-                'level': '',
-                'message_confirmed': bool((renewed_names or sent_names or already_n == len(self._targets)) and not problem_notes),
-                'streak_confirmed': overall in ('already_renewed', 'renewed_confirmed'),
-                'auto_send_enabled': self._auto_send_enabled,
-                'checked_at': int(self._wall()),
-                'broken_targets': broken_names[:12],
-                'message': summary[:360],
-            }
+        state_code = (
+            1 if overall in ('already_renewed', 'renewed_confirmed')
+            else 3 if overall == 'broken_to_recover'
+            else 2 if overall == 'due'
+            else 0
+        )
+        return {
+            'date': today,
+            'target': target_label,
+            'status': overall,
+            'days': max_days,
+            'state_code': state_code,
+            'level': '',
+            'message_confirmed': bool((renewed_names or sent_names or already_n == len(active_targets)) and not problem_notes and not midnight_aborted),
+            'streak_confirmed': overall in ('already_renewed', 'renewed_confirmed'),
+            'auto_send_enabled': self._auto_send_enabled,
+            'checked_at': int(self._wall()),
+            'broken_targets': broken_names[:12],
+            'message': summary[:360],
+        }
 
 
 def load_multi_streak_config(path: Path, state_file: Path) -> tuple[list[StreakTargetConfig], bool, str]:

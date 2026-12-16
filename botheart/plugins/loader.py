@@ -603,7 +603,9 @@ class PluginLoader:
             log.exception("伴侣端插件命令执行异常: /%s", cmd.name)
             captured.append(f"命令 /{cmd.name} 执行失败，请稍后重试。")
         reply_text = "\n\n".join(part for part in captured if part).strip()
-        return True, (reply_text or f"命令 /{cmd.name} 已执行。")
+        if not reply_text:
+            return True, f"命令 /{cmd.name} 未在当前会话执行（当前会话无权执行或命令无输出）。"
+        return True, reply_text
 
     async def _run_rules(self, msg: ChatMessage) -> bool:
         """按 priority 从高到低执行规则；返回 str 则发送并停止。"""
@@ -682,16 +684,21 @@ class PluginLoader:
         return True
 
     def _find_command(self, token: str) -> tuple[str, Command, str] | None:
-        """匹配所有已知命令并保留插件归属；仅允许非 ASCII（中文）命令无空格粘连参数，避免 /notepad 误触发 /note。"""
+        """匹配所有已知命令并保留插件归属；非 ASCII（中文）无空格粘连按命令名长度倒序匹配，避免 收藏 劫持 收藏删除。"""
         for plugin in self._plugins.values():
             for cmd in plugin.commands:
                 if token in (cmd.name,) + cmd.aliases:
                     return plugin.name, cmd, ""
+        prefix_matches: list[tuple[int, str, Command, str]] = []
         for plugin in self._plugins.values():
             for cmd in plugin.commands:
                 for name in (cmd.name,) + cmd.aliases:
                     if not name.isascii() and token.startswith(name) and len(token) > len(name):
-                        return plugin.name, cmd, token[len(name):]
+                        prefix_matches.append((len(name), plugin.name, cmd, token[len(name):]))
+        if prefix_matches:
+            prefix_matches.sort(key=lambda item: item[0], reverse=True)
+            _, pname, cmd, rest = prefix_matches[0]
+            return pname, cmd, rest
         return None
 
     # ---- LLM 工具桥接 ----
@@ -797,7 +804,9 @@ class PluginLoader:
             log.exception("桥接执行插件命令异常: /%s", cmd.name)
             return False, f"命令 /{cmd.name} 执行失败，请稍后重试。"
         reply_text = "\n\n".join(part for part in captured if part).strip()
-        return True, (reply_text or f"命令 /{cmd.name} 已执行。")
+        if not reply_text:
+            return False, f"命令 /{cmd.name} 未在当前会话执行（当前会话无权执行或命令无输出）。"
+        return True, reply_text
 
     async def invoke_tool(
         self, name: str, arguments_json: str, msg: ChatMessage | None = None,

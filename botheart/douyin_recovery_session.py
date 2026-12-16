@@ -15,14 +15,14 @@ class _Challenge:
 
 
 class RecoverySession:
-    def __init__(self, browser, *, monotonic=time.monotonic, wall=time.time, lifetime=60):
+    def __init__(self, browser, *, monotonic=time.monotonic, wall=time.time, lifetime=60, lock: asyncio.Lock | None = None):
         if type(lifetime) is not int or not 1 <= lifetime <= 120:
             raise ValueError('Invalid recovery lifetime')
         self._lifetime = lifetime
         self._browser = browser
         self._monotonic = monotonic
         self._wall = wall
-        self._lock = asyncio.Lock()
+        self._lock = lock if lock is not None else asyncio.Lock()
         self._challenge = None
         self._expiry_task = None
 
