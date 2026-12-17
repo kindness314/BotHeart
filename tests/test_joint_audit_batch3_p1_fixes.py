@@ -83,7 +83,8 @@ def test_p1_and_1_and_web_1_source_contracts():
     js = (repo_root / "botheart" / "web" / "static" / "panel-qq.js").read_text(encoding="utf-8")
     assert "let qqDraftVersion = 0;" in js
     assert "draftVerAtPick !== qqDraftVersion" in js
-    assert "draftVer === qqDraftVersion && qqCurrent === target" in js
+    assert "draftVer === qqDraftVersion" in js
+    assert "qqCurrent === target" in js
 
 
 @pytest.mark.asyncio

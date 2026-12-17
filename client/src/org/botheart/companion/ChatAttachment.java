@@ -26,7 +26,29 @@ public record ChatAttachment(String id, String name, String mime, String localNa
     private static final long VIEWER_CACHE_TTL_MS = 24L * 3600_000L;
     private static final long VIEWER_CACHE_MAX_BYTES = 32L * 1024 * 1024;
 
+    private static void deleteTreeQuietly(File node) {
+        if (node == null || !node.exists()) return;
+        File[] children = node.listFiles();
+        if (children != null) {
+            for (File child : children) deleteTreeQuietly(child);
+        }
+        node.delete();
+    }
+
     static void pruneViewerCache(Context context) {
+        // 顺带回收因上次解绑异步清理中途被系统强杀而残留的 *-trash-* 目录
+        File[] cacheItems = context.getCacheDir().listFiles();
+        if (cacheItems != null) {
+            for (File item : cacheItems) {
+                if (item.getName().startsWith("chat-viewers-trash-")) deleteTreeQuietly(item);
+            }
+        }
+        File[] fileItems = context.getFilesDir().listFiles();
+        if (fileItems != null) {
+            for (File item : fileItems) {
+                if (item.getName().startsWith("chat-drafts-trash-")) deleteTreeQuietly(item);
+            }
+        }
         var dir = new File(context.getCacheDir(), "chat-viewers");
         File[] files = dir.listFiles();
         if (files == null || files.length == 0) return;

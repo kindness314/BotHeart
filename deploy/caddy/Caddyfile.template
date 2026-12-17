@@ -10,6 +10,26 @@
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
     }
+    @companion_upload {
+        method POST
+        path /companion/v1/attachments
+    }
+    handle @companion_upload {
+        # 12 MiB 原始附件 Base64+JSON 转义（最坏 \/ 膨胀 2x）上限 32 MiB + 4 KiB
+        request_body {
+            max_size 33MB
+        }
+        reverse_proxy {{UPSTREAM_ADDR}} {
+            flush_interval -1
+            header_down -Server
+            header_up -X-Forwarded-For
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 210s
+            }
+        }
+    }
     request_body {
         max_size 24MB
     }

@@ -218,6 +218,8 @@ class NodeHttpResponse:
     transport: str
 
     def json(self) -> Any:
+        if len(self.body) > _MAX_JSON_RESPONSE_BYTES:
+            raise NodeCallError("RESPONSE_TOO_LARGE", "节点 JSON 响应超过 1 MiB 解析上限")
         return json.loads(self.body.decode("utf-8"))
 
     def text(self) -> str:
@@ -336,7 +338,7 @@ class _ReverseWsSession:
             fut: asyncio.Future[NodeHttpResponse] = loop.create_future()
             self._pending[req_id] = (fut, route.semantics, route.id)
 
-            timeout_ms = max(500, min(int(_MAX_TIMEOUT_S * 1000), int(remaining_s * 1000)))
+            timeout_ms = max(50, min(int(_MAX_TIMEOUT_S * 1000), int(remaining_s * 1000)))
             msg = {
                 "v": 1,
                 "type": "http_request",
@@ -352,13 +354,16 @@ class _ReverseWsSession:
             }
 
             dispatched = True
-            await self.send_json(msg)
-            exec_wait = max(0.1, deadline - loop.time()) + 0.5
+            await asyncio.wait_for(self.send_json(msg), timeout=max(0.05, deadline - loop.time()))
+            exec_wait = max(0.05, deadline - loop.time())
             return await asyncio.wait_for(fut, timeout=exec_wait)
         except asyncio.TimeoutError:
             if req_id:
                 with contextlib.suppress(Exception):
-                    await self.send_json({"v": 1, "type": "cancel", "request_id": req_id, "reason": "timeout"})
+                    await asyncio.wait_for(
+                        self.send_json({"v": 1, "type": "cancel", "request_id": req_id, "reason": "timeout"}),
+                        timeout=1.0,
+                    )
             if dispatched and route.semantics == "non_idempotent":
                 raise NodeCallError(
                     "OUTCOME_UNKNOWN",
@@ -594,6 +599,15 @@ class NodeHub:
         if store_path is not None:
             self.load(store_path)
 
+    def _schedule_session_close(self, old_loop: asyncio.AbstractEventLoop, sess: aiohttp.ClientSession) -> None:
+        if sess.closed:
+            return
+        try:
+            if not old_loop.is_closed() and old_loop.is_running():
+                old_loop.call_soon_threadsafe(lambda: old_loop.create_task(sess.close()))
+        except RuntimeError:
+            pass
+
     def _get_pooled_session(
         self, pool_key: tuple[str, str], connector_factory
     ) -> aiohttp.ClientSession:
@@ -605,6 +619,11 @@ class NodeHub:
             if old_loop is loop and not sess.closed:
                 return sess
             self._http_sessions.pop(pool_key, None)
+            self._schedule_session_close(old_loop, sess)
+        if len(self._http_sessions) >= 32:
+            evict_key = next(iter(self._http_sessions))
+            old_loop, old_sess = self._http_sessions.pop(evict_key)
+            self._schedule_session_close(old_loop, old_sess)
         connector = connector_factory()
         sess = aiohttp.ClientSession(
             trust_env=False,
@@ -721,29 +740,41 @@ class NodeHub:
 
     async def rotate_token(self, node_id: str) -> str:
         nid = validate_node_id(node_id)
-        rec = self._nodes.get(nid)
-        if rec is None:
-            raise KeyError(f"节点不存在：{nid}")
-        token = "bhn_" + secrets.token_urlsafe(32)
-        rec.token_hash = _hash_token(token)
-        self._persist()
-        old = self._sessions.pop(nid, None)
-        if old is not None:
-            await old.close("token_rotated")
-        sync_bus.bump("extension:nodes:state", actor="node_hub")
-        return token
+        lock = self._session_locks.setdefault(nid, asyncio.Lock())
+        async with lock:
+            rec = self._nodes.get(nid)
+            if rec is None:
+                raise KeyError(f"节点不存在：{nid}")
+            token = "bhn_" + secrets.token_urlsafe(32)
+            rec.token_hash = _hash_token(token)
+            self._persist()
+            old = self._sessions.pop(nid, None)
+            if old is not None:
+                await old.close("token_rotated")
+            sync_bus.bump("extension:nodes:state", actor="node_hub")
+            return token
 
     async def delete_node(self, node_id: str) -> bool:
         nid = validate_node_id(node_id)
-        rec = self._nodes.pop(nid, None)
-        if rec is None:
-            return False
-        self._persist()
-        old = self._sessions.pop(nid, None)
-        if old is not None:
-            await old.close("node_revoked")
-        sync_bus.bump("extension:nodes:state", actor="node_hub")
-        return True
+        lock = self._session_locks.setdefault(nid, asyncio.Lock())
+        async with lock:
+            rec = self._nodes.pop(nid, None)
+            if rec is None:
+                return False
+            self._persist()
+            old = self._sessions.pop(nid, None)
+            if old is not None:
+                await old.close("node_revoked")
+            if rec.unix_socket:
+                sock_key = ("unix", os.path.realpath(rec.unix_socket))
+                entry = self._http_sessions.pop(sock_key, None)
+                if entry is not None:
+                    old_loop, sess = entry
+                    if not sess.closed:
+                        with contextlib.suppress(Exception):
+                            await sess.close()
+            sync_bus.bump("extension:nodes:state", actor="node_hub")
+            return True
 
     def authenticate_token(self, token: str) -> NodeRecord | None:
         tok = (token or "").strip()
@@ -813,6 +844,12 @@ class NodeHub:
                     "generation": sess.generation,
                     "limits": welcome_limits,
                 })
+            # welcome 发送让出事件循环后二次复验节点存在与凭据未轮换，阻断吊销/轮换窗口旧节点复活（P1-6）
+            recheck = self._nodes.get(rec.node_id)
+            expected_hash = _hash_token(token) if token is not None else rec.token_hash
+            if recheck is None or not recheck.enabled or not hmac.compare_digest(recheck.token_hash, expected_hash):
+                await sess.close("revoked_during_handshake")
+                raise PermissionError(f"节点 {rec.node_id} 在握手期间被删除或令牌已轮换")
             self._sessions[rec.node_id] = sess
             if old is not None:
                 await old.close("replaced_by_new_generation")
@@ -1003,11 +1040,13 @@ class NodeHub:
             is_ts = host.endswith(".ts.net") and len(host) > len(".ts.net")
             if is_loopback or is_ts:
                 pool_key = ("direct", "trusted")
-                connector_factory = lambda: aiohttp.TCPConnector(limit=32)
+                connector_factory = lambda: aiohttp.TCPConnector(limit=32, limit_per_host=8)
             else:
                 from botheart.media.images import _PublicResolver
                 pool_key = ("direct", "public")
-                connector_factory = lambda: aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, limit=32)
+                connector_factory = lambda: aiohttp.TCPConnector(
+                    resolver=_PublicResolver(), use_dns_cache=False, limit=32, limit_per_host=8
+                )
             transport_name = "direct"
 
         if rec.direct_token_env:
@@ -1040,7 +1079,11 @@ class NodeHub:
                             "RESPONSE_TOO_LARGE",
                             "节点 JSON 响应超过 1 MiB 上限" if is_json else "节点响应超过 8 MiB 上限",
                         )
-                out_hdrs = {k.lower(): v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
+                out_hdrs = {
+                    k.lower(): v
+                    for k, v in resp.headers.items()
+                    if k.lower() in _ALLOWED_NODE_RESP_HEADERS
+                }
                 return NodeHttpResponse(
                     status=resp.status,
                     headers=out_hdrs,
@@ -1064,6 +1107,8 @@ class NodeHub:
         self._nodes.clear()
         self._sessions.clear()
         self._generations.clear()
+        for _, (old_loop, sess) in list(self._http_sessions.items()):
+            self._schedule_session_close(old_loop, sess)
         self._http_sessions.clear()
 
 

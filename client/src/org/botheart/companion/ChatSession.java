@@ -1058,15 +1058,21 @@ public final class ChatSession {
                 context.getSharedPreferences("chat_conversation_" + previousScope, Context.MODE_PRIVATE).edit().clear().apply();
             }
             // 主线程 O(1) 原子重命名隔离旧目录，递归删除下沉至后台线程避免主线程磁盘 I/O 卡顿（A-08）
+            // 使用随机 UUID 防止进程重启后 sessionGeneration 归零冲突；重命名失败时不交由后台删活路径防越代误删
+            String trashTag = java.util.UUID.randomUUID().toString();
             java.io.File viewers = new java.io.File(context.getCacheDir(), "chat-viewers");
             if (viewers.exists()) {
-                java.io.File candidate = new java.io.File(context.getCacheDir(), "chat-viewers-trash-" + gen);
-                trashViewers = viewers.renameTo(candidate) ? candidate : viewers;
+                java.io.File candidate = new java.io.File(context.getCacheDir(), "chat-viewers-trash-" + trashTag);
+                if (viewers.renameTo(candidate)) {
+                    trashViewers = candidate;
+                }
             }
             java.io.File drafts = new java.io.File(context.getFilesDir(), "chat-drafts");
             if (drafts.exists()) {
-                java.io.File candidate = new java.io.File(context.getFilesDir(), "chat-drafts-trash-" + gen);
-                trashDrafts = drafts.renameTo(candidate) ? candidate : drafts;
+                java.io.File candidate = new java.io.File(context.getFilesDir(), "chat-drafts-trash-" + trashTag);
+                if (drafts.renameTo(candidate)) {
+                    trashDrafts = candidate;
+                }
             }
             ChatConnection.clear(context);
         }

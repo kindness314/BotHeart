@@ -32,9 +32,12 @@ frontend botheart_tls_in
     http-request normalize-uri path-strip-dotdot
     http-request deny if bad_path_chars
     acl is_companion path_beg /companion/v1/
+    acl is_upload    path /companion/v1/attachments
     acl is_pair      path /companion/v1/pair
     acl is_node_ws   path /api/nodes/ws
-    http-request deny deny_status 413 if { req.hdr(content-length) -m int gt 25165824 }
+    # 伴侣附件上传允许 12 MiB 原始数据最坏 JSON 转义膨胀（32 MiB + 4 KiB = 33,558,528 B）；其余路由保持 24 MiB
+    http-request deny deny_status 413 if is_upload { req.hdr(content-length) -m int gt 33558528 }
+    http-request deny deny_status 413 if !is_upload { req.hdr(content-length) -m int gt 25165824 }
     http-request deny deny_status 411 if { method POST PUT PATCH } !{ req.hdr(content-length) -m found } !is_node_ws
 
     # 清除客户端伪造的代理头后再注入真实源 IP，防 X-Forwarded-For / X-Real-IP 欺骗

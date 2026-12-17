@@ -63,10 +63,8 @@ if [ "${BOTHEART_EMBEDDED_DIND:-1}" != "0" ] && [ -z "${DOCKER_HOST:-}" ]; then
     rm -f /var/run/docker.pid /run/docker.pid 2>/dev/null || true
     dockerd --iptables=false --bridge=none >/app/data/dockerd.log 2>&1 &
     log "dockerd 已启动(内嵌,沙箱专用),等待就绪..."
-    STAMP_FILE="/var/lib/docker/.sandbox-rootfs.sha256"
 else
     log "跳过内嵌 dockerd，使用外部沙箱守护进程 (DOCKER_HOST=${DOCKER_HOST:-default})，等待就绪..."
-    STAMP_FILE="/app/data/.sandbox-rootfs.sha256"
 fi
 for i in $(seq 1 30); do
     docker info >/dev/null 2>&1 && break
@@ -74,13 +72,12 @@ for i in $(seq 1 30); do
 done
 if docker info >/dev/null 2>&1; then
     log "dockerd 就绪"
-    # 沙箱镜像：按 /opt/sandbox-rootfs.tar 的 SHA-256 决定是否重新导入，防止升级主镜像后沙箱永久停留在旧版（R10-08）
+    # 沙箱镜像：按 /opt/sandbox-rootfs.tar 的 SHA-256 存入镜像 LABEL，避免在隔离模式污染 /app/data（R10-08 / P1-10）
     ROOTFS_HASH="$(sha256sum /opt/sandbox-rootfs.tar 2>/dev/null | awk '{print $1}')"
-    OLD_HASH="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+    OLD_HASH="$(docker image inspect -f '{{index .Config.Labels "botheart.rootfs_sha256"}}' botheart-sandbox:latest 2>/dev/null || true)"
     if ! docker image inspect botheart-sandbox:latest >/dev/null 2>&1 || [ -n "$ROOTFS_HASH" -a "$ROOTFS_HASH" != "$OLD_HASH" ]; then
         log "导入/更新沙箱镜像(rootfs 约数十秒)..."
-        if docker import --change 'WORKDIR /app' /opt/sandbox-rootfs.tar botheart-sandbox:latest >/dev/null; then
-            printf '%s\n' "$ROOTFS_HASH" > "$STAMP_FILE" 2>/dev/null || true
+        if docker import --change 'WORKDIR /app' --change "LABEL botheart.rootfs_sha256=${ROOTFS_HASH}" /opt/sandbox-rootfs.tar botheart-sandbox:latest >/dev/null; then
             log "沙箱镜像就绪"
         else
             log "警告: 沙箱镜像导入失败,沙箱将不可用"

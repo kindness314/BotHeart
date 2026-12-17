@@ -4,8 +4,11 @@
 # 目标：
 #   - 消除单容器 `privileged: true` 与敏感卷（../data、../.env）共存的边界风险；
 #   - `botheart` 主容器以 `privileged: false` + `no-new-privileges:true` + 裁剪高危 capabilities 运行；
-#   - 特权 DinD 隔离到独立容器 `sandbox-dind`，仅挂载 `dockerd-data:/var/lib/docker`，
+#   - 特权 DinD 隔离到独立容器 `sandbox-dind`，仅挂载独立卷 `sandbox-dind-data:/var/lib/docker`，
 #     不挂载任何业务数据/密钥，且仅接入 `internal: true` 的隔离内网 `sandbox-net`（无外网、无宿主机端口暴露）。
+#   - 威胁边界说明：本覆写消除主容器直接 `privileged: true` 与业务数据同容器的风险，
+#     但主容器仍通过 `sandbox-net` 上的 TCP 2375 控制沙箱守护进程；如需对抗主容器 RCE 后的容器逃逸，
+#     请在生产环境启用 gVisor 运行时或前置受限 Docker 授权代理（仅允许固定沙箱镜像与无网参数）。
 #
 # 使用方式：
 #   cd docker

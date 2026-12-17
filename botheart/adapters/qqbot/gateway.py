@@ -58,15 +58,24 @@ _RATE_LIMIT_CODES = {4008}
 
 
 _MAX_LANE_EVENTS = 64
+_MAX_CONTROL_LANE_EVENTS = 128
 _CONTROL_EVENT_TYPES = frozenset({
     "READY",
     "RESUMED",
     "C2C_MSG_REJECT",
     "C2C_MSG_RECEIVE",
+    "GROUP_MSG_REJECT",
+    "GROUP_MSG_RECEIVE",
     "GROUP_ADD_ROBOT",
     "GROUP_DEL_ROBOT",
     "FRIEND_ADD",
     "FRIEND_DEL",
+})
+_COALESCABLE_TOGGLE_EVENTS = frozenset({
+    "C2C_MSG_REJECT",
+    "C2C_MSG_RECEIVE",
+    "GROUP_MSG_REJECT",
+    "GROUP_MSG_RECEIVE",
 })
 
 
@@ -383,13 +392,30 @@ class QQBotGateway:
         if len(lane.events) >= _MAX_LANE_EVENTS:
             is_ctrl = event_type in _CONTROL_EVENT_TYPES
             if is_ctrl:
-                # 控制事件（开关/入群/退群）绝不被普通消息静默挤出：优先淘汰最旧的非控制事件
+                # 控制事件（开关/入群/退群）绝不被普通消息静默挤出：优先淘汰最旧的非控制事件；
+                # 若同通道已有可覆盖的开关事件（REJECT/RECEIVE），先合并旧开关避免洪峰无界增长（P1-8）
                 evicted = False
                 for idx, (et, _, _) in enumerate(lane.events):
                     if et not in _CONTROL_EVENT_TYPES:
                         del lane.events[idx]
                         evicted = True
                         break
+                if not evicted and event_type in _COALESCABLE_TOGGLE_EVENTS:
+                    for idx, (et, _, _) in enumerate(lane.events):
+                        if et in _COALESCABLE_TOGGLE_EVENTS:
+                            del lane.events[idx]
+                            evicted = True
+                            break
+                if not evicted and len(lane.events) >= _MAX_CONTROL_LANE_EVENTS:
+                    # 队列全部为控制事件且达硬上限：优先淘汰最旧的非 REJECT 控制事件，保底禁用语义且严守内存上界
+                    for idx, (et, _, _) in enumerate(lane.events):
+                        if not et.endswith("_REJECT"):
+                            del lane.events[idx]
+                            evicted = True
+                            break
+                    if not evicted:
+                        lane.events.popleft()
+                        evicted = True
                 if evicted:
                     self._record_lane_event_drop(key, event_type)
             else:
