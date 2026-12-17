@@ -2,19 +2,131 @@ import hashlib
 import hmac
 from http.cookies import SimpleCookie
 import ipaddress
+import secrets
 import time
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+PANEL_SESSION_COOKIE = "bh_session"
+PANEL_SESSION_TTL_S = 30 * 24 * 3600
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# 内存级吊销状态：支持单个会话退出与「退出所有会话」（重启或轮换 admin_token 时也会自然失效）
+_REVOKED_SIDS: set[str] = set()
+_REVOKED_ALL_BEFORE: int = 0
+
+
+def issue_panel_session_cookie(admin_token: str, *, ttl_s: int = PANEL_SESSION_TTL_S) -> tuple[str, int]:
+    """签发带 sid/iat/exp 的 HMAC 会话 Cookie 值（HttpOnly + SameSite=Strict）。"""
+    clean_tok = (admin_token or "").strip()
+    if not clean_tok:
+        raise ValueError("admin_token 未配置")
+    now = int(time.time())
+    sid = secrets.token_urlsafe(18)
+    exp = now + max(60, int(ttl_s))
+    payload = f"botheart:panel-session:v1:{sid}:{now}:{exp}".encode("utf-8")
+    sig = hmac.new(clean_tok.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"{sid}.{now}.{exp}.{sig}", exp
+
+
+def parse_panel_session_cookie(raw_cookie_hdr: str) -> tuple[str, int, int, str] | None:
+    if not raw_cookie_hdr:
+        return None
+    jar = SimpleCookie()
+    try:
+        jar.load(raw_cookie_hdr)
+    except Exception:
+        return None
+    morsel = jar.get(PANEL_SESSION_COOKIE)
+    offered = morsel.value if morsel is not None else ""
+    parts = offered.split(".")
+    if len(parts) != 4:
+        return None
+    sid, iat_s, exp_s, sig = parts
+    if not sid or not sig:
+        return None
+    try:
+        iat = int(iat_s)
+        exp = int(exp_s)
+    except ValueError:
+        return None
+    return sid, iat, exp, sig
+
+
+def revoke_panel_session_sid(sid: str) -> None:
+    if sid:
+        _REVOKED_SIDS.add(sid)
+        if len(_REVOKED_SIDS) > 4096:
+            _REVOKED_SIDS.clear()
+
+
+def revoke_all_panel_sessions() -> None:
+    global _REVOKED_ALL_BEFORE
+    _REVOKED_ALL_BEFORE = int(time.time()) + 1
+    _REVOKED_SIDS.clear()
+
+
+def reset_panel_session_revocations() -> None:
+    """仅用于测试环境重置吊销状态。"""
+    global _REVOKED_ALL_BEFORE
+    _REVOKED_ALL_BEFORE = 0
+    _REVOKED_SIDS.clear()
+
+
+def _same_origin_for_cookie_write(headers: Headers) -> bool:
+    """Cookie 鉴权的写请求必须通过严格同源 CSRF 校验（Origin / Sec-Fetch-Site / Referer）。"""
+    sfs = (headers.get("sec-fetch-site") or "").strip().lower()
+    if sfs and sfs != "same-origin":
+        return False
+    host = (headers.get("host") or "").strip().lower()
+    origin = (headers.get("origin") or "").strip()
+    if origin:
+        if origin.lower() == "null" or not host:
+            return False
+        parsed = urlsplit(origin)
+        return parsed.scheme in ("http", "https") and (parsed.netloc or "").lower() == host
+    if sfs == "same-origin":
+        return True
+    referer = (headers.get("referer") or "").strip()
+    if referer and host:
+        parsed = urlsplit(referer)
+        return parsed.scheme in ("http", "https") and (parsed.netloc or "").lower() == host
+    return False
+
+
+def panel_session_cookie_authorized(scope: Scope, token: str) -> bool:
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return False
+    headers = Headers(scope=scope)
+    parsed = parse_panel_session_cookie(headers.get("cookie", ""))
+    if parsed is None:
+        return False
+    sid, iat, exp, sig = parsed
+    now = int(time.time())
+    if exp < now or sid in _REVOKED_SIDS or iat < _REVOKED_ALL_BEFORE:
+        return False
+    payload = f"botheart:panel-session:v1:{sid}:{iat}:{exp}".encode("utf-8")
+    expected = hmac.new(clean_tok.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    method = str(scope.get("method") or "GET").upper()
+    if method in _WRITE_METHODS and not _same_origin_for_cookie_write(headers):
+        return False
+    return True
 
 
 def panel_authorized(scope: Scope, token: str) -> bool:
     clean_tok = (token or '').strip()
     if clean_tok:
         supplied = Headers(scope=scope).get('authorization', '')
-        return hmac.compare_digest(supplied.encode(), f'Bearer {clean_tok}'.encode())
+        if supplied and hmac.compare_digest(supplied.encode(), f'Bearer {clean_tok}'.encode()):
+            return True
+        return panel_session_cookie_authorized(scope, clean_tok)
     client = scope.get('client')
     try:
         return client is not None and ipaddress.ip_address(client[0]).is_loopback

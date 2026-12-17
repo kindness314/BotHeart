@@ -5,8 +5,34 @@
 document.documentElement.classList.add("js");
 
 const TOKEN_KEY = "botheart_admin_token";
-let token = localStorage.getItem(TOKEN_KEY) || "";
-let tokenFromStorage = Boolean(token);
+/* C1：浏览器模式下管理员令牌改走 HttpOnly + SameSite=Strict 服务端会话 Cookie，不再写入 localStorage；
+   若检测到历史残留令牌，仅暂存内存用于一次性换取会话并立即清除本地明文。 */
+let token = "";
+let tokenFromStorage = false;
+(() => {
+  try {
+    const legacy = localStorage.getItem(TOKEN_KEY) || "";
+    if (legacy) {
+      token = legacy;
+      tokenFromStorage = true;
+      localStorage.removeItem(TOKEN_KEY);
+      const isDesk = Boolean(window.BHHost && typeof window.BHHost.isDesktopSync === "function" && window.BHHost.isDesktopSync());
+      if (!isDesk) {
+        fetch("/api/auth/session", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: legacy }),
+        }).then((resp) => {
+          if (resp.ok && token === legacy) {
+            token = "";
+            tokenFromStorage = false;
+          }
+        }).catch(() => {});
+      }
+    }
+  } catch (_) {}
+})();
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -114,7 +140,7 @@ async function api(path, options = {}, { background = false, timeoutMs = (option
   const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null;
   const activeSignal = timeout && options.signal ? AbortSignal.any([options.signal, timeout]) : options.signal || timeout;
   try {
-    const resp = await fetch(path, Object.assign({}, options, { headers, signal: activeSignal }));
+    const resp = await fetch(path, Object.assign({ credentials: "same-origin" }, options, { headers, signal: activeSignal }));
     if (resp.status === 401) {
       if (!background && !activeSignal?.aborted) showLogin();
       const err = new Error("未授权，请先登录");
@@ -5375,28 +5401,74 @@ document.addEventListener("bh:desktop-mode", () => {
   } catch (_) {}
 });
 
-$("#btnLoginOk").addEventListener("click", () => {
+$("#btnLoginOk").addEventListener("click", async () => {
   const t = $("#loginToken").value.trim();
   const isDesktop = Boolean(window.BHHost && typeof window.BHHost.isDesktopSync === "function" && window.BHHost.isDesktopSync());
-  // 桌面端允许未绑定设备在会话内存内手动输入令牌认证，但绝不明文落盘到 localStorage（已绑定设备由 PanelProxy 强制覆盖 Authorization）
-  token = t;
+  try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
   tokenFromStorage = false;
-  if (!isDesktop) {
-    if (t) {
-      localStorage.setItem(TOKEN_KEY, t);
-      tokenFromStorage = true;
-    } else {
-      localStorage.removeItem(TOKEN_KEY);
-    }
-  } else {
-    try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
+
+  if (isDesktop) {
+    // 桌面端由 PanelProxy 托管绑定设备凭据，未绑定时仅允许内存级临时令牌，绝不落盘 localStorage
+    token = t;
+    hideLogin();
+    toast(token ? "已应用临时令牌" : "已清除临时令牌");
+    try {
+      document.dispatchEvent(new CustomEvent("bh:authchanged", { detail: { hasToken: Boolean(token) } }));
+    } catch (_) {}
+    switchTab(currentTab);
+    return;
   }
-  hideLogin();
-  toast(token ? "已保存令牌" : "已清除令牌（免鉴权模式）");
+
+  const okBtn = $("#btnLoginOk");
+  if (okBtn) okBtn.disabled = true;
   try {
-    document.dispatchEvent(new CustomEvent("bh:authchanged", { detail: { hasToken: Boolean(token) } }));
-  } catch (_) {}
-  switchTab(currentTab);
+    if (t) {
+      const resp = await fetch("/api/auth/session", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: t }),
+      });
+      if (!resp.ok) {
+        toast(resp.status === 401 ? "管理员令牌无效，请核对后重试" : "建立会话失败（HTTP " + resp.status + "）", true);
+        return;
+      }
+      token = "";
+      hideLogin();
+      toast("已建立安全会话（30 天有效）");
+    } else {
+      await fetch("/api/auth/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {});
+      token = "";
+      hideLogin();
+      toast("已退出当前会话");
+    }
+    try {
+      document.dispatchEvent(new CustomEvent("bh:authchanged", { detail: { hasToken: Boolean(t) } }));
+    } catch (_) {}
+    switchTab(currentTab);
+  } catch (e) {
+    toast("登录请求失败：" + reasonOf(e), true);
+  } finally {
+    if (okBtn) okBtn.disabled = false;
+  }
+});
+
+$("#btnRevokeAllSessions")?.addEventListener("click", async () => {
+  const ok = await uiConfirm("将使所有浏览器已登录的管理会话立即失效，当前页需要重新输入管理员令牌。是否继续？", {
+    title: "退出所有会话",
+    okText: "全部退出",
+  });
+  if (!ok) return;
+  try {
+    await api("/api/auth/sessions", { method: "DELETE" });
+    token = "";
+    try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
+    toast("已吊销所有浏览器会话");
+    document.dispatchEvent(new CustomEvent("bh:authchanged", { detail: { hasToken: false } }));
+    showLogin();
+  } catch (e) {
+    toast("操作失败：" + reasonOf(e), true);
+  }
 });
 
 $("#btnLoginCancel").addEventListener("click", hideLogin);

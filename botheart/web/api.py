@@ -32,7 +32,15 @@ from fastapi.routing import APIRoute
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool, ValidationError
-from botheart.web.body_limits import panel_authorized
+from botheart.web.body_limits import (
+    PANEL_SESSION_COOKIE,
+    PANEL_SESSION_TTL_S,
+    issue_panel_session_cookie,
+    panel_authorized,
+    parse_panel_session_cookie,
+    revoke_all_panel_sessions,
+    revoke_panel_session_sid,
+)
 
 from botheart.core.approval import invalidate_approvals_for_messages
 from botheart.core.bus import EVENT_PERSONA_CHANGED
@@ -1367,7 +1375,61 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     require_auth = _make_require_auth(deps)
 
     router = APIRouter()
-    # 内层 /api 子路由：统一挂 Bearer 鉴权依赖与写后同步广播
+    # 浏览器 HttpOnly 会话登录/退出接口（无需预持会话；登录校验 admin_token，写接口仍受 BodyLimit 保护）
+    @router.post("/api/auth/session", include_in_schema=False)
+    async def create_auth_session(request: Request, response: Response) -> dict[str, Any]:
+        import hmac as _hmac
+
+        response.headers["Cache-Control"] = "no-store"
+        admin_token = (deps.settings.admin_token or "").strip()
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        offered = str((body or {}).get("token") or "").strip() if isinstance(body, dict) else ""
+        if not admin_token:
+            if not panel_authorized(request.scope, ""):
+                raise HTTPException(status_code=401, detail="未授权：未配置管理员令牌，仅允许本机访问")
+            return {"ok": True, "mode": "no_auth"}
+        if not offered or not _hmac.compare_digest(offered.encode("utf-8"), admin_token.encode("utf-8")):
+            raise HTTPException(status_code=401, detail="管理员令牌无效")
+        cookie_val, exp = issue_panel_session_cookie(admin_token)
+        secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        response.set_cookie(
+            key=PANEL_SESSION_COOKIE,
+            value=cookie_val,
+            max_age=PANEL_SESSION_TTL_S,
+            httponly=True,
+            samesite="strict",
+            secure=secure,
+            path="/",
+        )
+        return {"ok": True, "expires_at": exp}
+
+    @router.delete("/api/auth/session", include_in_schema=False)
+    async def delete_auth_session(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        parsed = parse_panel_session_cookie(request.headers.get("cookie", ""))
+        if parsed is not None:
+            admin_token = (deps.settings.admin_token or "").strip()
+            if admin_token and not panel_authorized(request.scope, admin_token):
+                raise HTTPException(status_code=403, detail="跨源注销请求已被拦截")
+            revoke_panel_session_sid(parsed[0])
+        response.delete_cookie(key=PANEL_SESSION_COOKIE, path="/")
+        return {"ok": True}
+
+    @router.delete(
+        "/api/auth/sessions",
+        include_in_schema=False,
+        dependencies=[Depends(_make_require_auth(deps, require_owner=True))],
+    )
+    async def revoke_all_auth_sessions(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        revoke_all_panel_sessions()
+        response.delete_cookie(key=PANEL_SESSION_COOKIE, path="/")
+        return {"ok": True}
+
+    # 内层 /api 子路由：统一挂 Bearer / HttpOnly 会话鉴权依赖与写后同步广播
     api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)], route_class=_SyncBumpRoute)
 
     @api.get('/companion/devices', dependencies=[Depends(_make_require_auth(deps, require_owner=True))])

@@ -197,4 +197,7 @@ def test_host_bridge_encapsulation_and_no_raw_token_leak():
     fc = (STATIC_DIR / "features" / "feature-center.js").read_text(encoding="utf-8")
     assert "createObjectURL" not in fc
     assert 'sandbox", "allow-scripts"' in fc
+    app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "localStorage.setItem(TOKEN_KEY" not in app_js
+    assert "localStorage.setItem('botheart_admin_token'" not in app_js
 
