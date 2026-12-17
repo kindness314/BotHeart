@@ -383,8 +383,8 @@ async def _build(ctx: AppContext) -> None:
         pass
     await ctx.db.init()
     try:
-        from botheart.web.companion import sweep_orphan_attachment_blobs
-        swept = await sweep_orphan_attachment_blobs(ctx.db)
+        from botheart.core.companion_blobs import sweep_orphan_attachment_blobs
+        swept = await sweep_orphan_attachment_blobs(ctx.db, min_age_seconds=0.0)
         if swept:
             log.info("启动回收孤儿伴侣附件文件 %d 个", swept)
     except Exception:

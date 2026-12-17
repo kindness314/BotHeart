@@ -99,20 +99,30 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
     if status != "approved":
         return
     source_msg_ids = [str(mid) for mid in (payload.get("source_message_ids") or []) if mid]
-    if source_msg_ids:
-        s_ph = ",".join("?" for _ in source_msg_ids)
-        s_alive = await orch.db.query(
-            f"SELECT id FROM messages WHERE id IN ({s_ph})"
-            " AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
-            tuple(source_msg_ids),
-        )
-        if len(s_alive) != len(source_msg_ids):
-            notice = "主人批准了，但触发该请求的原始消息已撤回或删除，未执行。"
-            await orch._log_action(
-                source_key=action_key, name=tool_name, outcome="denied", detail=notice, channel_key=channel_key
+
+    async def _source_is_withdrawn() -> bool:
+        if payload.get("source_withdrawn"):
+            return True
+        if (await orch.db.kv_get(f"approval_withdrawn:{approval_id}")) == "1":
+            return True
+        if source_msg_ids:
+            s_ph = ",".join("?" for _ in source_msg_ids)
+            s_alive = await orch.db.query(
+                f"SELECT id FROM messages WHERE id IN ({s_ph})"
+                " AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
+                tuple(source_msg_ids),
             )
-            await finish(notice, blocked=True)
-            return
+            if len(s_alive) != len(source_msg_ids):
+                return True
+        return False
+
+    if await _source_is_withdrawn():
+        notice = "主人批准了，但触发该请求的原始消息已撤回或删除，未执行。"
+        await orch._log_action(
+            source_key=action_key, name=tool_name, outcome="denied", detail=notice, channel_key=channel_key
+        )
+        await finish(notice, blocked=True)
+        return
     companion_origin = payload.get("companion_origin") if isinstance(payload.get("companion_origin"), dict) else None
     if not await orch._approval_execution_allowed(channel, companion_origin=companion_origin):
         reason = "来源 App 授权信息缺失或原设备已失效，请重新发起" if channel.platform == Platform.COMPANION else "来源会话已停用"
@@ -134,6 +144,14 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
             )
             await finish(f"主人批准了，但这个操作执行不了：{capability_error}")
             return
+    # 执行不可逆副作用前二次复核撤证墓碑（拦截 claimed 窗口内并发撤回）
+    if await _source_is_withdrawn():
+        notice = "主人批准了，但触发该请求的原始消息已撤回或删除，未执行。"
+        await orch._log_action(
+            source_key=action_key, name=tool_name, outcome="denied", detail=notice, channel_key=channel_key
+        )
+        await finish(notice, blocked=True)
+        return
     try:
         if tool_name in ("sandbox_exec", "sandbox_shell", "sandbox_download"):
             if tool_name == "sandbox_shell":

@@ -2772,14 +2772,14 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 (channel_key, *ids),
             )
             scoped = [row['id'] for row in rows]
-            att_ids: list[str] = []
-            if scoped:
-                s_ph = ",".join("?" for _ in scoped)
+            candidate_att_ids: list[str] = []
+            if not retain:
+                # 永久遗忘需同时覆盖活消息与回收站待清空消息关联的伴侣附件
                 att_rows = await deps.db.query(
-                    f"SELECT id FROM companion_attachments WHERE message_id IN ({s_ph})",
-                    tuple(scoped),
+                    f"SELECT id FROM companion_attachments WHERE channel_key=? AND message_id IN ({placeholders})",
+                    (channel_key, *ids),
                 )
-                att_ids = [str(r["id"]) for r in att_rows if r.get("id")]
+                candidate_att_ids = [str(r["id"]) for r in att_rows if r.get("id")]
             deleted_at = time.time()
             await deps.db.execute_many(
                 'INSERT INTO message_trash(id,channel_key,role,sender_id,platform_msg_id,deleted_at,recalled_at,snapshot) '
@@ -2820,10 +2820,19 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 'INSERT OR IGNORE INTO pending_growth_retirements VALUES (?)',
                 [(experience_id,) for experience_id in experience_ids],
             )
+            unlinked_att_ids: list[str] = []
+            if not retain and candidate_att_ids:
+                a_ph = ",".join("?" for _ in candidate_att_ids)
+                still_live = await deps.db.query(
+                    f"SELECT id FROM companion_attachments WHERE id IN ({a_ph})",
+                    tuple(candidate_att_ids),
+                )
+                still_live_ids = {str(r["id"]) for r in still_live if r.get("id")}
+                unlinked_att_ids = [aid for aid in candidate_att_ids if aid not in still_live_ids]
 
-        if att_ids:
+        if unlinked_att_ids:
             try:
-                await asyncio.to_thread(_unlink_attachment_blobs, deps.db, att_ids)
+                await asyncio.to_thread(_unlink_attachment_blobs, deps.db, unlinked_att_ids)
             except Exception:
                 log.warning('伴侣附件磁盘原件清理失败: %s', channel_key, exc_info=True)
         retired = []

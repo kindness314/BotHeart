@@ -470,13 +470,16 @@ async def _finish_sqlite_operation(operation: Coroutine[Any, Any, None]) -> None
 
 @asynccontextmanager
 async def _immediate_transaction(conn: aiosqlite.Connection) -> AsyncIterator[None]:
+    committed = False
     try:
         async with conn.execute('BEGIN IMMEDIATE'):
             pass
         yield
-        await conn.commit()
+        await _finish_sqlite_operation(conn.commit())
+        committed = True
     except BaseException:
-        await _finish_sqlite_operation(conn.rollback())
+        if not committed and conn.in_transaction:
+            await _finish_sqlite_operation(conn.rollback())
         raise
 
 

@@ -939,28 +939,40 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             item = {'id': uuid4().hex, 'name': name, 'mime': mime}
             blob_written = False
             stale_ids: list[str] = []
-            try:
-                await asyncio.to_thread(_write_attachment_blob, db, item['id'], data)
-                blob_written = True
-                async with db.transaction():
-                    await require_authorized(token)
-                    stale_ids = await prune_abandoned_uploads(key)
-                    storage = await attachment_storage(key)
-                    full = storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES
-                    if not full:
-                        await db.execute(
-                            'INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
-                            (item['id'], key, name, mime, b'', len(data), time.time()),
-                        )
-            except BaseException:
-                if blob_written:
+            from botheart.core.companion_blobs import blob_write_guard
+            with blob_write_guard(item['id']):
+                try:
+                    await asyncio.to_thread(_write_attachment_blob, db, item['id'], data)
+                    blob_written = True
+                    async with db.transaction():
+                        await require_authorized(token)
+                        stale_ids = await prune_abandoned_uploads(key)
+                        storage = await attachment_storage(key)
+                        full = storage['used_bytes'] + len(data) > MAX_ATTACHMENT_STORAGE_BYTES
+                        if not full:
+                            await db.execute(
+                                'INSERT INTO companion_attachments(id,channel_key,name,mime,body,byte_count,created_at) VALUES(?,?,?,?,?,?,?)',
+                                (item['id'], key, name, mime, b'', len(data), time.time()),
+                            )
+                except BaseException:
+                    if blob_written:
+                        # 提交阶段被取消时事务可能已完成，补偿删文件前必须核实数据库未登记该附件
+                        still_committed = True
+                        try:
+                            row = await asyncio.shield(
+                                db.query_one('SELECT 1 FROM companion_attachments WHERE id=?', (item['id'],))
+                            )
+                            still_committed = row is not None
+                        except BaseException:
+                            still_committed = True
+                        if not still_committed:
+                            await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
+                    raise
+                if stale_ids:
+                    await asyncio.to_thread(_unlink_attachment_blobs, db, stale_ids)
+                if full:
                     await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
-                raise
-            if stale_ids:
-                await asyncio.to_thread(_unlink_attachment_blobs, db, stale_ids)
-            if full:
-                await asyncio.to_thread(_unlink_attachment_blobs, db, [item['id']])
-                raise HTTPException(413, '附件存储已满。', headers={'X-BotHeart-Error': 'attachment_storage_full'})
+                    raise HTTPException(413, '附件存储已满。', headers={'X-BotHeart-Error': 'attachment_storage_full'})
             response.headers['Cache-Control'] = 'no-store'
             return item
 

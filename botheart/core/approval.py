@@ -68,12 +68,12 @@ def _json_equal(left: object, right: object) -> bool:
 async def invalidate_approvals_for_messages(
     db: DB, channel_key: str, message_ids: list[str]
 ) -> list[str]:
-    """消息删除/撤回时失效关联待审批单并清理 approval_raw_text 缓存，阻止撤证后继续执行（P1-LIFE-3）。"""
+    """消息删除/撤回时失效关联待审批单并阻断已批未执行审批，防止撤证后继续执行（P0-2 / P1-LIFE-3）。"""
     target_ids = {str(mid) for mid in (message_ids or []) if mid}
     if not channel_key or not target_ids:
         return []
     rows = await db.query(
-        "SELECT id, status FROM approvals WHERE channel_key=? AND status IN ('pending','approved')",
+        "SELECT id, status, dispatch_state FROM approvals WHERE channel_key=? AND status IN ('pending','approved')",
         (channel_key,),
     )
     if not rows:
@@ -91,6 +91,8 @@ async def invalidate_approvals_for_messages(
             src_list = []
         if not isinstance(src_list, list) or not (target_ids & {str(x) for x in src_list}):
             continue
+        # 持久化撤证墓碑：即使审批处于 claimed 在途态或重启恢复队列，执行前也可精确拦截
+        await db.kv_set(f"approval_withdrawn:{aid}", "1")
         if row["status"] == "pending":
             await db.execute_mod(
                 "UPDATE approvals SET status='timeout', decided_at=?, decided_by='system:source_withdrawn'"
@@ -98,8 +100,20 @@ async def invalidate_approvals_for_messages(
                 (now, aid),
             )
             invalidated.append(aid)
-        for temp_key in (f"approval_raw_text:{aid}", f"approval_origin:{aid}", f"approval_sources:{aid}"):
-            await db.execute("DELETE FROM kv WHERE key=?", (temp_key,))
+            for temp_key in (f"approval_raw_text:{aid}", f"approval_origin:{aid}", f"approval_sources:{aid}"):
+                await db.execute("DELETE FROM kv WHERE key=?", (temp_key,))
+        else:
+            # 对已批准但尚未认领的 queued 单原子转入 blocked；保留 approval_sources 直到派发收尾，绝不退化为无来源放行
+            blocked = await db.execute_mod(
+                "UPDATE approvals SET dispatch_state='blocked',"
+                " result_text='主人批准了，但触发该请求的原始消息已撤回或删除，未执行。'"
+                " WHERE id=? AND status='approved' AND dispatch_state='queued'",
+                (aid,),
+            )
+            if blocked or row["dispatch_state"] == "claimed":
+                invalidated.append(aid)
+            for temp_key in (f"approval_raw_text:{aid}", f"approval_origin:{aid}"):
+                await db.execute("DELETE FROM kv WHERE key=?", (temp_key,))
     return invalidated
 
 
@@ -255,6 +269,13 @@ class ApprovalService:
                     return False
             # 复核审批单绑定的原始触发消息是否仍有效（未被删除或撤回）
             if status == "approved":
+                if (await self.db.kv_get(f"approval_withdrawn:{approval_id}")) == "1":
+                    await self.db.execute_mod(
+                        "UPDATE approvals SET status='timeout', decided_at=?,"
+                        " decided_by='system:source_withdrawn' WHERE id=? AND status='pending'",
+                        (time.time(), approval_id),
+                    )
+                    return False
                 src_raw = await self.db.kv_get(f"approval_sources:{approval_id}")
                 if src_raw:
                     try:
@@ -336,6 +357,7 @@ class ApprovalService:
                 companion_origin = None
         requester_raw_text = await self.db.kv_get(f"approval_raw_text:{approval_id}") or ""
         src_raw = await self.db.kv_get(f"approval_sources:{approval_id}")
+        source_withdrawn = (await self.db.kv_get(f"approval_withdrawn:{approval_id}")) == "1"
         source_message_ids: list[str] = []
         if src_raw:
             try:
@@ -358,6 +380,7 @@ class ApprovalService:
                 "requester_raw_text": requester_raw_text,
                 "companion_origin": companion_origin,
                 "source_message_ids": source_message_ids,
+                "source_withdrawn": source_withdrawn,
             },
         )
         # 决策事件分发完成后清理临时 kv 上下文，避免原始对话文本无限留存
@@ -365,6 +388,7 @@ class ApprovalService:
             f"approval_origin:{approval_id}",
             f"approval_raw_text:{approval_id}",
             f"approval_sources:{approval_id}",
+            f"approval_withdrawn:{approval_id}",
         ):
             try:
                 await self.db.execute("DELETE FROM kv WHERE key=?", (temp_key,))

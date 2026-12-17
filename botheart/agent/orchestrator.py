@@ -3075,10 +3075,29 @@ class AgentOrchestrator:
             scope = payload.get('channel_key')
             condition = f'{match} AND channel_key=?' if scope else match
             args = (platform_id, scope) if scope else (platform_id,)
+            recalled_att_ids: list[str] = []
             async with self.db.transaction():
                 rows = await self.db.query(
                     f'SELECT id, channel_key FROM messages WHERE {condition}', args,
                 )
+                trash_rows = await self.db.query(
+                    f'SELECT id FROM message_trash WHERE {condition} AND recalled_at=0 AND snapshot IS NOT NULL',
+                    args,
+                )
+                cand_msg_ids = list(
+                    dict.fromkeys(
+                        [str(r["id"]) for r in rows if r.get("id")]
+                        + [str(r["id"]) for r in trash_rows if r.get("id")]
+                    )
+                )
+                cand_att_ids: list[str] = []
+                if cand_msg_ids:
+                    cm_ph = ",".join("?" for _ in cand_msg_ids)
+                    att_rows = await self.db.query(
+                        f"SELECT id FROM companion_attachments WHERE message_id IN ({cm_ph})",
+                        tuple(cand_msg_ids),
+                    )
+                    cand_att_ids = [str(r["id"]) for r in att_rows if r.get("id")]
                 recalled_at = time.time()
                 await self.db.execute(
                     f'UPDATE messages SET archived=1,recalled_at=? WHERE {condition} AND COALESCE(recalled_at,0)=0',
@@ -3141,6 +3160,14 @@ class AgentOrchestrator:
                             f"DELETE FROM profile_generation_cache WHERE person_id IN ({p_ph})",
                             tuple(pids),
                         )
+                if cand_att_ids:
+                    ca_ph = ",".join("?" for _ in cand_att_ids)
+                    still_live = await self.db.query(
+                        f"SELECT id FROM companion_attachments WHERE id IN ({ca_ph})",
+                        tuple(cand_att_ids),
+                    )
+                    still_live_ids = {str(r["id"]) for r in still_live if r.get("id")}
+                    recalled_att_ids = [aid for aid in cand_att_ids if aid not in still_live_ids]
             if mem_ids and self.memory_store is not None:
                 try:
                     await self.memory_store.drain_vector_deletions(ids=mem_ids)
@@ -3155,10 +3182,10 @@ class AgentOrchestrator:
                         await self.growth.retire_withdrawn(channel_key)
                     except Exception:
                         log.warning("成长证据失效联动失败: %s", platform_id, exc_info=True)
-            if any(ck.startswith("companion:") for ck in recalled_channels):
+            if recalled_att_ids:
                 try:
-                    from botheart.core.companion_blobs import sweep_orphan_attachment_blobs
-                    await sweep_orphan_attachment_blobs(self.db)
+                    from botheart.core.companion_blobs import unlink_attachment_blobs
+                    await asyncio.to_thread(unlink_attachment_blobs, self.db, recalled_att_ids)
                 except Exception:
                     log.debug("撤回后清理伴侣附件原件失败", exc_info=True)
             log.info("消息已撤回并作废其记忆与经历来源: %s (memories=%d)", platform_id, len(mem_ids))
