@@ -1,6 +1,6 @@
 [project]
 name = "botheart"
-version = "0.1.0"
+version = "0.12.0"
 description = "BotHeart — 一个有心的 AI 家人：跨平台、有记忆、有人格"
 requires-python = ">=3.11"
 dependencies = [
@@ -50,3 +50,12 @@ packages = ["botheart"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [".venv", ".tmp", "client", "node", "desktop/build", "desktop/dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501", "B008", "UP042"]

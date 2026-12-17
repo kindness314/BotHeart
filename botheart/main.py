@@ -27,6 +27,7 @@ from botheart.agent.reading.service import ReadingService
 from botheart.agent.reading.auto_reviewer import run_reading_auto_review
 from botheart.agent.reading.autonomous_runner import run_autonomous_reading
 from botheart.agent.reading.autonomous_scheduler import AutonomousReadingScheduler
+from botheart import __version__ as _BOTHEART_VERSION
 from botheart.config import settings
 from botheart.core.approval import ApprovalService
 from botheart.core.bus import EVENT_MESSAGE_RECEIVED, EVENT_MESSAGE_SENT, EventBus
@@ -87,7 +88,7 @@ class ServiceStatus:
                 },
                 "initiator": {"enabled": self.initiator_enabled},
             },
-            "version": "0.1.0",
+            "version": _BOTHEART_VERSION,
             "persona_name": self.persona_name,
         }
 
@@ -758,7 +759,10 @@ def create_app() -> FastAPI:
     app = create_web_app(deps)
     app.state.ctx = ctx
     app.include_router(companion_router(ctx.db, deps.orchestrator, ctx.scheduler))
+    from starlette.middleware.gzip import GZipMiddleware
+
     app.add_middleware(BodyLimit, admin_token=lambda: settings.admin_token)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @app.middleware("http")
     async def _security_headers(request, call_next):

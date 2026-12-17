@@ -203,7 +203,7 @@ async def test_runtime_health_isolates_slow_and_failing_extensions_and_serves_es
         assert by_id[boom_id].status == "error"
         assert by_id[slow_id].status == "unavailable"
 
-        # 2. 静态 ES Modules 与 /api/ops/doctor 可正常访问
+        # 2. 静态 ES Modules（/static/* 301 重定向至版本化路径）与 /api/ops/doctor 可正常访问
         owner_hdr = {"Authorization": "Bearer phase1-test-admin-token"}
         async with AsyncClient(transport=ASGITransport(app=p1_app), base_url="http://test") as client:
             for mod in (
@@ -211,8 +211,12 @@ async def test_runtime_health_isolates_slow_and_failing_extensions_and_serves_es
                 "/static/features/declarative-card.js",
                 "/static/features/feature-center.js",
             ):
-                resp = await client.get(mod)
-                assert resp.status_code == 200, mod
+                redir = await client.get(mod, follow_redirects=False)
+                assert redir.status_code == 301, mod
+                loc = redir.headers.get("location", "")
+                assert loc.startswith("/static/releases/"), loc
+                resp = await client.get(loc)
+                assert resp.status_code == 200, loc
                 assert "javascript" in resp.headers.get("content-type", "")
 
             assert (await client.get("/api/ops/doctor")).status_code == 401

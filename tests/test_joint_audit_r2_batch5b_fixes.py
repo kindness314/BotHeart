@@ -70,7 +70,8 @@ async def test_douyin_precheck_end_to_end_http_exit_codes(monkeypatch):
 
 
 def test_index_html_cache_bust_matches_split_panel_qq():
-    """P1-3：index.html 中 app.js 与 panel-qq.js 必须使用一致的新缓存版本号。"""
+    """P1-3 + B9：index.html 退役手写 ?v=，由 /static/releases/<id> 统一版本化 app.js 与 panel-qq.js。"""
     html = (ROOT / "botheart" / "web" / "static" / "index.html").read_text(encoding="utf-8")
-    assert 'app.js?v=ui-20261217-b5' in html
-    assert 'panel-qq.js?v=ui-20261217-b5' in html
+    assert "?v=" not in html
+    assert 'src="/static/app.js"' in html
+    assert 'src="/static/panel-qq.js"' in html

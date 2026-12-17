@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool, ValidationError
@@ -77,7 +77,7 @@ from botheart.tasks import (
 
 log = get_logger(__name__)
 
-VERSION = "0.1.0"
+from botheart import __version__ as VERSION
 STATIC_DIR = Path(__file__).parent / "static"
 ENV_PATH = Path(".env")  # 项目根目录的 .env 文件
 NAPCAT_ENV_PATH = Path("docker") / ".env"  # 容器内由 compose 挂载（宿主机 docker/.env），存 NAPCAT_QQ
@@ -3663,8 +3663,26 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             headers={"Cache-Control": "public, max-age=31536000, immutable"},
         )
 
-    # 先注册完 API、首页与版本化静态路由，最后再挂载 /static 兼容路径
-    router.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    # 兼容旧 /static/* 路径：统一 301 重定向到当前 release 版本路径（严防路径穿越）
+    @router.get("/static/{asset_path:path}", include_in_schema=False)
+    async def legacy_static_redirect(asset_path: str, request: Request) -> Response:
+        if not asset_path or "\\" in asset_path or ".." in asset_path.split("/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        base = STATIC_DIR.resolve()
+        candidate = (base / asset_path).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Not Found") from None
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        rel_id = _compute_release_id()
+        qs = f"?{request.url.query}" if request.url.query else ""
+        return RedirectResponse(
+            url=f"/static/releases/{rel_id}/{asset_path}{qs}",
+            status_code=301,
+            headers={"Cache-Control": "no-cache"},
+        )
     return router
 
 
