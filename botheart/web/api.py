@@ -28,6 +28,7 @@ from typing import Any, Callable, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool, ValidationError
@@ -1302,13 +1303,72 @@ def _candidate_payload(
     return payload
 
 
+_WRITE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _sync_resource_for_write(method: str, path: str) -> str | None:
+    """将 /api 写请求路径映射为标准多端同步资源键（仅涵盖业务写路由）。"""
+    if method.upper() not in _WRITE_HTTP_METHODS:
+        return None
+    if path.startswith("/api/reading/reflections") or path.startswith("/api/reading/self-summaries"):
+        return "reading:reflections"
+    if path.startswith("/api/reading/"):
+        return "reading:queue"
+    if path.startswith("/api/persona/revisions"):
+        return "persona:revisions"
+    if path == "/api/persona" or path.startswith("/api/growth/") or path.startswith("/api/evolution/"):
+        return "persona:profile"
+    if path.startswith("/api/llm_profiles"):
+        return "settings:llm_profiles"
+    if (
+        path == "/api/settings"
+        or path.startswith("/api/plugins/")
+        or path.startswith("/api/approvals/")
+        or path.startswith("/api/channels/")
+    ):
+        return "settings:core"
+    if path.startswith("/api/memories"):
+        return "memory:items"
+    if path.startswith("/api/message-trash") or path == "/api/forget":
+        return "memory:trash"
+    if path.startswith("/api/tasks"):
+        return "tasks:list"
+    if path.startswith("/api/guardrails/") and not path.endswith("/preview"):
+        return "guardrails:rules"
+    if path.startswith("/api/persons"):
+        return "persons:list"
+    return None
+
+
+class _SyncBumpRoute(APIRoute):
+    """写路由提交成功（HTTP 2xx）后统一广播 sync_bus.bump，零遗漏、失败绝不误报。"""
+
+    def get_route_handler(self) -> Callable:
+        original = super().get_route_handler()
+
+        async def _handler(request: Request) -> Response:
+            response = await original(request)
+            if 200 <= response.status_code < 300:
+                resource = _sync_resource_for_write(request.method, request.url.path)
+                if resource:
+                    from botheart.core.sync_bus import sync_bus
+
+                    raw_actor = (request.headers.get("x-bh-client-id") or "web").strip()[:64]
+                    actor = raw_actor if raw_actor else "web"
+                    with contextlib.suppress(Exception):
+                        sync_bus.bump(resource, actor=actor)
+            return response
+
+        return _handler
+
+
 def create_api_router(deps: WebDeps) -> APIRouter:
     """创建管理面板路由（API + 静态页）。"""
     require_auth = _make_require_auth(deps)
 
     router = APIRouter()
-    # 内层 /api 子路由：统一挂 Bearer 鉴权依赖
-    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
+    # 内层 /api 子路由：统一挂 Bearer 鉴权依赖与写后同步广播
+    api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)], route_class=_SyncBumpRoute)
 
     @api.get('/companion/devices', dependencies=[Depends(_make_require_auth(deps, require_owner=True))])
     async def list_companion_devices(response: Response) -> dict:

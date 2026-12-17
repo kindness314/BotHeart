@@ -8,7 +8,6 @@
  *   - declarative 表面：调用 declarative-card.js 复用 Android 同一套声明式语义契约；
  * - 订阅 core/sync.js 的 resource.changed 失效流，实现跨终端操作实时刷新。
  */
-import { createSyncClient } from "../core/sync.js";
 import { mountDeclarativeCard } from "./declarative-card.js";
 
 function P() {
@@ -469,30 +468,27 @@ function wireFeatureCenter() {
   if (!P()) return;
 
   const syncBadge = $("#fcSyncBadge");
-  const syncClient = createSyncClient({
-    fetchStream: (path, init) => P().fetchRaw(path, init),
-    onState(st) {
-      if (!syncBadge) return;
-      const map = {
-        connected: "实时同步：已连接",
-        reconnecting: "实时同步：重连中…",
-        paused: "实时同步：后台暂停",
-        offline: "实时同步：未连接",
-      };
-      syncBadge.textContent = map[st] || st;
-    },
-    onEvent(ev) {
-      if (!ev || ev.type !== "resource.changed") return;
-      const res = String(ev.resource || "");
-      if (P().getCurrentTab() === "features" && activeExtId && res === `extension:${activeExtId}:state`) {
-        if (activeDeclarativeHandle) {
-          activeDeclarativeHandle.refresh();
-        } else if (typeof activeFramePost === "function") {
-          activeFramePost({ event: "resource.changed", detail: ev });
-        }
+  if (syncBadge && window.BHSync && typeof window.BHSync.getState === "function") {
+    const map = {
+      connected: "实时同步：已连接",
+      reconnecting: "实时同步：重连中…",
+      paused: "实时同步：后台暂停",
+      offline: "实时同步：未连接",
+    };
+    syncBadge.textContent = map[window.BHSync.getState()] || "实时同步：未连接";
+  }
+
+  document.addEventListener("bh:resourcechanged", (domEv) => {
+    const ev = domEv?.detail;
+    if (!ev || ev.type !== "resource.changed") return;
+    const res = String(ev.resource || "");
+    if (P().getCurrentTab() === "features" && activeExtId && res === `extension:${activeExtId}:state`) {
+      if (activeDeclarativeHandle) {
+        activeDeclarativeHandle.refresh();
+      } else if (typeof activeFramePost === "function") {
+        activeFramePost({ event: "resource.changed", detail: ev });
       }
-      document.dispatchEvent(new CustomEvent("bh:resourcechanged", { detail: ev }));
-    },
+    }
   });
 
   $("#btnFcRefresh")?.addEventListener("click", () => {
@@ -514,7 +510,6 @@ function wireFeatureCenter() {
       host.textContent = "";
       host.hidden = true;
     }
-    syncClient.restart();
     const tab = P().getCurrentTab();
     if (tab === "status" || tab === "features") {
       loadCatalog({ mountIfFeatures: tab === "features" });
@@ -542,7 +537,6 @@ function wireFeatureCenter() {
     }
   });
 
-  syncClient.start();
   const initialTab = P().getCurrentTab();
   if (initialTab === "status" || initialTab === "features") {
     loadCatalog({ mountIfFeatures: initialTab === "features" });

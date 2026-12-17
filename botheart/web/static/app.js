@@ -98,9 +98,15 @@ function uiPrompt(message, opts = {}) {
 
 /* ---------------- 通用工具 ---------------- */
 
+const TAB_CLIENT_ID = "web:" + Math.random().toString(36).slice(2, 10);
+
 async function api(path, options = {}, { background = false, timeoutMs = (options.method && options.method !== "GET" ? 120000 : 20000) } = {}) {
   const headers = Object.assign({}, options.headers || {});
   if (token) headers["Authorization"] = "Bearer " + token;
+  const method = String(options.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && !headers["X-BH-Client-Id"]) {
+    headers["X-BH-Client-Id"] = TAB_CLIENT_ID;
+  }
   if (options.body !== undefined && !(options.body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
     options = Object.assign({}, options, { body: JSON.stringify(options.body) });
@@ -5449,6 +5455,99 @@ function fetchRaw(path, init = {}) {
   if (token && !headers.Authorization) headers.Authorization = "Bearer " + token;
   return fetch(url, Object.assign({ credentials: "same-origin" }, init, { headers }));
 }
+
+/* 多端状态同步：全局监听 bh:resourcechanged，按 300ms 合并刷新，编辑中绝不覆盖表单 */
+const RESOURCE_TABS = {
+  "reading:": ["reading"],
+  "persona:": ["persona", "status"],
+  "settings:": ["settings", "sandbox", "plugins", "approvals"],
+  "memory:": ["memories", "history", "status"],
+  "tasks:": ["tasks"],
+  "guardrails:": ["guardrails", "status"],
+  "persons:": ["persons"],
+};
+const syncStaleTabs = new Set();
+const syncDebounceTimers = new Map();
+let syncConflictTab = "";
+
+function tabsForResource(resource) {
+  const res = String(resource || "");
+  const out = new Set();
+  for (const [prefix, tabs] of Object.entries(RESOURCE_TABS)) {
+    if (res.startsWith(prefix)) tabs.forEach((t) => out.add(t));
+  }
+  return Array.from(out);
+}
+
+function hideSyncConflictBanner() {
+  syncConflictTab = "";
+  $("#syncConflictBanner")?.classList?.add?.("hidden");
+}
+
+function showSyncConflictBanner(tab) {
+  syncConflictTab = tab;
+  $("#syncConflictBanner")?.classList?.remove?.("hidden");
+}
+
+function scheduleTabSyncRefresh(tab) {
+  const loader = TAB_LOADERS[tab];
+  if (typeof loader !== "function") return;
+  if (syncDebounceTimers.has(tab)) clearTimeout(syncDebounceTimers.get(tab));
+  syncDebounceTimers.set(tab, setTimeout(() => {
+    syncDebounceTimers.delete(tab);
+    if (currentTab !== tab) {
+      syncStaleTabs.add(tab);
+      return;
+    }
+    if (dirtyPages.has(tab) || savingPages.has(tab)) {
+      showSyncConflictBanner(tab);
+      return;
+    }
+    hideSyncConflictBanner();
+    try { loader(); } catch (_) {}
+  }, 300));
+}
+
+document.addEventListener("bh:resourcechanged", (domEv) => {
+  const ev = domEv?.detail;
+  if (!ev || ev.type !== "resource.changed") return;
+  if (ev.actor && String(ev.actor) === TAB_CLIENT_ID) return;
+  const affected = tabsForResource(ev.resource);
+  for (const tab of affected) {
+    if (tab === currentTab) {
+      if (dirtyPages.has(tab) || savingPages.has(tab)) {
+        showSyncConflictBanner(tab);
+      } else {
+        scheduleTabSyncRefresh(tab);
+      }
+    } else {
+      syncStaleTabs.add(tab);
+    }
+  }
+});
+
+document.addEventListener("bh:tabactivate", (domEv) => {
+  const key = domEv?.detail?.key;
+  if (syncConflictTab && key !== syncConflictTab) hideSyncConflictBanner();
+  if (key && syncStaleTabs.has(key)) {
+    syncStaleTabs.delete(key);
+    if (!dirtyPages.has(key) && !savingPages.has(key)) {
+      const loader = TAB_LOADERS[key];
+      if (typeof loader === "function") {
+        try { loader(); } catch (_) {}
+      }
+    }
+  }
+});
+
+$("#btnSyncBannerReload")?.addEventListener("click", () => {
+  const tab = syncConflictTab || currentTab;
+  if (dirtyPages.has(tab)) setDraftDirty(tab, false);
+  hideSyncConflictBanner();
+  const loader = TAB_LOADERS[tab];
+  if (typeof loader === "function") loader();
+});
+$("#btnSyncBannerDismiss")?.addEventListener("click", hideSyncConflictBanner);
 
 /* 模块化扩展桥接（供 panel-extensions.js / panel-qq.js 等拆出模块复用基础能力，避免继续膨胀 app.js；严禁暴露原始管理员令牌） */
 window.BHPanel = {

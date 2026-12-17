@@ -14,6 +14,7 @@
   <script src="/static/app.js" defer></script>
   <script src="/static/panel-qq.js" defer></script>
   <script src="/static/panel-extensions.js" defer></script>
+  <script type="module" src="/static/core/boot-sync.js"></script>
   <script type="module" src="/static/features/feature-center.js"></script>
 </head>
 <body>
@@ -64,6 +65,11 @@
     <span class="metric" id="metricSandboxCalls">沙盒调用 —</span>
   </div>
   <div id="guardrailBanner" class="guardrail-banner hidden" role="status" aria-live="polite"></div>
+  <div id="syncConflictBanner" class="guardrail-banner hidden" role="status" aria-live="polite">
+    <span>其他终端已更新当前页面数据，当前表单保留你的未保存修改。</span>
+    <button type="button" class="btn btn-sm" id="btnSyncBannerReload">放弃修改并刷新</button>
+    <button type="button" class="btn btn-sm btn-ghost" id="btnSyncBannerDismiss">忽略</button>
+  </div>
 
   <main class="viewport" id="viewport">
     <div class="subbar" id="subbar" role="navigation" aria-label="子页"></div>
