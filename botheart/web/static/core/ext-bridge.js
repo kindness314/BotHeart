@@ -67,12 +67,12 @@
     } else if (msg.event === "state") {
       if (typeof msg.tab === "string") currentTab = msg.tab;
       if (typeof msg.active === "boolean") active = msg.active;
-      if (typeof msg.authGen === "number") currentAuthGen = msg.authGen;
     } else if (msg.event === "resource.changed") {
       for (const fn of resourceListeners) {
         try { fn(msg.detail); } catch (_) {}
       }
     } else if (msg.event === "dispose") {
+      currentAuthGen += 1;
       while (cleanups.length) {
         const fn = cleanups.pop();
         try { fn(); } catch (_) {}
@@ -129,8 +129,9 @@
   // 自动向宿主同步内容高度
   let lastH = 0;
   function reportHeight() {
+    const root = document.getElementById("extRoot");
     const h = Math.max(
-      document.documentElement ? document.documentElement.scrollHeight : 0,
+      root ? Math.ceil(root.scrollHeight + 16) : 0,
       document.body ? document.body.scrollHeight : 0,
       120
     );
@@ -142,7 +143,8 @@
   if (typeof ResizeObserver === "function") {
     const ro = new ResizeObserver(reportHeight);
     window.addEventListener("DOMContentLoaded", () => {
-      if (document.body) ro.observe(document.body);
+      const target = document.getElementById("extRoot") || document.body;
+      if (target) ro.observe(target);
       reportHeight();
     });
   }

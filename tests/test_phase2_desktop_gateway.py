@@ -97,11 +97,16 @@ async def test_desktop_gateway_server_first_session_isolation_and_recovery():
         seen_requests.append({"path": req.path, "auth": req.headers.get("Authorization"), "cookie": req.headers.get("Cookie")})
         return web.json_response({"console_auth_header": req.headers.get("Authorization")})
 
+    async def handle_ext_panel(req: web.Request) -> web.Response:
+        seen_requests.append({"path": req.path, "auth": req.headers.get("Authorization"), "cookie": req.headers.get("Cookie")})
+        return web.Response(text="<html><body>SANDBOX_PANEL</body></html>", content_type="text/html")
+
     upstream_app = web.Application()
     upstream_app.router.add_get("/", handle_index)
     upstream_app.router.add_get("/static/{tail:.*}", handle_static)
     upstream_app.router.add_get("/api/{tail:.*}", handle_api)
     upstream_app.router.add_get("/ext-console/{tail:.*}", handle_ext_console)
+    upstream_app.router.add_get("/ext-panel/{tail:.*}", handle_ext_panel)
 
     runner = web.AppRunner(upstream_app)
     await runner.setup()
@@ -155,10 +160,14 @@ async def test_desktop_gateway_server_first_session_isolation_and_recovery():
             async with client.get(f"{proxy.url}/api/status", headers={"Host": "evil.example:8765"}) as r:
                 assert r.status == 403
 
-            # 6. /ext-console/* 绝不注入全局管理员 Authorization（认证隔离）
+            # 6. /ext-console/* 与 /ext-panel/* 绝不注入全局管理员 Authorization（认证隔离）
             async with client.get(f"{proxy.url}/ext-console/demo/") as r:
                 assert r.status == 200
                 assert (await r.json())["console_auth_header"] is None
+            async with aiohttp.ClientSession() as no_cookie_client:
+                async with no_cookie_client.get(f"{proxy.url}/ext-panel/demo/?t=sig") as r:
+                    assert r.status == 200
+                    assert "SANDBOX_PANEL" in await r.text()
 
             # 7. 核验上游实际收到的请求头边界
             by_path = {x["path"]: x for x in seen_requests}
@@ -167,6 +176,7 @@ async def test_desktop_gateway_server_first_session_isolation_and_recovery():
             assert by_path["/api/status"]["auth"] == "Bearer SECRET_ADMIN_TOKEN"
             assert "bh_desktop_session" not in (by_path["/api/status"]["cookie"] or "")
             assert by_path["/ext-console/demo/"]["auth"] is None
+            assert by_path["/ext-panel/demo/"]["auth"] is None
 
             # 8. 探针在中心在线时返回 ok=True；中心停机后 `/` 自动呈现 Recovery UI 且 probe 返回 ok=False
             async with client.post(f"{proxy.url}/__desktop/probe") as r:

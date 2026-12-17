@@ -200,4 +200,7 @@ def test_host_bridge_encapsulation_and_no_raw_token_leak():
     app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
     assert "localStorage.setItem(TOKEN_KEY" not in app_js
     assert "localStorage.setItem('botheart_admin_token'" not in app_js
+    bridge_js = (STATIC_DIR / "core" / "ext-bridge.js").read_text(encoding="utf-8")
+    assert "currentAuthGen = msg.authGen" not in bridge_js
+
 
