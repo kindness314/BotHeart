@@ -210,8 +210,16 @@ try {
                     $delList = ($DelFiles | ForEach-Object { Quote-Sh "$cleanTarget/$_" }) -join " "
                     $remoteParts += "rm -f -- $delList"
                 }
-                $remoteParts += "systemctl --user restart $qServices"
-                $remoteParts += "systemctl --user is-active $qServices"
+                foreach ($svcSpec in $Services) {
+                    if ($svcSpec -like "*|*") {
+                        $alts = ($svcSpec -split '\|' | ForEach-Object { Quote-Sh $_ }) -join " "
+                        $remoteParts += "u=''; for c in $alts; do if systemctl --user cat `$c >/dev/null 2>&1; then u=`$c; break; fi; done; [ x`$u != x ] && systemctl --user restart `$u && systemctl --user is-active `$u"
+                    } else {
+                        $qSvc = Quote-Sh $svcSpec
+                        $remoteParts += "systemctl --user restart $qSvc"
+                        $remoteParts += "systemctl --user is-active $qSvc"
+                    }
+                }
                 $fedoraScript = $remoteParts -join "; "
                 $argStr = $posArgs -join " "
                 ssh @sshOpts -- $FedoraHost "sh -c $(Quote-Sh $fedoraScript) _ $argStr"
@@ -248,7 +256,7 @@ try {
         $autoChanged = @($changed | Where-Object { $_ -match "^botheart/(douyin_|anyrouter_)" })
         $autoDeleted = @($deleted | Where-Object { $_ -match "^botheart/(douyin_|anyrouter_)" })
         if ($autoChanged.Count -gt 0 -or $autoDeleted.Count -gt 0) {
-            Sync-FedoraGroup -Label "automation" -TargetDir $FedoraDir -AddFiles $autoChanged -DelFiles $autoDeleted -Services @("botheart-douyin-recovery.service", "botheart-anyrouter-relay.service")
+            Sync-FedoraGroup -Label "automation" -TargetDir $FedoraDir -AddFiles $autoChanged -DelFiles $autoDeleted -Services @("botheart-douyin-relay.service|botheart-douyin-recovery.service", "botheart-anyrouter-relay.service")
         }
 
         $ysuChanged = @($changed | Where-Object { $_ -match "^botheart/ysu/" })

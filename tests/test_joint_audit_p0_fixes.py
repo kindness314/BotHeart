@@ -66,7 +66,7 @@ def test_p0_2_deploy_sync_covers_ysu_and_canonical_fedora_services():
     script = (repo_root / "scripts" / "deploy_sync.ps1").read_text(encoding="utf-8")
     assert "^botheart/ysu/" in script
     assert "botheart-douyin-recovery.service" in script
-    assert "botheart-douyin-relay.service" not in script
+    assert "botheart-douyin-relay.service|botheart-douyin-recovery.service" in script
     assert "botheart-ysu-relay.service" in script
     assert "--diff-filter=D" in script
     assert "git diff (AM) failed" in script
