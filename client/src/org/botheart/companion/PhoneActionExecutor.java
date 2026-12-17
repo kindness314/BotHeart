@@ -5,16 +5,23 @@ import android.app.NotificationManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
+import android.provider.ContactsContract;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.KeyEvent;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -75,6 +82,10 @@ public final class PhoneActionExecutor {
                         params.optString("target", ""),
                         params.optString("text", ""),
                         confirmedByUser);
+                case "media_control" -> controlMedia(app, params);
+                case "device_status" -> readDeviceStatus(app);
+                case "find_contact" -> findContact(app, params);
+                case "run_scene" -> runScene(app, params);
                 default -> Result.fail("手机端不支持该动作：" + action);
             };
         } catch (Exception err) {
@@ -388,27 +399,231 @@ public final class PhoneActionExecutor {
         String kind = params.optString("kind", "").trim().toLowerCase(Locale.ROOT);
         String target = params.optString("target", "").trim();
         if (target.isEmpty()) return Result.fail("号码或联系人不能为空。");
+        String digits = target.replaceAll("[^0-9+*#\\-]", "");
+        String displayTarget = target;
+        if (digits.isEmpty()) {
+            String resolved = resolveSingleContactNumber(ctx, target);
+            if (resolved != null && !resolved.isEmpty()) {
+                digits = resolved;
+                displayTarget = target + " (" + digits + ")";
+            }
+        }
         if ("dial".equals(kind)) {
-            String digits = target.replaceAll("[^0-9+*#\\-]", "");
             if (digits.isEmpty()) {
-                return Result.fail("未能提取有效电话号码，请提供具体号码。");
+                return Result.fail("未在通讯录中找到「" + target + "」的号码，请直接报手机号或在设置页授予通讯录权限。");
             }
             var intent = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(digits)))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(intent);
-            return Result.ok("已为你打开拨号盘并填好号码 " + digits + "。");
+            return Result.ok("已为你打开拨号盘并填好号码 " + displayTarget + "。");
         }
         if ("sms".equals(kind)) {
             String body = params.optString("body", "").trim();
-            String digits = target.replaceAll("[^0-9+*#\\-]", "");
             Uri uri = Uri.parse("smsto:" + Uri.encode(digits.isEmpty() ? target : digits));
             var intent = new Intent(Intent.ACTION_SENDTO, uri)
                     .putExtra("sms_body", body)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(intent);
-            return Result.ok("已打开短信页面并填好草稿给 " + target + "。");
+            return Result.ok("已打开短信页面并填好草稿给 " + displayTarget + "。");
         }
         return Result.fail("不支持的通信动作：" + kind);
+    }
+
+    private static Result controlMedia(Context ctx, JSONObject params) {
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return Result.fail("无法访问系统媒体音频服务。");
+        String op = params.optString("op", "").trim().toLowerCase(Locale.ROOT);
+        int keyCode = switch (op) {
+            case "play_pause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+            case "play" -> KeyEvent.KEYCODE_MEDIA_PLAY;
+            case "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE;
+            case "next" -> KeyEvent.KEYCODE_MEDIA_NEXT;
+            case "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+            case "stop" -> KeyEvent.KEYCODE_MEDIA_STOP;
+            default -> -1;
+        };
+        if (keyCode < 0) return Result.fail("不支持的媒体操作：" + op);
+        long now = android.os.SystemClock.uptimeMillis();
+        am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
+        am.dispatchMediaKeyEvent(new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, keyCode, 0));
+        String msg = switch (op) {
+            case "play_pause" -> "已切换媒体播放/暂停。";
+            case "play" -> "已继续播放媒体。";
+            case "pause" -> "已暂停媒体播放。";
+            case "next" -> "已切到下一首。";
+            case "previous" -> "已切回上一首。";
+            case "stop" -> "已停止媒体播放。";
+            default -> "已执行媒体控制。";
+        };
+        return Result.ok(msg);
+    }
+
+    private static Result readDeviceStatus(Context ctx) throws Exception {
+        Intent batteryIntent = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        int level = batteryIntent != null ? batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) : -1;
+        int scale = batteryIntent != null ? batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100) : 100;
+        int batteryPct = (level >= 0 && scale > 0) ? Math.round((level * 100f) / scale) : -1;
+        int status = batteryIntent != null ? batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1) : -1;
+        boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL;
+
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        int mediaPct = -1;
+        boolean musicPlaying = false;
+        if (am != null) {
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max > 0) mediaPct = Math.round((am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f) / max);
+            musicPlaying = am.isMusicActive();
+        }
+
+        String networkType = "未联网";
+        ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null) {
+            Network activeNet = cm.getActiveNetwork();
+            NetworkCapabilities caps = activeNet != null ? cm.getNetworkCapabilities(activeNet) : null;
+            if (caps != null) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) networkType = "Wi-Fi";
+                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) networkType = "移动数据";
+                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) networkType = "VPN";
+                else networkType = "已联网";
+            }
+        }
+
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        boolean dndOn = nm != null && nm.getCurrentInterruptionFilter() != NotificationManager.INTERRUPTION_FILTER_ALL;
+
+        var details = new JSONObject()
+                .put("battery_pct", batteryPct)
+                .put("charging", charging)
+                .put("media_volume_pct", mediaPct)
+                .put("network", networkType)
+                .put("dnd", dndOn)
+                .put("music_playing", musicPlaying);
+
+        var sb = new StringBuilder();
+        if (batteryPct >= 0) {
+            sb.append("电量 ").append(batteryPct).append("%").append(charging ? "（充电中）" : "");
+        }
+        sb.append("，网络：").append(networkType);
+        if (mediaPct >= 0) sb.append("，媒体音量 ").append(mediaPct).append("%");
+        sb.append("，勿扰：").append(dndOn ? "开启" : "关闭");
+        if (musicPlaying) sb.append("，正在播放音频");
+        sb.append("。");
+        return new Result(true, sb.toString(), details);
+    }
+
+    private static Result findContact(Context ctx, JSONObject params) throws Exception {
+        String query = params.optString("query", "").trim();
+        if (query.isEmpty()) return Result.fail("请提供联系人姓名。");
+        if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return Result.fail("尚未授予 BotHeart 通讯录权限，请在「连接设置 → 通讯录模糊找人」中授权后再试。");
+        }
+        String[] projection = new String[]{
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+        };
+        String selection = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?";
+        String[] args = new String[]{"%" + query + "%"};
+        var matches = new JSONArray();
+        var summary = new StringBuilder();
+        try (Cursor c = ctx.getContentResolver().query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection, selection, args,
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC")) {
+            if (c != null) {
+                while (c.moveToNext() && matches.length() < 5) {
+                    String name = c.getString(0);
+                    String num = c.getString(1);
+                    if (name == null || num == null) continue;
+                    String cleanNum = num.replaceAll("\\s+", "");
+                    matches.put(new JSONObject().put("name", name).put("number", cleanNum));
+                    if (summary.length() > 0) summary.append("；");
+                    summary.append(name).append("：").append(cleanNum);
+                }
+            }
+        }
+        if (matches.length() == 0) {
+            return Result.fail("通讯录中未找到包含「" + query + "」的联系人。");
+        }
+        var details = new JSONObject()
+                .put("count", matches.length())
+                .put("contacts_json", matches.toString());
+        return new Result(true, "找到联系人：" + summary + "。", details);
+    }
+
+    private static String resolveSingleContactNumber(Context ctx, String query) {
+        if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null;
+        }
+        try (Cursor c = ctx.getContentResolver().query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                new String[]{ContactsContract.CommonDataKinds.Phone.NUMBER},
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                new String[]{"%" + query + "%"},
+                null)) {
+            if (c != null && c.moveToFirst()) {
+                String raw = c.getString(0);
+                return raw == null ? null : raw.replaceAll("[^0-9+*#\\-]", "");
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static Result runScene(Context ctx, JSONObject params) throws Exception {
+        String scene = params.optString("scene", "").trim().toLowerCase(Locale.ROOT);
+        var done = new ArrayList<String>();
+        var store = new FocusStore(ctx);
+        switch (scene) {
+            case "sleep" -> {
+                Result vol = controlVolume(ctx, AudioManager.STREAM_MUSIC, "媒体音量", "set", new JSONObject().put("value", 15));
+                if (vol.ok()) done.add("媒体音量调至 15%");
+                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null && nm.isNotificationPolicyAccessGranted()) {
+                    nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY);
+                    done.add("已开勿扰");
+                }
+                if (params.has("alarm_hour")) {
+                    Result alarm = setAlarm(ctx, new JSONObject()
+                            .put("hour", params.optInt("alarm_hour"))
+                            .put("minute", params.optInt("alarm_minute", 0))
+                            .put("message", "起床")
+                            .put("skip_ui", true));
+                    if (alarm.ok()) done.add(alarm.message());
+                }
+                BedtimePresenceReporter.reportSleepNow(ctx, store.bedtimeStart(), store.bedtimeEnd(), null);
+                done.add("已同步入睡状态");
+                return Result.ok("睡前场景已完成：" + String.join("，", done) + "。晚安。");
+            }
+            case "morning" -> {
+                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null && nm.isNotificationPolicyAccessGranted()) {
+                    nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL);
+                    done.add("已关闭勿扰");
+                }
+                Result vol = controlVolume(ctx, AudioManager.STREAM_MUSIC, "媒体音量", "set", new JSONObject().put("value", 45));
+                if (vol.ok()) done.add("媒体音量恢复 45%");
+                BedtimePresenceReporter.reportManualWake(ctx, store.bedtimeStart(), store.bedtimeEnd(), null);
+                Result st = readDeviceStatus(ctx);
+                if (st.ok()) done.add(st.message());
+                return Result.ok("早安场景已完成：" + String.join("，", done));
+            }
+            case "commute" -> {
+                Result vol = controlVolume(ctx, AudioManager.STREAM_MUSIC, "媒体音量", "set", new JSONObject().put("value", 55));
+                if (vol.ok()) done.add("媒体音量调至 55%");
+                String dest = params.optString("destination", "").trim();
+                if (!dest.isEmpty()) {
+                    Result nav = navigate(ctx, new JSONObject().put("destination", dest).put("mode", "driving"));
+                    if (nav.ok()) done.add(nav.message());
+                }
+                Result st = readDeviceStatus(ctx);
+                if (st.ok()) done.add(st.message());
+                return Result.ok("出门场景已完成：" + String.join("，", done));
+            }
+            default -> {
+                return Result.fail("不支持的组合场景：" + scene);
+            }
+        }
     }
 
     private static Result addCalendarEvent(Context ctx, JSONObject params) {

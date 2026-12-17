@@ -37,6 +37,8 @@ _PHONE_CONTROL_TARGETS = frozenset({
 _PHONE_CONTROL_ACTIONS = frozenset({"on", "off", "toggle", "set", "up", "down", "open"})
 _NAVIGATE_MODES = frozenset({"driving", "walking", "transit", "riding"})
 _COMMUNICATE_KINDS = frozenset({"dial", "sms"})
+_MEDIA_OPS = frozenset({"play_pause", "play", "pause", "next", "previous", "stop"})
+_SCENE_NAMES = frozenset({"sleep", "morning", "commute"})
 _UI_ACT_OPS = frozenset({"click_text", "click_id", "input_text", "scroll_down", "scroll_up", "back", "home"})
 _HIGH_RISK_UI_KEYWORDS = (
     "支付", "付款", "转账", "确认支付", "立即支付", "发红包", "下单", "提交订单", "立即购买",
@@ -57,6 +59,10 @@ PHONE_TOOL_TO_ACTION: dict[str, str] = {
     "phone_reply_notification": "reply_notification",
     "phone_ui_inspect": "ui_inspect",
     "phone_ui_act": "ui_act",
+    "phone_media_control": "media_control",
+    "phone_device_status": "device_status",
+    "phone_find_contact": "find_contact",
+    "phone_run_scene": "run_scene",
 }
 PHONE_TOOL_NAMES = frozenset(PHONE_TOOL_TO_ACTION)
 
@@ -268,6 +274,67 @@ PHONE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_media_control",
+            "description": "控制主人手机当前正在播放的音乐/视频媒体：播放/暂停、下一首、上一首、停止。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": sorted(_MEDIA_OPS),
+                        "description": "媒体操作：play_pause / play / pause / next / previous / stop",
+                    },
+                },
+                "required": ["op"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_device_status",
+            "description": "查询主人手机当前状态：电量百分比与是否充电、网络类型、音量、勿扰状态、是否正在播放音乐。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_find_contact",
+            "description": "按姓名模糊查找主人手机通讯录中的联系人号码（需主人已授通讯录权限，仅返回前几条匹配，用于拨号/短信前核对）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "联系人姓名关键词，如「妈妈」「张三」"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_run_scene",
+            "description": "一键执行组合手机场景：sleep（我要睡了：降音量+开勿扰+可选设明早闹钟+同步入睡状态）、morning（早安起床：关勿扰+恢复音量+报电量）、commute（我出门了：调音量+可选拉起导航+报电量）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scene": {
+                        "type": "string",
+                        "enum": sorted(_SCENE_NAMES),
+                        "description": "场景名：sleep / morning / commute",
+                    },
+                    "alarm_hour": {"type": "integer", "minimum": 0, "maximum": 23, "description": "可选：sleep 场景顺便设的明早闹钟小时"},
+                    "alarm_minute": {"type": "integer", "minimum": 0, "maximum": 59, "description": "可选：sleep 场景顺便设的明早闹钟分钟"},
+                    "destination": {"type": "string", "description": "可选：commute 场景顺便拉起导航的目的地"},
+                },
+                "required": ["scene"],
+            },
+        },
+    },
 ]
 
 
@@ -449,6 +516,43 @@ def validate_phone_action(action_type: str, params: dict[str, Any]) -> tuple[dic
             is_high_risk,
             summary_map[op],
         )
+
+    if action_type == "media_control":
+        op = _clean_text(params.get("op", ""), 20).lower()
+        if op not in _MEDIA_OPS:
+            raise ValueError(f"不支持的媒体操作：{op}")
+        labels = {
+            "play_pause": "切换播放/暂停",
+            "play": "继续播放媒体",
+            "pause": "暂停媒体播放",
+            "next": "切换下一首",
+            "previous": "切换上一首",
+            "stop": "停止媒体播放",
+        }
+        return {"op": op}, False, labels[op]
+
+    if action_type == "device_status":
+        return {}, False, "查询手机电量与系统状态"
+
+    if action_type == "find_contact":
+        query = _clean_text(params.get("query", ""), 40)
+        if not query:
+            raise ValueError("query 不能为空")
+        return {"query": query}, False, f"查找联系人「{query}」"
+
+    if action_type == "run_scene":
+        scene = _clean_text(params.get("scene", ""), 20).lower()
+        if scene not in _SCENE_NAMES:
+            raise ValueError(f"不支持的组合场景：{scene}")
+        norm: dict[str, Any] = {"scene": scene}
+        if params.get("alarm_hour") is not None:
+            norm["alarm_hour"] = _require_int(params.get("alarm_hour"), "alarm_hour", 0, 23)
+            norm["alarm_minute"] = _require_int(params.get("alarm_minute", 0), "alarm_minute", 0, 59)
+        dest = _clean_text(params.get("destination", ""), 160)
+        if dest:
+            norm["destination"] = dest
+        scene_labels = {"sleep": "执行睡前场景", "morning": "执行早安场景", "commute": "执行出门场景"}
+        return norm, False, scene_labels[scene]
 
     raise ValueError(f"不支持的手机动作类型：{action_type}")
 

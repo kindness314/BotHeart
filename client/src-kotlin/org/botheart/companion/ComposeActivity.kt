@@ -146,6 +146,10 @@ class ComposeActivity : ComponentActivity() {
         readPermissions()
         window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
     }
+    private val contactsPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        attachmentNotice(if (granted) "已授权通讯录模糊找人。" else "未授予通讯录权限，仍可直接报号码拨号。")
+        readPermissions()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -541,6 +545,7 @@ class ComposeActivity : ComponentActivity() {
             wakeWordSensitivity = WakeWordService.getSensitivity(this),
             notificationListenerGranted = HeartNotificationListener.isPermissionGranted(this),
             accessibilityConnected = HeartAccessibilityService.isConnected(),
+            contactsGranted = checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED,
         )
         applyRecentsVisibility()
     }
@@ -601,6 +606,14 @@ class ComposeActivity : ComponentActivity() {
 
     private fun openAccessibilitySettings() {
         HeartAccessibilityService.openSettings(this)
+    }
+
+    private fun requestContactsPermission() {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+            attachmentNotice("通讯录权限已开启。")
+            return
+        }
+        contactsPermission.launch(Manifest.permission.READ_CONTACTS)
     }
 
     private fun toggleKeepAlive(enable: Boolean) {
@@ -815,6 +828,7 @@ class ComposeActivity : ComponentActivity() {
                                             cycleWakeWordSensitivity = ::cycleWakeWordSensitivity,
                                             openNotificationListenerSettings = ::openNotificationListenerSettings,
                                             openAccessibilitySettings = ::openAccessibilitySettings,
+                                            requestContactsPermission = ::requestContactsPermission,
                                             revoke = { confirmation = DestructiveAction.Revoke },
                                             endCheck = { confirmation = DestructiveAction.EndCheck },
                                             goToChat = { navigate(Destination.Chat) },

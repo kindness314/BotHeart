@@ -38,6 +38,7 @@ public final class AssistantOverlayView extends FrameLayout {
     public interface HostCallbacks {
         void onDismissRequested();
         default void onRequestOpenChat() {}
+        default void onRequestCameraSnap() {}
     }
 
     private static final int COLOR_SCRIM = Color.argb(148, 8, 10, 16);
@@ -66,6 +67,7 @@ public final class AssistantOverlayView extends FrameLayout {
     private final TextView autoContinueBtn;
     private final TextView muteBtn;
     private final TextView screenChip;
+    private final TextView photoChip;
     private final TextView userTranscriptView;
     private final TextView actionBadgeView;
     private final TextView replyView;
@@ -81,6 +83,7 @@ public final class AssistantOverlayView extends FrameLayout {
     private ChatConnection connection;
     private ScreenContextExtractor.ExtractedScreen capturedScreen;
     private byte[] capturedScreenshotJpeg;
+    private byte[] capturedPhotoJpeg;
     private boolean includeScreen = false;
     private boolean autoContinue;
     private boolean sessionVisible = false;
@@ -204,6 +207,19 @@ public final class AssistantOverlayView extends FrameLayout {
         });
         sheet.addView(screenChip, lpWrap(0, 0, 0, dp(10)));
 
+        // P2 实拍照片附带条（拍完照后自动亮起，点此可移除）
+        photoChip = new TextView(context);
+        photoChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        photoChip.setPadding(dp(12), dp(7), dp(12), dp(7));
+        photoChip.setTextColor(COLOR_ACCENT);
+        photoChip.setBackground(roundRect(COLOR_ACCENT_SOFT, dp(14), dp(14), dp(14), dp(14), COLOR_ACCENT));
+        photoChip.setVisibility(GONE);
+        photoChip.setOnClickListener(v -> {
+            capturedPhotoJpeg = null;
+            photoChip.setVisibility(GONE);
+        });
+        sheet.addView(photoChip, lpWrap(0, 0, 0, dp(10)));
+
         // 用户实时转写气泡
         userTranscriptView = new TextView(context);
         userTranscriptView.setTextColor(Color.rgb(224, 229, 240));
@@ -279,6 +295,12 @@ public final class AssistantOverlayView extends FrameLayout {
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
         sheet.addView(bottomBar, lpMatchWrap(0, dp(2), 0, 0));
+
+        var snapBtn = makePillButton(context, "拍图", COLOR_SURFACE, COLOR_TEXT_PRIMARY);
+        snapBtn.setMinHeight(dp(44));
+        snapBtn.setGravity(Gravity.CENTER);
+        snapBtn.setOnClickListener(v -> triggerCameraSnap());
+        bottomBar.addView(snapBtn, lpWrap(0, 0, dp(8), 0));
 
         inputField = new EditText(context);
         inputField.setHint("说点什么，或让我定闹钟/开应用…");
@@ -411,6 +433,22 @@ public final class AssistantOverlayView extends FrameLayout {
         });
     }
 
+    public void setCapturedPhoto(byte[] jpegBytes) {
+        main.post(() -> {
+            this.capturedPhotoJpeg = jpegBytes;
+            if (jpegBytes != null && jpegBytes.length > 0) {
+                photoChip.setText("✓ 已附带实拍照片（" + Math.max(1, jpegBytes.length / 1024) + " KB）· 点此移除");
+                photoChip.setVisibility(VISIBLE);
+                statusView.setText("照片已就绪，直接说话问「心」吧");
+                if (sessionVisible && !busy && !voice.isListening()) {
+                    voice.startListening();
+                }
+            } else {
+                photoChip.setVisibility(GONE);
+            }
+        });
+    }
+
     public void onSessionHidden() {
         sessionVisible = false;
         cancelActiveRequest();
@@ -419,6 +457,8 @@ public final class AssistantOverlayView extends FrameLayout {
         resolveConfirm(false);
         capturedScreen = null;
         capturedScreenshotJpeg = null;
+        capturedPhotoJpeg = null;
+        photoChip.setVisibility(GONE);
         includeScreen = false;
         refreshScreenChip();
         WakeWordService.setMicYielded(false);
@@ -499,13 +539,22 @@ public final class AssistantOverlayView extends FrameLayout {
             refreshScreenChip();
         }
         final String screenText = (attachScreen && capturedScreen != null) ? capturedScreen.text() : "";
-        final byte[] screenshotBytes = attachScreen ? capturedScreenshotJpeg : null;
+        final byte[] photoBytes = capturedPhotoJpeg;
+        final byte[] screenshotBytes = photoBytes != null ? photoBytes : (attachScreen ? capturedScreenshotJpeg : null);
+        final String imageUploadName = photoBytes != null
+                ? ("camera-" + System.currentTimeMillis() + ".jpg")
+                : ("screen-" + System.currentTimeMillis() + ".jpg");
+        if (photoBytes != null) {
+            capturedPhotoJpeg = null;
+            photoChip.setVisibility(GONE);
+        }
 
         busy = true;
         actionBadgeView.setVisibility(GONE);
         confirmCard.setVisibility(GONE);
         voice.resetStreamingSpeech();
-        statusView.setText(screenshotBytes != null ? "正在看屏幕并思考…" : "心正在思考…");
+        statusView.setText(photoBytes != null ? "正在看照片并思考…"
+                : screenshotBytes != null ? "正在看屏幕并思考…" : "心正在思考…");
         replyView.setText("…");
         micBtn.setText("停止");
 
@@ -525,7 +574,7 @@ public final class AssistantOverlayView extends FrameLayout {
                 }
                 if (screenshotBytes != null && screenshotBytes.length > 0 && !cancelFlag.get()) {
                     var uploadBody = new JSONObject()
-                            .put("name", "screen-" + System.currentTimeMillis() + ".jpg")
+                            .put("name", imageUploadName)
                             .put("mime", "image/jpeg")
                             .put("data", Base64.encodeToString(screenshotBytes, Base64.NO_WRAP));
                     JSONObject uploaded = activeConnection.call("POST", "attachments", uploadBody);
@@ -677,6 +726,12 @@ public final class AssistantOverlayView extends FrameLayout {
                 waveBars[i].setLayoutParams(lp);
             }
         }
+    }
+
+    private void triggerCameraSnap() {
+        voice.stopListening();
+        voice.stopSpeaking();
+        host.onRequestCameraSnap();
     }
 
     private void toggleMute() {

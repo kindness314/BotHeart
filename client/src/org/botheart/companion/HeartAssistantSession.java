@@ -28,6 +28,15 @@ public final class HeartAssistantSession extends VoiceInteractionSession {
             public void onDismissRequested() {
                 hide();
             }
+
+            @Override
+            public void onRequestCameraSnap() {
+                hide();
+                var snap = new android.content.Intent(getContext(), HeartAssistantActivity.class)
+                        .putExtra(HeartAssistantActivity.EXTRA_SNAP_CAMERA, true)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                getContext().startActivity(snap);
+            }
         });
         return overlayView;
     }

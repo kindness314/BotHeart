@@ -55,6 +55,7 @@ internal data class CompanionPermissions(
     val wakeWordSensitivity: String = WakeWordService.SENSITIVITY_HIGH,
     val notificationListenerGranted: Boolean = false,
     val accessibilityConnected: Boolean = false,
+    val contactsGranted: Boolean = false,
 )
 
 @Composable
@@ -75,6 +76,7 @@ internal fun CompanionSettingsPage(
     cycleWakeWordSensitivity: () -> Unit,
     openNotificationListenerSettings: () -> Unit,
     openAccessibilitySettings: () -> Unit,
+    requestContactsPermission: () -> Unit,
     revoke: () -> Unit,
     endCheck: () -> Unit,
     goToChat: () -> Unit,
@@ -197,6 +199,18 @@ internal fun CompanionSettingsPage(
                 symbol = CompanionSymbol.Lock,
                 actionLabel = if (permissions.accessibilityConnected) "管理" else "去开启",
                 action = openAccessibilitySettings,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "通讯录模糊找人（按需）",
+                detail = if (permissions.contactsGranted) {
+                    "已授权 · 支持语音按姓名拨号/发短信草稿（仅按次查本机，仍需点击确认）"
+                } else {
+                    "未授权 · 授权后可直接说「给妈妈打电话」，无需背手机号"
+                },
+                symbol = CompanionSymbol.Chat,
+                actionLabel = if (permissions.contactsGranted) "已授权" else "授权",
+                action = requestContactsPermission,
             )
             HorizontalDivider(color = colors.outlineVariant)
             SettingsRow(

@@ -62,6 +62,19 @@ def test_validate_phone_actions_allowlist_and_bounds():
     _, confirm_send, _ = validate_phone_action("ui_act", {"op": "click_text", "target": "发送"})
     assert confirm_send is True
 
+    # P1 media, status, contact lookup, and combined scenes
+    params, confirm, _ = validate_phone_action("media_control", {"op": "next"})
+    assert confirm is False and params == {"op": "next"}
+
+    params, confirm, _ = validate_phone_action("device_status", {})
+    assert confirm is False and params == {}
+
+    params, confirm, _ = validate_phone_action("find_contact", {"query": "妈妈"})
+    assert confirm is False and params == {"query": "妈妈"}
+
+    params, confirm, _ = validate_phone_action("run_scene", {"scene": "sleep", "alarm_hour": 7, "alarm_minute": 30})
+    assert confirm is False and params == {"scene": "sleep", "alarm_hour": 7, "alarm_minute": 30}
+
     with pytest.raises(ValueError):
         validate_phone_action("set_alarm", {"hour": 25, "minute": 0})
     with pytest.raises(ValueError):
