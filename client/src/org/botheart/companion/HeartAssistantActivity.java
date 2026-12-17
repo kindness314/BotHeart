@@ -29,13 +29,27 @@ public final class HeartAssistantActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0);
+        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0);
         setShowWhenLocked(true);
         setTurnScreenOn(true);
         var w = getWindow();
         if (w != null) {
+            w.setDecorFitsSystemWindows(false);
+            w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                    | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             w.setStatusBarColor(Color.TRANSPARENT);
             w.setNavigationBarColor(Color.TRANSPARENT);
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            WindowManager.LayoutParams attrs = w.getAttributes();
+            attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            WindowManager wm = getWindowManager();
+            if (wm != null && wm.isCrossWindowBlurEnabled()) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+                attrs.setBlurBehindRadius(24);
+            }
+            w.setAttributes(attrs);
         }
         overlayView = new AssistantOverlayView(this, new AssistantOverlayView.HostCallbacks() {
             @Override

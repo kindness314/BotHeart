@@ -164,7 +164,7 @@ public final class AssistantVoiceController {
                     @Override
                     public void onReady() {
                         if (destroyed || !listening) return;
-                        listener.onListeningStateChanged(true, "正在聆听… 直接说话就好");
+                        listener.onListeningStateChanged(true, "聆听中…");
                     }
 
                     @Override

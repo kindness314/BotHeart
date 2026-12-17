@@ -19,3 +19,5 @@
 -keep class org.botheart.companion.AssistantStatusHelper { *; }
 -keep class org.botheart.companion.AsrTextNormalizer { *; }
 -keep class org.botheart.companion.LocalFastCommandRouter { *; }
+-keep class org.botheart.companion.AssistantIcons { *; }
+-keep class org.botheart.companion.VoiceAuraView { *; }
