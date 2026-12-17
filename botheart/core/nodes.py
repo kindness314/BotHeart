@@ -36,6 +36,7 @@ _ALLOWED_NODE_RESP_HEADERS = frozenset({"content-type", "cache-control", "etag"}
 
 _MAX_CONCURRENCY = 8
 _MAX_CONTROL_BYTES = 64 * 1024
+_MAX_JSON_RESPONSE_BYTES = 1 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_TIMEOUT_S = 30.0
 _HOP_BY_HOP = frozenset({
@@ -251,7 +252,8 @@ class _ReverseWsSession:
         self.service_statuses: dict[str, str] = {sid: "unknown" for sid in declared_services}
         self._pending: dict[str, tuple[asyncio.Future[NodeHttpResponse], RouteSemantics, str]] = {}
         self._send_lock = asyncio.Lock()
-        self._slot_sem = asyncio.Semaphore(self.max_concurrency)
+        self._slot_cond = asyncio.Condition()
+        self._active_slots = 0
         self._slot_waiters = 0
         self._closed = False
 
@@ -283,34 +285,58 @@ class _ReverseWsSession:
         if self._closed:
             raise NodeCallError("NODE_OFFLINE", f"节点 {self.node_id} 反向隧道未连接")
 
+        loop = asyncio.get_running_loop()
+        total_budget_s = max(0.5, min(float(_MAX_TIMEOUT_S), float(timeout_s)))
+        deadline = loop.time() + total_budget_s
+
         acquired = False
-        if not self._slot_sem.locked():
-            await self._slot_sem.acquire()
-            acquired = True
-        elif route.semantics == "read_only" and self._slot_waiters < self.max_concurrency * 2:
-            self._slot_waiters += 1
-            try:
-                wait_budget = min(1.5, max(0.2, float(timeout_s) * 0.3))
-                await asyncio.wait_for(self._slot_sem.acquire(), timeout=wait_budget)
+        async with self._slot_cond:
+            if self._closed:
+                raise NodeCallError("NODE_OFFLINE", f"节点 {self.node_id} 反向隧道未连接")
+            if self._active_slots < self.max_concurrency:
+                self._active_slots += 1
                 acquired = True
-            except asyncio.TimeoutError:
-                raise NodeCallError("OVERLOADED", f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）") from None
-            finally:
-                self._slot_waiters -= 1
-        else:
-            raise NodeCallError("OVERLOADED", f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）")
+            elif route.semantics == "read_only" and self._slot_waiters < self.max_concurrency * 2:
+                self._slot_waiters += 1
+                try:
+                    wait_budget = min(1.5, max(0.2, total_budget_s * 0.3))
+                    wait_deadline = min(deadline, loop.time() + wait_budget)
+                    while not self._closed and self._active_slots >= self.max_concurrency:
+                        rem_wait = wait_deadline - loop.time()
+                        if rem_wait <= 0:
+                            raise NodeCallError(
+                                "OVERLOADED",
+                                f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）",
+                            )
+                        try:
+                            await asyncio.wait_for(self._slot_cond.wait(), timeout=rem_wait)
+                        except asyncio.TimeoutError:
+                            raise NodeCallError(
+                                "OVERLOADED",
+                                f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）",
+                            ) from None
+                    if self._closed:
+                        raise NodeCallError("NODE_OFFLINE", f"节点 {self.node_id} 反向隧道未连接")
+                    self._active_slots += 1
+                    acquired = True
+                finally:
+                    self._slot_waiters -= 1
+            else:
+                raise NodeCallError("OVERLOADED", f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）")
 
         req_id = ""
         dispatched = False
         try:
             if self._closed:
                 raise NodeCallError("NODE_OFFLINE", f"节点 {self.node_id} 反向隧道未连接")
+            remaining_s = deadline - loop.time()
+            if remaining_s <= 0.05:
+                raise NodeCallError("UPSTREAM_TIMEOUT", f"节点 {self.node_id} 排队后已超出请求截止时间")
             req_id = "req-" + uuid.uuid4().hex[:12]
-            loop = asyncio.get_running_loop()
             fut: asyncio.Future[NodeHttpResponse] = loop.create_future()
             self._pending[req_id] = (fut, route.semantics, route.id)
 
-            timeout_ms = max(500, min(int(_MAX_TIMEOUT_S * 1000), int(timeout_s * 1000)))
+            timeout_ms = max(500, min(int(_MAX_TIMEOUT_S * 1000), int(remaining_s * 1000)))
             msg = {
                 "v": 1,
                 "type": "http_request",
@@ -327,7 +353,8 @@ class _ReverseWsSession:
 
             dispatched = True
             await self.send_json(msg)
-            return await asyncio.wait_for(fut, timeout=timeout_ms / 1000.0 + 0.5)
+            exec_wait = max(0.1, deadline - loop.time()) + 0.5
+            return await asyncio.wait_for(fut, timeout=exec_wait)
         except asyncio.TimeoutError:
             if req_id:
                 with contextlib.suppress(Exception):
@@ -353,7 +380,9 @@ class _ReverseWsSession:
             if req_id:
                 self._pending.pop(req_id, None)
             if acquired:
-                self._slot_sem.release()
+                async with self._slot_cond:
+                    self._active_slots = max(0, self._active_slots - 1)
+                    self._slot_cond.notify(1)
 
     def handle_incoming(self, data: dict[str, Any]) -> None:
         mtype = str(data.get("type") or "")
@@ -407,6 +436,10 @@ class _ReverseWsSession:
                 sv = str(v)
                 if lk in _ALLOWED_NODE_RESP_HEADERS and "\r" not in sv and "\n" not in sv:
                     clean_hdrs[lk] = sv[:1024]
+            ctype = clean_hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+            if (ctype == "application/json" or ctype.endswith("+json")) and len(raw_body) > _MAX_JSON_RESPONSE_BYTES:
+                fut.set_exception(NodeCallError("RESPONSE_TOO_LARGE", "节点 JSON 响应超过 1 MiB 上限"))
+                return
             fut.set_result(
                 NodeHttpResponse(
                     status=status_int,
@@ -425,7 +458,9 @@ class _ReverseWsSession:
     async def close(self, reason: str = "closed") -> None:
         if self._closed:
             return
-        self._closed = True
+        async with self._slot_cond:
+            self._closed = True
+            self._slot_cond.notify_all()
         for req_id, (fut, semantics, _) in list(self._pending.items()):
             if not fut.done():
                 if semantics == "non_idempotent":
@@ -696,8 +731,9 @@ class NodeHub:
         agent_version: str,
         services_raw: list[dict[str, Any]],
         token: str | None = None,
+        welcome_limits: dict[str, Any] | None = None,
     ) -> _ReverseWsSession:
-        """接管新 WS 会话：复验节点与令牌未在握手窗口内被删/轮换，递增 generation 并驱逐旧会话（R6-06）。"""
+        """接管新 WS 会话：复验节点与令牌未在握手窗口内被删/轮换，先完成 welcome 握手再对外发布会话（N-01）。"""
         lock = self._session_locks.setdefault(rec.node_id, asyncio.Lock())
         async with lock:
             current = self._nodes.get(rec.node_id)
@@ -736,6 +772,14 @@ class NodeHub:
                 agent_version=agent_version,
                 declared_services=declared,
             )
+            if welcome_limits is not None:
+                await sess.send_json({
+                    "v": 1,
+                    "type": "welcome",
+                    "session_id": sess.session_id,
+                    "generation": sess.generation,
+                    "limits": welcome_limits,
+                })
             self._sessions[rec.node_id] = sess
             if old is not None:
                 await old.close("replaced_by_new_generation")

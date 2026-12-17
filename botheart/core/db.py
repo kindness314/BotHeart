@@ -500,6 +500,7 @@ class DB:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._conn: aiosqlite.Connection | None = None
+        self._read_conn: aiosqlite.Connection | None = None
         self._tx_conn: aiosqlite.Connection | None = None
         self._tx_owner: asyncio.Task[Any] | None = None
         self._tx_lock = asyncio.Lock()
@@ -509,31 +510,44 @@ class DB:
         if self.in_transaction:
             raise RuntimeError('Cannot initialize SQLite from inside a transaction')
         async with self._tx_lock:
-            await self._close_connections()
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-            conn = await aiosqlite.connect(self.path)
-            try:
-                conn.row_factory = aiosqlite.Row
-                current = await _schema_version(conn)
-                await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
-                await _enable_wal(conn)
-                await conn.execute('PRAGMA synchronous=NORMAL')
-                await conn.execute('PRAGMA temp_store=MEMORY')
-                await conn.execute('PRAGMA cache_size=-16000')
-                await self._run_migrations(conn, current)
-                async with _immediate_transaction(conn):
-                    await self._ensure_usage_report_requests(conn)
-                    await self._ensure_self_evolution(conn)
-                await self._attach_reading_corpus(conn)
-            except BaseException:
-                await conn.close()
-                raise
-            self._conn = conn
-            if os.name != 'nt' and self.path and self.path != ':memory:':
+            async with self._write_lock:
+                await self._close_connections()
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+                conn = await aiosqlite.connect(self.path)
+                read_conn: aiosqlite.Connection | None = None
                 try:
-                    os.chmod(self.path, 0o600)
-                except OSError:
-                    pass
+                    conn.row_factory = aiosqlite.Row
+                    current = await _schema_version(conn)
+                    await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
+                    await _enable_wal(conn)
+                    await conn.execute('PRAGMA synchronous=NORMAL')
+                    await conn.execute('PRAGMA temp_store=MEMORY')
+                    await conn.execute('PRAGMA cache_size=-16000')
+                    await self._run_migrations(conn, current)
+                    async with _immediate_transaction(conn):
+                        await self._ensure_usage_report_requests(conn)
+                        await self._ensure_self_evolution(conn)
+                    await self._attach_reading_corpus(conn)
+                    if self.path and self.path != ':memory:':
+                        read_conn = await aiosqlite.connect(self.path)
+                        read_conn.row_factory = aiosqlite.Row
+                        await read_conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
+                        await read_conn.execute('PRAGMA query_only=ON')
+                        await read_conn.execute('PRAGMA temp_store=MEMORY')
+                        await read_conn.execute('PRAGMA cache_size=-16000')
+                        await self._attach_reading_corpus(read_conn)
+                except BaseException:
+                    if read_conn is not None:
+                        await _finish_sqlite_operation(read_conn.close())
+                    await _finish_sqlite_operation(conn.close())
+                    raise
+                self._conn = conn
+                self._read_conn = read_conn
+                if os.name != 'nt' and self.path and self.path != ':memory:':
+                    try:
+                        os.chmod(self.path, 0o600)
+                    except OSError:
+                        pass
         log.info('数据库就绪: %s', self.path)
 
     async def _attach_reading_corpus(self, conn: aiosqlite.Connection) -> None:
@@ -904,13 +918,18 @@ class DB:
 
     async def _close_connections(self) -> None:
         tx, self._tx_conn = self._tx_conn, None
+        read_conn, self._read_conn = self._read_conn, None
         conn, self._conn = self._conn, None
         try:
             if tx is not None:
                 await _finish_sqlite_operation(tx.close())
         finally:
-            if conn is not None:
-                await _finish_sqlite_operation(conn.close())
+            try:
+                if read_conn is not None:
+                    await _finish_sqlite_operation(read_conn.close())
+            finally:
+                if conn is not None:
+                    await _finish_sqlite_operation(conn.close())
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -1008,7 +1027,7 @@ class DB:
                 except BaseException:
                     if conn.in_transaction:
                         self._tx_conn = None
-                        await conn.close()
+                        await _finish_sqlite_operation(conn.close())
                     raise
 
     @property
@@ -1032,14 +1051,13 @@ class DB:
                 try:
                     return await op(self.conn, True)
                 except sqlite3.OperationalError as exc:
-                    if self.conn.in_transaction:
-                        await _finish_sqlite_operation(self.conn.rollback())
+                    # 无论当前是否已观测到 in_transaction，均无条件排队回滚，确保释放写锁前排空 worker 中未提交写入
+                    await _finish_sqlite_operation(self.conn.rollback())
                     if not self._is_locked_error(exc) or attempt >= len(_WRITE_RETRY_DELAYS):
                         raise
                     await asyncio.sleep(_WRITE_RETRY_DELAYS[attempt])
                 except BaseException:
-                    if self.conn.in_transaction:
-                        await _finish_sqlite_operation(self.conn.rollback())
+                    await _finish_sqlite_operation(self.conn.rollback())
                     raise
 
     async def execute_schema(self, script: str) -> None:
@@ -1094,7 +1112,10 @@ class DB:
         await self._run_write(_op)
 
     async def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        conn = self._transaction_connection() or self.conn
+        conn = self._transaction_connection()
+        if conn is None:
+            _ = self.conn
+            conn = self._read_conn or self.conn
         async with conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]

@@ -33,7 +33,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool, ValidationError
 from botheart.web.body_limits import panel_authorized
 
+from botheart.core.approval import invalidate_approvals_for_messages
 from botheart.core.bus import EVENT_PERSONA_CHANGED
+from botheart.web.companion import _unlink_attachment_blobs
 from botheart.core.db import loads_json
 from botheart.agent.growth import GrowthItemNotFound, GrowthRevisionConflict
 from botheart.agent.growth import MAX_PAGE_ITEMS, PAGE_DEFAULT
@@ -3027,6 +3029,14 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 (channel_key, *ids),
             )
             scoped = [row['id'] for row in rows]
+            att_ids: list[str] = []
+            if scoped:
+                s_ph = ",".join("?" for _ in scoped)
+                att_rows = await deps.db.query(
+                    f"SELECT id FROM companion_attachments WHERE message_id IN ({s_ph})",
+                    tuple(scoped),
+                )
+                att_ids = [str(r["id"]) for r in att_rows if r.get("id")]
             deleted_at = time.time()
             await deps.db.execute_many(
                 'INSERT INTO message_trash(id,channel_key,role,sender_id,platform_msg_id,deleted_at,recalled_at,snapshot) '
@@ -3053,6 +3063,12 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                     "DELETE FROM compaction_attempt_sources WHERE channel_key=?",
                     (channel_key,),
                 )
+                # 同步清理压缩尝试指纹，防止删除无关消息后指纹残留却无来源标记导致恢复受阻（P1-LIFE-1）
+                await deps.db.execute(
+                    "DELETE FROM memory_generation_attempts WHERE kind='compaction' AND scope=?",
+                    (channel_key,),
+                )
+                await invalidate_approvals_for_messages(deps.db, channel_key, scoped)
             memory_count = await deps.memory.delete_rows(memory_ids)
             store = deps.experience or ExperienceStore(deps.db)
             experience_ids = await store.forget_messages(scoped) if scoped else []
@@ -3062,6 +3078,11 @@ def create_api_router(deps: WebDeps) -> APIRouter:
                 [(experience_id,) for experience_id in experience_ids],
             )
 
+        if att_ids:
+            try:
+                await asyncio.to_thread(_unlink_attachment_blobs, deps.db, att_ids)
+            except Exception:
+                log.warning('伴侣附件磁盘原件清理失败: %s', channel_key, exc_info=True)
         retired = []
         if deps.growth is not None and experience_ids:
             try:

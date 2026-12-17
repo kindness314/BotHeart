@@ -155,22 +155,16 @@ def register_node_routes(
                     agent_version=str(hello.get("agent_version") or "unknown")[:32],
                     services_raw=services_raw,
                     token=token,
+                    welcome_limits={
+                        "max_concurrency": _MAX_CONCURRENCY,
+                        "max_control_bytes": _MAX_CONTROL_BYTES,
+                        "max_response_bytes": _MAX_RESPONSE_BYTES,
+                        "heartbeat_interval_ms": _HEARTBEAT_INTERVAL_MS,
+                    },
                 )
             except PermissionError:
                 await ws.close(code=1008)
                 return
-            await sess.send_json({
-                "v": 1,
-                "type": "welcome",
-                "session_id": sess.session_id,
-                "generation": sess.generation,
-                "limits": {
-                    "max_concurrency": _MAX_CONCURRENCY,
-                    "max_control_bytes": _MAX_CONTROL_BYTES,
-                    "max_response_bytes": _MAX_RESPONSE_BYTES,
-                    "heartbeat_interval_ms": _HEARTBEAT_INTERVAL_MS,
-                },
-            })
 
             while True:
                 raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=70.0)

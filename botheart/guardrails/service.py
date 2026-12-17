@@ -105,11 +105,28 @@ def _prices(rows: list[dict]) -> list[dict]:
         fx = _decimal(row.get("cny_per_unit", "1" if currency == "CNY" else None), "cny_per_unit")
         if fx <= 0 or (currency == "CNY" and fx != 1):
             raise ValueError("CNY 汇率必须为 1，USD 必须明确配置正汇率")
-        rates = {name: _decimal(row.get(name, "0"), name) for name in ("input_per_million", "output_per_million", "cached_input_per_million")}
         fixed = row.get("per_request")
         fixed = _decimal(fixed, "per_request") if fixed is not None else None
-        if fixed is not None and any(rates.values()):
-            raise ValueError("per_request 固定价不能与 token 计价混用")
+        if fixed is not None:
+            rates = {name: _decimal(row.get(name, "0"), name) for name in ("input_per_million", "output_per_million", "cached_input_per_million")}
+            if any(rates.values()):
+                raise ValueError("per_request 固定价不能与 token 计价混用")
+        else:
+            if operation == "chat":
+                if "input_per_million" not in row or "output_per_million" not in row:
+                    raise ValueError("chat token 计价必须明确填写 input_per_million 与 output_per_million")
+            elif operation == "embed":
+                if "input_per_million" not in row:
+                    raise ValueError("embed token 计价必须明确填写 input_per_million")
+            input_rate = _decimal(row.get("input_per_million", "0"), "input_per_million")
+            output_rate = _decimal(row.get("output_per_million", "0"), "output_per_million")
+            cached_raw = row["cached_input_per_million"] if "cached_input_per_million" in row and row["cached_input_per_million"] is not None else input_rate
+            cached_rate = _decimal(cached_raw, "cached_input_per_million")
+            rates = {
+                "input_per_million": input_rate,
+                "output_per_million": output_rate,
+                "cached_input_per_million": cached_rate,
+            }
         source = row.get("source_url")
         if source is not None and not isinstance(source, str):
             raise ValueError("source_url 必须是字符串")
@@ -146,11 +163,15 @@ class UsageCall:
         self.created_at = _now()
         self.usage: dict | None = None
         self.usage_received = False
+        self.content_emitted = False
         self.reported_cost: Decimal | None = None
         self.reported_basis: str | None = None
         self.cancel_requested = False
         self._cancel_sent = False
         self.incident_id: str | None = None
+
+    def mark_content_emitted(self) -> None:
+        self.content_emitted = True
 
     def record_usage(self, usage: Any) -> None:
         if usage is None:
@@ -421,7 +442,7 @@ class GuardrailService:
         with self._mutex:
             provider = _provider(provider)
             cost_enabled = self._cost_enabled and self._provider_cost_enabled.get(provider, True)
-            if self._storage_failed or (cost_enabled and self._incident is not None):
+            if self._storage_failed or (self._cost_enabled and self._incident is not None):
                 raise GuardrailBlocked("所有对外 API 已暂停，需管理员核实当前事故并人工恢复")
             self.check_model(model)
             matched = next((row for row in self._prices if (row["provider"], row["model"], row["operation"]) == (provider, model, operation)), None)
@@ -454,7 +475,7 @@ class GuardrailService:
 
     def _settle(self, call: UsageCall, status: str) -> None:
         with self._mutex:
-            should_calculate = call.billable and (status == "success" or call.usage_received)
+            should_calculate = call.billable and (status == "success" or call.usage_received or call.content_emitted)
             cost = call.cost() if should_calculate else None
             basis = (call.reported_basis or ("estimated_upper_bound" if call.price and call.price.get("price_kind") == "upper_bound" else "calculated")) if cost is not None else ("not_billable" if not call.billable else "unknown")
             lock_unknown = bool(getattr(settings, "guardrail_lock_on_unknown_usage", False))

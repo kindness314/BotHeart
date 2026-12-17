@@ -160,6 +160,15 @@ class LLMClient:
                                 usage = getattr(chunk, "usage", None)
                                 if usage is not None:
                                     call.record_usage(usage)
+                                choices = getattr(chunk, "choices", None)
+                                if choices:
+                                    delta = getattr(choices[0], "delta", None)
+                                    if delta is not None and (
+                                        getattr(delta, "content", None)
+                                        or getattr(delta, "reasoning_content", None)
+                                        or getattr(delta, "tool_calls", None)
+                                    ):
+                                        call.mark_content_emitted()
                                 yield chunk
                         finally:
                             close = getattr(stream, "close", None)

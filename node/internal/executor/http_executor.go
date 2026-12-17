@@ -21,6 +21,7 @@ import (
 )
 
 const MaxRequestBytes = 4 * 1024 * 1024
+const MaxJSONResponseBytes = 1 * 1024 * 1024
 
 var allowedReqHeaders = map[string]bool{
 	"accept":       true,
@@ -251,6 +252,10 @@ func (e *HttpExecutor) Execute(ctx context.Context, req protocol.HttpRequestMess
 	limit := int64(matched.MaxResponseBytes)
 	if hubMaxRespBytes > 0 && int64(hubMaxRespBytes) < limit {
 		limit = int64(hubMaxRespBytes)
+	}
+	ctype := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
+	if (ctype == "application/json" || strings.HasSuffix(ctype, "+json")) && limit > MaxJSONResponseBytes {
+		limit = MaxJSONResponseBytes
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {

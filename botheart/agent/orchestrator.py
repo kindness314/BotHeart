@@ -45,7 +45,7 @@ from botheart.agent.contact import initialize as initialize_contacts, proactive_
 from botheart.config import settings
 from botheart.usage_requests import usage_request_reply
 from botheart.ysu.study import study_reply
-from botheart.core.approval import approval_args_preview
+from botheart.core.approval import approval_args_preview, invalidate_approvals_for_messages
 from botheart.core.bus import (
     EVENT_ADAPTER_CONNECTED,
     EVENT_ADAPTER_DISCONNECTED,
@@ -2204,11 +2204,19 @@ class AgentOrchestrator:
                     "paired_platform": msg.paired_qq.platform.value,
                     "paired_account": msg.paired_qq.channel_id,
                 }
+            src_msg_ids: list[str] = []
+            for m in msg.burst_messages:
+                if m.id and m.id not in src_msg_ids:
+                    src_msg_ids.append(m.id)
+            if msg.id and msg.id not in src_msg_ids:
+                src_msg_ids.append(msg.id)
             req_kwargs = {
                 "reason": approval_reason,
                 "requester_is_owner": await self.plugins._is_owner(msg),
                 "requester_raw_text": msg.raw_text or "",
             }
+            if src_msg_ids:
+                req_kwargs["source_message_ids"] = src_msg_ids
             if companion_origin is not None:
                 req_kwargs["companion_origin"] = companion_origin
             return await self.approval.request(
@@ -2851,6 +2859,22 @@ class AgentOrchestrator:
             return
         if status != 'approved':
             return
+        source_msg_ids = [
+            str(mid) for mid in (payload.get("source_message_ids") or []) if mid
+        ]
+        if source_msg_ids:
+            s_ph = ",".join("?" for _ in source_msg_ids)
+            s_alive = await self.db.query(
+                f"SELECT id FROM messages WHERE id IN ({s_ph})"
+                " AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
+                tuple(source_msg_ids),
+            )
+            if len(s_alive) != len(source_msg_ids):
+                notice = '主人批准了，但触发该请求的原始消息已撤回或删除，未执行。'
+                await self._log_action(source_key=action_key, name=tool_name, outcome='denied',
+                                       detail=notice, channel_key=channel_key)
+                await finish(notice, blocked=True)
+                return
         companion_origin = payload.get("companion_origin") if isinstance(payload.get("companion_origin"), dict) else None
         if not await self._approval_execution_allowed(channel, companion_origin=companion_origin):
             reason = ('来源 App 授权信息缺失或原设备已失效，请重新发起' if channel.platform == Platform.COMPANION else '来源会话已停用')
@@ -3331,6 +3355,15 @@ class AgentOrchestrator:
                         f"DELETE FROM compaction_attempt_sources WHERE channel_key IN ({c_ph})",
                         tuple(recalled_channels),
                     )
+                    # 同步清理压缩尝试指纹，防止来源标记被清空而指纹残留导致会话卡死无法恢复（P1-LIFE-1）
+                    await self.db.execute(
+                        f"DELETE FROM memory_generation_attempts WHERE kind='compaction' AND scope IN ({c_ph})",
+                        tuple(recalled_channels),
+                    )
+                    for ck in recalled_channels:
+                        ck_recalled = [str(r["id"]) for r in rows if r.get("channel_key") == ck and r.get("id")]
+                        if ck_recalled:
+                            await invalidate_approvals_for_messages(self.db, ck, ck_recalled)
                 mem_ids = list(dict.fromkeys(mem_ids))
                 if mem_ids:
                     m_ph = ",".join("?" for _ in mem_ids)

@@ -253,15 +253,15 @@ class ExperienceStore:
         payload = redact_secrets(f"{name} {content}".strip())[: settings.memory_content_max_chars]
         clean_sources = [mid for mid in dict.fromkeys(source_message_ids or []) if mid]
         async with self.db.transaction():
-            # 若任一来源消息已撤回、已删入回收站或仅作查看恢复，则拒绝写入行动经历（防止产生无来源关联的永久有效幽灵经历）
+            # 强制要求全部来源消息均为同通道当前有效原文（未撤回、未恢复查看、未删入回收站、非虚构/跨通道 ID）
             if clean_sources:
                 ph = ",".join("?" for _ in clean_sources)
-                tainted = await self.db.query_one(
-                    f"SELECT 1 FROM messages WHERE id IN ({ph}) "
-                    "AND (COALESCE(recalled_at, 0) > 0 OR COALESCE(restored_at, 0) > 0) LIMIT 1",
-                    tuple(clean_sources),
+                valid_rows = await self.db.query(
+                    f"SELECT id FROM messages WHERE channel_key=? AND id IN ({ph}) "
+                    "AND COALESCE(recalled_at, 0) = 0 AND COALESCE(restored_at, 0) = 0",
+                    (context.channel_key, *clean_sources),
                 )
-                if tainted is not None:
+                if len(valid_rows) != len(clean_sources):
                     return None
                 trashed = await self.db.query_one(
                     f"SELECT 1 FROM message_trash WHERE id IN ({ph}) LIMIT 1",
