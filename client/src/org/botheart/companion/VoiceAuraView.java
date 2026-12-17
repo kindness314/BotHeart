@@ -26,13 +26,19 @@ public final class VoiceAuraView extends View {
         SPEAKING
     }
 
+    private static final int WAVE_STEPS = 56;
+
     private final Paint primaryWavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint secondaryWavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fillWavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint idleLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint linkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path wavePathA = new Path();
     private final Path wavePathB = new Path();
     private final Path fillPath = new Path();
+    private final float[] yBCache = new float[WAVE_STEPS + 1];
+    private final float density;
 
     private Mode mode = Mode.IDLE;
     private boolean activeVisible = false;
@@ -48,7 +54,8 @@ public final class VoiceAuraView extends View {
 
     public VoiceAuraView(Context context) {
         super(context);
-        float d = context.getResources().getDisplayMetrics().density;
+        this.density = context.getResources().getDisplayMetrics().density;
+        float d = this.density;
         primaryWavePaint.setStyle(Paint.Style.STROKE);
         primaryWavePaint.setStrokeWidth(2.4f * d);
         primaryWavePaint.setStrokeCap(Paint.Cap.ROUND);
@@ -61,6 +68,13 @@ public final class VoiceAuraView extends View {
 
         fillWavePaint.setStyle(Paint.Style.FILL);
         dotPaint.setStyle(Paint.Style.FILL);
+
+        idleLinePaint.setStyle(Paint.Style.STROKE);
+        idleLinePaint.setStrokeWidth(1.4f * d);
+        idleLinePaint.setStrokeCap(Paint.Cap.ROUND);
+
+        linkPaint.setStyle(Paint.Style.STROKE);
+        linkPaint.setStrokeWidth(1.2f * d);
     }
 
     public void setPalette(int rose, int cyan, int idleLine) {
@@ -173,13 +187,10 @@ public final class VoiceAuraView extends View {
 
         if (mode == Mode.IDLE) {
             loopScheduled = false;
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setColor(idleLineColor);
-            p.setStrokeWidth(1.4f * getResources().getDisplayMetrics().density);
-            p.setStrokeCap(Paint.Cap.ROUND);
-            canvas.drawLine(w * 0.14f, cy, w * 0.86f, cy, p);
+            idleLinePaint.setColor(idleLineColor);
+            canvas.drawLine(w * 0.14f, cy, w * 0.86f, cy, idleLinePaint);
             // 居中克制的红蓝双点（BotHeart 叙事印记）
-            float d = getResources().getDisplayMetrics().density;
+            float d = density;
             dotPaint.setColor(withAlpha(roseColor, 180));
             canvas.drawCircle(w * 0.5f - 6f * d, cy, 2.3f * d, dotPaint);
             dotPaint.setColor(withAlpha(cyanColor, 180));
@@ -221,16 +232,14 @@ public final class VoiceAuraView extends View {
     }
 
     private void drawThinkingOrbital(Canvas canvas, int w, int h, float cy, boolean reduced) {
-        float d = getResources().getDisplayMetrics().density;
+        float d = density;
         float span = Math.min(w * 0.24f, 68f * d);
         float offset = reduced ? span * 0.35f : (float) Math.sin(phase) * span * 0.48f;
         float pulse = reduced ? 1f : (0.85f + 0.25f * (float) Math.cos(phase * 1.4f));
 
         // 细连接丝
-        Paint link = new Paint(Paint.ANTI_ALIAS_FLAG);
-        link.setStrokeWidth(1.2f * d);
-        link.setColor(withAlpha(roseColor, 85));
-        canvas.drawLine(w * 0.5f - offset, cy, w * 0.5f + offset, cy, link);
+        linkPaint.setColor(withAlpha(roseColor, 85));
+        canvas.drawLine(w * 0.5f - offset, cy, w * 0.5f + offset, cy, linkPaint);
 
         // 玫瑰红与冰钢青双核呼吸
         dotPaint.setColor(withAlpha(roseColor, 48));
@@ -246,7 +255,7 @@ public final class VoiceAuraView extends View {
 
     private void drawHarmonicWaves(Canvas canvas, int w, int h, float cy, float amp) {
         float maxH = h * 0.42f * amp;
-        int steps = 56;
+        int steps = WAVE_STEPS;
         wavePathA.reset();
         wavePathB.reset();
         fillPath.reset();
@@ -264,6 +273,7 @@ public final class VoiceAuraView extends View {
                     Math.sin(t * Math.PI * 2.8 + phase * 0.92 + 1.1) * 0.72
                             + Math.cos(t * Math.PI * 5.1 - phase * 1.15) * 0.28
             ) * (maxH * 0.78f) * env;
+            yBCache[i] = yB;
 
             if (i == 0) {
                 wavePathA.moveTo(x, yA);
@@ -275,16 +285,10 @@ public final class VoiceAuraView extends View {
                 fillPath.lineTo(x, yA);
             }
         }
-        // 反向闭合填充光晕带
+        // 反向闭合填充光晕带（直接复用缓存的 yB，消除重复三角函数计算）
         for (int i = steps; i >= 0; i--) {
-            float t = (float) i / steps;
-            float x = t * w;
-            float env = (float) Math.pow(Math.sin(Math.PI * t), 1.65);
-            float yB = cy + (float) (
-                    Math.sin(t * Math.PI * 2.8 + phase * 0.92 + 1.1) * 0.72
-                            + Math.cos(t * Math.PI * 5.1 - phase * 1.15) * 0.28
-            ) * (maxH * 0.78f) * env;
-            fillPath.lineTo(x, yB);
+            float x = ((float) i / steps) * w;
+            fillPath.lineTo(x, yBCache[i]);
         }
         fillPath.close();
 

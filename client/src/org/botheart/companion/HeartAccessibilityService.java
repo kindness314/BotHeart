@@ -27,8 +27,12 @@ public final class HeartAccessibilityService extends AccessibilityService {
 
     private static final String[] HIGH_RISK_KEYWORDS = {
             "支付", "付款", "转账", "确认支付", "立即支付", "发红包", "下单", "提交订单", "立即购买",
-            "删除", "清空", "注销", "卸载", "重置", "格式化", "恢复出厂", "发送",
-            "pay", "transfer", "checkout", "delete", "remove", "uninstall", "send"
+            "购买", "结账", "结算", "买单", "打款", "汇款", "提现", "充值",
+            "删除", "清空", "注销", "卸载", "重置", "格式化", "恢复出厂", "退出登录",
+            "发送", "发布", "回复", "提交", "拨打", "确认", "确定", "同意", "允许", "授权",
+            "pay", "transfer", "checkout", "purchase", "buy", "order", "submit", "confirm",
+            "allow", "grant", "approve", "delete", "remove", "erase", "wipe", "reset",
+            "uninstall", "send", "post"
     };
 
     @Override
@@ -100,6 +104,12 @@ public final class HeartAccessibilityService extends AccessibilityService {
         try {
             int cap = Math.max(1, Math.min(80, maxNodes));
             String pkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
+            if (ScreenContextExtractor.isSensitivePackage(pkg)) {
+                return new PhoneActionExecutor.Result(
+                        false,
+                        "安全拦截：当前处于支付/银行/密码或系统授权页面，不读取其界面控件。",
+                        null);
+            }
             var nodes = new JSONArray();
             int[] visited = new int[]{0};
             walkCollect(root, 0, visited, cap, nodes);
@@ -122,7 +132,7 @@ public final class HeartAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo node, int depth, int[] visited, int cap, JSONArray out) throws Exception {
         if (node == null || depth > MAX_WALK_DEPTH || visited[0] >= MAX_WALK_VISITS || out.length() >= cap) return;
         visited[0]++;
-        if (!node.isVisibleToUser() || node.isPassword()) return;
+        if (!node.isVisibleToUser() || isSensitiveAccessibilityNode(node)) return;
 
         String text = node.getText() == null ? "" : node.getText().toString().replaceAll("\\s+", " ").trim();
         String desc = node.getContentDescription() == null ? "" : node.getContentDescription().toString().replaceAll("\\s+", " ").trim();
@@ -227,18 +237,25 @@ public final class HeartAccessibilityService extends AccessibilityService {
             if (matches == null || matches.isEmpty()) {
                 return new PhoneActionExecutor.Result(false, "当前页面未找到包含「" + target + "」的控件。", null);
             }
+            String rootPkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
             try {
                 for (AccessibilityNodeInfo node : matches) {
-                    if (node == null || !node.isVisibleToUser() || node.isPassword()) continue;
-                    String label = describeNode(node);
-                    if (!confirmedByUser && isHighRiskLabel(label)) {
-                        return new PhoneActionExecutor.Result(
-                                false,
-                                "安全门禁拦截：检测到高风险按钮「" + label + "」，未自动点击，请主人手动操作。",
-                                null);
-                    }
-                    if (clickSelfOrParent(node)) {
-                        return new PhoneActionExecutor.Result(true, "已点击「" + (label.isEmpty() ? target : label) + "」。", null);
+                    if (node == null || !node.isVisibleToUser() || isSensitiveAccessibilityNode(node)) continue;
+                    AccessibilityNodeInfo clickable = findClickableTarget(node);
+                    if (clickable == null) continue;
+                    try {
+                        String fullLabel = collectSubtreeDescription(clickable, 0, new int[]{0});
+                        if (!confirmedByUser && (ScreenContextExtractor.isSensitivePackage(rootPkg) || isHighRiskLabel(fullLabel))) {
+                            return new PhoneActionExecutor.Result(
+                                    false,
+                                    "安全门禁拦截：检测到高风险按钮「" + trimSummary(fullLabel, target) + "」，未自动点击，请主人确认后再操作。",
+                                    null);
+                        }
+                        if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            return new PhoneActionExecutor.Result(true, "已点击「" + trimSummary(fullLabel, target) + "」。", null);
+                        }
+                    } finally {
+                        if (clickable != node) clickable.recycle();
                     }
                 }
                 return new PhoneActionExecutor.Result(false, "找到了「" + target + "」，但它不可点击。", null);
@@ -264,18 +281,25 @@ public final class HeartAccessibilityService extends AccessibilityService {
             if (matches == null || matches.isEmpty()) {
                 return new PhoneActionExecutor.Result(false, "当前页面未找到控件 " + targetId + "。", null);
             }
+            String rootPkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
             try {
                 for (AccessibilityNodeInfo node : matches) {
-                    if (node == null || !node.isVisibleToUser() || node.isPassword()) continue;
-                    String label = describeNode(node);
-                    if (!confirmedByUser && isHighRiskLabel(label)) {
-                        return new PhoneActionExecutor.Result(
-                                false,
-                                "安全门禁拦截：控件「" + label + "」涉及高风险操作，未自动点击。",
-                                null);
-                    }
-                    if (clickSelfOrParent(node)) {
-                        return new PhoneActionExecutor.Result(true, "已点击控件「" + (label.isEmpty() ? targetId : label) + "」。", null);
+                    if (node == null || !node.isVisibleToUser() || isSensitiveAccessibilityNode(node)) continue;
+                    AccessibilityNodeInfo clickable = findClickableTarget(node);
+                    if (clickable == null) continue;
+                    try {
+                        String fullLabel = collectSubtreeDescription(clickable, 0, new int[]{0});
+                        if (!confirmedByUser && (ScreenContextExtractor.isSensitivePackage(rootPkg) || isHighRiskLabel(fullLabel))) {
+                            return new PhoneActionExecutor.Result(
+                                    false,
+                                    "安全门禁拦截：控件「" + trimSummary(fullLabel, targetId) + "」涉及高风险操作，未自动点击。",
+                                    null);
+                        }
+                        if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            return new PhoneActionExecutor.Result(true, "已点击控件「" + trimSummary(fullLabel, targetId) + "」。", null);
+                        }
+                    } finally {
+                        if (clickable != node) clickable.recycle();
                     }
                 }
                 return new PhoneActionExecutor.Result(false, "控件 " + targetId + " 当前不可点击。", null);
@@ -296,14 +320,19 @@ public final class HeartAccessibilityService extends AccessibilityService {
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) return new PhoneActionExecutor.Result(false, "无法获取当前页面。", null);
         try {
+            String rootPkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
+            if (!confirmedByUser && ScreenContextExtractor.isSensitivePackage(rootPkg)) {
+                return new PhoneActionExecutor.Result(false, "安全门禁拦截：拒绝向敏感金融/系统页面自动输入文字。", null);
+            }
             var editables = new ArrayList<AccessibilityNodeInfo>();
             findEditables(root, 0, editables);
             try {
+                boolean hasExplicitTarget = target != null && !target.isBlank();
                 AccessibilityNodeInfo chosen = null;
                 for (AccessibilityNodeInfo node : editables) {
-                    if (node.isPassword()) continue;
-                    if (target != null && !target.isBlank()) {
-                        String desc = describeNode(node);
+                    if (isSensitiveAccessibilityNode(node)) continue;
+                    if (hasExplicitTarget) {
+                        String desc = describeNodeWithId(node);
                         if (desc.contains(target)) {
                             chosen = node;
                             break;
@@ -313,18 +342,22 @@ public final class HeartAccessibilityService extends AccessibilityService {
                         break;
                     }
                 }
-                if (chosen == null && !editables.isEmpty()) {
+                // P0-2：指定了目标输入框却未找到时，严禁静默回退到页面首个输入框
+                if (chosen == null && !hasExplicitTarget && !editables.isEmpty()) {
                     for (AccessibilityNodeInfo node : editables) {
-                        if (!node.isPassword()) {
+                        if (!isSensitiveAccessibilityNode(node)) {
                             chosen = node;
                             break;
                         }
                     }
                 }
                 if (chosen == null) {
-                    return new PhoneActionExecutor.Result(false, "当前页面未找到可输入文本框。", null);
+                    return new PhoneActionExecutor.Result(
+                            false,
+                            hasExplicitTarget ? ("当前页面未找到目标输入框「" + target + "」。") : "当前页面未找到可输入文本框。",
+                            null);
                 }
-                String label = describeNode(chosen);
+                String label = describeNodeWithId(chosen);
                 if (!confirmedByUser && isHighRiskLabel(label)) {
                     return new PhoneActionExecutor.Result(false, "安全门禁拦截：拒绝向高风险输入框自动填字。", null);
                 }
@@ -345,7 +378,7 @@ public final class HeartAccessibilityService extends AccessibilityService {
 
     private static void findEditables(AccessibilityNodeInfo node, int depth, List<AccessibilityNodeInfo> out) {
         if (node == null || depth > 20 || out.size() >= 10) return;
-        if (node.isEditable() && node.isVisibleToUser() && !node.isPassword()) {
+        if (node.isEditable() && node.isVisibleToUser() && !isSensitiveAccessibilityNode(node)) {
             out.add(node);
         }
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -361,14 +394,22 @@ public final class HeartAccessibilityService extends AccessibilityService {
         }
     }
 
-    private static boolean clickSelfOrParent(AccessibilityNodeInfo node) {
+    private static boolean isSensitiveAccessibilityNode(AccessibilityNodeInfo node) {
+        if (node == null) return true;
+        if (node.isPassword()) return true;
+        String id = node.getViewIdResourceName() == null ? "" : node.getViewIdResourceName();
+        CharSequence hint = node.getHintText();
+        String meta = describeNode(node) + " " + (hint == null ? "" : hint.toString());
+        return ScreenContextExtractor.isSensitiveFieldMeta(id, meta, node.getInputType());
+    }
+
+    /** 先解析最终会被实际点击的容器节点，再对其整棵子树做高危门禁检查。 */
+    private static AccessibilityNodeInfo findClickableTarget(AccessibilityNodeInfo node) {
         AccessibilityNodeInfo cur = node;
         int hops = 0;
         while (cur != null && hops < 5) {
             if (cur.isClickable()) {
-                boolean ok = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                if (cur != node) cur.recycle();
-                return ok;
+                return cur;
             }
             AccessibilityNodeInfo parent = cur.getParent();
             if (cur != node) cur.recycle();
@@ -376,7 +417,44 @@ public final class HeartAccessibilityService extends AccessibilityService {
             hops++;
         }
         if (cur != null && cur != node) cur.recycle();
-        return false;
+        return null;
+    }
+
+    private static String collectSubtreeDescription(AccessibilityNodeInfo node, int depth, int[] visited) {
+        if (node == null || depth > 6 || visited[0] >= 40) return "";
+        visited[0]++;
+        var sb = new StringBuilder();
+        String own = describeNodeWithId(node);
+        if (!own.isEmpty()) sb.append(own);
+        int count = node.getChildCount();
+        for (int i = 0; i < count && visited[0] < 40; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try {
+                String sub = collectSubtreeDescription(child, depth + 1, visited);
+                if (!sub.isEmpty()) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(sub);
+                }
+            } finally {
+                child.recycle();
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static String trimSummary(String fullLabel, String fallback) {
+        String s = (fullLabel == null || fullLabel.isBlank()) ? fallback : fullLabel.trim();
+        return s.length() > 32 ? s.substring(0, 32) + "…" : s;
+    }
+
+    private static String describeNodeWithId(AccessibilityNodeInfo node) {
+        String base = describeNode(node);
+        String id = node.getViewIdResourceName() == null ? "" : node.getViewIdResourceName();
+        int slash = id.indexOf('/');
+        String shortId = slash >= 0 ? id.substring(slash + 1) : id;
+        if (!base.isEmpty() && !shortId.isEmpty()) return base + " " + shortId;
+        return !base.isEmpty() ? base : shortId;
     }
 
     private static String describeNode(AccessibilityNodeInfo node) {

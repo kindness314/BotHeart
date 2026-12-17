@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.hardware.display.DisplayManager
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -21,10 +22,13 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import android.view.Display
+import android.view.Surface
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
@@ -61,20 +65,33 @@ class WakeWordService : Service() {
         private const val SAMPLE_RATE = 16000
         private const val COOLDOWN_MS = 2600L
 
+        private const val ACTION_RELOAD = "org.botheart.companion.WAKE_RELOAD"
+        private const val ONE_SHOT_TTL_MS = 2200L
+
+        private data class OneShotChunk(val samples: FloatArray, val capturedAtMs: Long)
+
         private val running = AtomicBoolean(false)
         private val micYielded = AtomicBoolean(false)
         private val micActive = AtomicBoolean(false)
         private val micLock = Object()
         private val lastTriggerMs = AtomicLong(0L)
-        private val oneShotBuffer = ConcurrentLinkedQueue<FloatArray>()
+        private val oneShotBuffer = ConcurrentLinkedQueue<OneShotChunk>()
         private const val MAX_ONE_SHOT_CHUNKS = 24 // ~1.44s bridge across Activity startup
 
         @JvmStatic
+        fun clearOneShotAudio() {
+            oneShotBuffer.clear()
+        }
+
+        @JvmStatic
         fun drainOneShotAudio(): List<FloatArray> {
+            val now = SystemClock.elapsedRealtime()
             val out = ArrayList<FloatArray>()
             while (true) {
                 val chunk = oneShotBuffer.poll() ?: break
-                out.add(chunk)
+                if (now - chunk.capturedAtMs <= ONE_SHOT_TTL_MS) {
+                    out.add(chunk.samples)
+                }
             }
             return out
         }
@@ -107,8 +124,12 @@ class WakeWordService : Service() {
             app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_SENSITIVITY, next).apply()
             if (isEnabled(app)) {
-                stop(app)
-                startIfReady(app)
+                try {
+                    val reload = Intent(app, WakeWordService::class.java).setAction(ACTION_RELOAD)
+                    app.startForegroundService(reload)
+                } catch (_: Exception) {
+                    startIfReady(app)
+                }
             }
             return next
         }
@@ -177,8 +198,9 @@ class WakeWordService : Service() {
 
     private val screenOn = AtomicBoolean(true)
     private val stopRequested = AtomicBoolean(false)
+    private val reloadRequested = AtomicBoolean(false)
+    @Volatile
     private var workerThread: Thread? = null
-    private var spotter: KeywordSpotter? = null
     private var cachedInCall = false
     private var cachedLandscape = false
     private var lastModeCheckMs = 0L
@@ -226,6 +248,9 @@ class WakeWordService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_RELOAD) {
+            reloadRequested.set(true)
+        }
         if (running.compareAndSet(false, true)) {
             stopRequested.set(false)
             workerThread = Thread(::listenLoop, "heart-wake-word").apply {
@@ -238,19 +263,18 @@ class WakeWordService : Service() {
 
     override fun onDestroy() {
         stopRequested.set(true)
-        running.set(false)
+        clearOneShotAudio()
         workerThread?.interrupt()
         workerThread = null
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: Exception) {
         }
-        releaseSpotter()
+        // P0-7：绝不在主线程直接释放原生 KeywordSpotter，由 listenLoop 后台线程在最外层 finally 独占释放
         super.onDestroy()
     }
 
-    private fun initSpotter(): KeywordSpotter? {
-        spotter?.let { return it }
+    private fun createSpotter(): KeywordSpotter? {
         val (score, threshold) = when (getSensitivity(this)) {
             SENSITIVITY_LOW -> 1.4f to 0.30f
             SENSITIVITY_MEDIUM -> 1.7f to 0.22f
@@ -277,7 +301,6 @@ class WakeWordService : Service() {
                 numTrailingBlanks = 1,
             )
             KeywordSpotter(assets, config).also {
-                spotter = it
                 Log.i(TAG, "Sherpa-ONNX KWS ready for 「$WAKE_WORD_LABEL」 (score=$score, threshold=$threshold)")
             }
         } catch (t: Throwable) {
@@ -286,26 +309,24 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun releaseSpotter() {
-        try {
-            spotter?.release()
-        } catch (_: Throwable) {
-        }
-        spotter = null
-    }
-
     private fun shouldCaptureAudio(): Boolean {
-        if (stopRequested.get() || !isEnabled(this)) return false
+        if (stopRequested.get() || reloadRequested.get() || !isEnabled(this)) return false
         if (!screenOn.get() || micYielded.get()) return false
         val now = System.currentTimeMillis()
-        if (now - lastModeCheckMs >= 1500L) {
+        if (now - lastModeCheckMs >= 1000L) {
             lastModeCheckMs = now
             val am = getSystemService(AudioManager::class.java)
             val mode = am?.mode ?: AudioManager.MODE_NORMAL
             cachedInCall = (mode == AudioManager.MODE_IN_CALL
                     || mode == AudioManager.MODE_IN_COMMUNICATION
                     || mode == AudioManager.MODE_RINGTONE)
-            cachedLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            var isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            if (!isLand) {
+                val dm = getSystemService(DisplayManager::class.java)
+                val rot = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+                isLand = (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270)
+            }
+            cachedLandscape = isLand
         }
         return !cachedInCall && !cachedLandscape
     }
@@ -318,135 +339,150 @@ class WakeWordService : Service() {
     }
 
     private fun listenLoop() {
-        val kws = initSpotter()
-        if (kws == null) {
-            running.set(false)
-            stopSelf()
-            return
-        }
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(3200)
-        val chunkSamples = 960 // 60ms chunks for faster mic release handoff
-        val pcmBuffer = ShortArray(chunkSamples)
-        val floatBuffer = FloatArray(chunkSamples)
-
-        while (!stopRequested.get()) {
-            if (!shouldCaptureAudio()) {
-                try {
-                    Thread.sleep(200L)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                continue
+        var kws: KeywordSpotter? = null
+        try {
+            kws = createSpotter()
+            if (kws == null) {
+                stopSelf()
+                return
             }
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(3200)
+            val chunkSamples = 960 // 60ms chunks for faster mic release handoff
+            val pcmBuffer = ShortArray(chunkSamples)
+            val floatBuffer = FloatArray(chunkSamples)
 
-            var recorder: AudioRecord? = null
-            var agc: AutomaticGainControl? = null
-            var ns: NoiseSuppressor? = null
-            var stream: OnlineStream? = null
-            var triggered = false
-            try {
-                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    break
+            while (!stopRequested.get()) {
+                if (reloadRequested.compareAndSet(true, false)) {
+                    runCatching { kws?.release() }
+                    kws = createSpotter()
+                    if (kws == null) {
+                        stopSelf()
+                        return
+                    }
                 }
-                recorder = AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2,
-                )
-                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                    Log.w(TAG, "AudioRecord not initialized, retrying shortly")
-                    recorder.release()
-                    Thread.sleep(600L)
+                if (!shouldCaptureAudio()) {
+                    try {
+                        Thread.sleep(200L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     continue
                 }
-                val sessionId = recorder.audioSessionId
-                runCatching {
-                    if (AutomaticGainControl.isAvailable()) {
-                        agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-                    }
-                }
-                runCatching {
-                    if (NoiseSuppressor.isAvailable()) {
-                        ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-                    }
-                }
 
-                stream = kws.createStream("")
-                micActive.set(true)
-                recorder.startRecording()
-
-                while (shouldCaptureAudio()) {
-                    val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
-                    if (read <= 0) {
-                        if (read < 0) break
+                var recorder: AudioRecord? = null
+                var agc: AutomaticGainControl? = null
+                var ns: NoiseSuppressor? = null
+                var stream: OnlineStream? = null
+                var triggered = false
+                try {
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        break
+                    }
+                    recorder = AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2,
+                    )
+                    if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                        Log.w(TAG, "AudioRecord not initialized, retrying shortly")
+                        recorder.release()
+                        Thread.sleep(600L)
                         continue
                     }
-                    val samples = if (read == floatBuffer.size) floatBuffer else FloatArray(read)
-                    for (i in 0 until read) {
-                        samples[i] = pcmBuffer[i] / 32768.0f
-                    }
-                    stream.acceptWaveform(samples, SAMPLE_RATE)
-                    while (kws.isReady(stream)) {
-                        kws.decode(stream)
-                    }
-                    val res = kws.getResult(stream)
-                    if (res.keyword.isNotBlank()) {
-                        kws.reset(stream)
-                        val now = System.currentTimeMillis()
-                        if (now - lastTriggerMs.get() >= COOLDOWN_MS) {
-                            lastTriggerMs.set(now)
-                            Log.i(TAG, "Wake word detected: ${res.keyword}")
-                            oneShotBuffer.clear()
-                            // 立刻拉起浮层；在 LocalStreamingAsr 接管前继续桥接最多 480ms 音频，实现「小心小心+指令」一句话连说不断字
-                            onWakeWordTriggered()
-                            val bridgeDeadline = System.currentTimeMillis() + 480L
-                            while (!stopRequested.get() && !micYielded.get() && System.currentTimeMillis() < bridgeDeadline) {
-                                val r2 = recorder.read(pcmBuffer, 0, pcmBuffer.size)
-                                if (r2 <= 0) break
-                                val copy = FloatArray(r2)
-                                for (i in 0 until r2) copy[i] = pcmBuffer[i] / 32768.0f
-                                oneShotBuffer.offer(copy)
-                                while (oneShotBuffer.size > MAX_ONE_SHOT_CHUNKS) {
-                                    oneShotBuffer.poll()
-                                }
-                            }
-                            triggered = true
-                            break
+                    val sessionId = recorder.audioSessionId
+                    runCatching {
+                        if (AutomaticGainControl.isAvailable()) {
+                            agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
                         }
                     }
-                }
-            } catch (_: InterruptedException) {
-                break
-            } catch (t: Throwable) {
-                Log.w(TAG, "Wake loop error: ${t.message}")
-                try {
-                    Thread.sleep(500L)
+                    runCatching {
+                        if (NoiseSuppressor.isAvailable()) {
+                            ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                        }
+                    }
+
+                    val activeKws = kws ?: break
+                    stream = activeKws.createStream("")
+                    micActive.set(true)
+                    recorder.startRecording()
+
+                    while (shouldCaptureAudio()) {
+                        val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
+                        if (read <= 0) {
+                            if (read < 0) break
+                            continue
+                        }
+                        val samples = if (read == floatBuffer.size) floatBuffer else FloatArray(read)
+                        for (i in 0 until read) {
+                            samples[i] = pcmBuffer[i] / 32768.0f
+                        }
+                        stream.acceptWaveform(samples, SAMPLE_RATE)
+                        while (activeKws.isReady(stream)) {
+                            activeKws.decode(stream)
+                        }
+                        val res = activeKws.getResult(stream)
+                        if (res.keyword.isNotBlank()) {
+                            activeKws.reset(stream)
+                            val now = System.currentTimeMillis()
+                            if (now - lastTriggerMs.get() >= COOLDOWN_MS) {
+                                lastTriggerMs.set(now)
+                                Log.i(TAG, "Wake word detected")
+                                oneShotBuffer.clear()
+                                // 立刻拉起浮层；在 LocalStreamingAsr 真正接管麦克风前继续桥接最多 480ms 音频，实现一句话连说不断字
+                                onWakeWordTriggered()
+                                val bridgeDeadline = SystemClock.elapsedRealtime() + 480L
+                                while (!stopRequested.get() && !micYielded.get() && screenOn.get()
+                                    && SystemClock.elapsedRealtime() < bridgeDeadline
+                                ) {
+                                    val r2 = recorder.read(pcmBuffer, 0, pcmBuffer.size)
+                                    if (r2 <= 0) break
+                                    val copy = FloatArray(r2)
+                                    for (i in 0 until r2) copy[i] = pcmBuffer[i] / 32768.0f
+                                    oneShotBuffer.offer(OneShotChunk(copy, SystemClock.elapsedRealtime()))
+                                    while (oneShotBuffer.size > MAX_ONE_SHOT_CHUNKS) {
+                                        oneShotBuffer.poll()
+                                    }
+                                }
+                                triggered = true
+                                break
+                            }
+                        }
+                    }
                 } catch (_: InterruptedException) {
                     break
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Wake loop error: ${t.message}")
+                    try {
+                        Thread.sleep(500L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                } finally {
+                    runCatching { recorder?.stop() }
+                    runCatching { agc?.release() }
+                    runCatching { ns?.release() }
+                    runCatching { recorder?.release() }
+                    runCatching { stream?.release() }
+                    markMicReleased()
                 }
-            } finally {
-                runCatching { recorder?.stop() }
-                runCatching { agc?.release() }
-                runCatching { ns?.release() }
-                runCatching { recorder?.release() }
-                runCatching { stream?.release() }
-                markMicReleased()
-            }
-            if (triggered && !stopRequested.get()) {
-                try {
-                    Thread.sleep(400L)
-                } catch (_: InterruptedException) {
-                    break
+                if (triggered && !stopRequested.get()) {
+                    try {
+                        Thread.sleep(400L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             }
+        } finally {
+            runCatching { kws?.release() }
+            running.set(false)
         }
-        running.set(false)
     }
 
     private fun onWakeWordTriggered() {
@@ -459,6 +495,7 @@ class WakeWordService : Service() {
         try {
             val launch = Intent(this, HeartAssistantActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(HeartAssistantActivity.EXTRA_FROM_WAKE_WORD, true)
             }
             startActivity(launch)
         } catch (e: Exception) {

@@ -3,14 +3,19 @@ package org.botheart.companion;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -31,30 +36,35 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * 「心」旗舰级语音与识屏悬浮卡片视图（v0.10.0）。
+ * 「心」旗舰级语音与识屏悬浮卡片视图（v0.11.0 联审加固版）。
  *
- * 设计契约（对齐 BOTHEART_UI.md + semantic-ui）：
- * 1. 明暗双极性：自动跟随系统浅色（暖米白 #FCFAF7）与深色（工业暗灰 #161920）主题。
- * 2. 悬浮圆角岛 + 底部氛围光晕 + BotHeart 玫瑰红 × 冰钢青流体声波（VoiceAuraView）。
- * 3. 单行清爽顶栏：头像状态环 + 单行标题状态 + 4 枚统一描边矢量图标键（零文字挤爆/折行）。
- * 4. 统一底部胶囊输入坞：左拍图图标 + 宽敞输入框 + 右侧智能形态主球（空=说话 / 有字=发送 / 收音或思考=停止）。
- * 5. 支持顶部下拉手势优雅收起、最大高度受限的可滚回复区、以及全链路无障碍与减少动态适配。
+ * 安全与体验契约（对齐 BOTHEART_UI.md + 双轨联审共识）：
+ * 1. 锁屏零隐私泄露：锁屏态仅放行本机无害快路径，私聊/拍图需先解锁；隐藏与切锁即清空历史正文与草稿。
+ * 2. 高危确认严格绑定与倒计时：通知回复/拨号/短信使用本机核验摘要与完整正文，按服务端有效期自动失效并防重放。
+ * 3. 识屏隐私绝对优先：开关关闭时绝不静默上传截图，仅在用户主动点亮后单轮附带；异步截图绑会话代际防串扰。
+ * 4. 明暗双极性、48dp 触控热区、≥4.5:1 确认键对比度、四边安全区与 680dp 宽上限、TalkBack 语义播报。
  */
 public final class AssistantOverlayView extends FrameLayout {
     public interface HostCallbacks {
         void onDismissRequested();
         default void onRequestOpenChat() {}
         default void onRequestCameraSnap() {}
+        default void onRequestUnlock(Runnable onUnlocked) {
+            if (onUnlocked != null) onUnlocked.run();
+        }
     }
 
     private static final class Palette {
@@ -69,6 +79,7 @@ public final class AssistantOverlayView extends FrameLayout {
         final int accent;
         final int accentActive;
         final int accentSoft;
+        final int confirmOkText;
         final int cyan;
         final int cyanSoft;
         final int okText;
@@ -82,45 +93,49 @@ public final class AssistantOverlayView extends FrameLayout {
         final int handleColor;
         final int idleLine;
         final int iconBtnBg;
+        final int rippleColor;
 
         Palette(boolean dark) {
             this.dark = dark;
             if (dark) {
                 scrim = Color.argb(136, 6, 8, 12);
-                sheetBg = Color.argb(246, 22, 25, 32);
-                sheetBorder = Color.argb(34, 255, 255, 255);
-                dockBg = Color.rgb(33, 37, 48);
-                dockBorder = Color.argb(30, 255, 255, 255);
+                sheetBg = Color.argb(246, 26, 29, 36); // 对齐 BOTHEART_UI.md #1A1D24
+                sheetBorder = Color.argb(42, 255, 255, 255);
+                dockBg = Color.rgb(34, 38, 48);
+                dockBorder = Color.argb(32, 255, 255, 255);
                 chipBg = Color.rgb(34, 39, 50);
-                chipBorder = Color.argb(28, 255, 255, 255);
-                accent = Color.rgb(224, 108, 136);
+                chipBorder = Color.argb(30, 255, 255, 255);
+                accent = Color.rgb(230, 106, 134); // #E66A86
                 accentActive = Color.rgb(214, 62, 96);
-                accentSoft = Color.argb(46, 224, 108, 136);
-                cyan = Color.rgb(90, 196, 212);
-                cyanSoft = Color.argb(40, 90, 196, 212);
+                accentSoft = Color.argb(46, 230, 106, 134);
+                confirmOkText = Color.rgb(62, 11, 26); // #3E0B1A on #E66A86，对比度 > 5.7:1
+                cyan = Color.rgb(106, 168, 230); // #6AA8E6
+                cyanSoft = Color.argb(40, 106, 168, 230);
                 okText = Color.rgb(92, 214, 158);
                 okBg = Color.argb(38, 74, 201, 140);
                 warnBg = Color.rgb(48, 28, 34);
-                warnBorder = Color.rgb(224, 108, 136);
-                warnTitle = Color.rgb(255, 168, 186);
+                warnBorder = Color.rgb(230, 106, 134);
+                warnTitle = Color.rgb(255, 178, 194);
                 textPrimary = Color.rgb(242, 240, 236);
                 textSecondary = Color.rgb(214, 211, 218);
-                textMuted = Color.rgb(162, 159, 170);
+                textMuted = Color.rgb(166, 163, 174);
                 handleColor = Color.argb(72, 255, 255, 255);
                 idleLine = Color.argb(56, 162, 159, 170);
-                iconBtnBg = Color.argb(22, 255, 255, 255);
+                iconBtnBg = Color.argb(24, 255, 255, 255);
+                rippleColor = Color.argb(48, 255, 255, 255);
             } else {
                 scrim = Color.argb(92, 24, 20, 24);
-                sheetBg = Color.argb(248, 252, 250, 247);
+                sheetBg = Color.argb(248, 252, 250, 247); // #FCFAF7
                 sheetBorder = Color.argb(36, 165, 49, 79);
                 dockBg = Color.rgb(243, 236, 232);
                 dockBorder = Color.rgb(230, 219, 214);
                 chipBg = Color.rgb(246, 240, 237);
                 chipBorder = Color.rgb(232, 222, 218);
-                accent = Color.rgb(165, 49, 79);
+                accent = Color.rgb(165, 49, 79); // #A5314F
                 accentActive = Color.rgb(198, 42, 78);
                 accentSoft = Color.argb(34, 165, 49, 79);
-                cyan = Color.rgb(31, 110, 122);
+                confirmOkText = Color.WHITE; // #FFFFFF on #A5314F，对比度 ~6.6:1
+                cyan = Color.rgb(31, 110, 122); // #1F6E7A
                 cyanSoft = Color.argb(30, 31, 110, 122);
                 okText = Color.rgb(25, 122, 79);
                 okBg = Color.rgb(230, 245, 238);
@@ -133,6 +148,7 @@ public final class AssistantOverlayView extends FrameLayout {
                 handleColor = Color.argb(68, 96, 86, 94);
                 idleLine = Color.argb(60, 130, 118, 126);
                 iconBtnBg = Color.rgb(242, 235, 231);
+                rippleColor = Color.argb(36, 165, 49, 79);
             }
         }
     }
@@ -146,9 +162,11 @@ public final class AssistantOverlayView extends FrameLayout {
     private final AssistantVoiceController voice;
     private final AtomicReference<AtomicBoolean> activeCancel = new AtomicReference<>(null);
     private final AtomicReference<HttpsURLConnection> activeConn = new AtomicReference<>(null);
+    private final AtomicInteger sessionGen = new AtomicInteger(0);
+    private final Set<String> executedActionIds = new LinkedHashSet<>();
 
     private final View ambientGlowView;
-    private final LinearLayout sheet;
+    private final MaxWidthLinearLayout sheet;
     private final FrameLayout avatarRing;
     private final TextView statusView;
     private final ImageView autoContinueBtn;
@@ -173,10 +191,13 @@ public final class AssistantOverlayView extends FrameLayout {
     private boolean includeScreen = false;
     private boolean autoContinue;
     private boolean sessionVisible = false;
+    private boolean destroyed = false;
     private boolean busy = false;
     private boolean hasUserInteracted = false;
     private String pendingConfirmRequestId;
     private JSONObject pendingConfirmAction;
+    private long pendingConfirmDeadlineMs = 0L;
+    private Runnable confirmTimeoutRunnable;
     private float dragStartY = 0f;
     private boolean draggingSheet = false;
 
@@ -195,7 +216,7 @@ public final class AssistantOverlayView extends FrameLayout {
         setClipChildren(false);
         setOnClickListener(v -> dismissOverlay());
 
-        // 底部全宽氛围光晕（仅在聆听/思考/播报时柔和亮起，模拟旗舰系统级语音助手底光）
+        // 底部全宽氛围光晕（仅在聆听/思考/播报时柔和亮起）
         ambientGlowView = new View(context);
         var glowBg = new GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
@@ -211,11 +232,11 @@ public final class AssistantOverlayView extends FrameLayout {
         glowLp.gravity = Gravity.BOTTOM;
         addView(ambientGlowView, glowLp);
 
-        // 悬浮圆角岛主卡片
-        sheet = new LinearLayout(context);
+        // 悬浮圆角岛主卡片（宽屏/平板最大宽 680dp，对齐 BOTHEART_UI.md §5.1）
+        sheet = new MaxWidthLinearLayout(context, dp(680));
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackground(roundRect(palette.sheetBg, dp(28), dp(28), dp(28), dp(28), palette.sheetBorder));
-        sheet.setPadding(dp(18), dp(10), dp(18), dp(16));
+        sheet.setPadding(dp(16), dp(8), dp(16), dp(14));
         sheet.setElevation(dp(18));
         sheet.setClickable(true);
         sheet.setClipToOutline(true);
@@ -224,21 +245,26 @@ public final class AssistantOverlayView extends FrameLayout {
         sheetParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         sheetParams.leftMargin = dp(10);
         sheetParams.rightMargin = dp(10);
+        sheetParams.topMargin = dp(16);
         sheetParams.bottomMargin = dp(12);
         addView(sheet, sheetParams);
 
+        // 四边安全区与软键盘统一归属（顶部状态栏/挖孔、横屏左右、底部导航栏/IME）
         setOnApplyWindowInsetsListener((v, insets) -> {
-            int navBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+            var sys = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
             var lp = (LayoutParams) sheet.getLayoutParams();
-            lp.bottomMargin = Math.max(navBottom, imeBottom) + dp(10);
+            lp.topMargin = sys.top + dp(10);
+            lp.leftMargin = Math.max(dp(10), sys.left + dp(8));
+            lp.rightMargin = Math.max(dp(10), sys.right + dp(8));
+            lp.bottomMargin = Math.max(sys.bottom, imeBottom) + dp(10);
             sheet.setLayoutParams(lp);
             return insets;
         });
 
-        // 顶部拖拽区（支持下拉收起）
+        // 顶部拖拽区（支持下拉手势收起）
         var dragZone = new FrameLayout(context);
-        dragZone.setPadding(0, dp(2), 0, dp(10));
+        dragZone.setPadding(0, dp(2), 0, dp(8));
         var handle = new View(context);
         handle.setBackground(roundRect(palette.handleColor, dp(3), dp(3), dp(3), dp(3), 0));
         var handleLp = new FrameLayout.LayoutParams(dp(38), dp(4));
@@ -247,13 +273,13 @@ public final class AssistantOverlayView extends FrameLayout {
         attachSwipeToDismiss(dragZone);
         sheet.addView(dragZone, lpMatchWrap(0, 0, 0, 0));
 
-        // 单行顶栏：头像光环 + 名字/状态 + 4 枚统一矢量图标键
+        // 单行顶栏：头像光环 + 名字/状态 + 4 枚 48dp 触控热区矢量图标键
         var header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setMinimumHeight(dp(44));
+        header.setMinimumHeight(dp(48));
         attachSwipeToDismiss(header);
-        sheet.addView(header, lpMatchWrap(0, 0, 0, dp(10)));
+        sheet.addView(header, lpMatchWrap(0, 0, 0, dp(8)));
 
         avatarRing = new FrameLayout(context);
         avatarRing.setBackground(circleDrawable(palette.iconBtnBg, palette.sheetBorder));
@@ -291,29 +317,32 @@ public final class AssistantOverlayView extends FrameLayout {
         statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         statusView.setSingleLine(true);
         statusView.setEllipsize(TextUtils.TruncateAt.END);
+        statusView.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         titleCol.addView(statusView);
 
         autoContinue = AssistantStatusHelper.isAutoContinueEnabled(appContext);
-        autoContinueBtn = makeHeaderIconButton(context, AssistantIcons.Kind.AUTO_LOOP, "连续对话开关");
+        autoContinueBtn = makeHeaderIconButton(context, AssistantIcons.Kind.AUTO_LOOP, "连续对话");
         autoContinueBtn.setOnClickListener(v -> toggleAutoContinue());
-        header.addView(autoContinueBtn, lpFixed(dp(38), dp(38), dp(6), 0, 0, 0));
+        header.addView(autoContinueBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
 
-        muteBtn = makeHeaderIconButton(context, AssistantIcons.Kind.SPEAKER_ON, "语音播报开关");
+        muteBtn = makeHeaderIconButton(context, AssistantIcons.Kind.SPEAKER_ON, "语音播报");
         muteBtn.setOnClickListener(v -> toggleMute());
-        header.addView(muteBtn, lpFixed(dp(38), dp(38), dp(6), 0, 0, 0));
+        header.addView(muteBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
 
         var openAppBtn = makeHeaderIconButton(context, AssistantIcons.Kind.OPEN_CHAT, "进入完整对话");
         openAppBtn.setOnClickListener(v -> openFullChat());
-        header.addView(openAppBtn, lpFixed(dp(38), dp(38), dp(6), 0, 0, 0));
+        header.addView(openAppBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
 
         var closeBtn = makeHeaderIconButton(context, AssistantIcons.Kind.CLOSE, "收起语音助理");
         closeBtn.setOnClickListener(v -> dismissOverlay());
-        header.addView(closeBtn, lpFixed(dp(38), dp(38), dp(6), 0, 0, 0));
+        header.addView(closeBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
 
-        // 屏幕上下文胶囊（捕获到前台屏幕内容时出现，默认隐私关闭）
+        // 屏幕上下文胶囊（隐私优先：默认关闭，用户主动点亮才附带）
         screenChip = new TextView(context);
         screenChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        screenChip.setPadding(dp(12), dp(7), dp(12), dp(7));
+        screenChip.setPadding(dp(12), dp(8), dp(12), dp(8));
+        screenChip.setMinHeight(dp(40));
+        screenChip.setGravity(Gravity.CENTER_VERTICAL);
         screenChip.setSingleLine(true);
         screenChip.setEllipsize(TextUtils.TruncateAt.END);
         screenChip.setVisibility(GONE);
@@ -326,9 +355,11 @@ public final class AssistantOverlayView extends FrameLayout {
         // 实拍照片胶囊
         photoChip = new TextView(context);
         photoChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        photoChip.setPadding(dp(12), dp(7), dp(12), dp(7));
+        photoChip.setPadding(dp(12), dp(8), dp(12), dp(8));
+        photoChip.setMinHeight(dp(40));
+        photoChip.setGravity(Gravity.CENTER_VERTICAL);
         photoChip.setTextColor(palette.accent);
-        photoChip.setBackground(roundRect(palette.accentSoft, dp(14), dp(14), dp(14), dp(14), palette.accent));
+        photoChip.setBackground(rippleOf(roundRect(palette.accentSoft, dp(14), dp(14), dp(14), dp(14), palette.accent)));
         photoChip.setVisibility(GONE);
         photoChip.setOnClickListener(v -> {
             capturedPhotoJpeg = null;
@@ -354,10 +385,11 @@ public final class AssistantOverlayView extends FrameLayout {
         actionBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
         actionBadgeView.setPadding(dp(12), dp(7), dp(12), dp(7));
         actionBadgeView.setBackground(roundRect(palette.okBg, dp(12), dp(12), dp(12), dp(12), 0));
+        actionBadgeView.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         actionBadgeView.setVisibility(GONE);
         sheet.addView(actionBadgeView, lpWrap(0, 0, 0, dp(8)));
 
-        // 高风险动作二次确认卡
+        // 高风险动作二次确认卡（独立可滚摘要 + 48dp 高对比按钮）
         confirmCard = new LinearLayout(context);
         confirmCard.setOrientation(LinearLayout.VERTICAL);
         confirmCard.setBackground(roundRect(palette.warnBg, dp(18), dp(18), dp(18), dp(18), palette.warnBorder));
@@ -372,29 +404,34 @@ public final class AssistantOverlayView extends FrameLayout {
         confirmTitle.setTypeface(Typeface.DEFAULT_BOLD);
         confirmCard.addView(confirmTitle);
 
+        var confirmSummaryScroll = new MaxHeightScrollView(context, dp(120));
+        confirmSummaryScroll.setVerticalScrollBarEnabled(false);
         confirmSummaryView = new TextView(context);
         confirmSummaryView.setTextColor(palette.textPrimary);
         confirmSummaryView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        confirmCard.addView(confirmSummaryView, lpMatchWrap(0, dp(4), 0, dp(12)));
+        confirmSummaryView.setLineSpacing(dp(2), 1.08f);
+        confirmSummaryScroll.addView(confirmSummaryView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        confirmCard.addView(confirmSummaryScroll, lpMatchWrap(0, dp(4), 0, dp(12)));
 
         var confirmBtns = new LinearLayout(context);
         confirmBtns.setOrientation(LinearLayout.HORIZONTAL);
         confirmCard.addView(confirmBtns, lpMatchWrap(0, 0, 0, 0));
 
-        var confirmOkBtn = makePillButton(context, "确认执行", palette.accent, Color.WHITE);
+        var confirmOkBtn = makePillButton(context, "确认执行", palette.accent, palette.confirmOkText);
         confirmOkBtn.setGravity(Gravity.CENTER);
         confirmOkBtn.setTypeface(Typeface.DEFAULT_BOLD);
         confirmOkBtn.setOnClickListener(v -> resolveConfirm(true));
-        confirmBtns.addView(confirmOkBtn, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        confirmBtns.addView(confirmOkBtn, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         var confirmCancelBtn = makePillButton(context, "取消", palette.dockBg, palette.textSecondary);
         confirmCancelBtn.setGravity(Gravity.CENTER);
         confirmCancelBtn.setOnClickListener(v -> resolveConfirm(false));
-        var cancelLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        var cancelLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         cancelLp.leftMargin = dp(8);
         confirmBtns.addView(confirmCancelBtn, cancelLp);
 
-        // 「心」回复展示区（受最大高度保护的可滚动容器，绝不把顶栏顶出屏幕）
+        // 「心」回复展示区（受最大高度与父容器剩余空间双重保护的可滚动容器）
         replyScroll = new MaxHeightScrollView(context, dp(220));
         replyScroll.setVerticalScrollBarEnabled(false);
         replyScroll.setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
@@ -406,10 +443,11 @@ public final class AssistantOverlayView extends FrameLayout {
         replyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         replyView.setLineSpacing(dp(4), 1.12f);
         replyView.setPadding(dp(2), dp(4), dp(2), dp(4));
+        replyView.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         replyScroll.addView(replyView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 首次唤起时的轻量快捷建议芯片（一旦开始对话自动隐藏，保持界面克制干净）
+        // 首次唤起时的轻量快捷建议芯片（40dp 触控高，点击或开口后隐退）
         quickChipsScroll = new HorizontalScrollView(context);
         quickChipsScroll.setHorizontalScrollBarEnabled(false);
         quickChipsScroll.setHorizontalFadingEdgeEnabled(true);
@@ -429,9 +467,11 @@ public final class AssistantOverlayView extends FrameLayout {
             var chip = new TextView(context);
             chip.setText(label);
             chip.setTextColor(palette.textSecondary);
-            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            chip.setPadding(dp(13), dp(7), dp(13), dp(7));
-            chip.setBackground(roundRect(palette.chipBg, dp(16), dp(16), dp(16), dp(16), palette.chipBorder));
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            chip.setGravity(Gravity.CENTER);
+            chip.setMinHeight(dp(40));
+            chip.setPadding(dp(14), dp(8), dp(14), dp(8));
+            chip.setBackground(rippleOf(roundRect(palette.chipBg, dp(20), dp(20), dp(20), dp(20), palette.chipBorder)));
             chip.setOnClickListener(v -> {
                 userTranscriptView.setVisibility(VISIBLE);
                 userTranscriptView.setText(query);
@@ -441,31 +481,32 @@ public final class AssistantOverlayView extends FrameLayout {
         }
         quickChipsScroll.addView(chipsRow, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        sheet.addView(quickChipsScroll, lpMatchWrap(0, 0, 0, dp(8)));
+        sheet.addView(quickChipsScroll, lpMatchWrap(0, 0, 0, dp(6)));
 
-        // 流体双色声波状态舞台（点击可直接启停/打断语音）
+        // 流体双色声波状态舞台（48dp 舒适点击高度，点按启停/打断）
         voiceAuraView = new VoiceAuraView(context);
         voiceAuraView.setPalette(palette.accent, palette.cyan, palette.idleLine);
         voiceAuraView.setContentDescription("语音状态波形，点按可切换说话或停止");
         voiceAuraView.setOnClickListener(v -> handlePrimaryOrbTap());
-        sheet.addView(voiceAuraView, lpFixed(ViewGroup.LayoutParams.MATCH_PARENT, dp(36), 0, 0, 0, dp(10)));
+        sheet.addView(voiceAuraView, lpFixed(ViewGroup.LayoutParams.MATCH_PARENT, dp(48), 0, 0, 0, dp(8)));
 
-        // 统一底部胶囊输入坞（左拍图 + 宽敞输入框 + 右侧智能主动作球）
+        // 统一底部胶囊输入坞（左 48dp 拍图 + 宽敞输入框 + 右 48dp 智能主动作球）
         var dock = new LinearLayout(context);
         dock.setOrientation(LinearLayout.HORIZONTAL);
         dock.setGravity(Gravity.CENTER_VERTICAL);
-        dock.setBackground(roundRect(palette.dockBg, dp(26), dp(26), dp(26), dp(26), palette.dockBorder));
-        dock.setPadding(dp(6), dp(4), dp(6), dp(4));
-        dock.setMinimumHeight(dp(52));
+        dock.setBackground(roundRect(palette.dockBg, dp(28), dp(28), dp(28), dp(28), palette.dockBorder));
+        dock.setPadding(dp(4), dp(4), dp(4), dp(4));
+        dock.setMinimumHeight(dp(56));
         sheet.addView(dock, lpMatchWrap(0, 0, 0, 0));
 
         var snapBtn = new ImageView(context);
         snapBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        snapBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        snapBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
+        snapBtn.setBackground(rippleOf(new InsetDrawable(circleDrawable(Color.TRANSPARENT, 0), dp(2))));
         snapBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.CAMERA, palette.textSecondary, density));
         snapBtn.setContentDescription("拍图问心");
         snapBtn.setOnClickListener(v -> triggerCameraSnap());
-        dock.addView(snapBtn, lpFixed(dp(44), dp(44), 0, 0, dp(2), 0));
+        dock.addView(snapBtn, lpFixed(dp(48), dp(48), 0, 0, dp(2), 0));
 
         inputField = new EditText(context);
         inputField.setHint("问点什么，或直接说…");
@@ -475,8 +516,8 @@ public final class AssistantOverlayView extends FrameLayout {
         inputField.setSingleLine(true);
         inputField.setImeOptions(EditorInfo.IME_ACTION_SEND);
         inputField.setBackground(null);
-        inputField.setPadding(dp(4), dp(8), dp(8), dp(8));
-        inputField.setMinHeight(dp(44));
+        inputField.setPadding(dp(4), dp(10), dp(8), dp(10));
+        inputField.setMinHeight(dp(48));
         inputField.setOnEditorActionListener((tv, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 submitInputField();
@@ -496,17 +537,18 @@ public final class AssistantOverlayView extends FrameLayout {
 
         primaryOrbBtn = new ImageView(context);
         primaryOrbBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        primaryOrbBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        primaryOrbBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
         primaryOrbBtn.setContentDescription("语音输入");
         primaryOrbBtn.setOnClickListener(v -> handlePrimaryOrbTap());
-        dock.addView(primaryOrbBtn, lpFixed(dp(44), dp(44), dp(4), 0, 0, 0));
+        dock.addView(primaryOrbBtn, lpFixed(dp(48), dp(48), dp(4), 0, 0, 0));
 
         voice = new AssistantVoiceController(appContext, new AssistantVoiceController.Listener() {
             @Override
             public void onListeningStateChanged(boolean listening, String statusHint) {
+                if (!sessionVisible || destroyed) return;
                 if (listening) {
                     setVisualState(VoiceAuraView.Mode.LISTENING,
-                            statusHint.isEmpty() ? "正在聆听…" : statusHint);
+                            statusHint.isEmpty() ? "聆听中…" : statusHint);
                 } else {
                     voiceAuraView.setRmsLevel(0f);
                     if (!busy) {
@@ -519,14 +561,16 @@ public final class AssistantOverlayView extends FrameLayout {
 
             @Override
             public void onRmsLevel(float level) {
+                if (!sessionVisible || destroyed) return;
                 voiceAuraView.setRmsLevel(level);
-                if (sessionVisible && voice.isListening()) {
+                if (voice.isListening()) {
                     ambientGlowView.setAlpha(0.45f + Math.min(0.55f, level * 0.65f));
                 }
             }
 
             @Override
             public void onPartialTranscript(String text) {
+                if (!sessionVisible || destroyed) return;
                 hideQuickChipsOnceUsed();
                 userTranscriptView.setVisibility(VISIBLE);
                 userTranscriptView.setText("“" + text + "”");
@@ -534,6 +578,7 @@ public final class AssistantOverlayView extends FrameLayout {
 
             @Override
             public void onFinalTranscript(String text) {
+                if (!sessionVisible || destroyed) return;
                 hideQuickChipsOnceUsed();
                 userTranscriptView.setVisibility(VISIBLE);
                 userTranscriptView.setText(text);
@@ -542,13 +587,14 @@ public final class AssistantOverlayView extends FrameLayout {
 
             @Override
             public void onRecognitionError(String message) {
-                statusView.setText(message);
+                if (!sessionVisible || destroyed) return;
                 setVisualState(VoiceAuraView.Mode.IDLE, message);
                 refreshPrimaryOrb();
             }
 
             @Override
             public void onSpeakingChanged(boolean speaking) {
+                if (!sessionVisible || destroyed) return;
                 if (speaking && !busy) {
                     setVisualState(VoiceAuraView.Mode.SPEAKING, "回复中 · 点此可打断");
                 } else if (!busy && !voice.isListening()) {
@@ -559,12 +605,12 @@ public final class AssistantOverlayView extends FrameLayout {
 
             @Override
             public void onPlaybackAllDone() {
-                if (sessionVisible && autoContinue && !busy && !voice.isListening()
+                if (sessionVisible && !destroyed && autoContinue && !busy && !voice.isListening()
                         && pendingConfirmRequestId == null) {
                     main.postDelayed(() -> {
-                        if (sessionVisible && autoContinue && !busy && !voice.isListening()
+                        if (sessionVisible && !destroyed && autoContinue && !busy && !voice.isListening()
                                 && pendingConfirmRequestId == null) {
-                            voice.startListening();
+                            voice.startListening(false);
                         }
                     }, 360L);
                 }
@@ -577,50 +623,88 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     public void onSessionShown(boolean autoListen) {
+        onSessionShown(autoListen, false);
+    }
+
+    public void onSessionShown(boolean autoListen, boolean fromWakeWord) {
+        if (destroyed) return;
+        sessionGen.incrementAndGet();
         sessionVisible = true;
+        resetVisualConversationState();
         voiceAuraView.setActiveVisible(true);
-        WakeWordService.setMicYielded(true);
         animateSheetEntrance();
         loadConnectionAsync();
         if (autoListen && !busy && AssistantStatusHelper.isAutoListenEnabled(appContext)) {
-            main.postDelayed(() -> {
-                if (sessionVisible && !busy && !voice.isListening()) {
-                    voice.startListening();
-                }
-            }, 90L);
+            if (fromWakeWord) {
+                // One-Shot 无缝交接：零额外延迟，由 LocalStreamingAsr.start 立即接管并排空桥接音频
+                voice.startListening(true);
+            } else {
+                WakeWordService.setMicYielded(true);
+                main.postDelayed(() -> {
+                    if (sessionVisible && !destroyed && !busy && !voice.isListening()) {
+                        voice.startListening(false);
+                    }
+                }, 40L);
+            }
+        } else {
+            WakeWordService.setMicYielded(true);
         }
     }
 
+    private void resetVisualConversationState() {
+        sheet.setTranslationY(0f);
+        sheet.setAlpha(1f);
+        hasUserInteracted = false;
+        quickChipsScroll.setVisibility(VISIBLE);
+        userTranscriptView.setVisibility(GONE);
+        userTranscriptView.setText("");
+        actionBadgeView.setVisibility(GONE);
+        actionBadgeView.setText("");
+        inputField.setText("");
+        boolean locked = PhoneActionExecutor.isDeviceLocked(appContext);
+        replyView.setText(locked ? "锁屏快捷模式：可开关手电筒、切歌或查电量。" : "我在呢，直接说就好。");
+        setVisualState(VoiceAuraView.Mode.IDLE, locked ? "锁屏模式 · 仅本机快捷指令" : "随时听你说");
+    }
+
     public void setCapturedScreen(ScreenContextExtractor.ExtractedScreen screen) {
+        final int gen = sessionGen.get();
         main.post(() -> {
+            if (!sessionVisible || destroyed || gen != sessionGen.get()) return;
             this.capturedScreen = screen;
             refreshScreenChip();
         });
     }
 
     public void setCapturedScreenshot(Bitmap bitmap) {
-        if (bitmap == null) return;
-        netExecutor.execute(() -> {
-            byte[] jpeg = ScreenContextExtractor.compressScreenshot(bitmap);
-            if (jpeg != null && jpeg.length > 0) {
-                main.post(() -> {
-                    this.capturedScreenshotJpeg = jpeg;
-                    refreshScreenChip();
-                });
-            }
-        });
+        if (bitmap == null || destroyed) return;
+        final int gen = sessionGen.get();
+        try {
+            netExecutor.execute(() -> {
+                byte[] jpeg = ScreenContextExtractor.compressScreenshot(bitmap);
+                if (jpeg != null && jpeg.length > 0) {
+                    main.post(() -> {
+                        if (!sessionVisible || destroyed || gen != sessionGen.get()) return;
+                        this.capturedScreenshotJpeg = jpeg;
+                        refreshScreenChip();
+                    });
+                }
+            });
+        } catch (Exception ignored) {
+        }
     }
 
     public void setCapturedPhoto(byte[] jpegBytes) {
+        final int gen = sessionGen.get();
         main.post(() -> {
+            if (!sessionVisible || destroyed || gen != sessionGen.get()) return;
             this.capturedPhotoJpeg = jpegBytes;
             if (jpegBytes != null && jpegBytes.length > 0) {
                 hideQuickChipsOnceUsed();
                 photoChip.setText("已附带实拍照片（" + Math.max(1, jpegBytes.length / 1024) + " KB）· 点此移除");
                 photoChip.setVisibility(VISIBLE);
                 statusView.setText("照片已就绪，直接说话问我吧");
-                if (sessionVisible && !busy && !voice.isListening()) {
-                    voice.startListening();
+                if (!busy && !voice.isListening()) {
+                    voice.startListening(false);
                 }
             } else {
                 photoChip.setVisibility(GONE);
@@ -629,12 +713,17 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     public void onSessionHidden() {
+        sessionGen.incrementAndGet();
         sessionVisible = false;
         voiceAuraView.setActiveVisible(false);
         ambientGlowView.animate().cancel();
         ambientGlowView.setAlpha(0f);
+        sheet.animate().cancel();
+        sheet.setTranslationY(0f);
+        sheet.setAlpha(1f);
         cancelActiveRequest();
-        voice.stopListening();
+        // P0-7：关闭浮层一律取消并丢弃当前未完成语音，绝不后台静默发送
+        voice.cancelListening();
         voice.stopSpeaking();
         resolveConfirm(false);
         capturedScreen = null;
@@ -643,10 +732,20 @@ public final class AssistantOverlayView extends FrameLayout {
         photoChip.setVisibility(GONE);
         includeScreen = false;
         refreshScreenChip();
+        // P0-1 / UI-03：隐藏即清零私人回复、转写、回执与草稿，防止锁屏再唤泄漏上一轮内容
+        userTranscriptView.setVisibility(GONE);
+        userTranscriptView.setText("");
+        actionBadgeView.setVisibility(GONE);
+        actionBadgeView.setText("");
+        inputField.setText("");
+        replyView.setText("");
+        WakeWordService.clearOneShotAudio();
         WakeWordService.setMicYielded(false);
     }
 
     public void destroy() {
+        if (destroyed) return;
+        destroyed = true;
         onSessionHidden();
         voice.destroy();
         netExecutor.shutdownNow();
@@ -687,7 +786,7 @@ public final class AssistantOverlayView extends FrameLayout {
                     }
                     return true;
                 }
-                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                case MotionEvent.ACTION_UP -> {
                     if (draggingSheet) {
                         float dy = ev.getRawY() - dragStartY;
                         draggingSheet = false;
@@ -698,7 +797,14 @@ public final class AssistantOverlayView extends FrameLayout {
                         }
                         return true;
                     }
+                    v.performClick();
                     return false;
+                }
+                case MotionEvent.ACTION_CANCEL -> {
+                    // P1-13：系统打断手势（来电/通知）永远复位回弹，绝不误关浮层
+                    draggingSheet = false;
+                    sheet.animate().translationY(0f).alpha(1f).setDuration(180L).start();
+                    return true;
                 }
                 default -> {
                     return false;
@@ -754,25 +860,25 @@ public final class AssistantOverlayView extends FrameLayout {
 
     private void refreshPrimaryOrb() {
         if (busy) {
-            primaryOrbBtn.setBackground(circleDrawable(palette.accentActive, 0));
+            primaryOrbBtn.setBackground(rippleOf(new InsetDrawable(circleDrawable(palette.accentActive, 0), dp(2))));
             primaryOrbBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.STOP, Color.WHITE, density));
             primaryOrbBtn.setContentDescription("停止当前回复");
             return;
         }
         if (voice != null && voice.isListening()) {
-            primaryOrbBtn.setBackground(circleDrawable(palette.accentActive, 0));
+            primaryOrbBtn.setBackground(rippleOf(new InsetDrawable(circleDrawable(palette.accentActive, 0), dp(2))));
             primaryOrbBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.STOP, Color.WHITE, density));
             primaryOrbBtn.setContentDescription("结束收音并发送");
             return;
         }
         if (hasDraftText()) {
-            primaryOrbBtn.setBackground(circleDrawable(palette.accent, 0));
-            primaryOrbBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.SEND, Color.WHITE, density));
+            primaryOrbBtn.setBackground(rippleOf(new InsetDrawable(circleDrawable(palette.accent, 0), dp(2))));
+            primaryOrbBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.SEND, palette.confirmOkText, density));
             primaryOrbBtn.setContentDescription("发送文字消息");
             return;
         }
-        primaryOrbBtn.setBackground(circleDrawable(palette.accent, 0));
-        primaryOrbBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.MIC, Color.WHITE, density));
+        primaryOrbBtn.setBackground(rippleOf(new InsetDrawable(circleDrawable(palette.accent, 0), dp(2))));
+        primaryOrbBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.MIC, palette.confirmOkText, density));
         primaryOrbBtn.setContentDescription("开始语音输入");
     }
 
@@ -792,27 +898,34 @@ public final class AssistantOverlayView extends FrameLayout {
             submitInputField();
             return;
         }
-        voice.startListening();
+        voice.startListening(false);
     }
 
     private void loadConnectionAsync() {
-        netExecutor.execute(() -> {
-            try {
-                ChatConnection loaded = ChatConnection.load(appContext);
-                this.connection = loaded;
-                voice.setConnection(loaded);
-                if (loaded != null) {
-                    InstalledAppIndex.syncCapabilitiesAsync(appContext, loaded, false);
-                } else {
+        if (destroyed || netExecutor.isShutdown()) return;
+        try {
+            netExecutor.execute(() -> {
+                try {
+                    ChatConnection loaded = ChatConnection.load(appContext);
+                    this.connection = loaded;
+                    voice.setConnection(loaded);
+                    if (loaded != null) {
+                        InstalledAppIndex.syncCapabilitiesAsync(appContext, loaded, false);
+                    } else {
+                        main.post(() -> {
+                            if (!sessionVisible || destroyed) return;
+                            statusView.setText("尚未配对 BotHeart");
+                            replyView.setText("这台手机还没有配对 BotHeart，先点右上角进入主界面完成配对吧。");
+                        });
+                    }
+                } catch (Exception e) {
                     main.post(() -> {
-                        statusView.setText("尚未配对 BotHeart");
-                        replyView.setText("这台手机还没有配对 BotHeart，先点右上角进入主界面完成配对吧。");
+                        if (sessionVisible && !destroyed) statusView.setText("暂时无法读取设备凭据");
                     });
                 }
-            } catch (Exception e) {
-                main.post(() -> statusView.setText("暂时无法读取设备凭据"));
-            }
-        });
+            });
+        } catch (Exception ignored) {
+        }
     }
 
     private void submitInputField() {
@@ -826,11 +939,12 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     private void sendQuery(String queryText) {
-        if (queryText == null || queryText.isBlank()) return;
+        if (destroyed || !sessionVisible || queryText == null || queryText.isBlank()) return;
         hideQuickChipsOnceUsed();
         if (busy) cancelActiveRequest();
+        resolveConfirm(false);
 
-        // 毫秒级本机直通快路径（纯硬件/媒体/电量短指令，断网/电梯内也秒响应）
+        // 毫秒级本机直通快路径（纯硬件/媒体/电量短指令，锁屏/断网/电梯内安全秒响应）
         if (capturedPhotoJpeg == null && !includeScreen) {
             LocalFastCommandRouter.Match fast = LocalFastCommandRouter.tryMatch(queryText);
             if (fast != null) {
@@ -844,6 +958,18 @@ public final class AssistantOverlayView extends FrameLayout {
                 refreshPrimaryOrb();
                 return;
             }
+        }
+
+        // P0-1：锁屏态严禁直接发起主人云端私聊/记忆查询/高危控机，先唤起系统解锁后再续发
+        if (PhoneActionExecutor.isDeviceLocked(appContext)) {
+            setVisualState(VoiceAuraView.Mode.IDLE, "请先解锁后继续");
+            replyView.setText("锁屏状态下仅支持本机手电筒、切歌与查电量；解锁后即可继续和「心」私聊。");
+            host.onRequestUnlock(() -> {
+                if (sessionVisible && !destroyed && !PhoneActionExecutor.isDeviceLocked(appContext)) {
+                    sendQuery(queryText);
+                }
+            });
+            return;
         }
 
         ChatConnection conn = this.connection;
@@ -862,10 +988,12 @@ public final class AssistantOverlayView extends FrameLayout {
         }
 
         final ChatConnection activeConnection = conn;
-        final boolean attachScreen = includeScreen || ScreenContextExtractor.shouldAutoAttachScreen(queryText);
-        if (attachScreen && (capturedScreen != null || capturedScreenshotJpeg != null)) {
-            includeScreen = true;
-            refreshScreenChip();
+        // P0-5：用户明确关闭识屏开关拥有最高优先级，绝不因宽泛关键词静默上传截图
+        final boolean attachScreen = includeScreen;
+        if (!attachScreen
+                && ScreenContextExtractor.shouldAutoAttachScreen(queryText)
+                && (capturedScreen != null || capturedScreenshotJpeg != null)) {
+            screenChip.setText("如需识屏，请先点此开启（已按隐私设置跳过）");
         }
         final String screenText = (attachScreen && capturedScreen != null) ? capturedScreen.text() : "";
         final byte[] photoBytes = capturedPhotoJpeg;
@@ -877,10 +1005,14 @@ public final class AssistantOverlayView extends FrameLayout {
             capturedPhotoJpeg = null;
             photoChip.setVisibility(GONE);
         }
+        if (attachScreen) {
+            // 单轮授权：发送后立即复位识屏开关，防止下一轮无意继续附带截图
+            includeScreen = false;
+            refreshScreenChip();
+        }
 
         busy = true;
         actionBadgeView.setVisibility(GONE);
-        confirmCard.setVisibility(GONE);
         voice.resetStreamingSpeech();
         setVisualState(VoiceAuraView.Mode.THINKING,
                 photoBytes != null ? "正在看照片并思考…"
@@ -890,7 +1022,13 @@ public final class AssistantOverlayView extends FrameLayout {
 
         var cancelFlag = new AtomicBoolean(false);
         activeCancel.set(cancelFlag);
+        final int reqSessionGen = sessionGen.get();
 
+        if (netExecutor.isShutdown()) {
+            busy = false;
+            refreshPrimaryOrb();
+            return;
+        }
         netExecutor.execute(() -> {
             try {
                 InstalledAppIndex.syncCapabilitiesAsync(appContext, activeConnection, false);
@@ -916,9 +1054,19 @@ public final class AssistantOverlayView extends FrameLayout {
 
                 final StringBuilder streamBuf = new StringBuilder();
                 JSONObject done = activeConnection.callStream("chat/stream", body, event -> {
-                    if (cancelFlag.get()) return;
+                    if (cancelFlag.get() || reqSessionGen != sessionGen.get()) return;
                     String type = event.optString("type", "");
-                    if ("delta".equals(type) || "replace".equals(type)) {
+                    if ("preview".equals(type)) {
+                        // P1-4：工具执行前预览仅展示文字，不提前送入不可撤回的语音播报
+                        String piece = event.optString("text", "");
+                        streamBuf.append(piece);
+                        String snapshot = streamBuf.toString();
+                        main.post(() -> {
+                            if (reqSessionGen != sessionGen.get() || destroyed) return;
+                            replyView.setText(snapshot);
+                            replyScroll.post(() -> replyScroll.fullScroll(View.FOCUS_DOWN));
+                        });
+                    } else if ("delta".equals(type) || "replace".equals(type)) {
                         String piece = event.optString("text", "");
                         if ("replace".equals(type)) {
                             streamBuf.setLength(0);
@@ -926,26 +1074,43 @@ public final class AssistantOverlayView extends FrameLayout {
                         streamBuf.append(piece);
                         String snapshot = streamBuf.toString();
                         main.post(() -> {
+                            if (reqSessionGen != sessionGen.get() || destroyed) return;
                             replyView.setText(snapshot);
                             replyScroll.post(() -> replyScroll.fullScroll(View.FOCUS_DOWN));
                             voice.feedStreamingReply(snapshot, false);
                         });
                     } else if ("status".equals(type)) {
                         String hint = event.optString("text", "");
-                        if (!hint.isEmpty()) main.post(() -> statusView.setText(hint));
+                        if (!hint.isEmpty()) {
+                            main.post(() -> {
+                                if (reqSessionGen == sessionGen.get() && !destroyed) statusView.setText(hint);
+                            });
+                        }
                     } else if ("device_action".equals(type)) {
                         JSONObject actionObj = event.optJSONObject("action");
                         if (actionObj != null) {
-                            handleIncomingDeviceAction(activeConnection, actionObj);
+                            handleIncomingDeviceAction(activeConnection, actionObj, reqSessionGen);
                         }
                     }
                 }, cancelFlag, activeConn::set);
 
                 String finalReply = done.optString("reply", streamBuf.toString());
+                String errorDetail = done.optString("error_detail", "").trim();
+                String receiptStatus = done.optString("status", "").trim().toLowerCase();
                 ChatSession.notifyExternalMessage();
                 main.post(() -> {
+                    if (reqSessionGen != sessionGen.get() || destroyed) return;
                     busy = false;
+                    // 流结束时自动清理未处理的过期确认卡
+                    resolveConfirm(false);
                     refreshPrimaryOrb();
+                    if (!errorDetail.isEmpty() || "failed".equals(receiptStatus) || "rejected".equals(receiptStatus)) {
+                        String shown = !errorDetail.isEmpty() ? errorDetail
+                                : (!finalReply.isBlank() ? finalReply : "当前请求未完成，请稍后重试。");
+                        replyView.setText(shown);
+                        setVisualState(VoiceAuraView.Mode.IDLE, "请求未完成");
+                        return;
+                    }
                     if (!finalReply.isBlank()) {
                         replyView.setText(finalReply);
                         replyScroll.post(() -> replyScroll.fullScroll(View.FOCUS_DOWN));
@@ -958,7 +1123,9 @@ public final class AssistantOverlayView extends FrameLayout {
                 });
             } catch (ChatConnection.StreamCancelled | ChatConnection.StreamCancelledBeforeSend ignored) {
                 main.post(() -> {
+                    if (reqSessionGen != sessionGen.get() || destroyed) return;
                     busy = false;
+                    resolveConfirm(false);
                     setVisualState(VoiceAuraView.Mode.IDLE, "已取消");
                     refreshPrimaryOrb();
                 });
@@ -967,7 +1134,9 @@ public final class AssistantOverlayView extends FrameLayout {
                         ? "设备授权已失效，请重新打开 BotHeart 配对。"
                         : "连接失败，请检查网络后重试。";
                 main.post(() -> {
+                    if (reqSessionGen != sessionGen.get() || destroyed) return;
                     busy = false;
+                    resolveConfirm(false);
                     setVisualState(VoiceAuraView.Mode.IDLE, "请求失败");
                     replyView.setText(msg);
                     refreshPrimaryOrb();
@@ -979,48 +1148,107 @@ public final class AssistantOverlayView extends FrameLayout {
         });
     }
 
-    private void handleIncomingDeviceAction(ChatConnection conn, JSONObject actionObj) {
+    private void handleIncomingDeviceAction(ChatConnection conn, JSONObject actionObj, int reqSessionGen) {
         String requestId = actionObj.optString("request_id", "");
         boolean requiresConfirm = actionObj.optBoolean("requires_confirm", false);
-        String summary = actionObj.optString("summary", "执行手机操作");
+        int expiresInSec = Math.max(5, Math.min(120, actionObj.optInt("expires_in_sec", 45)));
 
         if (requiresConfirm) {
             main.post(() -> {
+                if (reqSessionGen != sessionGen.get() || destroyed || !sessionVisible) {
+                    PhoneActionExecutor.postResultAsync(conn, requestId,
+                            new PhoneActionExecutor.Result(false, "浮层已关闭，操作已取消。", null));
+                    return;
+                }
+                // 若存在未处理的旧确认卡，先显式回执取消再展示新确认卡
+                if (pendingConfirmRequestId != null && !pendingConfirmRequestId.equals(requestId)) {
+                    resolveConfirm(false);
+                }
                 pendingConfirmRequestId = requestId;
                 pendingConfirmAction = actionObj;
-                confirmSummaryView.setText(summary);
+                pendingConfirmDeadlineMs = SystemClock.elapsedRealtime() + expiresInSec * 1000L;
+                // P0-3：用本机真实通知/通讯录快照生成确认摘要与完整正文
+                confirmSummaryView.setText(PhoneActionExecutor.buildVerifiedConfirmSummary(appContext, actionObj));
                 confirmCard.setVisibility(VISIBLE);
-                statusView.setText("等待你的确认…");
+                statusView.setText("等待你的确认（" + expiresInSec + "s 内有效）");
+                scheduleConfirmTimeout(requestId, expiresInSec * 1000L);
             });
             return;
         }
 
+        String summary = actionObj.optString("summary", "执行手机操作");
         main.post(() -> {
+            if (reqSessionGen != sessionGen.get() || destroyed) return;
+            if (!markActionExecutableOnce(requestId)) return;
             actionBadgeView.setVisibility(VISIBLE);
             actionBadgeView.setText("正在执行：" + summary + "…");
-        });
-        main.post(() -> {
-            PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj);
+            PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, false);
             actionBadgeView.setVisibility(VISIBLE);
             actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
             PhoneActionExecutor.postResultAsync(conn, requestId, res);
         });
     }
 
+    private void scheduleConfirmTimeout(String requestId, long delayMs) {
+        if (confirmTimeoutRunnable != null) {
+            main.removeCallbacks(confirmTimeoutRunnable);
+        }
+        confirmTimeoutRunnable = () -> {
+            if (requestId != null && requestId.equals(pendingConfirmRequestId)) {
+                resolveConfirm(false, "确认已超时自动取消");
+            }
+        };
+        main.postDelayed(confirmTimeoutRunnable, delayMs);
+    }
+
+    private boolean markActionExecutableOnce(String requestId) {
+        if (requestId == null || requestId.isBlank()) return true;
+        if (executedActionIds.contains(requestId)) return false;
+        if (executedActionIds.size() >= 64) {
+            var it = executedActionIds.iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        executedActionIds.add(requestId);
+        return true;
+    }
+
     private void resolveConfirm(boolean approved) {
+        resolveConfirm(approved, null);
+    }
+
+    private void resolveConfirm(boolean approved, String customCancelNote) {
+        if (confirmTimeoutRunnable != null) {
+            main.removeCallbacks(confirmTimeoutRunnable);
+            confirmTimeoutRunnable = null;
+        }
         String rid = pendingConfirmRequestId;
         JSONObject actionObj = pendingConfirmAction;
+        long deadline = pendingConfirmDeadlineMs;
         pendingConfirmRequestId = null;
         pendingConfirmAction = null;
+        pendingConfirmDeadlineMs = 0L;
         confirmCard.setVisibility(GONE);
         if (rid == null || rid.isEmpty() || actionObj == null) return;
         ChatConnection conn = this.connection;
         if (!approved) {
-            actionBadgeView.setVisibility(VISIBLE);
-            actionBadgeView.setText("✕ 已取消操作");
+            String note = customCancelNote != null ? customCancelNote : "已取消操作";
+            if (sessionVisible && !destroyed) {
+                actionBadgeView.setVisibility(VISIBLE);
+                actionBadgeView.setText("✕ " + note);
+            }
             PhoneActionExecutor.postResultAsync(conn, rid, new PhoneActionExecutor.Result(false, "主人取消了该操作。", null));
             return;
         }
+        // P0-4：超过服务端确认有效期绝不在手机上补执行
+        if (deadline > 0L && SystemClock.elapsedRealtime() > deadline) {
+            actionBadgeView.setVisibility(VISIBLE);
+            actionBadgeView.setText("✕ 该确认已超时失效，未执行");
+            return;
+        }
+        if (!markActionExecutableOnce(rid)) return;
         PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, true);
         actionBadgeView.setVisibility(VISIBLE);
         actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
@@ -1039,6 +1267,7 @@ public final class AssistantOverlayView extends FrameLayout {
             t.start();
         }
         busy = false;
+        resolveConfirm(false);
     }
 
     private void toggleAutoContinue() {
@@ -1049,18 +1278,26 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     private void refreshAutoContinueButton() {
+        autoContinueBtn.setSelected(autoContinue);
+        autoContinueBtn.setStateDescription(autoContinue ? "已开启" : "已关闭");
         if (autoContinue) {
-            autoContinueBtn.setBackground(circleDrawable(palette.accentSoft, withAlpha(palette.accent, 90)));
+            autoContinueBtn.setBackground(rippleOf(new InsetDrawable(
+                    circleDrawable(palette.accentSoft, withAlpha(palette.accent, 90)), dp(3), dp(5), dp(3), dp(5))));
             autoContinueBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.AUTO_LOOP, palette.accent, density));
         } else {
-            autoContinueBtn.setBackground(circleDrawable(palette.iconBtnBg, 0));
+            autoContinueBtn.setBackground(rippleOf(new InsetDrawable(
+                    circleDrawable(palette.iconBtnBg, 0), dp(3), dp(5), dp(3), dp(5))));
             autoContinueBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.AUTO_LOOP, palette.textMuted, density));
         }
     }
 
     private void triggerCameraSnap() {
-        voice.stopListening();
+        voice.cancelListening();
         voice.stopSpeaking();
+        if (PhoneActionExecutor.isDeviceLocked(appContext)) {
+            host.onRequestUnlock(host::onRequestCameraSnap);
+            return;
+        }
         host.onRequestCameraSnap();
     }
 
@@ -1072,11 +1309,13 @@ public final class AssistantOverlayView extends FrameLayout {
 
     private void refreshMuteButton() {
         boolean muted = voice.isMuted();
+        muteBtn.setSelected(!muted);
+        muteBtn.setStateDescription(muted ? "已静音" : "已开启");
+        muteBtn.setBackground(rippleOf(new InsetDrawable(
+                circleDrawable(palette.iconBtnBg, 0), dp(3), dp(5), dp(3), dp(5))));
         if (muted) {
-            muteBtn.setBackground(circleDrawable(palette.iconBtnBg, 0));
             muteBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.SPEAKER_OFF, palette.textMuted, density));
         } else {
-            muteBtn.setBackground(circleDrawable(palette.iconBtnBg, 0));
             muteBtn.setImageDrawable(AssistantIcons.create(AssistantIcons.Kind.SPEAKER_ON, palette.textPrimary, density));
         }
     }
@@ -1094,15 +1333,19 @@ public final class AssistantOverlayView extends FrameLayout {
         if (includeScreen) {
             screenChip.setText("已附带当前屏幕（" + appName + (hasShot ? " · 含截图" : "") + "）");
             screenChip.setTextColor(palette.accent);
-            screenChip.setBackground(roundRect(palette.accentSoft, dp(14), dp(14), dp(14), dp(14), palette.accent));
+            screenChip.setBackground(rippleOf(roundRect(palette.accentSoft, dp(14), dp(14), dp(14), dp(14), palette.accent)));
         } else {
             screenChip.setText("附带当前屏幕（" + appName + "）· 点此开启");
             screenChip.setTextColor(palette.textSecondary);
-            screenChip.setBackground(roundRect(palette.chipBg, dp(14), dp(14), dp(14), dp(14), palette.chipBorder));
+            screenChip.setBackground(rippleOf(roundRect(palette.chipBg, dp(14), dp(14), dp(14), dp(14), palette.chipBorder)));
         }
     }
 
     private void openFullChat() {
+        if (PhoneActionExecutor.isDeviceLocked(appContext)) {
+            host.onRequestUnlock(this::openFullChat);
+            return;
+        }
         dismissOverlay();
         var intent = new Intent(appContext, ComposeActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -1111,7 +1354,7 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     private void dismissOverlay() {
-        voice.stopListening();
+        voice.cancelListening();
         voice.stopSpeaking();
         host.onDismissRequested();
     }
@@ -1119,8 +1362,9 @@ public final class AssistantOverlayView extends FrameLayout {
     private ImageView makeHeaderIconButton(Context ctx, AssistantIcons.Kind kind, String desc) {
         var iv = new ImageView(ctx);
         iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        iv.setPadding(dp(9), dp(9), dp(9), dp(9));
-        iv.setBackground(circleDrawable(palette.iconBtnBg, 0));
+        iv.setPadding(dp(11), dp(13), dp(11), dp(13));
+        iv.setBackground(rippleOf(new InsetDrawable(
+                circleDrawable(palette.iconBtnBg, 0), dp(3), dp(5), dp(3), dp(5))));
         iv.setImageDrawable(AssistantIcons.create(kind, palette.textPrimary, density));
         iv.setContentDescription(desc);
         return iv;
@@ -1130,10 +1374,14 @@ public final class AssistantOverlayView extends FrameLayout {
         var btn = new TextView(ctx);
         btn.setText(label);
         btn.setTextColor(textColor);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        btn.setPadding(dp(14), dp(8), dp(14), dp(8));
-        btn.setBackground(roundRect(bgColor, dp(22), dp(22), dp(22), dp(22), 0));
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        btn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        btn.setBackground(rippleOf(roundRect(bgColor, dp(24), dp(24), dp(24), dp(24), 0)));
         return btn;
+    }
+
+    private Drawable rippleOf(Drawable content) {
+        return new RippleDrawable(ColorStateList.valueOf(palette.rippleColor), content, null);
     }
 
     private GradientDrawable roundRect(int fill, float tl, float tr, float br, float bl, int strokeColor) {
@@ -1178,6 +1426,25 @@ public final class AssistantOverlayView extends FrameLayout {
         return Math.round(value * density);
     }
 
+    private static final class MaxWidthLinearLayout extends LinearLayout {
+        private final int maxWidthPx;
+
+        MaxWidthLinearLayout(Context context, int maxWidthPx) {
+            super(context);
+            this.maxWidthPx = maxWidthPx;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int mode = MeasureSpec.getMode(widthMeasureSpec);
+            int size = MeasureSpec.getSize(widthMeasureSpec);
+            if (maxWidthPx > 0 && (mode == MeasureSpec.EXACTLY || mode == MeasureSpec.AT_MOST) && size > maxWidthPx) {
+                widthMeasureSpec = MeasureSpec.makeMeasureSpec(maxWidthPx, mode);
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+    }
+
     private static final class MaxHeightScrollView extends ScrollView {
         private final int maxHeightPx;
 
@@ -1188,8 +1455,13 @@ public final class AssistantOverlayView extends FrameLayout {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            int capped = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST);
-            super.onMeasure(widthMeasureSpec, capped);
+            int parentMode = MeasureSpec.getMode(heightMeasureSpec);
+            int parentSize = MeasureSpec.getSize(heightMeasureSpec);
+            int limit = maxHeightPx;
+            if ((parentMode == MeasureSpec.AT_MOST || parentMode == MeasureSpec.EXACTLY) && parentSize > 0) {
+                limit = Math.min(limit, parentSize);
+            }
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST));
         }
     }
 }

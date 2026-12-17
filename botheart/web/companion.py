@@ -792,7 +792,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
     @router.post('/tts')
     async def synthesize_companion_tts(body: TtsInput, response: Response, auth=Depends(current_device)):
-        from botheart.core.tts import synthesize_speech
+        from botheart.core.tts import TtsRateLimited, synthesize_speech
 
         token, device = auth
         no_store = {'Cache-Control': 'no-store'}
@@ -800,12 +800,15 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         if await devices.authenticate(token) != device:
             raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
         try:
-            audio_bytes, mime = await synthesize_speech(body.text)
+            audio_bytes, mime = await synthesize_speech(body.text, device_id=device.get('id', ''))
         except ValueError as exc:
             raise HTTPException(422, str(exc), headers=no_store) from None
+        except TtsRateLimited as exc:
+            raise HTTPException(429, str(exc), headers=no_store) from None
         except Exception as exc:
             log.warning('Companion TTS synthesis failed: %s', exc)
             raise HTTPException(503, '云端语音合成暂时不可用。', headers=no_store) from None
+        await require_device_owner(device)
         if await devices.authenticate(token) != device:
             raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
         response.headers.update(no_store)
@@ -1370,8 +1373,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
             async def _on_chunk(kind: str, content: str) -> None:
                 if kind == 'preview':
-                    # 工具轮及待审核正文仅推给前端展示，不进入断流持久化缓冲（R3-07 / R4-05）
-                    await queue.put({'type': 'delta', 'text': content})
+                    # P1-4：工具执行前及待审核预览保持独立 preview 事件，客户端仅展示文字、不提前送入不可撤回的语音朗读
+                    await queue.put({'type': 'preview', 'text': content})
                     return
                 if kind == 'commit':
                     partial['text'] = content

@@ -1,17 +1,24 @@
 package org.botheart.companion;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Toast;
 import androidx.core.content.FileProvider;
 import java.io.File;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
@@ -20,7 +27,14 @@ import java.util.concurrent.Executors;
  */
 public final class HeartAssistantActivity extends Activity {
     public static final String EXTRA_SNAP_CAMERA = "snap_camera";
+    public static final String EXTRA_FROM_WAKE_WORD = "from_wake_word";
     private static final int REQ_CAMERA_SNAP = 9104;
+    private static final int MAX_DECODE_DIM = 1440;
+    private static final ExecutorService PHOTO_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        var t = new Thread(r, "heart-photo-decode");
+        t.setDaemon(true);
+        return t;
+    });
 
     private AssistantOverlayView overlayView;
     private File pendingCameraFile;
@@ -33,24 +47,8 @@ public final class HeartAssistantActivity extends Activity {
         overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0);
         setShowWhenLocked(true);
         setTurnScreenOn(true);
-        var w = getWindow();
-        if (w != null) {
-            w.setDecorFitsSystemWindows(false);
-            w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
-                    | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
-            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            w.setStatusBarColor(Color.TRANSPARENT);
-            w.setNavigationBarColor(Color.TRANSPARENT);
-            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            WindowManager.LayoutParams attrs = w.getAttributes();
-            attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-            WindowManager wm = getWindowManager();
-            if (wm != null && wm.isCrossWindowBlurEnabled()) {
-                w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                attrs.setBlurBehindRadius(24);
-            }
-            w.setAttributes(attrs);
-        }
+        configureWindowAppearance();
+
         overlayView = new AssistantOverlayView(this, new AssistantOverlayView.HostCallbacks() {
             @Override
             public void onDismissRequested() {
@@ -61,31 +59,102 @@ public final class HeartAssistantActivity extends Activity {
             public void onRequestCameraSnap() {
                 launchCameraCapture();
             }
+
+            @Override
+            public void onRequestUnlock(Runnable onUnlocked) {
+                requestUnlock(onUnlocked);
+            }
         });
         setContentView(overlayView);
-        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_SNAP_CAMERA, false)) {
-            overlayView.onSessionShown(false);
-            launchCameraCapture();
-        } else {
-            overlayView.onSessionShown(true);
-        }
+        handleLaunchIntent(getIntent());
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        configureWindowAppearance();
         if (overlayView != null) {
-            if (intent != null && intent.getBooleanExtra(EXTRA_SNAP_CAMERA, false)) {
-                overlayView.onSessionShown(false);
-                launchCameraCapture();
-            } else {
-                overlayView.onSessionShown(true);
-            }
+            handleLaunchIntent(intent);
         }
     }
 
+    private void handleLaunchIntent(Intent intent) {
+        boolean snap = intent != null && intent.getBooleanExtra(EXTRA_SNAP_CAMERA, false);
+        boolean fromWake = intent != null && intent.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false);
+        if (snap) {
+            overlayView.onSessionShown(false, false);
+            if (PhoneActionExecutor.isDeviceLocked(this)) {
+                requestUnlock(this::launchCameraCapture);
+            } else {
+                launchCameraCapture();
+            }
+        } else {
+            overlayView.onSessionShown(true, fromWake);
+        }
+    }
+
+    private void configureWindowAppearance() {
+        var w = getWindow();
+        if (w == null) return;
+        w.setDecorFitsSystemWindows(false);
+        w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+        w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.TRANSPARENT);
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        WindowManager.LayoutParams attrs = w.getAttributes();
+        attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        WindowManager wm = getWindowManager();
+        if (wm != null && wm.isCrossWindowBlurEnabled()) {
+            w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+            attrs.setBlurBehindRadius(24);
+        }
+        w.setAttributes(attrs);
+
+        // P1-11：按浅/深主题同步顶部状态栏与底部导航栏图标极性（浅色背景配深色图标）
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        WindowInsetsController ctrl = w.getInsetsController();
+        if (ctrl != null) {
+            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            ctrl.setSystemBarsAppearance(night ? 0 : mask, mask);
+        }
+    }
+
+    private void requestUnlock(Runnable onUnlocked) {
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        if (km == null || !km.isKeyguardLocked()) {
+            if (onUnlocked != null) onUnlocked.run();
+            return;
+        }
+        km.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+            @Override
+            public void onDismissSucceeded() {
+                if (onUnlocked != null) runOnUiThread(onUnlocked);
+            }
+
+            @Override
+            public void onDismissCancelled() {
+                runOnUiThread(() -> Toast.makeText(HeartAssistantActivity.this,
+                        "已取消解锁，锁屏状态下仅支持基础本机快捷操作。", Toast.LENGTH_SHORT).show());
+            }
+
+            @Override
+            public void onDismissError() {
+                runOnUiThread(() -> Toast.makeText(HeartAssistantActivity.this,
+                        "请先手动解锁手机后再继续。", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
     private void launchCameraCapture() {
+        if (PhoneActionExecutor.isDeviceLocked(this)) {
+            requestUnlock(this::launchCameraCapture);
+            return;
+        }
         try {
             File dir = new File(getCacheDir(), "chat-viewers");
             if (!dir.exists()) {
@@ -120,19 +189,54 @@ public final class HeartAssistantActivity extends Activity {
             }
             return;
         }
-        Executors.newSingleThreadExecutor().execute(() -> {
+        PHOTO_EXECUTOR.execute(() -> {
+            Bitmap bmp = null;
             try {
-                Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
+                bmp = decodeSampledUprightBitmap(file);
                 byte[] jpeg = ScreenContextExtractor.compressScreenshot(bmp);
-                if (bmp != null && !bmp.isRecycled()) bmp.recycle();
                 if (jpeg != null && jpeg.length > 0 && overlayView != null) {
                     overlayView.setCapturedPhoto(jpeg);
                 }
             } finally {
+                if (bmp != null && !bmp.isRecycled()) bmp.recycle();
                 //noinspection ResultOfMethodCallIgnored
                 file.delete();
             }
         });
+    }
+
+    private static Bitmap decodeSampledUprightBitmap(File file) {
+        var bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        int sample = 1;
+        int maxSide = Math.max(bounds.outWidth, bounds.outHeight);
+        while (maxSide / sample > MAX_DECODE_DIM * 2) {
+            sample *= 2;
+        }
+        var opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        Bitmap raw = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+        if (raw == null) return null;
+        try {
+            var exif = new ExifInterface(file.getAbsolutePath());
+            int orient = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            int deg = switch (orient) {
+                case ExifInterface.ORIENTATION_ROTATE_90 -> 90;
+                case ExifInterface.ORIENTATION_ROTATE_180 -> 180;
+                case ExifInterface.ORIENTATION_ROTATE_270 -> 270;
+                default -> 0;
+            };
+            if (deg != 0) {
+                var matrix = new Matrix();
+                matrix.postRotate(deg);
+                Bitmap rotated = Bitmap.createBitmap(raw, 0, 0, raw.getWidth(), raw.getHeight(), matrix, true);
+                if (rotated != raw) raw.recycle();
+                return rotated;
+            }
+        } catch (Exception ignored) {
+        }
+        return raw;
     }
 
     @Override

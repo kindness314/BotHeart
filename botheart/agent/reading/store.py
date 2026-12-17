@@ -1213,11 +1213,19 @@ class ReadingStore:
         )
 
     async def freshest_reflection(self, *, max_age_hours: int = 72) -> dict | None:
-        """读取最近 max_age_hours 小时内最新一条非空阅读回应（刚写完未审或已采纳），供自然聊起。"""
+        """读取最近 max_age_hours 小时内最新一条非空阅读回应，供自然聊起。
+        开启自动审核时仅允许已采纳（decision='adopt'）记录进入对话上下文，防止未审或存疑内容提前泄漏。
+        """
+        from botheart import config as _cfg
+
         cutoff = time.time() - max(1, int(max_age_hours)) * 3600
+        if getattr(_cfg.settings, "reading_auto_review_enabled", False):
+            where = "decision = 'adopt' AND answer != '' AND updated_at >= ?"
+        else:
+            where = "(status = 'answered' OR decision = 'adopt') AND decision NOT IN ('reject', 'defer') AND answer != '' AND updated_at >= ?"
         return await self.db.query_one(
             "SELECT id, topic, question, answer, status, decision, updated_at FROM reading_reflections"
-            " WHERE (status = 'answered' OR decision = 'adopt') AND answer != '' AND updated_at >= ?"
+            f" WHERE {where}"
             " ORDER BY updated_at DESC, id DESC LIMIT 1",
             (cutoff,),
         )

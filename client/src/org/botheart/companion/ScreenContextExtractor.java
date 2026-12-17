@@ -23,9 +23,22 @@ public final class ScreenContextExtractor {
     private static final int MAX_SCREENSHOT_BYTES = 380 * 1024;
 
     private static final String[] SCREEN_TRIGGER_KEYWORDS = {
-            "看屏幕", "看看屏幕", "看一眼", "帮我看", "看看这个", "当前页面",
-            "这页", "这个页面", "屏幕上", "上面写", "翻译这", "翻译一下",
-            "总结这", "总结一下", "截屏", "截图", "读一下屏幕", "这是什么"
+            "看屏幕", "看看屏幕", "当前页面", "这页", "这个页面",
+            "屏幕上", "上面写的", "翻译这页", "总结这页", "截屏", "截图", "读一下屏幕"
+    };
+
+    private static final String[] SENSITIVE_PACKAGE_TOKENS = {
+            "alipay", "eg.android.alipaygphone", "unionpay", "icbc", "ccb", "abchina",
+            "boc", "cmb", "bankcomm", "citic", "pingan", "psbc", "spdb", "cib", "cmbc",
+            "hxb", "ceb", "paypal", "wallet", "pass", "1password", "bitwarden", "keepass",
+            "lastpass", "authenticator", "miui.securitycenter", "packageinstaller"
+    };
+
+    private static final String[] SENSITIVE_FIELD_TOKENS = {
+            "password", "passwd", "pwd", "pin_code", "pincode", "cvv", "cvc", "otp",
+            "verify_code", "vcode", "sms_code", "captcha", "card_no", "bank_card",
+            "id_card", "secret", "token", "密码", "支付码", "付款码", "验证码", "校验码",
+            "动态码", "银行卡", "身份证", "安全码"
     };
 
     public record ExtractedScreen(String appLabel, String packageName, String text) {
@@ -42,6 +55,9 @@ public final class ScreenContextExtractor {
         ComponentName component = structure.getActivityComponent();
         if (component != null && component.getPackageName() != null) {
             pkg = component.getPackageName();
+        }
+        if (isSensitivePackage(pkg)) {
+            return new ExtractedScreen("", pkg, "");
         }
         String appLabel = resolveAppLabel(context, pkg);
         var lines = new LinkedHashSet<String>();
@@ -97,8 +113,16 @@ public final class ScreenContextExtractor {
         }
     }
 
-    static boolean isSensitiveNode(AssistStructure.ViewNode node) {
-        int inputType = node.getInputType();
+    public static boolean isSensitivePackage(String packageName) {
+        if (packageName == null || packageName.isBlank()) return false;
+        String lower = packageName.toLowerCase(Locale.ROOT);
+        for (String tok : SENSITIVE_PACKAGE_TOKENS) {
+            if (lower.contains(tok)) return true;
+        }
+        return false;
+    }
+
+    public static boolean isSensitiveFieldMeta(String idEntry, String hintOrLabel, int inputType) {
         if (inputType != 0) {
             int cls = inputType & InputType.TYPE_MASK_CLASS;
             int variation = inputType & InputType.TYPE_MASK_VARIATION;
@@ -113,23 +137,20 @@ public final class ScreenContextExtractor {
                 return true;
             }
         }
-        String idEntry = node.getIdEntry();
-        if (idEntry != null) {
-            String lower = idEntry.toLowerCase(Locale.ROOT);
-            if (lower.contains("password") || lower.contains("passwd") || lower.contains("pwd")
-                    || lower.contains("pin_code") || lower.contains("cvv") || lower.contains("otp")) {
-                return true;
-            }
-        }
-        String hint = node.getHint();
-        if (hint != null) {
-            String lower = hint.toLowerCase(Locale.ROOT);
-            if (lower.contains("密码") || lower.contains("password") || lower.contains("支付码")
-                    || lower.contains("验证码")) {
-                return true;
-            }
+        String combined = ((idEntry == null ? "" : idEntry) + " " + (hintOrLabel == null ? "" : hintOrLabel))
+                .toLowerCase(Locale.ROOT);
+        if (combined.isBlank()) return false;
+        for (String tok : SENSITIVE_FIELD_TOKENS) {
+            if (combined.contains(tok)) return true;
         }
         return false;
+    }
+
+    static boolean isSensitiveNode(AssistStructure.ViewNode node) {
+        String hint = node.getHint();
+        CharSequence desc = node.getContentDescription();
+        String meta = (hint == null ? "" : hint) + " " + (desc == null ? "" : desc.toString());
+        return isSensitiveFieldMeta(node.getIdEntry(), meta, node.getInputType());
     }
 
     private static void addLine(Set<String> lines, String raw) {

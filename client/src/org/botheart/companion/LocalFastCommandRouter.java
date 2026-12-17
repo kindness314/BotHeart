@@ -28,10 +28,10 @@ public final class LocalFastCommandRouter {
             }
 
             // 媒体播放控制
-            if (equalsAny(clean, "下一首", "切歌", "换一首", "换一首歌", "播放下一首", "切下一首")) {
+            if (equalsAny(clean, "下一首", "下一首歌", "切歌", "换一首", "换一首歌", "播放下一首", "切下一首")) {
                 return wrap("media_control", new JSONObject().put("op", "next"), "切换下一首");
             }
-            if (equalsAny(clean, "上一首", "播放上一首", "切上一首", "回上一首")) {
+            if (equalsAny(clean, "上一首", "上一首歌", "播放上一首", "切上一首", "回上一首")) {
                 return wrap("media_control", new JSONObject().put("op", "previous"), "切换上一首");
             }
             if (equalsAny(clean, "暂停", "暂停音乐", "暂停播放", "先暂停", "音乐暂停")) {

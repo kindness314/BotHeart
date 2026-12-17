@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -419,6 +420,19 @@ def validate_phone_action(action_type: str, params: dict[str, Any]) -> tuple[dic
             raise ValueError(f"不支持的控制目标：{target}")
         if action not in _PHONE_CONTROL_ACTIONS:
             raise ValueError(f"不支持的控制动作：{action}")
+        allowed_by_target = {
+            "flashlight": {"on", "off", "toggle"},
+            "dnd": {"on", "off", "toggle"},
+            "media_volume": {"up", "down", "set", "on", "off"},
+            "alarm_volume": {"up", "down", "set", "on", "off"},
+            "ring_volume": {"up", "down", "set", "on", "off"},
+            "wifi_settings": {"open", "on"},
+            "bluetooth_settings": {"open", "on"},
+            "display_settings": {"open", "on"},
+            "sound_settings": {"open", "on"},
+        }
+        if action not in allowed_by_target.get(target, _PHONE_CONTROL_ACTIONS):
+            raise ValueError(f"目标 {target} 不支持动作 {action}")
         normalized: dict[str, Any] = {"target": target, "action": action}
         if action == "set":
             normalized["value"] = _require_int(params.get("value"), "value", 0, 100)
@@ -731,7 +745,8 @@ class PhoneActionBroker:
         wait_sec = timeout if timeout is not None else (
             CONFIRM_WAIT_TIMEOUT_SEC if requires_confirm else DEFAULT_WAIT_TIMEOUT_SEC
         )
-        ttl_sec = max(DEFAULT_ACTION_TTL_SEC, wait_sec + 10.0)
+        # P0-4：统一服务端等待超时与动作 TTL，避免 45s 超时后 60s TTL 产生客户端过期误执行窗口
+        ttl_sec = wait_sec
         request_id = uuid4().hex
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
         entry = PendingPhoneAction(
@@ -751,7 +766,10 @@ class PhoneActionBroker:
         sink = self._sinks.get((channel_key, device_id))
         if sink is not None:
             try:
-                await sink({"type": "device_action", "action": entry.wire_payload()})
+                await asyncio.wait_for(
+                    sink({"type": "device_action", "action": entry.wire_payload()}),
+                    timeout=5.0,
+                )
             except Exception:
                 self._pending.pop(request_id, None)
                 return {"ok": False, "message": "向手机推送控制指令失败，请检查网络连接。"}
@@ -812,7 +830,7 @@ class PhoneActionBroker:
                         budget = max(0, 2800 - total_str_chars)
                         if budget <= 0:
                             continue
-                        clipped = v[:budget]
+                        clipped = _clip_detail_string(k, v, budget)
                         total_str_chars += len(clipped)
                         safe_details[k] = clipped
                     elif isinstance(v, (int, float, bool)) or v is None:
@@ -836,6 +854,41 @@ class PhoneActionBroker:
                 item.completed = True
                 if not item.future.done():
                     item.future.set_result({"ok": False, "message": "设备授权已撤销，操作已取消。"})
+
+    def revoke_device_by_id(self, device_id: str) -> None:
+        if not device_id:
+            return
+        keys = [k for k in list(self._capabilities) if k[1] == device_id]
+        keys += [k for k in list(self._sinks) if k[1] == device_id and k not in keys]
+        for ch_key, dev_id in keys:
+            self.revoke_device(ch_key, dev_id)
+        to_cancel = [rid for rid, item in self._pending.items() if item.device_id == device_id]
+        for rid in to_cancel:
+            item = self._pending.pop(rid, None)
+            if item is not None:
+                item.completed = True
+                if not item.future.done():
+                    item.future.set_result({"ok": False, "message": "设备授权已撤销，操作已取消。"})
+
+
+def _clip_detail_string(key: str, value: str, budget: int) -> str:
+    """对 JSON 数组回执字段按完整条目裁剪，避免把内部 JSON 拦腰截断。"""
+    if len(value) <= budget:
+        return value
+    if key.endswith("_json"):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, list):
+                kept: list[Any] = []
+                for item in parsed:
+                    candidate = json.dumps([*kept, item], ensure_ascii=False)
+                    if len(candidate) > budget:
+                        break
+                    kept.append(item)
+                return json.dumps(kept, ensure_ascii=False)
+        except (ValueError, TypeError):
+            pass
+    return value[:budget]
 
 
 phone_actions = PhoneActionBroker()

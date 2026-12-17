@@ -174,3 +174,32 @@ async def test_auto_review_triggers_self_summary_after_threshold_and_handles_pas
         assert len(alerts) == 1
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_review_defers_overlong_and_excludes_deferred_from_summary(monkeypatch, tmp_path):
+    monkeypatch.setattr(config.settings, "reading_enabled", True)
+    monkeypatch.setattr(config.settings, "reading_auto_review_enabled", True)
+    monkeypatch.setattr(config.settings, "reading_auto_review_summary_every", 3)
+
+    llm = SimpleNamespace(mock=False, chat=AsyncMock(return_value='{"verdict":"pass","reason":"ok"}'))
+    db, svc = await _make_service(tmp_path, llm)
+    try:
+        r_long = await svc.store.create_reflection(topic="超长测试", question="q", context="")
+        await db.execute(
+            "UPDATE reading_reflections SET answer=?, status='answered', updated_at=strftime('%s','now') WHERE id=?",
+            ("甲" * 4000, r_long["id"]),
+        )
+        ctx = _make_ctx(db, llm, svc)
+        res = await run_reading_auto_review(ctx)
+        assert res["reflections"]["deferred"] == 1
+        row = await svc.store.get_reflection(r_long["id"])
+        assert row["decision"] == "defer"
+        llm.chat.assert_not_awaited()
+
+        # 开启自动审核时，defer 反思不会被 freshest_reflection 泄漏
+        fresh = await svc.store.freshest_reflection()
+        assert fresh is None
+    finally:
+        await db.close()
+

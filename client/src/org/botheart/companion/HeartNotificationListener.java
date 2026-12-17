@@ -24,8 +24,13 @@ public final class HeartNotificationListener extends NotificationListenerService
     private static final AtomicReference<HeartNotificationListener> INSTANCE = new AtomicReference<>(null);
     private static final String[] SENSITIVE_NOTICE_KEYWORDS = {
             "验证码", "校验码", "动态码", "安全码", "支付密码", "交易密码", "银行卡",
-            "verification code", "security code", "one-time", "otp", "passcode", "pin code"
+            "银行", "支付", "转账", "扣款", "消费", "支出", "入账", "账单", "余额",
+            "还款", "取款", "口令", "登录", "密码", "实付", "收款",
+            "verification code", "security code", "one-time", "otp", "passcode", "pin code",
+            "verify", "bank", "payment", "transfer", "2fa", "auth", "login", "password"
     };
+
+    public record ReplyTarget(String appLabel, String title, String packageName) {}
 
     @Override
     public void onListenerConnected() {
@@ -73,12 +78,42 @@ public final class HeartNotificationListener extends NotificationListenerService
     }
 
     static boolean isSensitiveNotification(String title, String text) {
+        return isSensitiveNotification("", title, text, Notification.VISIBILITY_PRIVATE);
+    }
+
+    static boolean isSensitiveNotification(String packageName, String title, String text, int visibility) {
+        if (visibility == Notification.VISIBILITY_SECRET) return true;
+        if (ScreenContextExtractor.isSensitivePackage(packageName)) return true;
         String combined = ((title == null ? "" : title) + " " + (text == null ? "" : text))
                 .toLowerCase(Locale.ROOT);
         for (String kw : SENSITIVE_NOTICE_KEYWORDS) {
             if (combined.contains(kw)) return true;
         }
         return false;
+    }
+
+    public static ReplyTarget lookupReplyPreview(Context context, String key) {
+        HeartNotificationListener svc = INSTANCE.get();
+        if (svc == null || key == null || key.isBlank()) return null;
+        try {
+            StatusBarNotification[] active = svc.getActiveNotifications();
+            if (active == null) return null;
+            for (StatusBarNotification sbn : active) {
+                if (sbn != null && key.equals(sbn.getKey())) {
+                    Notification n = sbn.getNotification();
+                    if (n == null || findReplyAction(n) == null) return null;
+                    String title = extractNoticeTitle(n);
+                    String fullText = extractNoticeFullText(n);
+                    if (isSensitiveNotification(sbn.getPackageName(), title, fullText, n.visibility)) {
+                        return null;
+                    }
+                    String appLabel = resolveAppLabel(context, sbn.getPackageName());
+                    return new ReplyTarget(appLabel, title, sbn.getPackageName());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     public static PhoneActionExecutor.Result readNotifications(Context context, String appFilter, int limit) {
@@ -110,9 +145,8 @@ public final class HeartNotificationListener extends NotificationListenerService
                         || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
                     continue;
                 }
-                Bundle extras = n.extras;
-                String title = charSeqToString(extras == null ? null : extras.getCharSequence(Notification.EXTRA_TITLE));
-                String text = charSeqToString(extras == null ? null : extras.getCharSequence(Notification.EXTRA_TEXT));
+                String title = extractNoticeTitle(n);
+                String text = extractNoticeFullText(n);
                 if (title.isEmpty() && text.isEmpty()) continue;
 
                 String appLabel = resolveAppLabel(context, sbn.getPackageName());
@@ -120,7 +154,7 @@ public final class HeartNotificationListener extends NotificationListenerService
                     String hay = (appLabel + " " + sbn.getPackageName()).toLowerCase(Locale.ROOT);
                     if (!hay.contains(filterNorm)) continue;
                 }
-                if (isSensitiveNotification(title, text)) {
+                if (isSensitiveNotification(sbn.getPackageName(), title, text, n.visibility)) {
                     skippedSensitive++;
                     continue;
                 }
@@ -160,7 +194,8 @@ public final class HeartNotificationListener extends NotificationListenerService
         }
     }
 
-    public static PhoneActionExecutor.Result replyNotification(String key, String replyText) {
+    public static PhoneActionExecutor.Result replyNotification(
+            Context context, String key, String replyText, String expectedRecipient) {
         HeartNotificationListener svc = INSTANCE.get();
         if (svc == null) {
             return new PhoneActionExecutor.Result(false, "通知服务未连接，请先开启 BotHeart 通知使用权。", null);
@@ -175,7 +210,27 @@ public final class HeartNotificationListener extends NotificationListenerService
             }
             for (StatusBarNotification sbn : active) {
                 if (sbn != null && key.equals(sbn.getKey())) {
-                    Notification.Action action = findReplyAction(sbn.getNotification());
+                    Notification n = sbn.getNotification();
+                    if (n == null) {
+                        return new PhoneActionExecutor.Result(false, "通知状态无效，已取消回复。", null);
+                    }
+                    String realTitle = extractNoticeTitle(n);
+                    String realText = extractNoticeFullText(n);
+                    if (isSensitiveNotification(sbn.getPackageName(), realTitle, realText, n.visibility)) {
+                        return new PhoneActionExecutor.Result(false, "安全拦截：拒绝向验证码/银行/敏感通知快捷回复。", null);
+                    }
+                    if (expectedRecipient != null && !expectedRecipient.isBlank() && !realTitle.isBlank()) {
+                        String exp = expectedRecipient.trim().toLowerCase(Locale.ROOT);
+                        String actual = realTitle.toLowerCase(Locale.ROOT);
+                        String appLabel = resolveAppLabel(context, sbn.getPackageName()).toLowerCase(Locale.ROOT);
+                        if (!actual.contains(exp) && !exp.contains(actual) && !appLabel.contains(exp)) {
+                            return new PhoneActionExecutor.Result(
+                                    false,
+                                    "安全拦截：通知会话已变化（当前为「" + realTitle + "」），请重新确认后再回复。",
+                                    null);
+                        }
+                    }
+                    Notification.Action action = findReplyAction(n);
                     if (action == null || action.actionIntent == null) {
                         return new PhoneActionExecutor.Result(false, "该通知不支持系统快捷回复。", null);
                     }
@@ -188,7 +243,7 @@ public final class HeartNotificationListener extends NotificationListenerService
                     bundle.putCharSequence(inputs[0].getResultKey(), replyText);
                     RemoteInput.addResultsToIntent(inputs, fillIn, bundle);
                     action.actionIntent.send(svc, 0, fillIn);
-                    return new PhoneActionExecutor.Result(true, "已通过系统通知快捷回复发出消息。", null);
+                    return new PhoneActionExecutor.Result(true, "已向「" + (realTitle.isEmpty() ? "该会话" : realTitle) + "」发出快捷回复。", null);
                 }
             }
             return new PhoneActionExecutor.Result(false, "这条通知已消失，无法再快捷回复。", null);
@@ -202,11 +257,35 @@ public final class HeartNotificationListener extends NotificationListenerService
         for (Notification.Action action : notification.actions) {
             if (action == null || action.actionIntent == null) continue;
             RemoteInput[] inputs = action.getRemoteInputs();
-            if (inputs != null && inputs.length > 0) {
+            if (inputs != null && inputs.length > 0 && inputs[0] != null && inputs[0].getAllowFreeFormInput()) {
                 return action;
             }
         }
         return null;
+    }
+
+    private static String extractNoticeTitle(Notification n) {
+        Bundle extras = n.extras;
+        return charSeqToString(extras == null ? null : extras.getCharSequence(Notification.EXTRA_TITLE));
+    }
+
+    private static String extractNoticeFullText(Notification n) {
+        Bundle extras = n.extras;
+        if (extras == null) return "";
+        String t1 = charSeqToString(extras.getCharSequence(Notification.EXTRA_TEXT));
+        String t2 = charSeqToString(extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+        String t3 = charSeqToString(extras.getCharSequence(Notification.EXTRA_SUB_TEXT));
+        var sb = new StringBuilder();
+        if (!t1.isEmpty()) sb.append(t1);
+        if (!t2.isEmpty() && !t2.equals(t1)) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(t2);
+        }
+        if (!t3.isEmpty() && !t3.equals(t1) && !t3.equals(t2)) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(t3);
+        }
+        return sb.toString().trim();
     }
 
     private static String charSeqToString(CharSequence cs) {

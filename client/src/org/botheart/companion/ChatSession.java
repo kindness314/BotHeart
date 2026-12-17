@@ -764,7 +764,7 @@ public final class ChatSession {
             var body = new JSONObject()
                     .put("text", sent.draft())
                     .put("request_id", sent.id())
-                    .put("supports_phone_actions", true);
+                    .put("supports_phone_actions", useStream);
             if (!sent.attachments().isEmpty()) {
                 var ids = new JSONArray();
                 try {
@@ -822,8 +822,8 @@ public final class ChatSession {
                             }
                             main.post(() -> {
                                 if (gen != sessionGeneration || connection != current || !sending || cancelFlag.get()) return;
-                                if ("delta".equals(type) || "replace".equals(type)) {
-                                    streamingText = applyStreamEvent(streamingText, type, piece);
+                                if ("delta".equals(type) || "preview".equals(type) || "replace".equals(type)) {
+                                    streamingText = applyStreamEvent(streamingText, "preview".equals(type) ? "delta" : type, piece);
                                     streamingStatus = "";
                                     changed();
                                 } else if ("status".equals(type)) {
@@ -840,6 +840,7 @@ public final class ChatSession {
                                     changed();
                                 }
                             });
+                            body.put("supports_phone_actions", false);
                             response = current.call("POST", "chat", body);
                         } else {
                             throw failure;
@@ -1112,7 +1113,10 @@ public final class ChatSession {
             worker.execute(() -> {
                 deleteTree(bgViewers);
                 deleteTree(bgDrafts);
+                AssistantVoiceController.cleanTtsCache(context);
             });
+        } else {
+            worker.execute(() -> AssistantVoiceController.cleanTtsCache(context));
         }
         busy = false;
         sending = false;

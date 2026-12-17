@@ -116,6 +116,26 @@ public final class InstalledAppIndex {
 
     public static AppEntry resolveApp(Context context, String appName, String explicitPackage) {
         PackageManager pm = context.getPackageManager();
+        String needle = appName == null ? "" : normalize(appName);
+
+        // 1. 先查本机可信中英文别名表（防止服务端模糊包名覆盖微信/高德等高频官方应用）
+        if (!needle.isEmpty()) {
+            String[] aliased = ALIASES.get(needle);
+            if (aliased != null) {
+                for (String candidatePkg : aliased) {
+                    if (pm.getLaunchIntentForPackage(candidatePkg) != null) {
+                        String label = appName.trim();
+                        try {
+                            CharSequence cs = pm.getApplicationLabel(pm.getApplicationInfo(candidatePkg, 0));
+                            if (cs != null && cs.length() > 0) label = cs.toString().trim();
+                        } catch (Exception ignored) {}
+                        return new AppEntry(candidatePkg, label);
+                    }
+                }
+            }
+        }
+
+        // 2. 次选显式传入包名
         if (explicitPackage != null && !explicitPackage.isBlank()) {
             String pkg = explicitPackage.trim();
             if (pm.getLaunchIntentForPackage(pkg) != null) {
@@ -127,23 +147,7 @@ public final class InstalledAppIndex {
                 return new AppEntry(pkg, label);
             }
         }
-        if (appName == null || appName.isBlank()) return null;
-        String needle = normalize(appName);
-
-        // 1. 先查常用中英文别名表
-        String[] aliased = ALIASES.get(needle);
-        if (aliased != null) {
-            for (String candidatePkg : aliased) {
-                if (pm.getLaunchIntentForPackage(candidatePkg) != null) {
-                    String label = appName.trim();
-                    try {
-                        CharSequence cs = pm.getApplicationLabel(pm.getApplicationInfo(candidatePkg, 0));
-                        if (cs != null && cs.length() > 0) label = cs.toString().trim();
-                    } catch (Exception ignored) {}
-                    return new AppEntry(candidatePkg, label);
-                }
-            }
-        }
+        if (needle.isEmpty()) return null;
 
         // 2. 扫描已安装应用：精确匹配 -> 前缀匹配 -> 包含匹配
         List<AppEntry> apps = listLaunchableApps(context);

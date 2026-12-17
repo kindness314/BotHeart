@@ -65,11 +65,14 @@ public final class AssistantVoiceController {
     private final ExecutorService ttsSynthExecutor = Executors.newFixedThreadPool(2);
     private final ExecutorService ttsPlayExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger speechGen = new AtomicInteger(0);
-    private final AtomicInteger pendingSentences = new AtomicInteger(0);
+    private final AtomicReference<AtomicInteger> pendingCounter = new AtomicReference<>(new AtomicInteger(0));
     private final AtomicBoolean replyFinalized = new AtomicBoolean(false);
     private final AtomicReference<MediaPlayer> activePlayer = new AtomicReference<>(null);
+    private final AtomicReference<CountDownLatch> activePlayLatch = new AtomicReference<>(null);
+    private final AtomicReference<CountDownLatch> activeLocalLatch = new AtomicReference<>(null);
     private volatile ChatConnection connection;
-    private volatile boolean cloudTtsDisabledThisSession = false;
+    private volatile boolean cloudTtsNotSupported = false;
+    private volatile long cloudTtsCooldownUntilMs = 0L;
 
     private SpeechRecognizer fallbackRecognizer;
     private TextToSpeech localTts;
@@ -87,8 +90,25 @@ public final class AssistantVoiceController {
         this.listener = listener;
         this.audioManager = (AudioManager) this.context.getSystemService(Context.AUDIO_SERVICE);
         this.muted = AssistantStatusHelper.isTtsMuted(this.context);
+        cleanTtsCache(this.context);
         LocalStreamingAsr.warmupAsync(this.context);
         initLocalTts();
+    }
+
+    public static void cleanTtsCache(Context ctx) {
+        if (ctx == null) return;
+        try {
+            File dir = ctx.getApplicationContext().getCacheDir();
+            if (dir == null || !dir.isDirectory()) return;
+            File[] files = dir.listFiles((d, name) -> name.startsWith("heart_tts_") && name.endsWith(".mp3"));
+            if (files != null) {
+                for (File f : files) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     public void setConnection(ChatConnection conn) {
@@ -111,17 +131,19 @@ public final class AssistantVoiceController {
                     localTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override
                         public void onStart(String utteranceId) {
-                            main.post(() -> listener.onSpeakingChanged(true));
+                            if (parseUtteranceGen(utteranceId) == speechGen.get()) {
+                                main.post(() -> listener.onSpeakingChanged(true));
+                            }
                         }
 
                         @Override
                         public void onDone(String utteranceId) {
-                            onOneSentenceFinished(speechGen.get());
+                            releaseLocalLatchIfMatch(utteranceId);
                         }
 
                         @Override
                         public void onError(String utteranceId) {
-                            onOneSentenceFinished(speechGen.get());
+                            releaseLocalLatchIfMatch(utteranceId);
                         }
                     });
                 }
@@ -146,6 +168,10 @@ public final class AssistantVoiceController {
     }
 
     public void startListening() {
+        startListening(false);
+    }
+
+    public void startListening(boolean fromWakeWord) {
         main.post(() -> {
             if (destroyed) return;
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -156,11 +182,11 @@ public final class AssistantVoiceController {
             stopListeningInternal(true);
             lastPartial = "";
 
-            if (LocalStreamingAsr.isAvailable(context)) {
+            if (LocalStreamingAsr.isAvailableNonBlocking()) {
                 usingLocalAsr = true;
                 listening = true;
                 listener.onListeningStateChanged(true, "准备聆听…");
-                LocalStreamingAsr.start(context, new LocalStreamingAsr.Callback() {
+                LocalStreamingAsr.start(context, fromWakeWord, new LocalStreamingAsr.Callback() {
                     @Override
                     public void onReady() {
                         if (destroyed || !listening) return;
@@ -357,10 +383,17 @@ public final class AssistantVoiceController {
         return first == null ? "" : first.trim();
     }
 
+    public void cancelListening() {
+        main.post(() -> {
+            stopListeningInternal(true);
+            listener.onRmsLevel(0f);
+            listener.onListeningStateChanged(false, "");
+        });
+    }
+
     public void resetStreamingSpeech() {
         spokenCursor = 0;
         replyFinalized.set(false);
-        pendingSentences.set(0);
         stopSpeaking();
     }
 
@@ -376,14 +409,15 @@ public final class AssistantVoiceController {
             stopSpeaking();
         }
         int gen = speechGen.get();
+        AtomicInteger counter = pendingCounter.get();
         String remaining = fullText.substring(spokenCursor);
         if (isFinal) {
             replyFinalized.set(true);
             String cleaned = cleanForSpeech(remaining);
             spokenCursor = fullText.length();
             if (!cleaned.isEmpty()) {
-                enqueueSentence(cleaned, gen);
-            } else if (pendingSentences.get() <= 0) {
+                enqueueSentence(cleaned, gen, counter);
+            } else if (counter.get() <= 0) {
                 main.post(listener::onPlaybackAllDone);
             }
             return;
@@ -394,43 +428,32 @@ public final class AssistantVoiceController {
             String segment = cleanForSpeech(remaining.substring(0, cut));
             spokenCursor += cut;
             if (!segment.isEmpty()) {
-                enqueueSentence(segment, gen);
+                enqueueSentence(segment, gen, counter);
             }
         }
     }
 
-    private void enqueueSentence(String sentence, int gen) {
-        if (sentence.isEmpty() || destroyed || muted) return;
-        pendingSentences.incrementAndGet();
-        // 预合成流水线：在后台并发提前合成下一句音频，播放线程按顺序无缝接播，消除句间 1 秒停顿
+    private void enqueueSentence(String sentence, int gen, AtomicInteger counter) {
+        if (sentence.isEmpty() || destroyed || muted || gen != speechGen.get()) return;
+        counter.incrementAndGet();
+        // 预合成流水线：在后台并发提前合成下一句音频，播放线程按顺序无缝接播，消除句间停顿
         Future<File> prefetched = ttsSynthExecutor.submit(() -> synthesizeCloudToTempFile(sentence, gen));
         ttsPlayExecutor.execute(() -> {
             File tmp = null;
             try {
                 if (destroyed || muted || gen != speechGen.get()) {
-                    if (prefetched.isDone() && !prefetched.isCancelled()) {
-                        try {
-                            File stale = prefetched.get();
-                            if (stale != null) {
-                                //noinspection ResultOfMethodCallIgnored
-                                stale.delete();
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    } else {
-                        prefetched.cancel(true);
-                    }
-                    pendingSentences.decrementAndGet();
+                    discardPrefetched(prefetched);
                     return;
                 }
                 tmp = prefetched.get(16, TimeUnit.SECONDS);
                 if (tmp != null && gen == speechGen.get() && !destroyed && !muted) {
                     if (playTempFileSync(tmp, gen)) {
-                        onOneSentenceFinished(gen);
+                        onOneSentenceFinished(gen, counter);
                         return;
                     }
                 }
             } catch (Throwable t) {
+                discardPrefetched(prefetched);
                 Log.w(TAG, "Prefetched TTS playback wait failed: " + t.getMessage());
             } finally {
                 if (tmp != null) {
@@ -439,41 +462,68 @@ public final class AssistantVoiceController {
                 }
             }
             if (gen != speechGen.get() || destroyed || muted) {
-                pendingSentences.decrementAndGet();
                 return;
             }
-            speakLocalFallback(sentence, gen);
+            speakLocalFallbackSync(sentence, gen, counter);
         });
+    }
+
+    private static void discardPrefetched(Future<File> prefetched) {
+        if (prefetched == null) return;
+        if (prefetched.isDone() && !prefetched.isCancelled()) {
+            try {
+                File stale = prefetched.get();
+                if (stale != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stale.delete();
+                }
+            } catch (Throwable ignored) {
+            }
+        } else {
+            prefetched.cancel(true);
+        }
     }
 
     private File synthesizeCloudToTempFile(String sentence, int gen) {
         ChatConnection conn = this.connection;
-        if (conn == null || cloudTtsDisabledThisSession || destroyed || muted || gen != speechGen.get()) {
+        if (conn == null || cloudTtsNotSupported || System.currentTimeMillis() < cloudTtsCooldownUntilMs
+                || destroyed || muted || gen != speechGen.get()) {
             return null;
         }
+        File tmp = null;
         try {
             JSONObject resp = conn.call("POST", "tts", new JSONObject().put("text", sentence));
-            if (destroyed || muted || gen != speechGen.get()) return null;
+            if (destroyed || muted || gen != speechGen.get() || Thread.currentThread().isInterrupted()) return null;
             String b64 = resp.optString("data", "");
             if (b64.isEmpty()) return null;
             byte[] audioBytes = Base64.decode(b64, Base64.DEFAULT);
-            File tmp = File.createTempFile("heart_tts_", ".mp3", context.getCacheDir());
+            tmp = File.createTempFile("heart_tts_", ".mp3", context.getCacheDir());
             try (var fos = new FileOutputStream(tmp)) {
                 fos.write(audioBytes);
             }
-            if (destroyed || muted || gen != speechGen.get()) {
+            if (destroyed || muted || gen != speechGen.get() || Thread.currentThread().isInterrupted()) {
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();
                 return null;
             }
             return tmp;
         } catch (ChatConnection.Failure f) {
-            if (f.code == 404 || f.code == 503) {
-                cloudTtsDisabledThisSession = true;
+            if (tmp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            if (f.code == 404) {
+                cloudTtsNotSupported = true;
+            } else if (f.code == 503 || f.code == 429) {
+                cloudTtsCooldownUntilMs = System.currentTimeMillis() + 60_000L;
             }
             Log.w(TAG, "Cloud TTS failed (HTTP " + f.code + "), falling back to local TTS");
             return null;
         } catch (Throwable t) {
+            if (tmp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
             Log.w(TAG, "Cloud TTS error, falling back to local TTS: " + t.getMessage());
             return null;
         }
@@ -481,6 +531,7 @@ public final class AssistantVoiceController {
 
     private boolean playTempFileSync(File tmp, int gen) {
         MediaPlayer mp = null;
+        CountDownLatch latch = null;
         try {
             if (gen != speechGen.get() || destroyed || muted) return false;
             requestAudioFocus();
@@ -492,21 +543,32 @@ public final class AssistantVoiceController {
             mp.setDataSource(tmp.getAbsolutePath());
             mp.prepare();
             if (gen != speechGen.get() || destroyed || muted) return false;
-            var latch = new CountDownLatch(1);
-            mp.setOnCompletionListener(p -> latch.countDown());
+            latch = new CountDownLatch(1);
+            final CountDownLatch playLatch = latch;
+            final AtomicBoolean failed = new AtomicBoolean(false);
+            mp.setOnCompletionListener(p -> playLatch.countDown());
             mp.setOnErrorListener((p, what, extra) -> {
-                latch.countDown();
+                failed.set(true);
+                playLatch.countDown();
                 return true;
             });
             activePlayer.set(mp);
-            main.post(() -> listener.onSpeakingChanged(true));
+            activePlayLatch.set(playLatch);
+            // 若在绑定前刚好发生 stopSpeaking()，立刻退出避免死等 25s
+            if (gen != speechGen.get() || destroyed || muted) {
+                return false;
+            }
+            main.post(() -> {
+                if (gen == speechGen.get() && !destroyed) listener.onSpeakingChanged(true);
+            });
             mp.start();
-            latch.await(25, TimeUnit.SECONDS);
-            return true;
+            boolean finished = playLatch.await(25, TimeUnit.SECONDS);
+            return finished && !failed.get() && gen == speechGen.get() && !destroyed && !muted;
         } catch (Throwable t) {
             Log.w(TAG, "MediaPlayer playback failed: " + t.getMessage());
             return false;
         } finally {
+            if (latch != null) activePlayLatch.compareAndSet(latch, null);
             activePlayer.compareAndSet(mp, null);
             if (mp != null) {
                 try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
@@ -515,21 +577,52 @@ public final class AssistantVoiceController {
         }
     }
 
-    private void speakLocalFallback(String text, int gen) {
-        if (!localTtsReady || localTts == null || gen != speechGen.get() || muted) {
-            onOneSentenceFinished(gen);
+    private void speakLocalFallbackSync(String text, int gen, AtomicInteger counter) {
+        if (!localTtsReady || localTts == null || gen != speechGen.get() || muted || destroyed) {
+            onOneSentenceFinished(gen, counter);
             return;
         }
-        requestAudioFocus();
-        var params = new Bundle();
-        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
-        localTts.speak(text, TextToSpeech.QUEUE_ADD, params, "heart-" + UUID.randomUUID());
+        CountDownLatch localLatch = new CountDownLatch(1);
+        activeLocalLatch.set(localLatch);
+        try {
+            if (gen != speechGen.get() || muted || destroyed) return;
+            requestAudioFocus();
+            var params = new Bundle();
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+            String uttId = "heart-" + gen + "-" + UUID.randomUUID();
+            int rc = localTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, uttId);
+            if (rc == TextToSpeech.SUCCESS) {
+                localLatch.await(25, TimeUnit.SECONDS);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            activeLocalLatch.compareAndSet(localLatch, null);
+            onOneSentenceFinished(gen, counter);
+        }
     }
 
-    private void onOneSentenceFinished(int gen) {
-        int remain = pendingSentences.decrementAndGet();
-        if (remain < 0) pendingSentences.set(0);
-        if (gen == speechGen.get() && remain <= 0 && replyFinalized.get()) {
+    private static int parseUtteranceGen(String utteranceId) {
+        if (utteranceId == null || !utteranceId.startsWith("heart-")) return -1;
+        int second = utteranceId.indexOf('-', 6);
+        if (second <= 6) return -1;
+        try {
+            return Integer.parseInt(utteranceId.substring(6, second));
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private void releaseLocalLatchIfMatch(String utteranceId) {
+        if (parseUtteranceGen(utteranceId) != speechGen.get()) return;
+        CountDownLatch l = activeLocalLatch.getAndSet(null);
+        if (l != null) l.countDown();
+    }
+
+    private void onOneSentenceFinished(int gen, AtomicInteger counter) {
+        if (gen != speechGen.get()) return;
+        int remain = counter.decrementAndGet();
+        if (remain <= 0 && replyFinalized.get()) {
             main.post(() -> {
                 if (gen == speechGen.get() && !destroyed) {
                     abandonAudioFocus();
@@ -561,12 +654,12 @@ public final class AssistantVoiceController {
 
     public void stopSpeaking() {
         speechGen.incrementAndGet();
-        pendingSentences.set(0);
-        MediaPlayer mp = activePlayer.getAndSet(null);
-        if (mp != null) {
-            try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
-            try { mp.release(); } catch (Exception ignored) {}
-        }
+        pendingCounter.set(new AtomicInteger(0));
+        // P0-6：先释放播放门闩，由播放线程在 finally 独占 stop/release MediaPlayer，消除 25s 死卡与并发释放崩溃
+        CountDownLatch playLatch = activePlayLatch.getAndSet(null);
+        if (playLatch != null) playLatch.countDown();
+        CountDownLatch localLatch = activeLocalLatch.getAndSet(null);
+        if (localLatch != null) localLatch.countDown();
         if (localTts != null) {
             try { localTts.stop(); } catch (Exception ignored) {}
         }
@@ -608,6 +701,7 @@ public final class AssistantVoiceController {
         stopSpeaking();
         ttsSynthExecutor.shutdownNow();
         ttsPlayExecutor.shutdownNow();
+        cleanTtsCache(context);
         if (localTts != null) {
             try { localTts.shutdown(); } catch (Exception ignored) {}
             localTts = null;

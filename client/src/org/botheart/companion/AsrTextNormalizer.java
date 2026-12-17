@@ -47,11 +47,8 @@ public final class AsrTextNormalizer {
         map.put("倒记时", "倒计时");
         map.put("无扰模式", "勿扰模式");
         map.put("物扰模式", "勿扰模式");
-        map.put("拨号盘", "拨号盘");
         map.put("计算起", "计算器");
         map.put("计算气", "计算器");
-        map.put("下一手", "下一首");
-        map.put("上一手", "上一首");
         // 语境限定词
         map.put("打开微星", "打开微信");
         map.put("发微星", "发微信");
@@ -76,6 +73,14 @@ public final class AsrTextNormalizer {
         for (var entry : REPLACEMENTS.entrySet()) {
             if (text.contains(entry.getKey())) {
                 text = text.replace(entry.getKey(), entry.getValue());
+            }
+        }
+        // 仅在短切歌指令语境下替换「下一手/上一手」，避免误改棋局等正常语义
+        if (text.length() <= 6) {
+            if (text.equals("下一手") || text.equals("切下一手") || text.equals("放下一手") || text.equals("下一首歌")) {
+                text = text.replace("下一手", "下一首");
+            } else if (text.equals("上一手") || text.equals("切上一手") || text.equals("放上一手") || text.equals("上一首歌")) {
+                text = text.replace("上一手", "上一首");
             }
         }
         return text.trim();

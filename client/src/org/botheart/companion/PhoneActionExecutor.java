@@ -27,6 +27,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
@@ -45,7 +46,7 @@ public final class PhoneActionExecutor {
         static Result fail(String message) { return new Result(false, message, null); }
     }
 
-    private static final ExecutorService RECEIPT_EXECUTOR = Executors.newCachedThreadPool();
+    private static final ExecutorService RECEIPT_EXECUTOR = Executors.newFixedThreadPool(2);
     private static final AtomicBoolean TORCH_STATE = new AtomicBoolean(false);
     private static volatile boolean torchCallbackRegistered = false;
 
@@ -63,8 +64,12 @@ public final class PhoneActionExecutor {
         String action = actionObj.optString("action", "").trim();
         JSONObject params = actionObj.optJSONObject("params");
         if (params == null) params = new JSONObject();
-        if (requiresUnlockedDevice(action) && isDeviceLocked(app)) {
+        if (requiresUnlockedDevice(action, params) && isDeviceLocked(app)) {
             return Result.fail("手机当前处于锁屏状态，请先解锁后再为你执行这项涉及隐私的操作。");
+        }
+        // P0-3：高风险外部通信与通知回复由执行器入口硬性要求已获主人确认，不依赖单一调用方
+        if (!confirmedByUser && ("communicate".equals(action) || "reply_notification".equals(action))) {
+            return Result.fail("安全拦截：该操作需要主人在手机确认卡片点击「确认执行」后才能执行。");
         }
         try {
             return switch (action) {
@@ -79,7 +84,10 @@ public final class PhoneActionExecutor {
                 case "read_notifications" -> HeartNotificationListener.readNotifications(
                         app, params.optString("app_name", ""), params.optInt("limit", 8));
                 case "reply_notification" -> HeartNotificationListener.replyNotification(
-                        params.optString("notification_key", ""), params.optString("reply_text", ""));
+                        app,
+                        params.optString("notification_key", ""),
+                        params.optString("reply_text", ""),
+                        params.optString("recipient_label", ""));
                 case "ui_inspect" -> HeartAccessibilityService.inspectScreen(params.optInt("max_nodes", 40));
                 case "ui_act" -> HeartAccessibilityService.performUiAct(
                         params.optString("op", ""),
@@ -98,22 +106,65 @@ public final class PhoneActionExecutor {
         }
     }
 
-    private static boolean isDeviceLocked(Context ctx) {
+    static boolean isDeviceLocked(Context ctx) {
         try {
             KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
-            return km != null && km.isKeyguardLocked();
+            // fail-closed：无法确定锁屏状态时一律按已锁屏处理，保护隐私
+            return km == null || km.isKeyguardLocked();
         } catch (Exception ignored) {
-            return false;
+            return true;
         }
     }
 
     static boolean requiresUnlockedDevice(String action) {
-        if (action == null) return false;
+        return requiresUnlockedDevice(action, null);
+    }
+
+    static boolean requiresUnlockedDevice(String action, JSONObject params) {
+        if (action == null) return true;
         return switch (action) {
             case "open_app", "read_notifications", "reply_notification",
-                    "find_contact", "communicate", "ui_inspect", "ui_act", "navigate" -> true;
+                    "find_contact", "communicate", "ui_inspect", "ui_act",
+                    "navigate", "calendar_add", "run_scene", "show_alarms" -> true;
+            case "control" -> {
+                String target = params == null ? "" : params.optString("target", "").trim().toLowerCase(Locale.ROOT);
+                // 锁屏仅允许手电筒与媒体音量，其余（勿扰/设置页/闹钟铃声音量）均需解锁
+                yield !("flashlight".equals(target) || "media_volume".equals(target));
+            }
             default -> false;
         };
+    }
+
+    /** 构造本机真实核验后的高风险确认摘要（通知回复读真实活跃通知、拨号/短信解析真实号码）。 */
+    static String buildVerifiedConfirmSummary(Context ctx, JSONObject actionObj) {
+        if (actionObj == null) return "执行手机操作";
+        String action = actionObj.optString("action", "").trim();
+        JSONObject params = actionObj.optJSONObject("params");
+        String fallback = actionObj.optString("summary", "执行手机操作");
+        if (params == null) return fallback;
+        if ("reply_notification".equals(action)) {
+            String key = params.optString("notification_key", "");
+            String replyText = params.optString("reply_text", "");
+            HeartNotificationListener.ReplyTarget real = HeartNotificationListener.lookupReplyPreview(ctx, key);
+            if (real == null) {
+                return "【通知已失效或属敏感通知，建议取消】" + fallback;
+            }
+            String who = real.title().isEmpty() ? real.appLabel() : (real.appLabel() + " · " + real.title());
+            return "快捷回复「" + who + "」：\n" + replyText;
+        }
+        if ("communicate".equals(action)) {
+            String kind = params.optString("kind", "").trim().toLowerCase(Locale.ROOT);
+            String target = params.optString("target", "").trim();
+            String body = params.optString("body", "").trim();
+            String resolved = resolveCommunicateDisplay(ctx, target);
+            if ("dial".equals(kind)) {
+                return "准备拨号给 " + resolved;
+            }
+            if ("sms".equals(kind)) {
+                return "准备给 " + resolved + " 写短信：\n" + body;
+            }
+        }
+        return fallback;
     }
 
     public static void postResultAsync(ChatConnection connection, String requestId, Result result) {
@@ -338,16 +389,20 @@ public final class PhoneActionExecutor {
             ctx.startActivity(intent);
             return Result.fail("尚未授予 BotHeart 勿扰权限，已打开系统勿扰授权页，授权后再试即可。");
         }
-        boolean enable = switch (action) {
-            case "on" -> true;
-            case "off" -> false;
-            case "toggle" -> nm.getCurrentInterruptionFilter() == NotificationManager.INTERRUPTION_FILTER_ALL;
-            default -> true;
-        };
+        boolean enable;
+        switch (action) {
+            case "on" -> enable = true;
+            case "off" -> enable = false;
+            case "toggle" -> enable = nm.getCurrentInterruptionFilter() == NotificationManager.INTERRUPTION_FILTER_ALL;
+            default -> {
+                return Result.fail("勿扰模式仅支持 on/off/toggle，不支持动作：" + action);
+            }
+        }
         nm.setInterruptionFilter(enable
                 ? NotificationManager.INTERRUPTION_FILTER_PRIORITY
                 : NotificationManager.INTERRUPTION_FILTER_ALL);
-        return Result.ok(enable ? "已开启勿扰模式。" : "已关闭勿扰模式。");
+        boolean actualOn = nm.getCurrentInterruptionFilter() != NotificationManager.INTERRUPTION_FILTER_ALL;
+        return Result.ok(actualOn ? "已开启勿扰模式。" : "已关闭勿扰模式。");
     }
 
     private static Result openSettingsPage(Context ctx, String settingsAction, String label) {
@@ -417,16 +472,42 @@ public final class PhoneActionExecutor {
         }
     }
 
+    private static boolean isExplicitPhoneNumber(String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        return trimmed.matches("[+0-9*#\\-\\s()]{3,24}") && trimmed.replaceAll("[^0-9]", "").length() >= 3;
+    }
+
+    private static String resolveCommunicateDisplay(Context ctx, String target) {
+        if (isExplicitPhoneNumber(target)) {
+            return target.replaceAll("[^0-9+*#\\-]", "");
+        }
+        List<String> resolved = resolveContactNumbers(ctx, target);
+        if (resolved.size() == 1) {
+            return target + " (" + resolved.get(0) + ")";
+        }
+        if (resolved.size() > 1) {
+            return target + "（存在多个匹配号码，建议先明确具体手机号）";
+        }
+        return target + "（通讯录未找到匹配号码）";
+    }
+
     private static Result communicate(Context ctx, JSONObject params) {
         String kind = params.optString("kind", "").trim().toLowerCase(Locale.ROOT);
         String target = params.optString("target", "").trim();
         if (target.isEmpty()) return Result.fail("号码或联系人不能为空。");
-        String digits = target.replaceAll("[^0-9+*#\\-]", "");
+        String digits = "";
         String displayTarget = target;
-        if (digits.isEmpty()) {
-            String resolved = resolveSingleContactNumber(ctx, target);
-            if (resolved != null && !resolved.isEmpty()) {
-                digits = resolved;
+        if (isExplicitPhoneNumber(target)) {
+            digits = target.replaceAll("[^0-9+*#\\-]", "");
+            displayTarget = digits;
+        } else {
+            List<String> resolved = resolveContactNumbers(ctx, target);
+            if (resolved.size() > 1) {
+                return Result.fail("通讯录中「" + target + "」匹配到多个号码，请先通过查联系人确认具体号码后再发。");
+            }
+            if (resolved.size() == 1) {
+                digits = resolved.get(0);
                 displayTarget = target + " (" + digits + ")";
             }
         }
@@ -440,8 +521,11 @@ public final class PhoneActionExecutor {
             return Result.ok("已为你打开拨号盘并填好号码 " + displayTarget + "。");
         }
         if ("sms".equals(kind)) {
+            if (digits.isEmpty()) {
+                return Result.fail("未在通讯录中找到「" + target + "」的手机号，无法填好短信收件人。");
+            }
             String body = params.optString("body", "").trim();
-            Uri uri = Uri.parse("smsto:" + Uri.encode(digits.isEmpty() ? target : digits));
+            Uri uri = Uri.parse("smsto:" + Uri.encode(digits));
             var intent = new Intent(Intent.ACTION_SENDTO, uri)
                     .putExtra("sms_body", body)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -573,23 +657,34 @@ public final class PhoneActionExecutor {
         return new Result(true, "找到联系人：" + summary + "。", details);
     }
 
-    private static String resolveSingleContactNumber(Context ctx, String query) {
+    private static List<String> resolveContactNumbers(Context ctx, String query) {
+        var exact = new ArrayList<String>();
+        var fuzzy = new ArrayList<String>();
         if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return null;
+            return exact;
         }
+        String qNorm = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         try (Cursor c = ctx.getContentResolver().query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                new String[]{ContactsContract.CommonDataKinds.Phone.NUMBER},
+                new String[]{ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER},
                 ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
                 new String[]{"%" + query + "%"},
                 null)) {
-            if (c != null && c.moveToFirst()) {
-                String raw = c.getString(0);
-                return raw == null ? null : raw.replaceAll("[^0-9+*#\\-]", "");
+            if (c != null) {
+                while (c.moveToNext() && fuzzy.size() < 6) {
+                    String name = c.getString(0);
+                    String raw = c.getString(1);
+                    String clean = raw == null ? "" : raw.replaceAll("[^0-9+*#\\-]", "");
+                    if (clean.isEmpty()) continue;
+                    if (name != null && name.trim().toLowerCase(Locale.ROOT).equals(qNorm)) {
+                        if (!exact.contains(clean)) exact.add(clean);
+                    }
+                    if (!fuzzy.contains(clean)) fuzzy.add(clean);
+                }
             }
         } catch (Exception ignored) {
         }
-        return null;
+        return !exact.isEmpty() ? exact : fuzzy;
     }
 
     private static Result runScene(Context ctx, JSONObject params) throws Exception {
@@ -664,7 +759,8 @@ public final class PhoneActionExecutor {
                 values.put(CalendarContract.Events.CALENDAR_ID, calendarId);
                 values.put(CalendarContract.Events.TITLE, title);
                 values.put(CalendarContract.Events.DTSTART, startMs);
-                values.put(CalendarContract.Events.DTEND, Math.max(endMs, startMs + 15 * 60 * 1000L));
+                long actualEnd = endMs > startMs ? endMs : (startMs + 15 * 60 * 1000L);
+                values.put(CalendarContract.Events.DTEND, actualEnd);
                 values.put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().getID());
                 if (!location.isEmpty()) values.put(CalendarContract.Events.EVENT_LOCATION, location);
                 if (!description.isEmpty()) values.put(CalendarContract.Events.DESCRIPTION, description);
@@ -678,7 +774,7 @@ public final class PhoneActionExecutor {
                 .setData(CalendarContract.Events.CONTENT_URI)
                 .putExtra(CalendarContract.Events.TITLE, title)
                 .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
-                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, Math.max(endMs, startMs + 15 * 60 * 1000L))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMs > startMs ? endMs : (startMs + 15 * 60 * 1000L))
                 .putExtra(CalendarContract.Events.EVENT_LOCATION, location)
                 .putExtra(CalendarContract.Events.DESCRIPTION, description)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

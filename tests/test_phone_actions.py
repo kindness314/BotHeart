@@ -302,3 +302,26 @@ def test_tts_text_cleaning():
     assert clean_tts_text("你好 **世界** https://example.com/a\x00") == "你好 世界 链接"
     assert clean_tts_text("   ") == ""
 
+
+def test_orchestrator_ref_forwards_screen_context():
+    import inspect
+    from botheart.main import _OrchestratorRef
+
+    sig = inspect.signature(_OrchestratorRef.handle_companion)
+    assert "screen_context" in sig.parameters
+
+
+def test_control_target_action_combination_and_json_clip():
+    from botheart.core.phone_actions import _clip_detail_string, validate_phone_action
+
+    with pytest.raises(ValueError, match="不支持动作"):
+        validate_phone_action("control", {"target": "dnd", "action": "up"})
+    with pytest.raises(ValueError, match="不支持动作"):
+        validate_phone_action("control", {"target": "wifi_settings", "action": "off"})
+
+    big = json.dumps([{"id": i, "text": "x" * 100} for i in range(40)], ensure_ascii=False)
+    clipped = _clip_detail_string("notifications_json", big, 450)
+    parsed = json.loads(clipped)
+    assert isinstance(parsed, list) and len(parsed) >= 1 and len(clipped) <= 450
+
+

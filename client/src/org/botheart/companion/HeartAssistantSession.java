@@ -9,6 +9,7 @@ import android.os.Bundle;
 import android.service.voice.VoiceInteractionSession;
 import android.view.ContextThemeWrapper;
 import android.view.View;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 /**
@@ -17,20 +18,24 @@ import android.view.WindowManager;
  */
 public final class HeartAssistantSession extends VoiceInteractionSession {
     private AssistantOverlayView overlayView;
+    private boolean lastNightMode;
 
     public HeartAssistantSession(Context context) {
         super(context);
     }
 
-    @Override
-    public View onCreateContentView() {
-        boolean night = (getContext().getResources().getConfiguration().uiMode
+    private boolean isNightMode() {
+        return (getContext().getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private AssistantOverlayView createOverlayView(boolean night) {
+        lastNightMode = night;
         int themeRes = night
                 ? android.R.style.Theme_Material_NoActionBar
                 : android.R.style.Theme_Material_Light_NoActionBar;
         var themed = new ContextThemeWrapper(getContext(), themeRes);
-        overlayView = new AssistantOverlayView(themed, new AssistantOverlayView.HostCallbacks() {
+        return new AssistantOverlayView(themed, new AssistantOverlayView.HostCallbacks() {
             @Override
             public void onDismissRequested() {
                 hide();
@@ -45,16 +50,33 @@ public final class HeartAssistantSession extends VoiceInteractionSession {
                 getContext().startActivity(snap);
             }
         });
+    }
+
+    @Override
+    public View onCreateContentView() {
+        overlayView = createOverlayView(isNightMode());
         return overlayView;
     }
 
     @Override
     public void onShow(Bundle args, int showFlags) {
         super.onShow(args, showFlags);
+        boolean night = isNightMode();
+        // P1-9：系统昼夜切换后重建缓存浮层，保证浅/深极性始终与系统一致
+        if (overlayView == null || night != lastNightMode) {
+            if (overlayView != null) {
+                overlayView.destroy();
+            }
+            overlayView = createOverlayView(night);
+            setContentView(overlayView);
+        }
         var dialog = getWindow();
         if (dialog != null && dialog.getWindow() != null) {
             var w = dialog.getWindow();
             w.setDecorFitsSystemWindows(false);
+            w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                    | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             w.setStatusBarColor(Color.TRANSPARENT);
             w.setNavigationBarColor(Color.TRANSPARENT);
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -66,9 +88,15 @@ public final class HeartAssistantSession extends VoiceInteractionSession {
                 attrs.setBlurBehindRadius(24);
             }
             w.setAttributes(attrs);
+            WindowInsetsController ctrl = w.getInsetsController();
+            if (ctrl != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                ctrl.setSystemBarsAppearance(night ? 0 : mask, mask);
+            }
         }
         if (overlayView != null) {
-            overlayView.onSessionShown(true);
+            overlayView.onSessionShown(true, false);
         }
     }
 
