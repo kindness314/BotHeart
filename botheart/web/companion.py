@@ -28,6 +28,7 @@ from botheart.config import settings
 from botheart.anyrouter_relay import request_anyrouter_recovery
 from botheart.core.db import loads_json
 from botheart.core.outbound_history import list_recent_safe_plugin_events
+from botheart.core.phone_actions import MAX_INSTALLED_APPS, phone_actions
 from botheart.douyin_recovery import request_recovery
 from botheart.identity.bedtime_presence import (
     DEFAULT_BEDTIME_END_MIN,
@@ -94,6 +95,28 @@ class ChatInput(BaseModel):
     text: str = Field(default='', max_length=MAX_CHAT_TEXT_CHARS)
     request_id: UUID4 | None = None
     attachments: list[AttachmentID] = Field(default_factory=list, max_length=4)
+    screen_context: str = Field(default='', max_length=4000)
+    supports_phone_actions: bool = False
+
+
+class InstalledAppEntry(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+    package: str = Field(min_length=1, max_length=120)
+    label: str = Field(default='', max_length=60)
+
+
+class DeviceCapabilitiesInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    supports_phone_actions: bool = Field(default=True, strict=True)
+    assistant_active: bool = Field(default=False, strict=True)
+    installed_apps: list[InstalledAppEntry] | None = Field(default=None, max_length=MAX_INSTALLED_APPS)
+
+
+class DeviceActionResultInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    ok: bool = Field(strict=True)
+    message: str = Field(default='', max_length=240)
+    details: dict[str, str | int | float | bool | None] | None = None
 
 
 def _max_chat_text_chars() -> int:
@@ -392,6 +415,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         from botheart.core.chat_attachments import voice_transcription_configured
 
         result = {'supports_attachments': True, 'supports_attachment_storage': True, 'supports_streaming': True,
+                  'supports_phone_actions': True,
                   'chat_identity': _chat_identity(device),
                   'max_text_chars': _max_chat_text_chars(),
                   'supports_voice_transcription': voice_transcription_configured()}
@@ -702,6 +726,62 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers.update(no_store)
         return {'ok': bool(result['ok']), 'message': str(result.get('message') or '')}
 
+
+    @router.post('/device-capabilities')
+    async def report_device_capabilities(
+        body: DeviceCapabilitiesInput, response: Response, auth=Depends(current_device),
+    ):
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        apps_raw = (
+            [{'package': item.package, 'label': item.label} for item in body.installed_apps]
+            if body.installed_apps is not None
+            else None
+        )
+        summary = phone_actions.register_capabilities(
+            channel_of(device).key(),
+            device.get('id', ''),
+            supports_phone_actions=body.supports_phone_actions,
+            assistant_active=body.assistant_active,
+            installed_apps=apps_raw,
+        )
+        response.headers.update(no_store)
+        return summary
+
+    @router.get('/device-actions/pending')
+    async def list_pending_device_actions(response: Response, auth=Depends(current_device)):
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        response.headers.update(no_store)
+        return {'actions': phone_actions.list_pending(channel_of(device).key(), device.get('id', ''))}
+
+    @router.post('/device-actions/{request_id}/result')
+    async def submit_device_action_result(
+        request_id: AttachmentID, body: DeviceActionResultInput, response: Response, auth=Depends(current_device),
+    ):
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        accepted, reason = phone_actions.complete_action(
+            request_id,
+            channel_key=channel_of(device).key(),
+            device_id=device.get('id', ''),
+            ok=body.ok,
+            message=body.message,
+            details=body.details,
+        )
+        if not accepted:
+            raise HTTPException(409, reason, headers=no_store)
+        response.headers.update(no_store)
+        return {'accepted': True}
 
     def agenda_channel(device) -> str:
         return ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
@@ -1180,12 +1260,19 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         channel = channel_of(device)
         paired_qq = ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,
                                 channel_id=device['account'])
-        supports_device_id = 'device_id' in inspect.signature(orchestrator.handle_companion).parameters
+        sig_params = inspect.signature(orchestrator.handle_companion).parameters
+        supports_device_id = 'device_id' in sig_params
+        supports_screen_ctx = 'screen_context' in sig_params
+        device_id = device.get('id', '')
+        if body.supports_phone_actions and device_id and await is_device_owner(device):
+            phone_actions.register_capabilities(channel.key(), device_id, supports_phone_actions=True)
         if body.request_id is None:
             try:
                 call_kw: dict = {'paired_qq': paired_qq}
                 if supports_device_id:
-                    call_kw['device_id'] = device.get('id', '')
+                    call_kw['device_id'] = device_id
+                if supports_screen_ctx and body.screen_context:
+                    call_kw['screen_context'] = body.screen_context
                 reply = await orchestrator.handle_companion(channel, device['person_id'], text, **call_kw)
             except CompanionBusy:
                 raise HTTPException(429, '上一条消息仍在处理，请稍后刷新对话。') from None
@@ -1202,7 +1289,9 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             await require_authorized(token)
             kwargs = {'receipt': receipt, 'paired_qq': paired_qq}
             if supports_device_id:
-                kwargs['device_id'] = device.get('id', '')
+                kwargs['device_id'] = device_id
+            if supports_screen_ctx and body.screen_context:
+                kwargs['screen_context'] = body.screen_context
             if attachments:
                 kwargs['attachments'] = attachments
             reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
@@ -1231,8 +1320,14 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         def _ndjson(payload: dict) -> str:
             return json.dumps(payload, ensure_ascii=False) + '\n'
 
-        supports_on_chunk = 'on_chunk' in inspect.signature(orchestrator.handle_companion).parameters
-        supports_device_id = 'device_id' in inspect.signature(orchestrator.handle_companion).parameters
+        sig_params = inspect.signature(orchestrator.handle_companion).parameters
+        supports_on_chunk = 'on_chunk' in sig_params
+        supports_device_id = 'device_id' in sig_params
+        supports_screen_ctx = 'screen_context' in sig_params
+        device_id = device.get('id', '')
+        owner_device = await is_device_owner(device) if device_id else False
+        if body.supports_phone_actions and device_id and owner_device:
+            phone_actions.register_capabilities(channel.key(), device_id, supports_phone_actions=True)
 
         async def event_stream():
             if early_payload is not None:
@@ -1241,6 +1336,9 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
             queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=256)
             partial = {'text': '', 'plugin_derived': False}
+
+            async def _push_device_action(event_payload: dict) -> None:
+                await queue.put(event_payload)
 
             async def _on_chunk(kind: str, content: str) -> None:
                 if kind == 'preview':
@@ -1264,28 +1362,36 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             async def _producer() -> None:
                 attachments: list[Segment] = []
                 cancelled = False
+                sink_ctx = (
+                    phone_actions.bind_stream_sink(channel.key(), device_id, _push_device_action)
+                    if (device_id and owner_device)
+                    else contextlib.nullcontext()
+                )
                 try:
-                    if receipt is not None and ids:
-                        await queue.put({'type': 'status', 'text': '正在读取附件…'})
-                        attachments = await _prepare_chat_attachments(channel, receipt, ids)
-                    await require_authorized(token)
-                    kwargs: dict = {'paired_qq': paired_qq}
-                    if supports_device_id:
-                        kwargs['device_id'] = device.get('id', '')
-                    if receipt is not None:
-                        kwargs['receipt'] = receipt
-                    if attachments:
-                        kwargs['attachments'] = attachments
-                    if supports_on_chunk:
-                        kwargs['on_chunk'] = _on_chunk
-                    reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
-                    if receipt is not None:
-                        result = await _finalize_chat_result(device, channel, receipt, reply, attachments)
+                    with sink_ctx:
+                        if receipt is not None and ids:
+                            await queue.put({'type': 'status', 'text': '正在读取附件…'})
+                            attachments = await _prepare_chat_attachments(channel, receipt, ids)
                         await require_authorized(token)
-                        await queue.put({'type': 'done', **result})
-                    else:
-                        await require_authorized(token)
-                        await queue.put({'type': 'done', 'reply': reply})
+                        kwargs: dict = {'paired_qq': paired_qq}
+                        if supports_device_id:
+                            kwargs['device_id'] = device_id
+                        if supports_screen_ctx and body.screen_context:
+                            kwargs['screen_context'] = body.screen_context
+                        if receipt is not None:
+                            kwargs['receipt'] = receipt
+                        if attachments:
+                            kwargs['attachments'] = attachments
+                        if supports_on_chunk:
+                            kwargs['on_chunk'] = _on_chunk
+                        reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
+                        if receipt is not None:
+                            result = await _finalize_chat_result(device, channel, receipt, reply, attachments)
+                            await require_authorized(token)
+                            await queue.put({'type': 'done', **result})
+                        else:
+                            await require_authorized(token)
+                            await queue.put({'type': 'done', 'reply': reply})
                 except asyncio.CancelledError:
                     cancelled = True
                     raise
@@ -1327,6 +1433,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                         # 长思考/工具调用期间周期发送轻量保活帧，防反代超时断流（R10-07）
                         if await devices.authenticate(token) != device:
                             revoked_midstream = True
+                            phone_actions.revoke_device(channel.key(), device_id)
                             yield _ndjson({'type': 'error', 'code': 401, 'detail': '设备授权已撤销。'})
                             break
                         yield _ndjson({'type': 'ping'})
@@ -1336,6 +1443,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     # 每次吐块前复核设备授权：撤销设备后立刻中断流，防止泄出撤销后的新正文
                     if await devices.authenticate(token) != device:
                         revoked_midstream = True
+                        phone_actions.revoke_device(channel.key(), device_id)
                         yield _ndjson({'type': 'error', 'code': 401, 'detail': '设备授权已撤销。'})
                         break
                     yield _ndjson(item)
@@ -1368,7 +1476,9 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
 
     @router.delete('/device', status_code=204)
     async def revoke(auth=Depends(current_device)):
-        await devices.revoke(auth[0])
+        token, device = auth
+        phone_actions.revoke_device(channel_of(device).key(), device.get('id', ''))
+        await devices.revoke(token)
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
 
     return router

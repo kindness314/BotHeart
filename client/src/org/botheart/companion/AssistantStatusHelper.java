@@ -1,0 +1,81 @@
+package org.botheart.companion;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.provider.Settings;
+
+/** 系统默认数字助理状态检测、引导跳转与语音偏好持久化。 */
+public final class AssistantStatusHelper {
+    private static final String PREFS = "heart_assistant_prefs";
+    private static final String KEY_TTS_MUTED = "tts_muted";
+    private static final String KEY_AUTO_LISTEN = "auto_listen";
+
+    private AssistantStatusHelper() {}
+
+    public static boolean isDefaultAssistant(Context context) {
+        if (context == null) return false;
+        String pkg = context.getPackageName();
+        try {
+            String assistant = Settings.Secure.getString(context.getContentResolver(), "assistant");
+            if (matchesPackage(assistant, pkg)) return true;
+            String vis = Settings.Secure.getString(context.getContentResolver(), "voice_interaction_service");
+            if (matchesPackage(vis, pkg)) return true;
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    static boolean matchesPackage(String componentString, String pkg) {
+        if (componentString == null || componentString.isBlank() || pkg == null || pkg.isBlank()) {
+            return false;
+        }
+        String trimmed = componentString.trim();
+        int slash = trimmed.indexOf('/');
+        if (slash <= 0) return false;
+        return pkg.equals(trimmed.substring(0, slash));
+    }
+
+    public static void openAssistantSettings(Context context) {
+        Intent[] candidates = new Intent[]{
+                new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+                new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+                new Intent(Settings.ACTION_SETTINGS),
+        };
+        for (Intent intent : candidates) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static void launchOverlay(Context context) {
+        var intent = new Intent(context, HeartAssistantActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        context.startActivity(intent);
+    }
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static boolean isTtsMuted(Context context) {
+        return prefs(context).getBoolean(KEY_TTS_MUTED, false);
+    }
+
+    public static void setTtsMuted(Context context, boolean muted) {
+        prefs(context).edit().putBoolean(KEY_TTS_MUTED, muted).apply();
+    }
+
+    public static boolean isAutoListenEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_AUTO_LISTEN, true);
+    }
+
+    public static void setAutoListenEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_AUTO_LISTEN, enabled).apply();
+    }
+}

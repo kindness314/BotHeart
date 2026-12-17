@@ -522,6 +522,8 @@ class ComposeActivity : ComponentActivity() {
             keepAliveLive = FocusService.isKeepAliveLive(),
             keepAliveStatus = store.keepAliveStatus(),
             hideFromRecents = store.hideFromRecents(),
+            defaultAssistant = AssistantStatusHelper.isDefaultAssistant(this),
+            autoListenOnWake = AssistantStatusHelper.isAutoListenEnabled(this),
         )
         applyRecentsVisibility()
     }
@@ -537,6 +539,19 @@ class ComposeActivity : ComponentActivity() {
 
     private fun toggleHideFromRecents(hide: Boolean) {
         FocusStore(this).setHideFromRecents(hide)
+        readPermissions()
+    }
+
+    private fun openAssistantSettings() {
+        AssistantStatusHelper.openAssistantSettings(this)
+    }
+
+    private fun launchAssistantOverlay() {
+        AssistantStatusHelper.launchOverlay(this)
+    }
+
+    private fun toggleAutoListen(enabled: Boolean) {
+        AssistantStatusHelper.setAutoListenEnabled(this, enabled)
         readPermissions()
     }
 
@@ -745,6 +760,9 @@ class ComposeActivity : ComponentActivity() {
                                             toggleKeepAlive = ::toggleKeepAlive,
                                             toggleHideFromRecents = ::toggleHideFromRecents,
                                             openBatteryOptimization = ::openBatteryOptimization,
+                                            openAssistantSettings = ::openAssistantSettings,
+                                            launchAssistantOverlay = ::launchAssistantOverlay,
+                                            toggleAutoListen = ::toggleAutoListen,
                                             revoke = { confirmation = DestructiveAction.Revoke },
                                             endCheck = { confirmation = DestructiveAction.EndCheck },
                                             goToChat = { navigate(Destination.Chat) },

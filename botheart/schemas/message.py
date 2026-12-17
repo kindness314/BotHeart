@@ -70,6 +70,7 @@ class ChatMessage(BaseModel):
     mentioned: bool = False  # 群聊中是否 @ 了机器人（adapter 剥离 @ 段去噪后，供触发判定）
     paired_qq: ChatChannel | None = None  # App 服务端校验后绑定的 QQ 私聊会话
     companion_device_id: str = Field(default="", exclude=True)  # 服务端鉴权后的伴侣设备 ID（P1-03）
+    companion_screen_context: str = Field(default="", exclude=True)  # 伴侣语音浮层按需附加的当前屏幕文字（不落盘）
     burst_messages: list["ChatMessage"] = Field(default_factory=list, exclude=True)  # 连发聚合保留逐条原始消息身份（#41）
 
 

@@ -1,0 +1,605 @@
+"""受控手机端动作协议与实时回执代理（Phase 2：心 ↔ Android Companion 控机闭环）。
+
+所有动作均经严格白名单与参数边界校验，按 (channel_key, device_id) 隔离分发，
+仅暴露给已配对且为主人身份的 Companion 会话。高风险动作（拨号/短信）强制标记
+requires_confirm=True，由手机端弹确认条经主人点击后方可执行。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import uuid4
+
+MAX_INSTALLED_APPS = 300
+MAX_PENDING_PER_DEVICE = 8
+DEFAULT_ACTION_TTL_SEC = 60.0
+DEFAULT_WAIT_TIMEOUT_SEC = 25.0
+CONFIRM_WAIT_TIMEOUT_SEC = 45.0
+CAPABILITY_TTL_SEC = 7 * 86400.0
+
+_PACKAGE_RE = re.compile(r"^[a-zA-Z0-9._-]{1,120}$")
+_PHONE_CONTROL_TARGETS = frozenset({
+    "flashlight",
+    "media_volume",
+    "alarm_volume",
+    "ring_volume",
+    "dnd",
+    "wifi_settings",
+    "bluetooth_settings",
+    "display_settings",
+    "sound_settings",
+})
+_PHONE_CONTROL_ACTIONS = frozenset({"on", "off", "toggle", "set", "up", "down", "open"})
+_NAVIGATE_MODES = frozenset({"driving", "walking", "transit", "riding"})
+_COMMUNICATE_KINDS = frozenset({"dial", "sms"})
+
+PHONE_TOOL_TO_ACTION: dict[str, str] = {
+    "phone_set_alarm": "set_alarm",
+    "phone_set_timer": "set_timer",
+    "phone_show_alarms": "show_alarms",
+    "phone_open_app": "open_app",
+    "phone_control": "control",
+    "phone_navigate": "navigate",
+    "phone_communicate": "communicate",
+    "phone_calendar_add": "calendar_add",
+}
+PHONE_TOOL_NAMES = frozenset(PHONE_TOOL_TO_ACTION)
+
+
+PHONE_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_set_alarm",
+            "description": "在主人当前安卓手机上设置系统闹钟（调用系统时钟）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hour": {"type": "integer", "minimum": 0, "maximum": 23, "description": "24小时制小时（0-23）"},
+                    "minute": {"type": "integer", "minimum": 0, "maximum": 59, "description": "分钟（0-59）"},
+                    "message": {"type": "string", "description": "闹钟备注标题，例如「起床」「开会」"},
+                    "days": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 7},
+                        "description": "可选重复星期（1=周一 … 7=周日）；不传则为单次闹钟",
+                    },
+                    "skip_ui": {"type": "boolean", "description": "是否尽量后台静默创建（默认 true）"},
+                },
+                "required": ["hour", "minute"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_set_timer",
+            "description": "在主人手机上启动系统倒计时。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "description": "倒计时总秒数（1-86400）"},
+                    "message": {"type": "string", "description": "倒计时备注，例如「泡面」「番茄钟」"},
+                    "skip_ui": {"type": "boolean", "description": "是否尽量后台直接启动（默认 true）"},
+                },
+                "required": ["seconds"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_show_alarms",
+            "description": "打开主人手机的系统闹钟列表界面。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_open_app",
+            "description": "打开主人手机上已安装的应用（支持中文名、简称或英文名，如微信、B站、高德地图、学习通、网易云音乐、设置等）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {"type": "string", "description": "要打开的应用名称或常用简称"},
+                    "package_name": {"type": "string", "description": "可选精确包名（若已知）"},
+                },
+                "required": ["app_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_control",
+            "description": "控制主人手机常用硬件与系统设置：手电筒、媒体/闹钟/铃声音量、勿扰模式、Wi-Fi/蓝牙/显示/声音设置页。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": sorted(_PHONE_CONTROL_TARGETS),
+                        "description": "控制目标",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": sorted(_PHONE_CONTROL_ACTIONS),
+                        "description": "动作：on/off/toggle（开关）、set/up/down（音量）、open（打开设置页）",
+                    },
+                    "value": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "当 action=set 时指定的百分比（0-100）",
+                    },
+                },
+                "required": ["target", "action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_navigate",
+            "description": "在主人手机上拉起地图导航到指定目的地（优先高德地图/百度地图，回退系统地图）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "destination": {"type": "string", "description": "目的地名称或地址"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["driving", "walking", "transit", "riding"],
+                        "description": "出行方式（默认 driving）",
+                    },
+                },
+                "required": ["destination"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_communicate",
+            "description": "准备拨打电话或发送短信草稿（安全分级：手机端会弹窗请主人点击确认后再跳转到拨号盘/短信页，绝不静默外呼或静默发送）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["dial", "sms"], "description": "dial=拨号，sms=短信草稿"},
+                    "target": {"type": "string", "description": "电话号码（若只知道联系人名字可填名字，但拨号/短信优先填号码）"},
+                    "body": {"type": "string", "description": "短信正文草稿（仅 kind=sms 时使用）"},
+                },
+                "required": ["kind", "target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_calendar_add",
+            "description": "向主人手机系统日历写入或预填一条日程事件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "日程标题"},
+                    "start_ms": {"type": "integer", "description": "开始时间（Unix 毫秒时间戳）"},
+                    "end_ms": {"type": "integer", "description": "结束时间（Unix 毫秒时间戳，须大于等于 start_ms）"},
+                    "location": {"type": "string", "description": "可选地点"},
+                    "description": {"type": "string", "description": "可选备注"},
+                },
+                "required": ["title", "start_ms", "end_ms"],
+            },
+        },
+    },
+]
+
+
+def _clean_text(value: Any, max_len: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("参数必须为字符串")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
+
+def _require_int(value: Any, name: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} 必须为整数")
+    if value < lo or value > hi:
+        raise ValueError(f"{name} 超出允许范围 [{lo}, {hi}]")
+    return value
+
+
+def validate_phone_action(action_type: str, params: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
+    """校验并规范化手机动作参数，返回 (normalized_params, requires_confirm, summary)。"""
+    if not isinstance(params, dict):
+        raise ValueError("动作参数必须为对象")
+
+    if action_type == "set_alarm":
+        hour = _require_int(params.get("hour"), "hour", 0, 23)
+        minute = _require_int(params.get("minute"), "minute", 0, 59)
+        message = _clean_text(params.get("message", ""), 80)
+        raw_days = params.get("days")
+        days: list[int] = []
+        if raw_days is not None:
+            if not isinstance(raw_days, list) or len(raw_days) > 7:
+                raise ValueError("days 必须为长度不超过 7 的星期数组")
+            seen: set[int] = set()
+            for item in raw_days:
+                d = _require_int(item, "days[]", 1, 7)
+                if d not in seen:
+                    seen.add(d)
+                    days.append(d)
+        skip_ui = bool(params.get("skip_ui", True))
+        label = f"「{message}」" if message else ""
+        return (
+            {"hour": hour, "minute": minute, "message": message, "days": days, "skip_ui": skip_ui},
+            False,
+            f"设闹钟 {hour:02d}:{minute:02d}{label}",
+        )
+
+    if action_type == "set_timer":
+        seconds = _require_int(params.get("seconds"), "seconds", 1, 86400)
+        message = _clean_text(params.get("message", ""), 80)
+        skip_ui = bool(params.get("skip_ui", True))
+        label = f"「{message}」" if message else ""
+        return (
+            {"seconds": seconds, "message": message, "skip_ui": skip_ui},
+            False,
+            f"倒计时 {seconds} 秒{label}",
+        )
+
+    if action_type == "show_alarms":
+        return {}, False, "查看系统闹钟"
+
+    if action_type == "open_app":
+        app_name = _clean_text(params.get("app_name", ""), 60)
+        package_name = _clean_text(params.get("package_name", ""), 120)
+        if not app_name and not package_name:
+            raise ValueError("必须提供 app_name 或 package_name")
+        if package_name and not _PACKAGE_RE.fullmatch(package_name):
+            raise ValueError("package_name 格式无效")
+        return (
+            {"app_name": app_name, "package_name": package_name},
+            False,
+            f"打开应用「{app_name or package_name}」",
+        )
+
+    if action_type == "control":
+        target = _clean_text(params.get("target", ""), 32).lower()
+        action = _clean_text(params.get("action", ""), 16).lower()
+        if target not in _PHONE_CONTROL_TARGETS:
+            raise ValueError(f"不支持的控制目标：{target}")
+        if action not in _PHONE_CONTROL_ACTIONS:
+            raise ValueError(f"不支持的控制动作：{action}")
+        normalized: dict[str, Any] = {"target": target, "action": action}
+        if action == "set":
+            normalized["value"] = _require_int(params.get("value"), "value", 0, 100)
+        elif params.get("value") is not None:
+            normalized["value"] = _require_int(params.get("value"), "value", 0, 100)
+        return normalized, False, f"调整手机设置 {target}:{action}"
+
+    if action_type == "navigate":
+        destination = _clean_text(params.get("destination", ""), 160)
+        if not destination:
+            raise ValueError("destination 不能为空")
+        mode = _clean_text(params.get("mode", "driving"), 16).lower() or "driving"
+        if mode not in _NAVIGATE_MODES:
+            raise ValueError(f"不支持的出行方式：{mode}")
+        return {"destination": destination, "mode": mode}, False, f"导航到「{destination}」"
+
+    if action_type == "communicate":
+        kind = _clean_text(params.get("kind", ""), 16).lower()
+        if kind not in _COMMUNICATE_KINDS:
+            raise ValueError(f"不支持的通信类型：{kind}")
+        target = _clean_text(params.get("target", ""), 64)
+        if not target:
+            raise ValueError("target 不能为空")
+        body = _clean_text(params.get("body", ""), 300) if kind == "sms" else ""
+        verb = "拨号给" if kind == "dial" else "准备短信给"
+        return {"kind": kind, "target": target, "body": body}, True, f"{verb} {target}"
+
+    if action_type == "calendar_add":
+        title = _clean_text(params.get("title", ""), 120)
+        if not title:
+            raise ValueError("title 不能为空")
+        start_ms = _require_int(params.get("start_ms"), "start_ms", 946684800000, 4102444800000)
+        end_ms = _require_int(params.get("end_ms"), "end_ms", start_ms, start_ms + 7 * 86400 * 1000)
+        location = _clean_text(params.get("location", ""), 120)
+        description = _clean_text(params.get("description", ""), 400)
+        return (
+            {
+                "title": title,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "location": location,
+                "description": description,
+            },
+            False,
+            f"写入系统日历「{title}」",
+        )
+
+    raise ValueError(f"不支持的手机动作类型：{action_type}")
+
+
+@dataclass
+class DeviceCapabilities:
+    supports_phone_actions: bool = False
+    assistant_active: bool = False
+    installed_apps: list[dict[str, str]] = field(default_factory=list)
+    updated_at: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class PendingPhoneAction:
+    request_id: str
+    channel_key: str
+    device_id: str
+    action_type: str
+    params: dict[str, Any]
+    requires_confirm: bool
+    summary: str
+    created_at: float
+    expires_at: float
+    future: asyncio.Future[dict[str, Any]]
+    completed: bool = False
+
+    def wire_payload(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "action": self.action_type,
+            "params": self.params,
+            "requires_confirm": self.requires_confirm,
+            "summary": self.summary,
+            "expires_in_sec": max(1, int(self.expires_at - time.monotonic())),
+        }
+
+
+StreamSink = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+class PhoneActionBroker:
+    """进程内伴侣手机动作实时路由与回执协调器。"""
+
+    def __init__(self) -> None:
+        self._capabilities: dict[tuple[str, str], DeviceCapabilities] = {}
+        self._sinks: dict[tuple[str, str], StreamSink] = {}
+        self._pending: dict[str, PendingPhoneAction] = {}
+
+    def _prune(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        expired_caps = [
+            key for key, cap in self._capabilities.items()
+            if now - cap.updated_at > CAPABILITY_TTL_SEC
+        ]
+        for key in expired_caps:
+            self._capabilities.pop(key, None)
+
+        expired_actions = [
+            rid for rid, item in self._pending.items()
+            if item.completed or now >= item.expires_at
+        ]
+        for rid in expired_actions:
+            item = self._pending.pop(rid, None)
+            if item is not None and not item.future.done():
+                item.future.set_result({"ok": False, "message": "手机端操作已超时未回执。"})
+
+    def register_capabilities(
+        self,
+        channel_key: str,
+        device_id: str,
+        *,
+        supports_phone_actions: bool = True,
+        assistant_active: bool = False,
+        installed_apps: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if not channel_key or not device_id:
+            return {"supports_phone_actions": False, "apps_count": 0}
+        self._prune()
+        key = (channel_key, device_id)
+        existing = self._capabilities.get(key)
+        sanitized_apps: list[dict[str, str]]
+        if installed_apps is not None:
+            sanitized_apps = []
+            seen_pkg: set[str] = set()
+            for raw in installed_apps[:MAX_INSTALLED_APPS]:
+                if not isinstance(raw, dict):
+                    continue
+                pkg = _clean_text(raw.get("package", ""), 120)
+                label = _clean_text(raw.get("label", ""), 60)
+                if not pkg or not _PACKAGE_RE.fullmatch(pkg) or pkg in seen_pkg:
+                    continue
+                seen_pkg.add(pkg)
+                sanitized_apps.append({"package": pkg, "label": label or pkg})
+        elif existing is not None:
+            sanitized_apps = existing.installed_apps
+        else:
+            sanitized_apps = []
+
+        cap = DeviceCapabilities(
+            supports_phone_actions=bool(supports_phone_actions),
+            assistant_active=bool(assistant_active),
+            installed_apps=sanitized_apps,
+            updated_at=time.monotonic(),
+        )
+        self._capabilities[key] = cap
+        return {
+            "supports_phone_actions": cap.supports_phone_actions,
+            "assistant_active": cap.assistant_active,
+            "apps_count": len(cap.installed_apps),
+        }
+
+    def has_phone_actions(self, channel_key: str, device_id: str) -> bool:
+        if not channel_key or not device_id:
+            return False
+        self._prune()
+        cap = self._capabilities.get((channel_key, device_id))
+        return bool(cap and cap.supports_phone_actions)
+
+    def resolve_installed_package(self, channel_key: str, device_id: str, app_name: str) -> str:
+        """若设备上报了应用列表，辅助精确/包含匹配包名（未命中返回空字符串，由手机端模糊匹配）。"""
+        self._prune()
+        cap = self._capabilities.get((channel_key, device_id))
+        if not cap or not cap.installed_apps or not app_name:
+            return ""
+        needle = app_name.strip().lower()
+        for app in cap.installed_apps:
+            if app["label"].lower() == needle or app["package"].lower() == needle:
+                return app["package"]
+        for app in cap.installed_apps:
+            if needle in app["label"].lower():
+                return app["package"]
+        return ""
+
+    @contextlib.contextmanager
+    def bind_stream_sink(self, channel_key: str, device_id: str, sink: StreamSink):
+        key = (channel_key, device_id)
+        prev = self._sinks.get(key)
+        self._sinks[key] = sink
+        try:
+            yield
+        finally:
+            if self._sinks.get(key) is sink:
+                if prev is not None:
+                    self._sinks[key] = prev
+                else:
+                    self._sinks.pop(key, None)
+
+    async def dispatch_and_wait(
+        self,
+        channel_key: str,
+        device_id: str,
+        action_type: str,
+        params: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        if not self.has_phone_actions(channel_key, device_id):
+            return {"ok": False, "message": "当前手机端未启用控机能力或已离线。"}
+
+        normalized, requires_confirm, summary = validate_phone_action(action_type, params)
+        if action_type == "open_app" and not normalized.get("package_name") and normalized.get("app_name"):
+            matched_pkg = self.resolve_installed_package(channel_key, device_id, normalized["app_name"])
+            if matched_pkg:
+                normalized["package_name"] = matched_pkg
+
+        self._prune()
+        active_for_device = sum(
+            1 for item in self._pending.values()
+            if item.channel_key == channel_key and item.device_id == device_id and not item.completed
+        )
+        if active_for_device >= MAX_PENDING_PER_DEVICE:
+            return {"ok": False, "message": "当前待执行的手机动作过多，请稍后再试。"}
+
+        loop = asyncio.get_running_loop()
+        now = time.monotonic()
+        wait_sec = timeout if timeout is not None else (
+            CONFIRM_WAIT_TIMEOUT_SEC if requires_confirm else DEFAULT_WAIT_TIMEOUT_SEC
+        )
+        ttl_sec = max(DEFAULT_ACTION_TTL_SEC, wait_sec + 10.0)
+        request_id = uuid4().hex
+        future: asyncio.Future[dict[str, Any]] = loop.create_future()
+        entry = PendingPhoneAction(
+            request_id=request_id,
+            channel_key=channel_key,
+            device_id=device_id,
+            action_type=action_type,
+            params=normalized,
+            requires_confirm=requires_confirm,
+            summary=summary,
+            created_at=now,
+            expires_at=now + ttl_sec,
+            future=future,
+        )
+        self._pending[request_id] = entry
+
+        sink = self._sinks.get((channel_key, device_id))
+        if sink is not None:
+            try:
+                await sink({"type": "device_action", "action": entry.wire_payload()})
+            except Exception:
+                self._pending.pop(request_id, None)
+                return {"ok": False, "message": "向手机推送控制指令失败，请检查网络连接。"}
+
+        try:
+            result = await asyncio.wait_for(future, timeout=wait_sec)
+            return result
+        except asyncio.TimeoutError:
+            entry.completed = True
+            self._pending.pop(request_id, None)
+            if requires_confirm:
+                return {"ok": False, "message": "等待手机端主人确认超时，已取消该操作。"}
+            return {"ok": False, "message": "等待手机执行回执超时，请确认 App 保持前台或语音浮层在线。"}
+        finally:
+            self._pending.pop(request_id, None)
+
+    def list_pending(self, channel_key: str, device_id: str) -> list[dict[str, Any]]:
+        self._prune()
+        return [
+            item.wire_payload()
+            for item in self._pending.values()
+            if item.channel_key == channel_key and item.device_id == device_id and not item.completed
+        ]
+
+    def complete_action(
+        self,
+        request_id: str,
+        *,
+        channel_key: str,
+        device_id: str,
+        ok: bool,
+        message: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        """接收手机端回执。校验 request_id、设备归属、未过期且未重放。"""
+        self._prune()
+        entry = self._pending.get(request_id)
+        if entry is None:
+            return False, "动作不存在或已过期。"
+        if entry.channel_key != channel_key or entry.device_id != device_id:
+            return False, "设备身份与动作归属不匹配。"
+        if entry.completed or entry.future.done():
+            return False, "该动作已提交过回执。"
+
+        entry.completed = True
+        self._pending.pop(request_id, None)
+        payload: dict[str, Any] = {
+            "ok": bool(ok),
+            "message": _clean_text(message, 240) or ("已在手机上完成。" if ok else "手机端执行失败。"),
+            "action": entry.action_type,
+        }
+        if isinstance(details, dict) and details:
+            safe_details: dict[str, Any] = {}
+            for k, v in list(details.items())[:8]:
+                if isinstance(k, str) and len(k) <= 40:
+                    if isinstance(v, (str, int, float, bool)) or v is None:
+                        safe_details[k] = v[:160] if isinstance(v, str) else v
+            if safe_details:
+                payload["details"] = safe_details
+        entry.future.set_result(payload)
+        return True, "ok"
+
+    def revoke_device(self, channel_key: str, device_id: str) -> None:
+        key = (channel_key, device_id)
+        self._capabilities.pop(key, None)
+        self._sinks.pop(key, None)
+        to_cancel = [
+            rid for rid, item in self._pending.items()
+            if item.channel_key == channel_key and item.device_id == device_id
+        ]
+        for rid in to_cancel:
+            item = self._pending.pop(rid, None)
+            if item is not None:
+                item.completed = True
+                if not item.future.done():
+                    item.future.set_result({"ok": False, "message": "设备授权已撤销，操作已取消。"})
+
+
+phone_actions = PhoneActionBroker()

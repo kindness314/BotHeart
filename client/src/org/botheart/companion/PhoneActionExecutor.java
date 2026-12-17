@@ -1,0 +1,459 @@
+package org.botheart.companion;
+
+import android.Manifest;
+import android.app.NotificationManager;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.provider.AlarmClock;
+import android.provider.CalendarContract;
+import android.provider.Settings;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * 手机端受控原生动作执行器（Phase 2）。
+ * 严格按服务端白名单动作执行系统级 Intent / Manager API，并返回真实可核验回执。
+ */
+public final class PhoneActionExecutor {
+    public record Result(boolean ok, String message, JSONObject details) {
+        static Result ok(String message) { return new Result(true, message, null); }
+        static Result fail(String message) { return new Result(false, message, null); }
+    }
+
+    private static final ExecutorService RECEIPT_EXECUTOR = Executors.newCachedThreadPool();
+    private static final AtomicBoolean TORCH_STATE = new AtomicBoolean(false);
+    private static volatile boolean torchCallbackRegistered = false;
+
+    private PhoneActionExecutor() {}
+
+    public static Result execute(Context context, JSONObject actionObj) {
+        if (context == null || actionObj == null) {
+            return Result.fail("手机端动作参数为空。");
+        }
+        Context app = context.getApplicationContext();
+        String action = actionObj.optString("action", "").trim();
+        JSONObject params = actionObj.optJSONObject("params");
+        if (params == null) params = new JSONObject();
+        try {
+            return switch (action) {
+                case "set_alarm" -> setAlarm(app, params);
+                case "set_timer" -> setTimer(app, params);
+                case "show_alarms" -> showAlarms(app);
+                case "open_app" -> openApp(app, params);
+                case "control" -> controlDevice(app, params);
+                case "navigate" -> navigate(app, params);
+                case "communicate" -> communicate(app, params);
+                case "calendar_add" -> addCalendarEvent(app, params);
+                default -> Result.fail("手机端不支持该动作：" + action);
+            };
+        } catch (Exception err) {
+            String reason = err.getMessage();
+            return Result.fail("执行失败：" + (reason == null || reason.isBlank() ? err.getClass().getSimpleName() : reason));
+        }
+    }
+
+    public static void postResultAsync(ChatConnection connection, String requestId, Result result) {
+        if (connection == null || requestId == null || requestId.isBlank() || result == null) return;
+        RECEIPT_EXECUTOR.execute(() -> {
+            try {
+                var body = new JSONObject()
+                        .put("ok", result.ok())
+                        .put("message", result.message());
+                if (result.details() != null && result.details().length() > 0) {
+                    body.put("details", result.details());
+                }
+                connection.call("POST", "device-actions/" + requestId + "/result", body);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private static Result setAlarm(Context ctx, JSONObject params) {
+        int hour = params.optInt("hour", -1);
+        int minute = params.optInt("minute", -1);
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+            return Result.fail("闹钟时间无效。");
+        }
+        String message = params.optString("message", "").trim();
+        boolean skipUi = params.optBoolean("skip_ui", true);
+
+        var intent = new Intent(AlarmClock.ACTION_SET_ALARM)
+                .putExtra(AlarmClock.EXTRA_HOUR, hour)
+                .putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (!message.isEmpty()) {
+            intent.putExtra(AlarmClock.EXTRA_MESSAGE, message);
+        }
+        JSONArray daysArr = params.optJSONArray("days");
+        if (daysArr != null && daysArr.length() > 0) {
+            var calendarDays = new ArrayList<Integer>();
+            for (int i = 0; i < daysArr.length(); i++) {
+                int isoDay = daysArr.optInt(i, -1);
+                int calDay = isoToCalendarDay(isoDay);
+                if (calDay > 0) calendarDays.add(calDay);
+            }
+            if (!calendarDays.isEmpty()) {
+                intent.putIntegerArrayListExtra(AlarmClock.EXTRA_DAYS, calendarDays);
+            }
+        }
+        ctx.startActivity(intent);
+        String label = message.isEmpty() ? "" : "「" + message + "」";
+        return Result.ok(String.format(Locale.ROOT, "已设置 %02d:%02d 闹钟%s。", hour, minute, label));
+    }
+
+    static int isoToCalendarDay(int isoDay) {
+        return switch (isoDay) {
+            case 1 -> Calendar.MONDAY;
+            case 2 -> Calendar.TUESDAY;
+            case 3 -> Calendar.WEDNESDAY;
+            case 4 -> Calendar.THURSDAY;
+            case 5 -> Calendar.FRIDAY;
+            case 6 -> Calendar.SATURDAY;
+            case 7 -> Calendar.SUNDAY;
+            default -> -1;
+        };
+    }
+
+    private static Result setTimer(Context ctx, JSONObject params) {
+        int seconds = params.optInt("seconds", 0);
+        if (seconds <= 0 || seconds > 86400) {
+            return Result.fail("倒计时秒数无效。");
+        }
+        String message = params.optString("message", "").trim();
+        boolean skipUi = params.optBoolean("skip_ui", true);
+        var intent = new Intent(AlarmClock.ACTION_SET_TIMER)
+                .putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (!message.isEmpty()) {
+            intent.putExtra(AlarmClock.EXTRA_MESSAGE, message);
+        }
+        ctx.startActivity(intent);
+        String label = message.isEmpty() ? "" : "「" + message + "」";
+        return Result.ok("已启动 " + formatDuration(seconds) + " 倒计时" + label + "。");
+    }
+
+    static String formatDuration(int totalSeconds) {
+        int h = totalSeconds / 3600;
+        int m = (totalSeconds % 3600) / 60;
+        int s = totalSeconds % 60;
+        var sb = new StringBuilder();
+        if (h > 0) sb.append(h).append("小时");
+        if (m > 0) sb.append(m).append("分钟");
+        if (s > 0 || sb.length() == 0) sb.append(s).append("秒");
+        return sb.toString();
+    }
+
+    private static Result showAlarms(Context ctx) {
+        var intent = new Intent(AlarmClock.ACTION_SHOW_ALARMS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(intent);
+        return Result.ok("已打开系统闹钟列表。");
+    }
+
+    private static Result openApp(Context ctx, JSONObject params) {
+        String appName = params.optString("app_name", "").trim();
+        String explicitPkg = params.optString("package_name", "").trim();
+        InstalledAppIndex.AppEntry match = InstalledAppIndex.resolveApp(ctx, appName, explicitPkg);
+        if (match == null) {
+            return Result.fail("手机上未找到可启动的应用「" + (appName.isEmpty() ? explicitPkg : appName) + "」。");
+        }
+        Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(match.packageName());
+        if (launch == null) {
+            return Result.fail("无法获取应用「" + match.label() + "」的启动入口。");
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(launch);
+        var details = new JSONObject();
+        try {
+            details.put("package", match.packageName()).put("label", match.label());
+        } catch (Exception ignored) {}
+        return new Result(true, "已打开「" + match.label() + "」。", details);
+    }
+
+    private static Result controlDevice(Context ctx, JSONObject params) throws Exception {
+        String target = params.optString("target", "").trim().toLowerCase(Locale.ROOT);
+        String action = params.optString("action", "").trim().toLowerCase(Locale.ROOT);
+        return switch (target) {
+            case "flashlight" -> controlFlashlight(ctx, action);
+            case "media_volume" -> controlVolume(ctx, AudioManager.STREAM_MUSIC, "媒体音量", action, params);
+            case "alarm_volume" -> controlVolume(ctx, AudioManager.STREAM_ALARM, "闹钟音量", action, params);
+            case "ring_volume" -> controlVolume(ctx, AudioManager.STREAM_RING, "铃声音量", action, params);
+            case "dnd" -> controlDnd(ctx, action);
+            case "wifi_settings" -> openSettingsPage(ctx, Settings.ACTION_WIFI_SETTINGS, "Wi-Fi 设置");
+            case "bluetooth_settings" -> openSettingsPage(ctx, Settings.ACTION_BLUETOOTH_SETTINGS, "蓝牙设置");
+            case "display_settings" -> openSettingsPage(ctx, Settings.ACTION_DISPLAY_SETTINGS, "显示与亮度设置");
+            case "sound_settings" -> openSettingsPage(ctx, Settings.ACTION_SOUND_SETTINGS, "声音与振动设置");
+            default -> Result.fail("不支持的设备控制目标：" + target);
+        };
+    }
+
+    private static Result controlFlashlight(Context ctx, String action) throws Exception {
+        CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+        if (cm == null) return Result.fail("无法访问手电筒硬件。");
+        ensureTorchCallback(cm);
+        String cameraId = findBackFlashCamera(cm);
+        if (cameraId == null) return Result.fail("未检测到可用的后置闪光灯。");
+        boolean desired = switch (action) {
+            case "on" -> true;
+            case "off" -> false;
+            case "toggle" -> !TORCH_STATE.get();
+            default -> throw new IllegalArgumentException("手电筒仅支持 on/off/toggle");
+        };
+        cm.setTorchMode(cameraId, desired);
+        TORCH_STATE.set(desired);
+        return Result.ok(desired ? "已打开手电筒。" : "已关闭手电筒。");
+    }
+
+    private static void ensureTorchCallback(CameraManager cm) {
+        if (torchCallbackRegistered) return;
+        synchronized (PhoneActionExecutor.class) {
+            if (torchCallbackRegistered) return;
+            try {
+                cm.registerTorchCallback(new CameraManager.TorchCallback() {
+                    @Override
+                    public void onTorchModeChanged(String cameraId, boolean enabled) {
+                        TORCH_STATE.set(enabled);
+                    }
+                }, null);
+                torchCallbackRegistered = true;
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static String findBackFlashCamera(CameraManager cm) throws Exception {
+        String fallback = null;
+        for (String id : cm.getCameraIdList()) {
+            CameraCharacteristics c = cm.getCameraCharacteristics(id);
+            Boolean hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            if (hasFlash == null || !hasFlash) continue;
+            Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+            if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
+                return id;
+            }
+            if (fallback == null) fallback = id;
+        }
+        return fallback;
+    }
+
+    private static Result controlVolume(
+            Context ctx, int stream, String label, String action, JSONObject params) {
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return Result.fail("无法访问系统音频管理器。");
+        int max = am.getStreamMaxVolume(stream);
+        if (max <= 0) return Result.fail("当前无法调节" + label + "。");
+        int current = am.getStreamVolume(stream);
+        int targetVol;
+        switch (action) {
+            case "set" -> {
+                int pct = Math.max(0, Math.min(100, params.optInt("value", 50)));
+                targetVol = Math.round((pct / 100.0f) * max);
+            }
+            case "up" -> targetVol = Math.min(max, current + Math.max(1, max / 5));
+            case "down" -> targetVol = Math.max(0, current - Math.max(1, max / 5));
+            case "off" -> targetVol = 0;
+            case "on" -> targetVol = Math.max(current, Math.max(1, max / 2));
+            default -> {
+                return Result.fail(label + "不支持动作：" + action);
+            }
+        }
+        am.setStreamVolume(stream, targetVol, AudioManager.FLAG_SHOW_UI);
+        int pctNow = Math.round((targetVol * 100.0f) / max);
+        return Result.ok("已将" + label + "调至约 " + pctNow + "%。");
+    }
+
+    private static Result controlDnd(Context ctx, String action) {
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return Result.fail("无法访问勿扰模式服务。");
+        if (!nm.isNotificationPolicyAccessGranted()) {
+            var intent = new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return Result.fail("尚未授予 BotHeart 勿扰权限，已打开系统勿扰授权页，授权后再试即可。");
+        }
+        boolean enable = switch (action) {
+            case "on" -> true;
+            case "off" -> false;
+            case "toggle" -> nm.getCurrentInterruptionFilter() == NotificationManager.INTERRUPTION_FILTER_ALL;
+            default -> true;
+        };
+        nm.setInterruptionFilter(enable
+                ? NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                : NotificationManager.INTERRUPTION_FILTER_ALL);
+        return Result.ok(enable ? "已开启勿扰模式。" : "已关闭勿扰模式。");
+    }
+
+    private static Result openSettingsPage(Context ctx, String settingsAction, String label) {
+        var intent = new Intent(settingsAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(intent);
+        return Result.ok("已打开" + label + "。");
+    }
+
+    private static Result navigate(Context ctx, JSONObject params) {
+        String destination = params.optString("destination", "").trim();
+        if (destination.isEmpty()) return Result.fail("目的地不能为空。");
+        String mode = params.optString("mode", "driving").trim().toLowerCase(Locale.ROOT);
+        String encoded = URLEncoder.encode(destination, StandardCharsets.UTF_8);
+        PackageManager pm = ctx.getPackageManager();
+
+        // 优先高德地图
+        if (isPackageInstalled(pm, "com.autonavi.minimap")) {
+            int t = switch (mode) {
+                case "transit" -> 1;
+                case "walking" -> 2;
+                case "riding" -> 3;
+                default -> 0;
+            };
+            Uri uri = Uri.parse("amapuri://route/plan/?sourceApplication=BotHeart&dname=" + encoded + "&dev=0&t=" + t);
+            var intent = new Intent(Intent.ACTION_VIEW, uri)
+                    .setPackage("com.autonavi.minimap")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                ctx.startActivity(intent);
+                return Result.ok("已用高德地图打开前往「" + destination + "」的路线。");
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 次选百度地图
+        if (isPackageInstalled(pm, "com.baidu.BaiduMap")) {
+            String bdMode = switch (mode) {
+                case "walking" -> "walking";
+                case "transit" -> "transit";
+                case "riding" -> "riding";
+                default -> "driving";
+            };
+            Uri uri = Uri.parse("baidumap://map/direction?destination=" + encoded + "&mode=" + bdMode + "&src=org.botheart.companion");
+            var intent = new Intent(Intent.ACTION_VIEW, uri)
+                    .setPackage("com.baidu.BaiduMap")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                ctx.startActivity(intent);
+                return Result.ok("已用百度地图打开前往「" + destination + "」的路线。");
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 回退标准 geo: URI
+        var geo = new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + encoded))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(geo);
+        return Result.ok("已拉起地图搜索「" + destination + "」。");
+    }
+
+    private static boolean isPackageInstalled(PackageManager pm, String pkg) {
+        try {
+            pm.getPackageInfo(pkg, 0);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static Result communicate(Context ctx, JSONObject params) {
+        String kind = params.optString("kind", "").trim().toLowerCase(Locale.ROOT);
+        String target = params.optString("target", "").trim();
+        if (target.isEmpty()) return Result.fail("号码或联系人不能为空。");
+        if ("dial".equals(kind)) {
+            String digits = target.replaceAll("[^0-9+*#\\-]", "");
+            if (digits.isEmpty()) {
+                return Result.fail("未能提取有效电话号码，请提供具体号码。");
+            }
+            var intent = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(digits)))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return Result.ok("已为你打开拨号盘并填好号码 " + digits + "。");
+        }
+        if ("sms".equals(kind)) {
+            String body = params.optString("body", "").trim();
+            String digits = target.replaceAll("[^0-9+*#\\-]", "");
+            Uri uri = Uri.parse("smsto:" + Uri.encode(digits.isEmpty() ? target : digits));
+            var intent = new Intent(Intent.ACTION_SENDTO, uri)
+                    .putExtra("sms_body", body)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return Result.ok("已打开短信页面并填好草稿给 " + target + "。");
+        }
+        return Result.fail("不支持的通信动作：" + kind);
+    }
+
+    private static Result addCalendarEvent(Context ctx, JSONObject params) {
+        String title = params.optString("title", "").trim();
+        long startMs = params.optLong("start_ms", 0L);
+        long endMs = params.optLong("end_ms", 0L);
+        String location = params.optString("location", "").trim();
+        String description = params.optString("description", "").trim();
+        if (title.isEmpty() || startMs <= 0L || endMs < startMs) {
+            return Result.fail("日程标题或时间范围无效。");
+        }
+        if (ctx.checkSelfPermission(Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED) {
+            long calendarId = findPrimaryWritableCalendarId(ctx);
+            if (calendarId >= 0L) {
+                var values = new ContentValues();
+                values.put(CalendarContract.Events.CALENDAR_ID, calendarId);
+                values.put(CalendarContract.Events.TITLE, title);
+                values.put(CalendarContract.Events.DTSTART, startMs);
+                values.put(CalendarContract.Events.DTEND, Math.max(endMs, startMs + 15 * 60 * 1000L));
+                values.put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().getID());
+                if (!location.isEmpty()) values.put(CalendarContract.Events.EVENT_LOCATION, location);
+                if (!description.isEmpty()) values.put(CalendarContract.Events.DESCRIPTION, description);
+                Uri inserted = ctx.getContentResolver().insert(CalendarContract.Events.CONTENT_URI, values);
+                if (inserted != null) {
+                    return Result.ok("已将「" + title + "」写入系统日历。");
+                }
+            }
+        }
+        var intent = new Intent(Intent.ACTION_INSERT)
+                .setData(CalendarContract.Events.CONTENT_URI)
+                .putExtra(CalendarContract.Events.TITLE, title)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, Math.max(endMs, startMs + 15 * 60 * 1000L))
+                .putExtra(CalendarContract.Events.EVENT_LOCATION, location)
+                .putExtra(CalendarContract.Events.DESCRIPTION, description)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(intent);
+        return Result.ok("已在系统日历预填「" + title + "」，点保存即可。");
+    }
+
+    private static long findPrimaryWritableCalendarId(Context ctx) {
+        String[] projection = new String[]{
+                CalendarContract.Calendars._ID,
+                CalendarContract.Calendars.IS_PRIMARY,
+                CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL,
+        };
+        try (Cursor cursor = ctx.getContentResolver().query(
+                CalendarContract.Calendars.CONTENT_URI, projection,
+                CalendarContract.Calendars.VISIBLE + "=1", null, null)) {
+            if (cursor == null) return -1L;
+            long fallback = -1L;
+            while (cursor.moveToNext()) {
+                long id = cursor.getLong(0);
+                int primary = cursor.getInt(1);
+                int access = cursor.getInt(2);
+                if (access < CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR) continue;
+                if (primary == 1) return id;
+                if (fallback < 0L) fallback = id;
+            }
+            return fallback;
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+}

@@ -48,6 +48,8 @@ internal data class CompanionPermissions(
     val keepAliveLive: Boolean = false,
     val keepAliveStatus: String = FocusStore.IDLE,
     val hideFromRecents: Boolean = true,
+    val defaultAssistant: Boolean = false,
+    val autoListenOnWake: Boolean = true,
 )
 
 @Composable
@@ -61,6 +63,9 @@ internal fun CompanionSettingsPage(
     toggleKeepAlive: (Boolean) -> Unit,
     toggleHideFromRecents: (Boolean) -> Unit,
     openBatteryOptimization: () -> Unit,
+    openAssistantSettings: () -> Unit,
+    launchAssistantOverlay: () -> Unit,
+    toggleAutoListen: (Boolean) -> Unit,
     revoke: () -> Unit,
     endCheck: () -> Unit,
     goToChat: () -> Unit,
@@ -118,6 +123,35 @@ internal fun CompanionSettingsPage(
                     )
                 }
             }
+        }
+        CompanionSection("系统语音助理（接管小爱）") {
+            SettingsRow(
+                title = "系统默认数字助理",
+                detail = if (permissions.defaultAssistant) {
+                    "已接管 · 长按电源键或底部斜滑直接唤起「心」（语音 + 识屏 + 控机）"
+                } else {
+                    "未接管 · 在「默认数字助理应用」中切换为「BotHeart · 心」即可接管小爱"
+                },
+                symbol = CompanionSymbol.Chat,
+                actionLabel = if (permissions.defaultAssistant) "查看" else "去切换",
+                action = openAssistantSettings,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "立即试唤「心」语音浮层",
+                detail = "支持直接说闹钟、开应用、手电筒、音量、导航、加日历；也可在控制中心添加「唤起心助理」磁贴",
+                symbol = CompanionSymbol.Pulse,
+                actionLabel = "唤起",
+                action = launchAssistantOverlay,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "唤起时自动开始听写",
+                detail = if (permissions.autoListenOnWake) "已开启 · 唤起浮层后自动收音" else "已关闭 · 唤起后手动点「说话」或打字",
+                symbol = CompanionSymbol.Settings,
+                actionLabel = if (permissions.autoListenOnWake) "关闭" else "开启",
+                action = { toggleAutoListen(!permissions.autoListenOnWake) },
+            )
         }
         CompanionSection("后台守护") {
             val keepAliveDetail = when {

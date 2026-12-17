@@ -207,6 +207,7 @@ public final class ChatSession {
     }
 
     private void activate(ChatConnection current, SavedChat saved) {
+        InstalledAppIndex.syncCapabilitiesAsync(context, current, false);
         refresh(installChat(current, saved, PAIRED));
     }
 
@@ -760,7 +761,10 @@ public final class ChatSession {
         perform("正在等待 BotHeart 回复…", () -> {
             savePending(conv, gen, sent, sent.attachments().isEmpty());
             var uploaded = new ArrayList<ChatAttachment>(sent.attachments().size());
-            var body = new JSONObject().put("text", sent.draft()).put("request_id", sent.id());
+            var body = new JSONObject()
+                    .put("text", sent.draft())
+                    .put("request_id", sent.id())
+                    .put("supports_phone_actions", true);
             if (!sent.attachments().isEmpty()) {
                 var ids = new JSONArray();
                 try {
@@ -790,6 +794,32 @@ public final class ChatSession {
                         response = current.callStream("chat/stream", body, event -> {
                             String type = event.optString("type", "");
                             String piece = event.optString("text", "");
+                            if ("device_action".equals(type)) {
+                                JSONObject actionObj = event.optJSONObject("action");
+                                if (actionObj != null) {
+                                    String rid = actionObj.optString("request_id", "");
+                                    boolean requiresConfirm = actionObj.optBoolean("requires_confirm", false);
+                                    String summary = actionObj.optString("summary", "执行手机操作");
+                                    main.post(() -> {
+                                        if (gen != sessionGeneration || connection != current || cancelFlag.get()) return;
+                                        if (requiresConfirm) {
+                                            streamingStatus = "高风险操作需在语音浮层确认";
+                                            changed();
+                                            PhoneActionExecutor.postResultAsync(current, rid,
+                                                    new PhoneActionExecutor.Result(false,
+                                                            "拨号/短信需要主人点击确认，请唤起「心」语音浮层后再试。", null));
+                                            return;
+                                        }
+                                        streamingStatus = "正在执行：" + summary + "…";
+                                        changed();
+                                        PhoneActionExecutor.Result res = PhoneActionExecutor.execute(context, actionObj);
+                                        streamingStatus = (res.ok() ? "✓ " : "✕ ") + res.message();
+                                        changed();
+                                        PhoneActionExecutor.postResultAsync(current, rid, res);
+                                    });
+                                }
+                                return;
+                            }
                             main.post(() -> {
                                 if (gen != sessionGeneration || connection != current || !sending || cancelFlag.get()) return;
                                 if ("delta".equals(type) || "replace".equals(type)) {

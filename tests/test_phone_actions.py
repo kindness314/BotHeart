@@ -1,0 +1,254 @@
+"""Tests for Phase 2 controlled phone actions protocol, broker, and Companion API routes."""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from botheart.core.db import DB
+from botheart.core.phone_actions import (
+    PHONE_TOOL_NAMES,
+    PHONE_TOOL_SCHEMAS,
+    PhoneActionBroker,
+    phone_actions,
+    validate_phone_action,
+)
+from botheart.identity.companion import CompanionDevices
+from botheart.schemas.message import ChannelType, ChatChannel, Platform
+from botheart.web.companion import companion_router
+
+
+def test_validate_phone_actions_allowlist_and_bounds():
+    params, confirm, summary = validate_phone_action(
+        "set_alarm", {"hour": 7, "minute": 30, "message": "起床", "days": [1, 2, 1]}
+    )
+    assert params == {"hour": 7, "minute": 30, "message": "起床", "days": [1, 2], "skip_ui": True}
+    assert confirm is False
+    assert "07:30" in summary
+
+    params, confirm, _ = validate_phone_action("communicate", {"kind": "sms", "target": "13800138000", "body": "马上到"})
+    assert confirm is True
+    assert params == {"kind": "sms", "target": "13800138000", "body": "马上到"}
+
+    with pytest.raises(ValueError):
+        validate_phone_action("set_alarm", {"hour": 25, "minute": 0})
+    with pytest.raises(ValueError):
+        validate_phone_action("set_timer", {"seconds": 0})
+    with pytest.raises(ValueError):
+        validate_phone_action("open_app", {"app_name": "", "package_name": "../bad"})
+    with pytest.raises(ValueError):
+        validate_phone_action("control", {"target": "reboot", "action": "on"})
+    with pytest.raises(ValueError):
+        validate_phone_action("shell_exec", {"cmd": "id"})
+
+
+@pytest.mark.asyncio
+async def test_broker_dispatch_stream_sink_and_security_isolation():
+    broker = PhoneActionBroker()
+    ch = "companion:private:dev1"
+    dev = "device-a"
+
+    res = await broker.dispatch_and_wait(ch, dev, "set_timer", {"seconds": 60}, timeout=0.2)
+    assert res["ok"] is False
+
+    reg = broker.register_capabilities(
+        ch, dev, supports_phone_actions=True, assistant_active=True,
+        installed_apps=[{"package": "com.tencent.mm", "label": "微信"}],
+    )
+    assert reg["apps_count"] == 1
+    assert broker.has_phone_actions(ch, dev) is True
+
+    pushed: list[dict] = []
+
+    async def sink(event: dict) -> None:
+        pushed.append(event)
+
+    async def runner():
+        with broker.bind_stream_sink(ch, dev, sink):
+            return await broker.dispatch_and_wait(
+                ch, dev, "open_app", {"app_name": "微信"}, timeout=2.0,
+            )
+
+    task = asyncio.create_task(runner())
+    await asyncio.sleep(0.05)
+
+    assert len(pushed) == 1
+    action = pushed[0]["action"]
+    assert action["action"] == "open_app"
+    assert action["params"]["package_name"] == "com.tencent.mm"
+    rid = action["request_id"]
+
+    # Wrong device cannot complete this action
+    ok_wrong, _ = broker.complete_action(rid, channel_key=ch, device_id="device-b", ok=True, message="spoof")
+    assert ok_wrong is False
+
+    # Correct device completes it
+    ok_right, _ = broker.complete_action(rid, channel_key=ch, device_id=dev, ok=True, message="已打开微信")
+    assert ok_right is True
+
+    # Replay rejected
+    ok_replay, _ = broker.complete_action(rid, channel_key=ch, device_id=dev, ok=True, message="again")
+    assert ok_replay is False
+
+    result = await task
+    assert result["ok"] is True
+    assert result["message"] == "已打开微信"
+
+
+@pytest.mark.asyncio
+async def test_broker_revoke_cancels_inflight_action():
+    broker = PhoneActionBroker()
+    ch = "companion:private:dev2"
+    dev = "device-revoke"
+    broker.register_capabilities(ch, dev, supports_phone_actions=True)
+
+    task = asyncio.create_task(
+        broker.dispatch_and_wait(ch, dev, "show_alarms", {}, timeout=5.0)
+    )
+    await asyncio.sleep(0.05)
+    broker.revoke_device(ch, dev)
+    res = await task
+    assert res["ok"] is False
+    assert "撤销" in res["message"]
+    assert broker.has_phone_actions(ch, dev) is False
+
+
+@pytest.mark.asyncio
+async def test_companion_phone_action_routes_owner_only_and_stream_roundtrip(tmp_path):
+    db = DB(tmp_path / "phone_actions.db")
+    await db.init()
+    owner_device = None
+    try:
+        await db.execute("INSERT INTO persons(id,name) VALUES('p-owner','主人'),('p-guest','路人')")
+        await db.execute(
+            "INSERT INTO bindings(platform,external_id,person_id,is_owner) "
+            "VALUES('qq','10001','p-owner',1),('qq','20002','p-guest',0)"
+        )
+        devices = CompanionDevices(db)
+        owner_code = await devices.issue("qq", "10001")
+        owner_token = await devices.redeem(owner_code, label="Xiaomi16")
+        owner_device = await devices.authenticate(owner_token)
+
+        # Create a second paired device whose owner flag is later stripped to verify owner-only gate
+        await db.execute("UPDATE bindings SET is_owner=1 WHERE external_id='20002'")
+        guest_code = await devices.issue("qq", "20002")
+        guest_token = await devices.redeem(guest_code, label="DemotedPhone")
+        await db.execute("UPDATE bindings SET is_owner=0 WHERE external_id='20002'")
+
+        captured_screen: list[str] = []
+
+        class FakeOrchestrator:
+            async def handle_companion(
+                self, channel, person_id, text, *, receipt=None, attachments=None,
+                paired_qq=None, device_id="", on_chunk=None, screen_context="",
+            ):
+                captured_screen.append(screen_context)
+                if "闹钟" in text:
+                    outcome = await phone_actions.dispatch_and_wait(
+                        channel.key(), device_id, "set_alarm",
+                        {"hour": 8, "minute": 0, "message": "开会"},
+                        timeout=3.0,
+                    )
+                    reply = f"好啦，{outcome['message']}"
+                    if on_chunk:
+                        await on_chunk("replace", reply)
+                    return reply
+                return "收到"
+
+        app = FastAPI()
+        app.include_router(companion_router(db, FakeOrchestrator()))
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Non-owner rejected (401 at device auth or 403 at owner gate)
+            r_guest = await client.post(
+                "/companion/v1/device-capabilities",
+                headers={"Authorization": f"Bearer {guest_token}"},
+                json={"supports_phone_actions": True, "assistant_active": True},
+            )
+            assert r_guest.status_code in (401, 403)
+
+            # Owner can register capabilities
+            r_owner = await client.post(
+                "/companion/v1/device-capabilities",
+                headers={"Authorization": f"Bearer {owner_token}"},
+                json={
+                    "supports_phone_actions": True,
+                    "assistant_active": True,
+                    "installed_apps": [{"package": "com.autonavi.minimap", "label": "高德地图"}],
+                },
+            )
+            assert r_owner.status_code == 200
+            assert r_owner.json()["apps_count"] == 1
+
+            # GET /messages advertises supports_phone_actions
+            r_msg = await client.get(
+                "/companion/v1/messages",
+                headers={"Authorization": f"Bearer {owner_token}"},
+            )
+            assert r_msg.status_code == 200
+            assert r_msg.json()["supports_phone_actions"] is True
+
+            # Streaming roundtrip: concurrently acknowledge via /device-actions/{rid}/result
+            # (ASGITransport collects ASGI stream chunks before yielding to caller, so a concurrent
+            # task simulates the Android client receiving/polling and posting the execution receipt.)
+            async def device_ack_worker():
+                for _ in range(40):
+                    r_pending = await client.get(
+                        "/companion/v1/device-actions/pending",
+                        headers={"Authorization": f"Bearer {owner_token}"},
+                    )
+                    assert r_pending.status_code == 200
+                    pending = r_pending.json()["actions"]
+                    if pending:
+                        rid = pending[0]["request_id"]
+                        r_res = await client.post(
+                            f"/companion/v1/device-actions/{rid}/result",
+                            headers={"Authorization": f"Bearer {owner_token}"},
+                            json={"ok": True, "message": "已设置 08:00 闹钟「开会」"},
+                        )
+                        assert r_res.status_code == 200
+                        return rid
+                    await asyncio.sleep(0.05)
+                raise AssertionError("pending device action never appeared")
+
+            ack_task = asyncio.create_task(device_ack_worker())
+            events: list[dict] = []
+            async with client.stream(
+                "POST",
+                "/companion/v1/chat/stream",
+                headers={"Authorization": f"Bearer {owner_token}"},
+                json={
+                    "text": "帮我定明天8点的闹钟",
+                    "screen_context": "微信 - 当前在群聊",
+                    "supports_phone_actions": True,
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    events.append(json.loads(line))
+
+            acked_rid = await ack_task
+            action_events = [e for e in events if e.get("type") == "device_action"]
+            assert len(action_events) == 1
+            assert action_events[0]["action"]["request_id"] == acked_rid
+            done = [e for e in events if e.get("type") == "done"][-1]
+            assert "08:00" in done["reply"]
+            assert captured_screen == ["微信 - 当前在群聊"]
+    finally:
+        if owner_device is not None:
+            phone_actions.revoke_device(
+                ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE,
+                            channel_id=owner_device["channel_id"]).key(),
+                owner_device["id"],
+            )
+        await db.close()
+
+
+def test_phone_tool_schemas_well_formed():
+    names = {item["function"]["name"] for item in PHONE_TOOL_SCHEMAS}
+    assert names == PHONE_TOOL_NAMES

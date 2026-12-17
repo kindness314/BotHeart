@@ -1,0 +1,13 @@
+# Keep Android VoiceInteraction, Assist, QuickSettings, and phone-action classes instantiated by system/reflection
+-keep class org.botheart.companion.HeartAssistantService { *; }
+-keep class org.botheart.companion.HeartAssistantSessionService { *; }
+-keep class org.botheart.companion.HeartAssistantSession { *; }
+-keep class org.botheart.companion.HeartAssistantActivity { *; }
+-keep class org.botheart.companion.HeartAssistantTileService { *; }
+-keep class org.botheart.companion.BedtimeTileService { *; }
+-keep class org.botheart.companion.PhoneActionExecutor { *; }
+-keep class org.botheart.companion.InstalledAppIndex { *; }
+-keep class org.botheart.companion.ScreenContextExtractor { *; }
+-keep class org.botheart.companion.AssistantVoiceController { *; }
+-keep class org.botheart.companion.AssistantOverlayView { *; }
+-keep class org.botheart.companion.AssistantStatusHelper { *; }
