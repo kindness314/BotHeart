@@ -1,6 +1,6 @@
 package org.botheart.companion;
 
-import android.content.ComponentName;
+import android.app.role.RoleManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -16,6 +16,11 @@ public final class AssistantStatusHelper {
 
     public static boolean isDefaultAssistant(Context context) {
         if (context == null) return false;
+        try {
+            RoleManager rm = context.getSystemService(RoleManager.class);
+            if (rm != null && rm.isRoleHeld(RoleManager.ROLE_ASSISTANT)) return true;
+        } catch (Exception ignored) {
+        }
         String pkg = context.getPackageName();
         try {
             String assistant = Settings.Secure.getString(context.getContentResolver(), "assistant");

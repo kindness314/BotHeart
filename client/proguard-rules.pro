@@ -2,6 +2,7 @@
 -keep class org.botheart.companion.HeartAssistantService { *; }
 -keep class org.botheart.companion.HeartAssistantSessionService { *; }
 -keep class org.botheart.companion.HeartAssistantSession { *; }
+-keep class org.botheart.companion.HeartRecognitionService { *; }
 -keep class org.botheart.companion.HeartAssistantActivity { *; }
 -keep class org.botheart.companion.HeartAssistantTileService { *; }
 -keep class org.botheart.companion.BedtimeTileService { *; }

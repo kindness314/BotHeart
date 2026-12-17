@@ -1,9 +1,11 @@
 package org.botheart.companion;
 
 import android.Manifest;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -11,11 +13,13 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.RecognitionListener;
+import android.speech.RecognitionService;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -126,7 +130,10 @@ public final class AssistantVoiceController {
             stopListeningInternal();
             lastPartial = "";
             try {
-                recognizer = SpeechRecognizer.createSpeechRecognizer(context);
+                ComponentName externalRecognizer = findExternalRecognitionService(context);
+                recognizer = externalRecognizer != null
+                        ? SpeechRecognizer.createSpeechRecognizer(context, externalRecognizer)
+                        : SpeechRecognizer.createSpeechRecognizer(context);
                 recognizer.setRecognitionListener(new RecognitionListener() {
                     @Override
                     public void onReadyForSpeech(Bundle params) {
@@ -233,6 +240,29 @@ public final class AssistantVoiceController {
             try { recognizer.cancel(); } catch (Exception ignored) {}
             try { recognizer.destroy(); } catch (Exception ignored) {}
             recognizer = null;
+        }
+    }
+
+    private static ComponentName findExternalRecognitionService(Context ctx) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            List<ResolveInfo> services = pm.queryIntentServices(
+                    new Intent(RecognitionService.SERVICE_INTERFACE), 0);
+            String selfPkg = ctx.getPackageName();
+            ComponentName fallback = null;
+            for (ResolveInfo ri : services) {
+                if (ri == null || ri.serviceInfo == null) continue;
+                String pkg = ri.serviceInfo.packageName;
+                if (pkg == null || pkg.equals(selfPkg)) continue;
+                var cn = new ComponentName(pkg, ri.serviceInfo.name);
+                if (pkg.contains("mibrain") || pkg.contains("xiaomi") || pkg.contains("google")) {
+                    return cn;
+                }
+                if (fallback == null) fallback = cn;
+            }
+            return fallback;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
