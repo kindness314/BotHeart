@@ -67,9 +67,10 @@ public final class AssistantVoiceController {
     private final AtomicInteger speechGen = new AtomicInteger(0);
     private final AtomicReference<AtomicInteger> pendingCounter = new AtomicReference<>(new AtomicInteger(0));
     private final AtomicBoolean replyFinalized = new AtomicBoolean(false);
-    private final AtomicReference<MediaPlayer> activePlayer = new AtomicReference<>(null);
+    private final AtomicReference<Future<File>> activePrefetchFuture = new AtomicReference<>(null);
     private final AtomicReference<CountDownLatch> activePlayLatch = new AtomicReference<>(null);
     private final AtomicReference<CountDownLatch> activeLocalLatch = new AtomicReference<>(null);
+    private final AtomicReference<String> activeLocalUtteranceId = new AtomicReference<>(null);
     private volatile ChatConnection connection;
     private volatile boolean cloudTtsNotSupported = false;
     private volatile long cloudTtsCooldownUntilMs = 0L;
@@ -416,7 +417,7 @@ public final class AssistantVoiceController {
             String cleaned = cleanForSpeech(remaining);
             spokenCursor = fullText.length();
             if (!cleaned.isEmpty()) {
-                enqueueSentence(cleaned, gen, counter);
+                enqueueChunked(cleaned, gen, counter);
             } else if (counter.get() <= 0) {
                 main.post(listener::onPlaybackAllDone);
             }
@@ -428,8 +429,21 @@ public final class AssistantVoiceController {
             String segment = cleanForSpeech(remaining.substring(0, cut));
             spokenCursor += cut;
             if (!segment.isEmpty()) {
-                enqueueSentence(segment, gen, counter);
+                enqueueChunked(segment, gen, counter);
             }
+        }
+    }
+
+    private void enqueueChunked(String text, int gen, AtomicInteger counter) {
+        final int maxChunk = 260;
+        int offset = 0;
+        while (offset < text.length()) {
+            int end = Math.min(text.length(), offset + maxChunk);
+            String piece = text.substring(offset, end).trim();
+            if (!piece.isEmpty()) {
+                enqueueSentence(piece, gen, counter);
+            }
+            offset = end;
         }
     }
 
@@ -440,6 +454,7 @@ public final class AssistantVoiceController {
         Future<File> prefetched = ttsSynthExecutor.submit(() -> synthesizeCloudToTempFile(sentence, gen));
         ttsPlayExecutor.execute(() -> {
             File tmp = null;
+            activePrefetchFuture.set(prefetched);
             try {
                 if (destroyed || muted || gen != speechGen.get()) {
                     discardPrefetched(prefetched);
@@ -456,6 +471,7 @@ public final class AssistantVoiceController {
                 discardPrefetched(prefetched);
                 Log.w(TAG, "Prefetched TTS playback wait failed: " + t.getMessage());
             } finally {
+                activePrefetchFuture.compareAndSet(prefetched, null);
                 if (tmp != null) {
                     //noinspection ResultOfMethodCallIgnored
                     tmp.delete();
@@ -552,7 +568,6 @@ public final class AssistantVoiceController {
                 playLatch.countDown();
                 return true;
             });
-            activePlayer.set(mp);
             activePlayLatch.set(playLatch);
             // 若在绑定前刚好发生 stopSpeaking()，立刻退出避免死等 25s
             if (gen != speechGen.get() || destroyed || muted) {
@@ -569,7 +584,6 @@ public final class AssistantVoiceController {
             return false;
         } finally {
             if (latch != null) activePlayLatch.compareAndSet(latch, null);
-            activePlayer.compareAndSet(mp, null);
             if (mp != null) {
                 try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
                 try { mp.release(); } catch (Exception ignored) {}
@@ -583,13 +597,14 @@ public final class AssistantVoiceController {
             return;
         }
         CountDownLatch localLatch = new CountDownLatch(1);
+        String uttId = "heart-" + gen + "-" + UUID.randomUUID();
+        activeLocalUtteranceId.set(uttId);
         activeLocalLatch.set(localLatch);
         try {
             if (gen != speechGen.get() || muted || destroyed) return;
             requestAudioFocus();
             var params = new Bundle();
             params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
-            String uttId = "heart-" + gen + "-" + UUID.randomUUID();
             int rc = localTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, uttId);
             if (rc == TextToSpeech.SUCCESS) {
                 localLatch.await(25, TimeUnit.SECONDS);
@@ -597,6 +612,7 @@ public final class AssistantVoiceController {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } finally {
+            activeLocalUtteranceId.compareAndSet(uttId, null);
             activeLocalLatch.compareAndSet(localLatch, null);
             onOneSentenceFinished(gen, counter);
         }
@@ -614,7 +630,7 @@ public final class AssistantVoiceController {
     }
 
     private void releaseLocalLatchIfMatch(String utteranceId) {
-        if (parseUtteranceGen(utteranceId) != speechGen.get()) return;
+        if (utteranceId == null || !utteranceId.equals(activeLocalUtteranceId.get())) return;
         CountDownLatch l = activeLocalLatch.getAndSet(null);
         if (l != null) l.countDown();
     }
@@ -655,9 +671,12 @@ public final class AssistantVoiceController {
     public void stopSpeaking() {
         speechGen.incrementAndGet();
         pendingCounter.set(new AtomicInteger(0));
-        // P0-6：先释放播放门闩，由播放线程在 finally 独占 stop/release MediaPlayer，消除 25s 死卡与并发释放崩溃
+        // P0-6：同步取消正在等待的预合成 Future 并释放播放门闩，彻底消除 16s/25s 阻塞
+        Future<File> pendingFuture = activePrefetchFuture.getAndSet(null);
+        if (pendingFuture != null) discardPrefetched(pendingFuture);
         CountDownLatch playLatch = activePlayLatch.getAndSet(null);
         if (playLatch != null) playLatch.countDown();
+        activeLocalUtteranceId.set(null);
         CountDownLatch localLatch = activeLocalLatch.getAndSet(null);
         if (localLatch != null) localLatch.countDown();
         if (localTts != null) {

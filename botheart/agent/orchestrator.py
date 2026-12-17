@@ -666,7 +666,7 @@ class AgentOrchestrator:
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
         attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
-        device_id: str = '', on_chunk=None, screen_context: str = '',
+        device_id: str = '', on_chunk=None, screen_context: str = '', allow_phone_actions: bool = False,
     ) -> str:
         """Generate a mobile private reply using the device's server-bound identity."""
         lock = self._channel_locks.setdefault(channel.key(), asyncio.Lock())
@@ -684,7 +684,8 @@ class AgentOrchestrator:
             msg = ChatMessage(platform=Platform.COMPANION, channel=channel, sender_id=channel.channel_id,
                               sender_name="我", raw_text=text, segments=[text_segment(text), *(attachments or [])],
                               msg_id=receipt.request_id if receipt else '', paired_qq=paired_qq,
-                              companion_device_id=device_id, companion_screen_context=clean_screen)
+                              companion_device_id=device_id, companion_screen_context=clean_screen,
+                              companion_allow_phone_actions=bool(allow_phone_actions))
             await self._record_channel(channel)
             if receipt is None:
                 await self._save_history(msg, "user")
@@ -1317,6 +1318,7 @@ class AgentOrchestrator:
             if (
                 msg.platform == Platform.COMPANION
                 and msg.companion_device_id
+                and msg.companion_allow_phone_actions
                 and bool(is_owner)
                 and phone_actions.has_phone_actions(msg.channel.key(), msg.companion_device_id)
             ):
@@ -2163,6 +2165,9 @@ class AgentOrchestrator:
         "phone_communicate",
         "phone_ui_inspect",
         "phone_ui_act",
+        "phone_calendar_add",
+        "phone_navigate",
+        "phone_run_scene",
     })
 
     async def _exec_tool(
@@ -2209,6 +2214,7 @@ class AgentOrchestrator:
                 msg is None
                 or msg.platform != Platform.COMPANION
                 or not msg.companion_device_id
+                or not msg.companion_allow_phone_actions
             ):
                 detail = "执行失败：仅主人配对手机伴侣会话支持控机操作。"
                 await record("denied", detail)

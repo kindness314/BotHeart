@@ -62,9 +62,8 @@ public final class AssistantOverlayView extends FrameLayout {
         void onDismissRequested();
         default void onRequestOpenChat() {}
         default void onRequestCameraSnap() {}
-        default void onRequestUnlock(Runnable onUnlocked) {
-            if (onUnlocked != null) onUnlocked.run();
-        }
+        /** fail-closed：未实现真实解锁能力的宿主绝不直接放行回调，防锁屏越权与递归。 */
+        default void onRequestUnlock(Runnable onUnlocked) {}
     }
 
     private static final class Palette {
@@ -163,7 +162,8 @@ public final class AssistantOverlayView extends FrameLayout {
     private final AtomicReference<AtomicBoolean> activeCancel = new AtomicReference<>(null);
     private final AtomicReference<HttpsURLConnection> activeConn = new AtomicReference<>(null);
     private final AtomicInteger sessionGen = new AtomicInteger(0);
-    private final Set<String> executedActionIds = new LinkedHashSet<>();
+    private final AtomicInteger requestGen = new AtomicInteger(0);
+    private final Set<String> terminalActionIds = new LinkedHashSet<>();
 
     private final View ambientGlowView;
     private final MaxWidthLinearLayout sheet;
@@ -186,6 +186,7 @@ public final class AssistantOverlayView extends FrameLayout {
 
     private ChatConnection connection;
     private ScreenContextExtractor.ExtractedScreen capturedScreen;
+    private boolean capturedScreenBlocked = false;
     private byte[] capturedScreenshotJpeg;
     private byte[] capturedPhotoJpeg;
     private boolean includeScreen = false;
@@ -196,6 +197,7 @@ public final class AssistantOverlayView extends FrameLayout {
     private boolean hasUserInteracted = false;
     private String pendingConfirmRequestId;
     private JSONObject pendingConfirmAction;
+    private HeartNotificationListener.ReplyTarget pendingConfirmBoundNotice;
     private long pendingConfirmDeadlineMs = 0L;
     private Runnable confirmTimeoutRunnable;
     private float dragStartY = 0f;
@@ -622,12 +624,29 @@ public final class AssistantOverlayView extends FrameLayout {
         refreshPrimaryOrb();
     }
 
+    public int currentSessionGen() {
+        return sessionGen.get();
+    }
+
     public void onSessionShown(boolean autoListen) {
         onSessionShown(autoListen, false);
     }
 
     public void onSessionShown(boolean autoListen, boolean fromWakeWord) {
         if (destroyed) return;
+        // R2-P0-2：重复唤起（含 singleInstance onNewIntent）先彻底清零上一轮请求、确认卡与附件
+        cancelActiveRequest();
+        resolveConfirm(false);
+        voice.cancelListening();
+        voice.stopSpeaking();
+        capturedScreen = null;
+        capturedScreenBlocked = false;
+        capturedScreenshotJpeg = null;
+        capturedPhotoJpeg = null;
+        includeScreen = false;
+        photoChip.setVisibility(GONE);
+        refreshScreenChip();
+
         sessionGen.incrementAndGet();
         sessionVisible = true;
         resetVisualConversationState();
@@ -670,20 +689,29 @@ public final class AssistantOverlayView extends FrameLayout {
         final int gen = sessionGen.get();
         main.post(() -> {
             if (!sessionVisible || destroyed || gen != sessionGen.get()) return;
+            if (screen != null && screen.blockedSensitive()) {
+                // R2-P0-6：命中银行/支付/密码等敏感应用时，同步丢弃独立截图通道并彻底隐藏识屏入口
+                this.capturedScreenBlocked = true;
+                this.capturedScreen = null;
+                this.capturedScreenshotJpeg = null;
+                this.includeScreen = false;
+                refreshScreenChip();
+                return;
+            }
             this.capturedScreen = screen;
             refreshScreenChip();
         });
     }
 
     public void setCapturedScreenshot(Bitmap bitmap) {
-        if (bitmap == null || destroyed) return;
+        if (bitmap == null || destroyed || capturedScreenBlocked) return;
         final int gen = sessionGen.get();
         try {
             netExecutor.execute(() -> {
                 byte[] jpeg = ScreenContextExtractor.compressScreenshot(bitmap);
                 if (jpeg != null && jpeg.length > 0) {
                     main.post(() -> {
-                        if (!sessionVisible || destroyed || gen != sessionGen.get()) return;
+                        if (!sessionVisible || destroyed || gen != sessionGen.get() || capturedScreenBlocked) return;
                         this.capturedScreenshotJpeg = jpeg;
                         refreshScreenChip();
                     });
@@ -694,9 +722,12 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     public void setCapturedPhoto(byte[] jpegBytes) {
-        final int gen = sessionGen.get();
+        setCapturedPhoto(jpegBytes, sessionGen.get());
+    }
+
+    public void setCapturedPhoto(byte[] jpegBytes, int expectedSessionGen) {
         main.post(() -> {
-            if (!sessionVisible || destroyed || gen != sessionGen.get()) return;
+            if (!sessionVisible || destroyed || expectedSessionGen != sessionGen.get()) return;
             this.capturedPhotoJpeg = jpegBytes;
             if (jpegBytes != null && jpegBytes.length > 0) {
                 hideQuickChipsOnceUsed();
@@ -714,6 +745,7 @@ public final class AssistantOverlayView extends FrameLayout {
 
     public void onSessionHidden() {
         sessionGen.incrementAndGet();
+        requestGen.incrementAndGet();
         sessionVisible = false;
         voiceAuraView.setActiveVisible(false);
         ambientGlowView.animate().cancel();
@@ -727,6 +759,7 @@ public final class AssistantOverlayView extends FrameLayout {
         voice.stopSpeaking();
         resolveConfirm(false);
         capturedScreen = null;
+        capturedScreenBlocked = false;
         capturedScreenshotJpeg = null;
         capturedPhotoJpeg = null;
         photoChip.setVisibility(GONE);
@@ -1023,6 +1056,7 @@ public final class AssistantOverlayView extends FrameLayout {
         var cancelFlag = new AtomicBoolean(false);
         activeCancel.set(cancelFlag);
         final int reqSessionGen = sessionGen.get();
+        final int reqIdGen = requestGen.incrementAndGet();
 
         if (netExecutor.isShutdown()) {
             busy = false;
@@ -1054,7 +1088,7 @@ public final class AssistantOverlayView extends FrameLayout {
 
                 final StringBuilder streamBuf = new StringBuilder();
                 JSONObject done = activeConnection.callStream("chat/stream", body, event -> {
-                    if (cancelFlag.get() || reqSessionGen != sessionGen.get()) return;
+                    if (cancelFlag.get() || reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get()) return;
                     String type = event.optString("type", "");
                     if ("preview".equals(type)) {
                         // P1-4：工具执行前预览仅展示文字，不提前送入不可撤回的语音播报
@@ -1062,7 +1096,7 @@ public final class AssistantOverlayView extends FrameLayout {
                         streamBuf.append(piece);
                         String snapshot = streamBuf.toString();
                         main.post(() -> {
-                            if (reqSessionGen != sessionGen.get() || destroyed) return;
+                            if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                             replyView.setText(snapshot);
                             replyScroll.post(() -> replyScroll.fullScroll(View.FOCUS_DOWN));
                         });
@@ -1074,7 +1108,7 @@ public final class AssistantOverlayView extends FrameLayout {
                         streamBuf.append(piece);
                         String snapshot = streamBuf.toString();
                         main.post(() -> {
-                            if (reqSessionGen != sessionGen.get() || destroyed) return;
+                            if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                             replyView.setText(snapshot);
                             replyScroll.post(() -> replyScroll.fullScroll(View.FOCUS_DOWN));
                             voice.feedStreamingReply(snapshot, false);
@@ -1083,13 +1117,15 @@ public final class AssistantOverlayView extends FrameLayout {
                         String hint = event.optString("text", "");
                         if (!hint.isEmpty()) {
                             main.post(() -> {
-                                if (reqSessionGen == sessionGen.get() && !destroyed) statusView.setText(hint);
+                                if (reqSessionGen == sessionGen.get() && reqIdGen == requestGen.get() && !destroyed) {
+                                    statusView.setText(hint);
+                                }
                             });
                         }
                     } else if ("device_action".equals(type)) {
                         JSONObject actionObj = event.optJSONObject("action");
                         if (actionObj != null) {
-                            handleIncomingDeviceAction(activeConnection, actionObj, reqSessionGen);
+                            handleIncomingDeviceAction(activeConnection, actionObj, reqSessionGen, reqIdGen);
                         }
                     }
                 }, cancelFlag, activeConn::set);
@@ -1099,7 +1135,7 @@ public final class AssistantOverlayView extends FrameLayout {
                 String receiptStatus = done.optString("status", "").trim().toLowerCase();
                 ChatSession.notifyExternalMessage();
                 main.post(() -> {
-                    if (reqSessionGen != sessionGen.get() || destroyed) return;
+                    if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                     busy = false;
                     // 流结束时自动清理未处理的过期确认卡
                     resolveConfirm(false);
@@ -1123,7 +1159,7 @@ public final class AssistantOverlayView extends FrameLayout {
                 });
             } catch (ChatConnection.StreamCancelled | ChatConnection.StreamCancelledBeforeSend ignored) {
                 main.post(() -> {
-                    if (reqSessionGen != sessionGen.get() || destroyed) return;
+                    if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                     busy = false;
                     resolveConfirm(false);
                     setVisualState(VoiceAuraView.Mode.IDLE, "已取消");
@@ -1134,7 +1170,7 @@ public final class AssistantOverlayView extends FrameLayout {
                         ? "设备授权已失效，请重新打开 BotHeart 配对。"
                         : "连接失败，请检查网络后重试。";
                 main.post(() -> {
-                    if (reqSessionGen != sessionGen.get() || destroyed) return;
+                    if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                     busy = false;
                     resolveConfirm(false);
                     setVisualState(VoiceAuraView.Mode.IDLE, "请求失败");
@@ -1148,16 +1184,28 @@ public final class AssistantOverlayView extends FrameLayout {
         });
     }
 
-    private void handleIncomingDeviceAction(ChatConnection conn, JSONObject actionObj, int reqSessionGen) {
+    private void handleIncomingDeviceAction(
+            ChatConnection conn, JSONObject actionObj, int reqSessionGen, int reqIdGen) {
         String requestId = actionObj.optString("request_id", "");
         boolean requiresConfirm = actionObj.optBoolean("requires_confirm", false);
-        int expiresInSec = Math.max(5, Math.min(120, actionObj.optInt("expires_in_sec", 45)));
+        int expiresInSec = Math.max(1, Math.min(120, actionObj.optInt("expires_in_sec", 45)));
 
         if (requiresConfirm) {
             main.post(() -> {
-                if (reqSessionGen != sessionGen.get() || destroyed || !sessionVisible) {
+                if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed || !sessionVisible) {
                     PhoneActionExecutor.postResultAsync(conn, requestId,
-                            new PhoneActionExecutor.Result(false, "浮层已关闭，操作已取消。", null));
+                            new PhoneActionExecutor.Result(false, "请求已取消或浮层已关闭，操作已取消。", null));
+                    return;
+                }
+                if (isActionTerminal(requestId)) return;
+                // R2-P0-4：使用本机实时核验快照构造确认卡片，通知消失或属敏感通知时直接拒绝弹出确认按钮
+                PhoneActionExecutor.ConfirmBrief brief = PhoneActionExecutor.prepareConfirm(appContext, actionObj);
+                if (!brief.valid()) {
+                    markActionTerminal(requestId);
+                    actionBadgeView.setVisibility(VISIBLE);
+                    actionBadgeView.setText("✕ " + brief.rejectReason());
+                    PhoneActionExecutor.postResultAsync(conn, requestId,
+                            new PhoneActionExecutor.Result(false, brief.rejectReason(), null));
                     return;
                 }
                 // 若存在未处理的旧确认卡，先显式回执取消再展示新确认卡
@@ -1166,9 +1214,9 @@ public final class AssistantOverlayView extends FrameLayout {
                 }
                 pendingConfirmRequestId = requestId;
                 pendingConfirmAction = actionObj;
+                pendingConfirmBoundNotice = brief.boundNotice();
                 pendingConfirmDeadlineMs = SystemClock.elapsedRealtime() + expiresInSec * 1000L;
-                // P0-3：用本机真实通知/通讯录快照生成确认摘要与完整正文
-                confirmSummaryView.setText(PhoneActionExecutor.buildVerifiedConfirmSummary(appContext, actionObj));
+                confirmSummaryView.setText(brief.summary());
                 confirmCard.setVisibility(VISIBLE);
                 statusView.setText("等待你的确认（" + expiresInSec + "s 内有效）");
                 scheduleConfirmTimeout(requestId, expiresInSec * 1000L);
@@ -1178,11 +1226,14 @@ public final class AssistantOverlayView extends FrameLayout {
 
         String summary = actionObj.optString("summary", "执行手机操作");
         main.post(() -> {
-            if (reqSessionGen != sessionGen.get() || destroyed) return;
-            if (!markActionExecutableOnce(requestId)) return;
+            // R2-P0-5：严格复验 requestGen，取消后已入队主线程的动作零执行
+            if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed || !sessionVisible) {
+                return;
+            }
+            if (!markActionTerminal(requestId)) return;
             actionBadgeView.setVisibility(VISIBLE);
             actionBadgeView.setText("正在执行：" + summary + "…");
-            PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, false);
+            PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, false, null);
             actionBadgeView.setVisibility(VISIBLE);
             actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
             PhoneActionExecutor.postResultAsync(conn, requestId, res);
@@ -1201,17 +1252,21 @@ public final class AssistantOverlayView extends FrameLayout {
         main.postDelayed(confirmTimeoutRunnable, delayMs);
     }
 
-    private boolean markActionExecutableOnce(String requestId) {
+    private boolean isActionTerminal(String requestId) {
+        return requestId != null && !requestId.isBlank() && terminalActionIds.contains(requestId);
+    }
+
+    private boolean markActionTerminal(String requestId) {
         if (requestId == null || requestId.isBlank()) return true;
-        if (executedActionIds.contains(requestId)) return false;
-        if (executedActionIds.size() >= 64) {
-            var it = executedActionIds.iterator();
+        if (terminalActionIds.contains(requestId)) return false;
+        if (terminalActionIds.size() >= 64) {
+            var it = terminalActionIds.iterator();
             if (it.hasNext()) {
                 it.next();
                 it.remove();
             }
         }
-        executedActionIds.add(requestId);
+        terminalActionIds.add(requestId);
         return true;
     }
 
@@ -1226,14 +1281,17 @@ public final class AssistantOverlayView extends FrameLayout {
         }
         String rid = pendingConfirmRequestId;
         JSONObject actionObj = pendingConfirmAction;
+        HeartNotificationListener.ReplyTarget boundNotice = pendingConfirmBoundNotice;
         long deadline = pendingConfirmDeadlineMs;
         pendingConfirmRequestId = null;
         pendingConfirmAction = null;
+        pendingConfirmBoundNotice = null;
         pendingConfirmDeadlineMs = 0L;
         confirmCard.setVisibility(GONE);
         if (rid == null || rid.isEmpty() || actionObj == null) return;
         ChatConnection conn = this.connection;
         if (!approved) {
+            markActionTerminal(rid);
             String note = customCancelNote != null ? customCancelNote : "已取消操作";
             if (sessionVisible && !destroyed) {
                 actionBadgeView.setVisibility(VISIBLE);
@@ -1244,18 +1302,21 @@ public final class AssistantOverlayView extends FrameLayout {
         }
         // P0-4：超过服务端确认有效期绝不在手机上补执行
         if (deadline > 0L && SystemClock.elapsedRealtime() > deadline) {
+            markActionTerminal(rid);
             actionBadgeView.setVisibility(VISIBLE);
             actionBadgeView.setText("✕ 该确认已超时失效，未执行");
             return;
         }
-        if (!markActionExecutableOnce(rid)) return;
-        PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, true);
+        if (!markActionTerminal(rid)) return;
+        PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, true, boundNotice);
         actionBadgeView.setVisibility(VISIBLE);
         actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
         PhoneActionExecutor.postResultAsync(conn, rid, res);
     }
 
     private void cancelActiveRequest() {
+        // R2-P0-5：立即递增 requestGen 使所有在途与已投递主线程的旧请求回调瞬间失效
+        requestGen.incrementAndGet();
         AtomicBoolean flag = activeCancel.getAndSet(null);
         if (flag != null) flag.set(true);
         HttpsURLConnection conn = activeConn.getAndSet(null);
@@ -1343,7 +1404,11 @@ public final class AssistantOverlayView extends FrameLayout {
 
     private void openFullChat() {
         if (PhoneActionExecutor.isDeviceLocked(appContext)) {
-            host.onRequestUnlock(this::openFullChat);
+            host.onRequestUnlock(() -> {
+                if (sessionVisible && !destroyed && !PhoneActionExecutor.isDeviceLocked(appContext)) {
+                    openFullChat();
+                }
+            });
             return;
         }
         dismissOverlay();

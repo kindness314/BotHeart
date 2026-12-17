@@ -1129,7 +1129,8 @@ class ReadingStore:
         status = "failed" if error else "answered"
         await self.db.execute_mod(
             "UPDATE reading_reflections SET answer = ?, answer_kind = ?, model = ?,"
-            " status = ?, error = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+            " status = ?, error = ?, decision = '', decision_reason = '',"
+            " revision = revision + 1, updated_at = ? WHERE id = ?",
             (answer, answer_kind, model, status, error[:400], now, reflection_id),
         )
         row = await self.get_reflection(reflection_id)

@@ -28,6 +28,7 @@ import java.util.concurrent.Executors;
 public final class HeartAssistantActivity extends Activity {
     public static final String EXTRA_SNAP_CAMERA = "snap_camera";
     public static final String EXTRA_FROM_WAKE_WORD = "from_wake_word";
+    public static final String EXTRA_REQUEST_UNLOCK = "request_unlock";
     private static final int REQ_CAMERA_SNAP = 9104;
     private static final int MAX_DECODE_DIM = 1440;
     private static final ExecutorService PHOTO_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -38,6 +39,7 @@ public final class HeartAssistantActivity extends Activity {
 
     private AssistantOverlayView overlayView;
     private File pendingCameraFile;
+    private int pendingPhotoSessionGen = -1;
     private boolean awaitingCameraResult;
 
     @Override
@@ -82,10 +84,22 @@ public final class HeartAssistantActivity extends Activity {
     private void handleLaunchIntent(Intent intent) {
         boolean snap = intent != null && intent.getBooleanExtra(EXTRA_SNAP_CAMERA, false);
         boolean fromWake = intent != null && intent.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false);
+        boolean unlockOnly = intent != null && intent.getBooleanExtra(EXTRA_REQUEST_UNLOCK, false);
+        if (unlockOnly) {
+            overlayView.onSessionShown(false, false);
+            requestUnlock(() -> {
+                if (overlayView != null && !PhoneActionExecutor.isDeviceLocked(this)) {
+                    overlayView.onSessionShown(true, false);
+                }
+            });
+            return;
+        }
         if (snap) {
             overlayView.onSessionShown(false, false);
             if (PhoneActionExecutor.isDeviceLocked(this)) {
-                requestUnlock(this::launchCameraCapture);
+                requestUnlock(() -> {
+                    if (!PhoneActionExecutor.isDeviceLocked(this)) launchCameraCapture();
+                });
             } else {
                 launchCameraCapture();
             }
@@ -127,7 +141,12 @@ public final class HeartAssistantActivity extends Activity {
 
     private void requestUnlock(Runnable onUnlocked) {
         KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-        if (km == null || !km.isKeyguardLocked()) {
+        if (km == null) {
+            // fail-closed：无法获取锁屏服务时绝不放行敏感操作
+            Toast.makeText(this, "无法确认锁屏状态，请先手动解锁手机后再试。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!km.isKeyguardLocked()) {
             if (onUnlocked != null) onUnlocked.run();
             return;
         }
@@ -163,6 +182,7 @@ public final class HeartAssistantActivity extends Activity {
                 dir.mkdirs();
             }
             pendingCameraFile = new File(dir, "heart_snap_" + System.currentTimeMillis() + ".jpg");
+            pendingPhotoSessionGen = overlayView != null ? overlayView.currentSessionGen() : -1;
             Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".chat.files", pendingCameraFile);
             var intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE)
                     .putExtra(MediaStore.EXTRA_OUTPUT, uri)
@@ -182,7 +202,9 @@ public final class HeartAssistantActivity extends Activity {
         if (requestCode != REQ_CAMERA_SNAP) return;
         awaitingCameraResult = false;
         File file = pendingCameraFile;
+        int expectedGen = pendingPhotoSessionGen;
         pendingCameraFile = null;
+        pendingPhotoSessionGen = -1;
         if (resultCode != RESULT_OK || file == null || !file.isFile() || file.length() == 0L) {
             if (file != null) {
                 //noinspection ResultOfMethodCallIgnored
@@ -196,7 +218,7 @@ public final class HeartAssistantActivity extends Activity {
                 bmp = decodeSampledUprightBitmap(file);
                 byte[] jpeg = ScreenContextExtractor.compressScreenshot(bmp);
                 if (jpeg != null && jpeg.length > 0 && overlayView != null) {
-                    overlayView.setCapturedPhoto(jpeg);
+                    overlayView.setCapturedPhoto(jpeg, expectedGen);
                 }
             } finally {
                 if (bmp != null && !bmp.isRecycled()) bmp.recycle();
@@ -244,6 +266,10 @@ public final class HeartAssistantActivity extends Activity {
     protected void onStop() {
         if (overlayView != null && !awaitingCameraResult) {
             overlayView.onSessionHidden();
+            // P1-B：退到后台或锁屏息屏直接结束瞬态助理 Activity，避免再次亮屏遗留空白僵死浮层
+            if (!isChangingConfigurations() && !isFinishing()) {
+                finish();
+            }
         }
         super.onStop();
     }

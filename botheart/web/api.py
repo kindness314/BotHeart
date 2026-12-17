@@ -1319,12 +1319,12 @@ def create_api_router(deps: WebDeps) -> APIRouter:
 
     @api.delete('/companion/devices/{device_id}', dependencies=[Depends(_make_require_auth(deps, require_owner=True))])
     async def revoke_companion_device(device_id: str, response: Response) -> dict:
-        from botheart.core.phone_actions import get_phone_action_broker
+        from botheart.core.phone_actions import phone_actions
         from botheart.identity.companion import CompanionDevices
 
         if not await CompanionDevices(deps.db).revoke_device(device_id):
             raise HTTPException(status_code=404, detail='设备不存在或已撤销')
-        get_phone_action_broker().revoke_device_by_id(device_id)
+        phone_actions.revoke_device_by_id(device_id)
         response.headers['Cache-Control'] = 'no-store'
         return {'ok': True}
 

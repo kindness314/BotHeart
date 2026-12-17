@@ -41,23 +41,23 @@ public final class ScreenContextExtractor {
             "动态码", "银行卡", "身份证", "安全码"
     };
 
-    public record ExtractedScreen(String appLabel, String packageName, String text) {
+    public record ExtractedScreen(String appLabel, String packageName, String text, boolean blockedSensitive) {
         public boolean hasContent() {
-            return text != null && !text.isBlank();
+            return !blockedSensitive && text != null && !text.isBlank();
         }
     }
 
     private ScreenContextExtractor() {}
 
     public static ExtractedScreen extract(Context context, AssistStructure structure) {
-        if (structure == null) return new ExtractedScreen("", "", "");
+        if (structure == null) return new ExtractedScreen("", "", "", false);
         String pkg = "";
         ComponentName component = structure.getActivityComponent();
         if (component != null && component.getPackageName() != null) {
             pkg = component.getPackageName();
         }
         if (isSensitivePackage(pkg)) {
-            return new ExtractedScreen("", pkg, "");
+            return new ExtractedScreen("", pkg, "", true);
         }
         String appLabel = resolveAppLabel(context, pkg);
         var lines = new LinkedHashSet<String>();
@@ -88,7 +88,7 @@ public final class ScreenContextExtractor {
             }
             sb.append(line).append('\n');
         }
-        return new ExtractedScreen(appLabel, pkg, sb.toString().trim());
+        return new ExtractedScreen(appLabel, pkg, sb.toString().trim(), false);
     }
 
     private static void walkNode(

@@ -681,7 +681,7 @@ class _OrchestratorRef:
     async def handle_companion(
         self, channel: ChatChannel, person_id: str, text: str, *, receipt: CompanionReceipt | None = None,
         attachments: list[Segment] | None = None, paired_qq: ChatChannel | None = None,
-        device_id: str = '', screen_context: str = '', on_chunk=None,
+        device_id: str = '', screen_context: str = '', allow_phone_actions: bool = False, on_chunk=None,
     ) -> str:
         orch = self._ctx.orchestrator
         if orch is None:
@@ -692,6 +692,7 @@ class _OrchestratorRef:
             paired_qq=paired_qq,
             device_id=device_id,
             screen_context=screen_context,
+            allow_phone_actions=allow_phone_actions,
         )
         if on_chunk is not None:
             kwargs['on_chunk'] = on_chunk

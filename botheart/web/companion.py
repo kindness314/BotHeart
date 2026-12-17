@@ -1294,6 +1294,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         sig_params = inspect.signature(orchestrator.handle_companion).parameters
         supports_device_id = 'device_id' in sig_params
         supports_screen_ctx = 'screen_context' in sig_params
+        supports_allow_phone = 'allow_phone_actions' in sig_params
         device_id = device.get('id', '')
         if body.supports_phone_actions and device_id and await is_device_owner(device):
             phone_actions.register_capabilities(channel.key(), device_id, supports_phone_actions=True)
@@ -1304,6 +1305,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                     call_kw['device_id'] = device_id
                 if supports_screen_ctx and body.screen_context:
                     call_kw['screen_context'] = body.screen_context
+                if supports_allow_phone:
+                    call_kw['allow_phone_actions'] = bool(body.supports_phone_actions)
                 reply = await orchestrator.handle_companion(channel, device['person_id'], text, **call_kw)
             except CompanionBusy:
                 raise HTTPException(429, '上一条消息仍在处理，请稍后刷新对话。') from None
@@ -1323,6 +1326,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                 kwargs['device_id'] = device_id
             if supports_screen_ctx and body.screen_context:
                 kwargs['screen_context'] = body.screen_context
+            if supports_allow_phone:
+                kwargs['allow_phone_actions'] = bool(body.supports_phone_actions)
             if attachments:
                 kwargs['attachments'] = attachments
             reply = await orchestrator.handle_companion(channel, device['person_id'], text, **kwargs)
@@ -1355,6 +1360,7 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         supports_on_chunk = 'on_chunk' in sig_params
         supports_device_id = 'device_id' in sig_params
         supports_screen_ctx = 'screen_context' in sig_params
+        supports_allow_phone = 'allow_phone_actions' in sig_params
         device_id = device.get('id', '')
         owner_device = await is_device_owner(device) if device_id else False
         if body.supports_phone_actions and device_id and owner_device:
@@ -1409,6 +1415,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
                             kwargs['device_id'] = device_id
                         if supports_screen_ctx and body.screen_context:
                             kwargs['screen_context'] = body.screen_context
+                        if supports_allow_phone:
+                            kwargs['allow_phone_actions'] = bool(body.supports_phone_actions)
                         if receipt is not None:
                             kwargs['receipt'] = receipt
                         if attachments:

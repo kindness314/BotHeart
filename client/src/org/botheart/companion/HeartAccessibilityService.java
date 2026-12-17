@@ -244,15 +244,15 @@ public final class HeartAccessibilityService extends AccessibilityService {
                     AccessibilityNodeInfo clickable = findClickableTarget(node);
                     if (clickable == null) continue;
                     try {
-                        String fullLabel = collectSubtreeDescription(clickable, 0, new int[]{0});
-                        if (!confirmedByUser && (ScreenContextExtractor.isSensitivePackage(rootPkg) || isHighRiskLabel(fullLabel))) {
-                            return new PhoneActionExecutor.Result(
-                                    false,
-                                    "安全门禁拦截：检测到高风险按钮「" + trimSummary(fullLabel, target) + "」，未自动点击，请主人确认后再操作。",
-                                    null);
+                        SubtreeCheck check = inspectSubtree(clickable);
+                        if (!confirmedByUser && (ScreenContextExtractor.isSensitivePackage(rootPkg) || !check.complete || check.highRisk)) {
+                            String reason = !check.complete
+                                    ? "安全门禁拦截：该按钮层级过深未能完成全子树风险核验，未自动点击。"
+                                    : "安全门禁拦截：检测到高风险按钮「" + trimSummary(check.safeSummary, target) + "」，未自动点击，请主人确认后再操作。";
+                            return new PhoneActionExecutor.Result(false, reason, null);
                         }
                         if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                            return new PhoneActionExecutor.Result(true, "已点击「" + trimSummary(fullLabel, target) + "」。", null);
+                            return new PhoneActionExecutor.Result(true, "已点击「" + trimSummary(check.safeSummary, target) + "」。", null);
                         }
                     } finally {
                         if (clickable != node) clickable.recycle();
@@ -288,15 +288,15 @@ public final class HeartAccessibilityService extends AccessibilityService {
                     AccessibilityNodeInfo clickable = findClickableTarget(node);
                     if (clickable == null) continue;
                     try {
-                        String fullLabel = collectSubtreeDescription(clickable, 0, new int[]{0});
-                        if (!confirmedByUser && (ScreenContextExtractor.isSensitivePackage(rootPkg) || isHighRiskLabel(fullLabel))) {
-                            return new PhoneActionExecutor.Result(
-                                    false,
-                                    "安全门禁拦截：控件「" + trimSummary(fullLabel, targetId) + "」涉及高风险操作，未自动点击。",
-                                    null);
+                        SubtreeCheck check = inspectSubtree(clickable);
+                        if (!confirmedByUser && (ScreenContextExtractor.isSensitivePackage(rootPkg) || !check.complete || check.highRisk)) {
+                            String reason = !check.complete
+                                    ? "安全门禁拦截：控件层级过深未能完成全子树风险核验，未自动点击。"
+                                    : "安全门禁拦截：控件「" + trimSummary(check.safeSummary, targetId) + "」涉及高风险操作，未自动点击。";
+                            return new PhoneActionExecutor.Result(false, reason, null);
                         }
                         if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                            return new PhoneActionExecutor.Result(true, "已点击控件「" + trimSummary(fullLabel, targetId) + "」。", null);
+                            return new PhoneActionExecutor.Result(true, "已点击控件「" + trimSummary(check.safeSummary, targetId) + "」。", null);
                         }
                     } finally {
                         if (clickable != node) clickable.recycle();
@@ -420,27 +420,56 @@ public final class HeartAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    private static String collectSubtreeDescription(AccessibilityNodeInfo node, int depth, int[] visited) {
-        if (node == null || depth > 6 || visited[0] >= 40) return "";
+    private record SubtreeCheck(boolean complete, boolean highRisk, String safeSummary) {}
+
+    private static SubtreeCheck inspectSubtree(AccessibilityNodeInfo root) {
+        boolean[] complete = new boolean[]{true};
+        boolean[] highRisk = new boolean[]{false};
+        int[] visited = new int[]{0};
+        var safeSb = new StringBuilder();
+        walkSubtreeCheck(root, 0, visited, complete, highRisk, safeSb);
+        return new SubtreeCheck(complete[0], highRisk[0], safeSb.toString().trim());
+    }
+
+    private static void walkSubtreeCheck(
+            AccessibilityNodeInfo node,
+            int depth,
+            int[] visited,
+            boolean[] complete,
+            boolean[] highRisk,
+            StringBuilder safeSb) {
+        if (node == null) return;
+        // R2-P0-3：遍历触及深度/节点上限标记为不完整（fail-closed），绝不把截断空串当作安全放行
+        if (depth > 8 || visited[0] >= 60) {
+            complete[0] = false;
+            return;
+        }
         visited[0]++;
-        var sb = new StringBuilder();
+        // R2-P0-3：跳过敏感凭据子节点，不让密码/验证码/卡号落入摘要回执，同时视作高危上下文
+        if (isSensitiveAccessibilityNode(node)) {
+            highRisk[0] = true;
+            return;
+        }
         String own = describeNodeWithId(node);
-        if (!own.isEmpty()) sb.append(own);
+        if (!own.isEmpty()) {
+            if (isHighRiskLabel(own)) {
+                highRisk[0] = true;
+            }
+            if (safeSb.length() < 96) {
+                if (safeSb.length() > 0) safeSb.append(' ');
+                safeSb.append(own);
+            }
+        }
         int count = node.getChildCount();
-        for (int i = 0; i < count && visited[0] < 40; i++) {
+        for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
             try {
-                String sub = collectSubtreeDescription(child, depth + 1, visited);
-                if (!sub.isEmpty()) {
-                    if (sb.length() > 0) sb.append(' ');
-                    sb.append(sub);
-                }
+                walkSubtreeCheck(child, depth + 1, visited, complete, highRisk, safeSb);
             } finally {
                 child.recycle();
             }
         }
-        return sb.toString().trim();
     }
 
     private static String trimSummary(String fullLabel, String fallback) {

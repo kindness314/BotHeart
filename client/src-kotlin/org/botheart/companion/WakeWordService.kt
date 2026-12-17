@@ -60,8 +60,7 @@ class WakeWordService : Service() {
         private const val PREFS = "heart_assistant_prefs"
         private const val KEY_ENABLED = "wake_word_enabled"
         private const val KEY_SENSITIVITY = "wake_word_sensitivity"
-        private const val CHANNEL_ID = "botheart_wake_word"
-        private const val NOTIFICATION_ID = 4208
+        private const val LEGACY_NOTIFICATION_ID = 4208
         private const val SAMPLE_RATE = 16000
         private const val COOLDOWN_MS = 2600L
 
@@ -71,6 +70,7 @@ class WakeWordService : Service() {
         private data class OneShotChunk(val samples: FloatArray, val capturedAtMs: Long)
 
         private val running = AtomicBoolean(false)
+        private val workerSeq = AtomicLong(0L)
         private val micYielded = AtomicBoolean(false)
         private val micActive = AtomicBoolean(false)
         private val micLock = Object()
@@ -132,6 +132,34 @@ class WakeWordService : Service() {
                 }
             }
             return next
+        }
+
+        @JvmStatic
+        fun refreshStandaloneNotification(context: Context) {
+            if (!running.get()) return
+            try {
+                val app = context.applicationContext
+                FocusService.channels(app)
+                val nm = app.getSystemService(NotificationManager::class.java) ?: return
+                nm.notify(FocusService.RUNNING_ID, buildStandaloneNotification(app))
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun buildStandaloneNotification(context: Context): Notification {
+            val openIntent = Intent(context, HeartAssistantActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val pi = PendingIntent.getActivity(
+                context, 4208, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            return Notification.Builder(context, FocusService.MONITOR)
+                .setSmallIcon(R.drawable.heartbeat)
+                .setContentTitle("BotHeart · 语音唤醒运行中")
+                .setContentText("亮屏喊「$WAKE_WORD_LABEL」（纯离线 · 不上传音频）")
+                .setOngoing(true)
+                .setContentIntent(pi)
+                .build()
         }
 
         @JvmStatic
@@ -235,11 +263,14 @@ class WakeWordService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        ensureNotificationChannel()
+        FocusService.channels(this)
+        // 清理旧版独立通知槽 4208，与 FocusService 共用 RUNNING_ID=1 合并为单一后台横幅
+        runCatching { getSystemService(NotificationManager::class.java)?.cancel(LEGACY_NOTIFICATION_ID) }
         try {
+            val merged = FocusService.buildMergedNotificationForWake() ?: buildStandaloneNotification(this)
             startForeground(
-                NOTIFICATION_ID,
-                buildNotification("正在离线监听「$WAKE_WORD_LABEL」（仅亮屏 · 不上传音频）"),
+                FocusService.RUNNING_ID,
+                merged,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             )
         } catch (e: Exception) {
@@ -251,24 +282,35 @@ class WakeWordService : Service() {
         if (intent?.action == ACTION_RELOAD) {
             reloadRequested.set(true)
         }
-        if (running.compareAndSet(false, true)) {
+        val prevThread = workerThread
+        if (prevThread == null || !prevThread.isAlive) {
             stopRequested.set(false)
-            workerThread = Thread(::listenLoop, "heart-wake-word").apply {
+            running.set(true)
+            val mySeq = workerSeq.incrementAndGet()
+            workerThread = Thread({ listenLoop(mySeq) }, "heart-wake-word").apply {
                 isDaemon = true
                 start()
             }
         }
+        FocusService.refreshSharedNotification()
         return START_STICKY
     }
 
     override fun onDestroy() {
         stopRequested.set(true)
+        running.set(false)
         clearOneShotAudio()
         workerThread?.interrupt()
         workerThread = null
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: Exception) {
+        }
+        if (FocusService.isLive()) {
+            stopForeground(STOP_FOREGROUND_DETACH)
+            FocusService.refreshSharedNotification()
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
         // P0-7：绝不在主线程直接释放原生 KeywordSpotter，由 listenLoop 后台线程在最外层 finally 独占释放
         super.onDestroy()
@@ -338,7 +380,7 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun listenLoop() {
+    private fun listenLoop(mySeq: Long) {
         var kws: KeywordSpotter? = null
         try {
             kws = createSpotter()
@@ -481,7 +523,9 @@ class WakeWordService : Service() {
             }
         } finally {
             runCatching { kws?.release() }
-            running.set(false)
+            if (workerSeq.get() == mySeq) {
+                running.set(false)
+            }
         }
     }
 
@@ -502,36 +546,5 @@ class WakeWordService : Service() {
             Log.w(TAG, "Failed to launch HeartAssistantActivity on wake: ${e.message}")
             micYielded.set(false)
         }
-    }
-
-    private fun ensureNotificationChannel() {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        val existing = nm.getNotificationChannel(CHANNEL_ID)
-        if (existing != null) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "离线语音唤醒（小心小心）",
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = "仅亮屏时在本机离线监听唤醒词「小心小心」，不上传环境音频。"
-            setShowBadge(false)
-        }
-        nm.createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(text: String): Notification {
-        val openIntent = Intent(this, HeartAssistantActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        val pi = PendingIntent.getActivity(
-            this, 4208, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.heartbeat)
-            .setContentTitle("心 · 语音唤醒已就绪")
-            .setContentText(text)
-            .setOngoing(true)
-            .setContentIntent(pi)
-            .build()
     }
 }

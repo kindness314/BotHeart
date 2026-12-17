@@ -49,6 +49,16 @@ public final class HeartAssistantSession extends VoiceInteractionSession {
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 getContext().startActivity(snap);
             }
+
+            @Override
+            public void onRequestUnlock(Runnable onUnlocked) {
+                // R2-P0-2：系统 VoiceInteractionSession 无 Activity 上下文，先收起并转交 Activity 发起系统解锁，绝不递归
+                hide();
+                var unlock = new android.content.Intent(getContext(), HeartAssistantActivity.class)
+                        .putExtra(HeartAssistantActivity.EXTRA_REQUEST_UNLOCK, true)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                getContext().startActivity(unlock);
+            }
         });
     }
 

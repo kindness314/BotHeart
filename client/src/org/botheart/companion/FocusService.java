@@ -34,7 +34,7 @@ import java.util.concurrent.Executors;
 import org.botheart.companion.FocusRule.Tracker;
 
 public final class FocusService extends Service {
-    private static final String MONITOR = "focus_monitor";
+    static final String MONITOR = "focus_monitor";
     static final String ALERT = "focus_alert";
     private static final String START = "start_focus";
     private static final String STOP_MANUAL = "stop_focus", STOP_STUDY = "stop_study",
@@ -47,7 +47,8 @@ public final class FocusService extends Service {
     private static final int REVIVE_REQ = 742;
     private static final String BEDTIME_TITLE = "该休息了";
     private static final long BEDTIME_REPEAT_MILLIS = 60_000L;
-    private static final int RUNNING_ID = 1, ALERT_ID = 2, STUDY_ALERT_ID = 3, BEDTIME_ALERT_ID = 4;
+    static final int RUNNING_ID = 1;
+    private static final int ALERT_ID = 2, STUDY_ALERT_ID = 3, BEDTIME_ALERT_ID = 4;
     private static final int MANUAL = 1, STUDY = 2, BEDTIME = 4, KEEP_ALIVE = 8;
     private static final long POLL_MILLIS = 10_000, USAGE_EVENT_DELAY = 2_000;
     // These flags belong to the app main thread and exist only until Android delivers onStartCommand.
@@ -113,9 +114,33 @@ public final class FocusService extends Service {
         manager.createNotificationChannel(new NotificationChannel(ALERT, "学习与作息提醒", NotificationManager.IMPORTANCE_HIGH));
         MailAlertJob.createChannel(manager);
         ChatReplyReceiver.createChannel(manager);
-        for (String retired : new String[]{"bedtime_alert", "study_inbox"}) {
+        for (String retired : new String[]{"bedtime_alert", "study_inbox", "botheart_wake_word"}) {
             if (manager.getNotificationChannel(retired) != null) manager.deleteNotificationChannel(retired);
         }
+    }
+
+    static boolean isLive() {
+        FocusService cur = live;
+        return cur != null && !cur.destroyed && !cur.stopping && cur.foregroundModes != 0;
+    }
+
+    /** 供 WakeWordService 复用同一前台通知槽（RUNNING_ID=1），将通知栏两个后台横幅合并为一个。 */
+    static Notification buildMergedNotificationForWake() {
+        FocusService cur = live;
+        if (cur == null || cur.destroyed || cur.stopping || cur.foregroundModes == 0) return null;
+        return cur.runningNotification(cur.foregroundModes, true);
+    }
+
+    static void refreshSharedNotification() {
+        FocusService cur = live;
+        if (cur == null || cur.destroyed || cur.stopping) return;
+        cur.main.post(() -> {
+            if (cur.destroyed || cur.stopping || cur.foregroundModes == 0) return;
+            var nm = cur.getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.notify(RUNNING_ID, cur.runningNotification(cur.foregroundModes, WakeWordService.isLive()));
+            }
+        });
     }
 
     static boolean notificationsAllowed(Context context) { return notificationsAllowed(context, false); }
@@ -550,11 +575,16 @@ public final class FocusService extends Service {
     }
 
     private Notification runningNotification(int modes) {
-        var labels = new ArrayList<String>(4);
+        return runningNotification(modes, WakeWordService.isLive());
+    }
+
+    private Notification runningNotification(int modes, boolean wakeActive) {
+        var labels = new ArrayList<String>(5);
         if ((modes & STUDY) != 0) labels.add("复习监测至 " + formatDate(store.studyEnd()));
         if ((modes & BEDTIME) != 0) labels.add("睡前提醒已开启");
         if ((modes & MANUAL) != 0) labels.add("考前提醒至 " + formatDate(store.exam()));
         if ((modes & KEEP_ALIVE) != 0) labels.add("后台守护已开启");
+        if (wakeActive) labels.add("语音唤醒「" + WakeWordService.WAKE_WORD_LABEL + "」");
         String text = String.join(" · ", labels);
         String title = modes == KEEP_ALIVE ? "BotHeart 后台守护运行中" : "BotHeart 正在本机监测";
         var notice = notification(MONITOR, title, text, modes == KEEP_ALIVE ? "settings" : "").setOngoing(true)
@@ -947,7 +977,13 @@ public final class FocusService extends Service {
         foregroundRequested = false;
         if (live == this) live = null;
         foregroundModes = 0;
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        if (WakeWordService.isLive()) {
+            // 语音唤醒仍在线时保留共享通知槽，交给 WakeWordService 刷新为单独唤醒横幅
+            stopForeground(STOP_FOREGROUND_DETACH);
+            WakeWordService.refreshStandaloneNotification(this);
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        }
         stopSelf();
     }
 

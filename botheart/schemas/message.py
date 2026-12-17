@@ -71,6 +71,7 @@ class ChatMessage(BaseModel):
     paired_qq: ChatChannel | None = None  # App 服务端校验后绑定的 QQ 私聊会话
     companion_device_id: str = Field(default="", exclude=True)  # 服务端鉴权后的伴侣设备 ID（P1-03）
     companion_screen_context: str = Field(default="", exclude=True)  # 伴侣语音浮层按需附加的当前屏幕文字（不落盘）
+    companion_allow_phone_actions: bool = Field(default=False, exclude=True)  # 本轮请求显式声明允许控机通道
     burst_messages: list["ChatMessage"] = Field(default_factory=list, exclude=True)  # 连发聚合保留逐条原始消息身份（#41）
 
 

@@ -30,7 +30,7 @@ public final class HeartNotificationListener extends NotificationListenerService
             "verify", "bank", "payment", "transfer", "2fa", "auth", "login", "password"
     };
 
-    public record ReplyTarget(String appLabel, String title, String packageName) {}
+    public record ReplyTarget(String key, String appLabel, String title, String packageName) {}
 
     @Override
     public void onListenerConnected() {
@@ -108,7 +108,7 @@ public final class HeartNotificationListener extends NotificationListenerService
                         return null;
                     }
                     String appLabel = resolveAppLabel(context, sbn.getPackageName());
-                    return new ReplyTarget(appLabel, title, sbn.getPackageName());
+                    return new ReplyTarget(key, appLabel, title, sbn.getPackageName());
                 }
             }
         } catch (Exception ignored) {
@@ -195,13 +195,17 @@ public final class HeartNotificationListener extends NotificationListenerService
     }
 
     public static PhoneActionExecutor.Result replyNotification(
-            Context context, String key, String replyText, String expectedRecipient) {
+            Context context, String key, String replyText, String expectedRecipient, ReplyTarget boundTarget) {
         HeartNotificationListener svc = INSTANCE.get();
         if (svc == null) {
             return new PhoneActionExecutor.Result(false, "通知服务未连接，请先开启 BotHeart 通知使用权。", null);
         }
         if (key == null || key.isBlank() || replyText == null || replyText.isBlank()) {
             return new PhoneActionExecutor.Result(false, "通知标识或回复正文不能为空。", null);
+        }
+        // R2-P0-4：要求具备不可变的本机通知快照，绝不靠模型模糊标签盲发
+        if (boundTarget == null || !key.equals(boundTarget.key())) {
+            return new PhoneActionExecutor.Result(false, "安全拦截：缺少已核验的通知快照绑定，已取消快捷回复。", null);
         }
         try {
             StatusBarNotification[] active = svc.getActiveNotifications();
@@ -214,21 +218,18 @@ public final class HeartNotificationListener extends NotificationListenerService
                     if (n == null) {
                         return new PhoneActionExecutor.Result(false, "通知状态无效，已取消回复。", null);
                     }
+                    String realPkg = sbn.getPackageName() == null ? "" : sbn.getPackageName();
                     String realTitle = extractNoticeTitle(n);
                     String realText = extractNoticeFullText(n);
-                    if (isSensitiveNotification(sbn.getPackageName(), realTitle, realText, n.visibility)) {
+                    if (isSensitiveNotification(realPkg, realTitle, realText, n.visibility)) {
                         return new PhoneActionExecutor.Result(false, "安全拦截：拒绝向验证码/银行/敏感通知快捷回复。", null);
                     }
-                    if (expectedRecipient != null && !expectedRecipient.isBlank() && !realTitle.isBlank()) {
-                        String exp = expectedRecipient.trim().toLowerCase(Locale.ROOT);
-                        String actual = realTitle.toLowerCase(Locale.ROOT);
-                        String appLabel = resolveAppLabel(context, sbn.getPackageName()).toLowerCase(Locale.ROOT);
-                        if (!actual.contains(exp) && !exp.contains(actual) && !appLabel.contains(exp)) {
-                            return new PhoneActionExecutor.Result(
-                                    false,
-                                    "安全拦截：通知会话已变化（当前为「" + realTitle + "」），请重新确认后再回复。",
-                                    null);
-                        }
+                    // 严格比对包名与真实会话标题完全一致（不允许应用名模糊放行已变化的会话）
+                    if (!realPkg.equals(boundTarget.packageName()) || !realTitle.equals(boundTarget.title())) {
+                        return new PhoneActionExecutor.Result(
+                                false,
+                                "安全拦截：通知会话已变化（当前为「" + realTitle + "」），已作废本次确认。",
+                                null);
                     }
                     Notification.Action action = findReplyAction(n);
                     if (action == null || action.actionIntent == null) {

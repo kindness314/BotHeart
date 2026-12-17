@@ -52,11 +52,25 @@ public final class PhoneActionExecutor {
 
     private PhoneActionExecutor() {}
 
+    public record ConfirmBrief(
+            boolean valid,
+            String summary,
+            String rejectReason,
+            HeartNotificationListener.ReplyTarget boundNotice) {}
+
     public static Result execute(Context context, JSONObject actionObj) {
-        return execute(context, actionObj, false);
+        return execute(context, actionObj, false, null);
     }
 
     public static Result execute(Context context, JSONObject actionObj, boolean confirmedByUser) {
+        return execute(context, actionObj, confirmedByUser, null);
+    }
+
+    public static Result execute(
+            Context context,
+            JSONObject actionObj,
+            boolean confirmedByUser,
+            HeartNotificationListener.ReplyTarget boundNotice) {
         if (context == null || actionObj == null) {
             return Result.fail("手机端动作参数为空。");
         }
@@ -87,7 +101,8 @@ public final class PhoneActionExecutor {
                         app,
                         params.optString("notification_key", ""),
                         params.optString("reply_text", ""),
-                        params.optString("recipient_label", ""));
+                        params.optString("recipient_label", ""),
+                        boundNotice);
                 case "ui_inspect" -> HeartAccessibilityService.inspectScreen(params.optInt("max_nodes", 40));
                 case "ui_act" -> HeartAccessibilityService.performUiAct(
                         params.optString("op", ""),
@@ -135,22 +150,26 @@ public final class PhoneActionExecutor {
         };
     }
 
-    /** 构造本机真实核验后的高风险确认摘要（通知回复读真实活跃通知、拨号/短信解析真实号码）。 */
-    static String buildVerifiedConfirmSummary(Context ctx, JSONObject actionObj) {
-        if (actionObj == null) return "执行手机操作";
+    /** 构造本机真实核验后的高风险确认信息；通知失效或属敏感通知时直接标记 invalid 禁止弹出确认。 */
+    static ConfirmBrief prepareConfirm(Context ctx, JSONObject actionObj) {
+        if (actionObj == null) {
+            return new ConfirmBrief(false, "", "动作参数为空。", null);
+        }
         String action = actionObj.optString("action", "").trim();
         JSONObject params = actionObj.optJSONObject("params");
         String fallback = actionObj.optString("summary", "执行手机操作");
-        if (params == null) return fallback;
+        if (params == null) {
+            return new ConfirmBrief(true, fallback, "", null);
+        }
         if ("reply_notification".equals(action)) {
             String key = params.optString("notification_key", "");
             String replyText = params.optString("reply_text", "");
             HeartNotificationListener.ReplyTarget real = HeartNotificationListener.lookupReplyPreview(ctx, key);
             if (real == null) {
-                return "【通知已失效或属敏感通知，建议取消】" + fallback;
+                return new ConfirmBrief(false, "", "对应通知已消失、不支持快捷回复或属于敏感通知，已自动拒绝。", null);
             }
             String who = real.title().isEmpty() ? real.appLabel() : (real.appLabel() + " · " + real.title());
-            return "快捷回复「" + who + "」：\n" + replyText;
+            return new ConfirmBrief(true, "快捷回复「" + who + "」：\n" + replyText, "", real);
         }
         if ("communicate".equals(action)) {
             String kind = params.optString("kind", "").trim().toLowerCase(Locale.ROOT);
@@ -158,22 +177,26 @@ public final class PhoneActionExecutor {
             String body = params.optString("body", "").trim();
             String resolved = resolveCommunicateDisplay(ctx, target);
             if ("dial".equals(kind)) {
-                return "准备拨号给 " + resolved;
+                return new ConfirmBrief(true, "准备拨号给 " + resolved, "", null);
             }
             if ("sms".equals(kind)) {
-                return "准备给 " + resolved + " 写短信：\n" + body;
+                return new ConfirmBrief(true, "准备给 " + resolved + " 写短信：\n" + body, "", null);
             }
         }
-        return fallback;
+        return new ConfirmBrief(true, fallback, "", null);
     }
 
     public static void postResultAsync(ChatConnection connection, String requestId, Result result) {
         if (connection == null || requestId == null || requestId.isBlank() || result == null) return;
         RECEIPT_EXECUTOR.execute(() -> {
             try {
+                String msg = result.message() == null ? "" : result.message().trim();
+                if (msg.length() > 380) {
+                    msg = msg.substring(0, 379) + "…";
+                }
                 var body = new JSONObject()
                         .put("ok", result.ok())
-                        .put("message", result.message());
+                        .put("message", msg);
                 if (result.details() != null && result.details().length() > 0) {
                     body.put("details", result.details());
                 }

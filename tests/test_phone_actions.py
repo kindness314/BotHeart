@@ -303,12 +303,78 @@ def test_tts_text_cleaning():
     assert clean_tts_text("   ") == ""
 
 
-def test_orchestrator_ref_forwards_screen_context():
-    import inspect
+@pytest.mark.asyncio
+async def test_orchestrator_ref_forwards_screen_context_and_allow_phone_actions():
+    from types import SimpleNamespace
     from botheart.main import _OrchestratorRef
 
-    sig = inspect.signature(_OrchestratorRef.handle_companion)
-    assert "screen_context" in sig.parameters
+    seen: dict = {}
+
+    class _InnerOrch:
+        async def handle_companion(self, channel, person_id, text, **kwargs):
+            seen.update(kwargs)
+            return "ok"
+
+    ref = _OrchestratorRef(SimpleNamespace(orchestrator=_InnerOrch()))
+    ch = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id="c1")
+    out = await ref.handle_companion(
+        ch, "p1", "hi", device_id="d1", screen_context="微信页面", allow_phone_actions=True,
+    )
+    assert out == "ok"
+    assert seen["screen_context"] == "微信页面"
+    assert seen["allow_phone_actions"] is True
+
+
+def test_bind_stream_sink_no_zombie_restore():
+    broker = PhoneActionBroker()
+
+    async def sink_a(_e): ...
+    async def sink_b(_e): ...
+
+    ctx_a = broker.bind_stream_sink("ch", "dev", sink_a)
+    ctx_b = broker.bind_stream_sink("ch", "dev", sink_b)
+    ctx_a.__enter__()
+    ctx_b.__enter__()
+    # 流 A 先退出，流 B 后退出，绝不能把已结束的 sink_a 恢复回 _sinks
+    ctx_a.__exit__(None, None, None)
+    ctx_b.__exit__(None, None, None)
+    assert ("ch", "dev") not in broker._sinks
+
+
+@pytest.mark.asyncio
+async def test_admin_revoke_companion_device_clears_broker(tmp_path):
+    from types import SimpleNamespace
+    import httpx
+    from fastapi import FastAPI
+    from botheart.identity.companion import CompanionDevices
+    from botheart.web.api import WebDeps, create_api_router
+
+    db = DB(str(tmp_path / "revoke.db"))
+    await db.init()
+    try:
+        await db.execute("INSERT INTO persons(id,name) VALUES('p-owner','主人')")
+        await db.execute("INSERT INTO bindings(platform,external_id,person_id,is_owner) VALUES('qq','10001','p-owner',1)")
+        devices = CompanionDevices(db)
+        code = await devices.issue("qq", "10001")
+        token = await devices.redeem(code, label="Xiaomi")
+        dev = await devices.authenticate(token)
+        dev_id = dev["id"]
+        ch_key = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id=dev["channel_id"]).key()
+        phone_actions.register_capabilities(ch_key, dev_id, supports_phone_actions=True)
+        assert phone_actions.has_phone_actions(ch_key, dev_id) is True
+
+        app = FastAPI()
+        app.include_router(create_api_router(WebDeps(db=db, llm=None, settings=SimpleNamespace(admin_token="test-admin-secret"))))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.delete(
+                f"/api/companion/devices/{dev_id}",
+                headers={"Authorization": "Bearer test-admin-secret"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {"ok": True}
+        assert phone_actions.has_phone_actions(ch_key, dev_id) is False
+    finally:
+        await db.close()
 
 
 def test_control_target_action_combination_and_json_clip():

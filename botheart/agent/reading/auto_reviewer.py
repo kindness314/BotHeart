@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from botheart import config
+from botheart.agent.reading.store import ReflectionConflict
 from botheart.core.json_reply import parse_json_object
 from botheart.guardrails import GuardrailBlocked
 from botheart.identity.authorization import bg_private_channel_allowed
@@ -195,9 +196,12 @@ async def _review_pending_reflections(ctx: Any, service: Any, now: float) -> dic
                 reason=full_reason[:240],
                 expected_revision=rev,
             )
-        except (ValueError, KeyError) as exc:
-            # 仅并发人工已修改 revision / 记录已删除时安静跳过，非冲突数据库异常记入失败退避
+        except ReflectionConflict as exc:
+            # 仅并发人工已修改 revision 时安静跳过，其余数据库异常记入失败退避
             log.info("自动审核跳过已变更的反思 %s: %s", rid, exc)
+            continue
+        except KeyError as exc:
+            log.info("自动审核跳过已删除的反思 %s: %s", rid, exc)
             continue
         except Exception as exc:
             stats["errors"] += 1
@@ -243,6 +247,25 @@ async def _review_or_refresh_self_summary(ctx: Any, service: Any, now: float) ->
         sid = str(draft["id"])
         if await db.kv_get(f"{_DEFERRED_SUMMARY_PREFIX}{sid}"):
             return "deferred_waiting_human"
+        # P1-R1：接管已有 pending 总结草稿前，必须复验全部来源反思均为 adopt，防未审/搁置内容混入
+        raw_sources = draft.get("source_ids") or []
+        if isinstance(raw_sources, str):
+            try:
+                raw_sources = json.loads(raw_sources)
+            except (ValueError, TypeError):
+                raw_sources = []
+        if not isinstance(raw_sources, list) or not raw_sources:
+            await db.kv_set(f"{_DEFERRED_SUMMARY_PREFIX}{sid}", str(int(now)))
+            return "deferred"
+        for src_id in raw_sources:
+            src_row = await service.store.get_reflection(str(src_id))
+            if src_row is None or src_row.get("decision") != "adopt":
+                await db.kv_set(f"{_DEFERRED_SUMMARY_PREFIX}{sid}", str(int(now)))
+                await service.store.add_event(
+                    kind="auto_review_summary_deferred",
+                    detail=f"自我总结 {sid} 含未采纳或已变更来源反思，保留草稿待人工确认"[:240],
+                )
+                return "deferred"
     else:
         latest_approved = await service.store.latest_approved_summary()
         since_ts = float(latest_approved.get("created_at") or 0.0) if latest_approved else 0.0
@@ -306,8 +329,11 @@ async def _review_or_refresh_self_summary(ctx: Any, service: Any, now: float) ->
         note = f"[自动审核通过] {reason}"
         try:
             await service.decide_self_summary(sid, status="approved", note=note[:240], expected_revision=rev)
-        except (ValueError, KeyError) as exc:
+        except ReflectionConflict as exc:
             log.info("自动审核跳过已变更的自我总结 %s: %s", sid, exc)
+            return "conflict"
+        except KeyError as exc:
+            log.info("自动审核跳过已删除的自我总结 %s: %s", sid, exc)
             return "conflict"
         except Exception as exc:
             log.warning("自动审核写回自我总结 %s 失败: %s", sid, exc, exc_info=True)
@@ -322,8 +348,11 @@ async def _review_or_refresh_self_summary(ctx: Any, service: Any, now: float) ->
         note = f"[自动审核驳回] {reason}"
         try:
             await service.decide_self_summary(sid, status="rejected", note=note[:240], expected_revision=rev)
-        except (ValueError, KeyError) as exc:
+        except ReflectionConflict as exc:
             log.info("自动审核跳过已变更的自我总结 %s: %s", sid, exc)
+            return "conflict"
+        except KeyError as exc:
+            log.info("自动审核跳过已删除的自我总结 %s: %s", sid, exc)
             return "conflict"
         except Exception as exc:
             log.warning("自动审核驳回自我总结 %s 失败: %s", sid, exc, exc_info=True)

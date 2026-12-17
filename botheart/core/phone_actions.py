@@ -43,8 +43,12 @@ _SCENE_NAMES = frozenset({"sleep", "morning", "commute"})
 _UI_ACT_OPS = frozenset({"click_text", "click_id", "input_text", "scroll_down", "scroll_up", "back", "home"})
 _HIGH_RISK_UI_KEYWORDS = (
     "支付", "付款", "转账", "确认支付", "立即支付", "发红包", "下单", "提交订单", "立即购买",
-    "删除", "清空", "注销", "卸载", "重置", "格式化", "恢复出厂", "发送",
-    "pay", "transfer", "checkout", "delete", "remove", "uninstall", "send",
+    "购买", "结账", "结算", "买单", "打款", "汇款", "提现", "充值",
+    "删除", "清空", "注销", "卸载", "重置", "格式化", "恢复出厂", "退出登录",
+    "发送", "发布", "回复", "提交", "拨打", "确认", "确定", "同意", "允许", "授权",
+    "pay", "transfer", "checkout", "purchase", "buy", "order", "submit", "confirm",
+    "allow", "grant", "approve", "delete", "remove", "erase", "wipe", "reset",
+    "uninstall", "send", "post",
 )
 
 PHONE_TOOL_TO_ACTION: dict[str, str] = {
@@ -612,7 +616,7 @@ class PhoneActionBroker:
 
     def __init__(self) -> None:
         self._capabilities: dict[tuple[str, str], DeviceCapabilities] = {}
-        self._sinks: dict[tuple[str, str], StreamSink] = {}
+        self._sinks: dict[tuple[str, str], list[StreamSink]] = {}
         self._pending: dict[str, PendingPhoneAction] = {}
 
     def _prune(self, now: float | None = None) -> None:
@@ -703,15 +707,18 @@ class PhoneActionBroker:
     @contextlib.contextmanager
     def bind_stream_sink(self, channel_key: str, device_id: str, sink: StreamSink):
         key = (channel_key, device_id)
-        prev = self._sinks.get(key)
-        self._sinks[key] = sink
+        stack = self._sinks.setdefault(key, [])
+        stack.append(sink)
         try:
             yield
         finally:
-            if self._sinks.get(key) is sink:
-                if prev is not None:
-                    self._sinks[key] = prev
-                else:
+            cur = self._sinks.get(key)
+            if cur is not None:
+                for i in range(len(cur) - 1, -1, -1):
+                    if cur[i] is sink:
+                        cur.pop(i)
+                        break
+                if not cur:
                     self._sinks.pop(key, None)
 
     async def dispatch_and_wait(
@@ -762,28 +769,28 @@ class PhoneActionBroker:
             future=future,
         )
         self._pending[request_id] = entry
-
-        sink = self._sinks.get((channel_key, device_id))
-        if sink is not None:
-            try:
-                await asyncio.wait_for(
-                    sink({"type": "device_action", "action": entry.wire_payload()}),
-                    timeout=5.0,
-                )
-            except Exception:
-                self._pending.pop(request_id, None)
-                return {"ok": False, "message": "向手机推送控制指令失败，请检查网络连接。"}
-
         try:
-            result = await asyncio.wait_for(future, timeout=wait_sec)
-            return result
-        except asyncio.TimeoutError:
-            entry.completed = True
-            self._pending.pop(request_id, None)
-            if requires_confirm:
-                return {"ok": False, "message": "等待手机端主人确认超时，已取消该操作。"}
-            return {"ok": False, "message": "等待手机执行回执超时，请确认 App 保持前台或语音浮层在线。"}
+            stack = self._sinks.get((channel_key, device_id))
+            sink = stack[-1] if stack else None
+            if sink is not None:
+                try:
+                    await asyncio.wait_for(
+                        sink({"type": "device_action", "action": entry.wire_payload()}),
+                        timeout=5.0,
+                    )
+                except Exception:
+                    return {"ok": False, "message": "向手机推送控制指令失败，请检查网络连接。"}
+
+            try:
+                result = await asyncio.wait_for(future, timeout=wait_sec)
+                return result
+            except asyncio.TimeoutError:
+                entry.completed = True
+                if requires_confirm:
+                    return {"ok": False, "message": "等待手机端主人确认超时，已取消该操作。"}
+                return {"ok": False, "message": "等待手机执行回执超时，请确认 App 保持前台或语音浮层在线。"}
         finally:
+            entry.completed = True
             self._pending.pop(request_id, None)
 
     def list_pending(self, channel_key: str, device_id: str) -> list[dict[str, Any]]:
@@ -876,6 +883,8 @@ def _clip_detail_string(key: str, value: str, budget: int) -> str:
     if len(value) <= budget:
         return value
     if key.endswith("_json"):
+        if budget < 2:
+            return ""
         try:
             parsed = json.loads(value)
             if isinstance(parsed, list):

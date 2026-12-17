@@ -156,8 +156,11 @@ async def test_auto_review_triggers_self_summary_after_threshold_and_handles_pas
         assert res2["summary"] == "not_due"
         assert len(call_log) == prev_calls
 
-        # 若人工或系统产生一条 draft 自我总结且审核判 uncertain -> 保留 draft + 发一次提醒 + 下轮不重复打扰
-        draft = await svc.store.add_self_summary(content="一段模糊总结", source_ids=["x"], model="m")
+        # 若人工或系统产生一条 draft 自我总结（来源均为已采纳反思）且审核判 uncertain -> 保留 draft + 发一次提醒 + 下轮不重复打扰
+        adopted_rows = await svc.store.list_reflections(limit=5, decision="adopt")
+        draft = await svc.store.add_self_summary(
+            content="一段模糊总结", source_ids=[adopted_rows[0]["id"]], model="m",
+        )
         llm.chat = AsyncMock(return_value='{"verdict":"uncertain","reason":"表述含糊需人工确认"}')
         res3 = await run_reading_auto_review(ctx)
         assert res3["summary"] == "deferred"
@@ -200,6 +203,19 @@ async def test_auto_review_defers_overlong_and_excludes_deferred_from_summary(mo
         # 开启自动审核时，defer 反思不会被 freshest_reflection 泄漏
         fresh = await svc.store.freshest_reflection()
         assert fresh is None
+
+        # 含非 adopt 来源的 pending 自我总结草稿不能被自动审核通过
+        bad_draft = await svc.store.add_self_summary(
+            content="基于存疑反思的草稿", source_ids=[r_long["id"]], model="m",
+        )
+        res_bad = await run_reading_auto_review(ctx)
+        assert res_bad["summary"] == "deferred"
+        assert (await svc.store.get_self_summary(bad_draft["id"]))["status"] == "pending"
+        llm.chat.assert_not_awaited()
+
+        # 已审定（decided）的反思禁止直接 answer_reflection 覆盖继承旧决定
+        with pytest.raises(ValueError, match="已完成审定"):
+            await svc.answer_reflection(r_long["id"])
     finally:
         await db.close()
 

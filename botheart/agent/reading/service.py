@@ -982,6 +982,8 @@ class ReadingService:
         row = await self.store.get_reflection(reflection_id)
         if row is None:
             raise KeyError(reflection_id)
+        if row["status"] == "decided":
+            raise ValueError("该反思已完成审定，如需重答请先归档重置（reanswer_reflections）")
         if row["status"] == "answered" and row["answer"].strip():
             return row  # 幂等：已回应过的不重复调用模型
         principles = ""
