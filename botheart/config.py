@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -369,6 +370,74 @@ class Settings(BaseSettings):
     def matches_owner(self, platform_value: str, external_id: str) -> bool:
         """该平台账号是否是配置里声明的主人（只比字符串，不依赖 schemas）。"""
         return (platform_value, external_id) in self.owner_bindings()
+
+    @property
+    def llm_config(self) -> "LLMConfigView":
+        """按域分组的 LLM 只读配置视图（兼容所有现有扁平字段）。"""
+        return LLMConfigView(
+            base_url=self.llm_base_url,
+            chat_model=self.llm_chat_model,
+            think_model=self.llm_think_model,
+            embed_model=self.llm_embed_model,
+            temperature=self.llm_temperature,
+            max_tokens=self.llm_max_tokens,
+            timeout_s=self.llm_timeout_s,
+            mock=self.llm_mock,
+            block_pro=self.llm_block_pro,
+        )
+
+    @property
+    def sandbox_config(self) -> "SandboxConfigView":
+        """按域分组的沙箱只读配置视图（兼容所有现有扁平字段）。"""
+        return SandboxConfigView(
+            enabled=self.sandbox_enabled,
+            backend=self.sandbox_backend,
+            image=self.sandbox_image,
+            pool_size=self.sandbox_pool_size,
+            timeout=self.sandbox_timeout,
+            retry_attempts=self.sandbox_retry_attempts,
+            requires_approval=self.sandbox_requires_approval,
+        )
+
+    @property
+    def guardrail_config(self) -> "GuardrailConfigView":
+        """按域分组的费用护栏只读配置视图（兼容所有现有扁平字段）。"""
+        return GuardrailConfigView(
+            block_pro=self.llm_block_pro,
+            lock_on_unknown_usage=self.guardrail_lock_on_unknown_usage,
+            lock_on_interrupted=self.guardrail_lock_on_interrupted,
+        )
+
+
+@dataclass(frozen=True)
+class LLMConfigView:
+    base_url: str
+    chat_model: str
+    think_model: str
+    embed_model: str
+    temperature: float
+    max_tokens: int
+    timeout_s: float
+    mock: bool
+    block_pro: bool
+
+
+@dataclass(frozen=True)
+class SandboxConfigView:
+    enabled: bool
+    backend: str
+    image: str
+    pool_size: int
+    timeout: int
+    retry_attempts: int
+    requires_approval: bool
+
+
+@dataclass(frozen=True)
+class GuardrailConfigView:
+    block_pro: bool
+    lock_on_unknown_usage: bool
+    lock_on_interrupted: bool
 
 
 settings = Settings()

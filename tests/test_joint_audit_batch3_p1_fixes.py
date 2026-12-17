@@ -80,7 +80,7 @@ def test_p1_and_1_and_web_1_source_contracts():
     assert "if (current != connection) return;" in ui_block
     assert "result.identified().save(context);" in ui_block
 
-    js = (repo_root / "botheart" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    js = (repo_root / "botheart" / "web" / "static" / "panel-qq.js").read_text(encoding="utf-8")
     assert "let qqDraftVersion = 0;" in js
     assert "draftVerAtPick !== qqDraftVersion" in js
     assert "draftVer === qqDraftVersion && qqCurrent === target" in js
