@@ -176,6 +176,22 @@ def collect_state_inventory(repo_root: Path, data_dir: Path, extra_plugins_dir: 
             "Android/Web 伴侣附件二进制正文（与主库 companion_attachments 元数据一一对应）",
         ),
         (
+            "reading_library",
+            data_dir / "reading",
+            "optional",
+            False,
+            "encrypt_in_bundle",
+            "用户自备阅读原文目录（与阅读进度与语料库配合实现无损迁移）",
+        ),
+        (
+            "reading_archives",
+            data_dir / "reading-full-round1",
+            "optional",
+            False,
+            "encrypt_in_bundle",
+            "阅读分段归档与章节上下文目录",
+        ),
+        (
             "persona_yaml",
             data_dir / "persona.yaml",
             "optional",

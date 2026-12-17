@@ -23,6 +23,7 @@ param(
     [string]$FedoraYsuDir = $env:BOTHEART_DEPLOY_FEDORA_YSU_DIR,
     [string]$SinceRef = "HEAD~1",
     [switch]$RebuildImage,
+    [switch]$Isolated = ($env:BOTHEART_DEPLOY_ISOLATED -in @("1", "true", "yes")),
     [switch]$VerifyOnly
 )
 
@@ -70,14 +71,20 @@ try {
         throw "Invalid FedoraKey path: $FedoraKey"
     }
 
-    $changed = @(git -c core.quotepath=false diff --no-renames --name-only --diff-filter=AM $SinceRef HEAD -- botheart/ | Where-Object { $_ })
+    $diffPaths = @("botheart/")
+    if ($RebuildImage) {
+        $diffPaths += "docker/"
+    }
+    $changed = @(git -c core.quotepath=false diff --no-renames --name-only --diff-filter=AM $SinceRef HEAD -- @diffPaths | Where-Object { $_ })
     if ($LASTEXITCODE -ne 0) { throw "git diff (AM) failed for ref '$SinceRef'" }
-    $deleted = @(git -c core.quotepath=false diff --no-renames --name-only --diff-filter=D $SinceRef HEAD -- botheart/ | Where-Object { $_ })
+    $deleted = @(git -c core.quotepath=false diff --no-renames --name-only --diff-filter=D $SinceRef HEAD -- @diffPaths | Where-Object { $_ })
     if ($LASTEXITCODE -ne 0) { throw "git diff (D) failed for ref '$SinceRef'" }
     if ($changed.Count -eq 0 -and $deleted.Count -eq 0) {
-        Write-Host "No changed or deleted botheart/ files since $SinceRef."
+        Write-Host "No changed or deleted files in ($($diffPaths -join ', ')) since $SinceRef."
         return
     }
+    $appChanged = @($changed | Where-Object { $_ -like "botheart/*" })
+    $appDeleted = @($deleted | Where-Object { $_ -like "botheart/*" })
     if ($changed.Count -gt 0) {
         Write-Host "Files to sync/verify ($($changed.Count)):"
         $changed | ForEach-Object { Write-Host "  + $_" }
@@ -118,7 +125,17 @@ try {
                     }
                 }
                 if ($RebuildImage) {
-                    $cloudSteps += "cd $qCloudDir/docker && docker compose up -d --build $qContainer"
+                    if ($Isolated) {
+                        $composeArgs = "-f docker-compose.yml -f docker-compose.isolated.yml"
+                        # 隔离重建前校验合并配置中 botheart 严禁退回 privileged: true（P0-4）
+                        $privGuard = Quote-Sh 'docker compose -f docker-compose.yml -f docker-compose.isolated.yml config | awk "/^  botheart:/{f=1} f && /^  [a-zA-Z0-9_-]+:/ && !/^  botheart:/{f=0} f && /privileged: true/{exit 1}"'
+                        $cloudSteps += "cd $qCloudDir/docker && sh -c $privGuard && docker compose $composeArgs up -d --build"
+                    } else {
+                        # 防御：若远端容器当前正以非特权隔离模式运行，拒绝未带 -Isolated 的单文件重建静默退回特权模式（P0-4）
+                        $detectIso = Quote-Sh "priv=\$(docker inspect -f '{{.HostConfig.Privileged}}' $qContainer 2>/dev/null || true); if [ \"\$priv\" = 'false' ]; then echo 'REFUSE: remote container runs non-privileged; pass -Isolated to preserve isolated compose overlay' >&2; exit 2; fi"
+                        $cloudSteps += "sh -c $detectIso"
+                        $cloudSteps += "cd $qCloudDir/docker && docker compose up -d --build $qContainer"
+                    }
                 } else {
                     $cloudSteps += "docker restart $qContainer >/dev/null"
                 }
@@ -129,26 +146,27 @@ try {
                     Write-Host "Note: Hot-synced to container writable layer; run with -RebuildImage before recreating container."
                 }
             }
-            if ($changed.Count -gt 0) {
-                $remotePaths = ($changed | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
+            if ($appChanged.Count -gt 0) {
+                $remotePaths = ($appChanged | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
                 $remoteLines = @(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sha256sum $remotePaths")
                 if ($LASTEXITCODE -ne 0) { throw "cloud sha256sum failed" }
                 $remoteMap = Parse-RemoteHashes $remoteLines "/app/"
                 $mismatches = 0
-                foreach ($f in $changed) {
+                foreach ($f in $appChanged) {
                     if ($remoteMap[$f] -ne $localHashes[$f]) {
                         Write-Warning "CLOUD MISMATCH: $f (local=$($localHashes[$f]) remote=$($remoteMap[$f]))"
                         $mismatches++
                     }
                 }
                 if ($mismatches -gt 0) { throw "Cloud SHA-256 verification failed ($mismatches mismatches)" }
-                Write-Host "Cloud SHA-256 OK ($($changed.Count)/$($changed.Count))."
+                Write-Host "Cloud SHA-256 OK ($($appChanged.Count)/$($appChanged.Count))."
             }
-            if ($deleted.Count -gt 0) {
-                $delCheck = ($deleted | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
-                ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sh -c 'for p in $delCheck; do [ ! -e \"\$p\" ] || exit 1; done'"
+            if ($appDeleted.Count -gt 0) {
+                $delCheck = ($appDeleted | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
+                $delScript = Quote-Sh 'for p in "$@"; do [ ! -e "$p" ] || exit 1; done'
+                ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sh -c $delScript _ $delCheck"
                 if ($LASTEXITCODE -ne 0) { throw "Cloud deletion verification failed" }
-                Write-Host "Cloud deletion OK ($($deleted.Count) removed)."
+                Write-Host "Cloud deletion OK ($($appDeleted.Count) removed)."
             }
         } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $tarPath
@@ -211,6 +229,13 @@ try {
                 }
                 if ($fm -gt 0) { throw "Fedora $Label SHA-256 verification failed ($fm mismatches)" }
                 Write-Host "Fedora $Label SHA-256 OK ($($AddFiles.Count)/$($AddFiles.Count))."
+            }
+            if ($DelFiles.Count -gt 0) {
+                $fDelCheck = ($DelFiles | ForEach-Object { Quote-Sh "$cleanTarget/$_" }) -join " "
+                $fDelScript = Quote-Sh 'for p in "$@"; do [ ! -e "$p" ] || exit 1; done'
+                ssh @sshOpts -- $FedoraHost "sh -c $fDelScript _ $fDelCheck"
+                if ($LASTEXITCODE -ne 0) { throw "Fedora $Label deletion verification failed" }
+                Write-Host "Fedora $Label deletion OK ($($DelFiles.Count) removed)."
             }
         } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $ftPath

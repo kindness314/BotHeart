@@ -142,62 +142,78 @@ def encrypt_stream_to_file(src_path: Path, dst_path: Path, passphrase: str) -> N
 
 
 def decrypt_file_to_stream(src_path: Path, dst_path: Path, passphrase: str) -> None:
-    """流式解密 .bhpack（兼容 v1 整包 BHPK\\x01 与 v2 分块流式 BHPK\\x02），先校验密文大小上限。"""
+    """流式解密 .bhpack（兼容 v1 整包 BHPK\\x01 与 v2 分块流式 BHPK\\x02）。
+
+    先在已打开描述符上校验密文上限，明文写入 0o600 临时文件，全流认证通过后再原子替换，
+    杜绝中途认证失败在磁盘残留半截明文（P1-5）。
+    """
     resolved = src_path.resolve()
-    fsize = resolved.stat().st_size
-    if fsize > _MAX_CIPHERTEXT_BYTES:
-        raise ValueError("迁移包密文大小超出安全上限")
     dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.parent / f".bh-dec-tmp-{secrets.token_hex(6)}"
     with resolved.open("rb") as rf:
+        fsize = os.fstat(rf.fileno()).st_size
+        if fsize > _MAX_CIPHERTEXT_BYTES:
+            raise ValueError("迁移包密文大小超出安全上限")
         magic = rf.read(len(_MAGIC))
-        if magic == _MAGIC:
-            rf.seek(0)
-            plaintext = decrypt_bundle_bytes(rf.read(), passphrase)
-            dst_path.write_bytes(plaintext)
-            return
-        if magic != _MAGIC_V2:
-            raise ValueError("无效的 .bhpack 迁移包格式（魔数或长度不合法）")
-        salt = rf.read(_SALT_LEN)
-        nonce_prefix = rf.read(_NONCE_PREFIX_LEN)
-        if len(salt) != _SALT_LEN or len(nonce_prefix) != _NONCE_PREFIX_LEN:
-            raise ValueError("无效的 .bhpack 迁移包格式（魔数或长度不合法）")
-        header = _MAGIC_V2 + salt + nonce_prefix
-        aesgcm = AESGCM(_derive_key(passphrase, salt))
-        chunk_idx = 0
-        total_plain = 0
-        max_plain = _MAX_EXTRACT_BYTES + 32 * 1024 * 1024
-        saw_final = False
-        with dst_path.open("wb") as wf:
-            while True:
-                meta = rf.read(5)
-                if not meta:
-                    break
-                if len(meta) != 5:
-                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
-                ct_len, is_final = struct.unpack(">IB", meta)
-                if is_final not in (0, 1) or ct_len < 16 or ct_len > _CHUNK_SIZE + 16:
-                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
-                ct = rf.read(ct_len)
-                if len(ct) != ct_len:
-                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
-                nonce = nonce_prefix + struct.pack(">I", chunk_idx)
-                aad = header + struct.pack(">IB", chunk_idx, is_final)
-                try:
-                    plain = aesgcm.decrypt(nonce, ct, aad)
-                except InvalidTag as exc:
-                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）") from exc
-                total_plain += len(plain)
-                if total_plain > max_plain:
-                    raise ValueError("迁移包解压流超出安全上限")
-                wf.write(plain)
-                chunk_idx += 1
-                if is_final == 1:
-                    saw_final = True
-                    if rf.read(1):
-                        raise ValueError("迁移包解密或认证校验失败（存在多余尾部字节）")
-                    break
-        if not saw_final:
-            raise ValueError("迁移包解密或认证校验失败（流被截断）")
+        try:
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                wf = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with wf:
+                if magic == _MAGIC:
+                    rf.seek(0)
+                    plaintext = decrypt_bundle_bytes(rf.read(_MAX_CIPHERTEXT_BYTES + 1), passphrase)
+                    wf.write(plaintext)
+                elif magic == _MAGIC_V2:
+                    salt = rf.read(_SALT_LEN)
+                    nonce_prefix = rf.read(_NONCE_PREFIX_LEN)
+                    if len(salt) != _SALT_LEN or len(nonce_prefix) != _NONCE_PREFIX_LEN:
+                        raise ValueError("无效的 .bhpack 迁移包格式（魔数或长度不合法）")
+                    header = _MAGIC_V2 + salt + nonce_prefix
+                    aesgcm = AESGCM(_derive_key(passphrase, salt))
+                    chunk_idx = 0
+                    total_plain = 0
+                    max_plain = _MAX_EXTRACT_BYTES + 32 * 1024 * 1024
+                    saw_final = False
+                    while True:
+                        meta = rf.read(5)
+                        if not meta:
+                            break
+                        if len(meta) != 5:
+                            raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
+                        ct_len, is_final = struct.unpack(">IB", meta)
+                        if is_final not in (0, 1) or ct_len < 16 or ct_len > _CHUNK_SIZE + 16:
+                            raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
+                        ct = rf.read(ct_len)
+                        if len(ct) != ct_len:
+                            raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
+                        nonce = nonce_prefix + struct.pack(">I", chunk_idx)
+                        aad = header + struct.pack(">IB", chunk_idx, is_final)
+                        try:
+                            plain = aesgcm.decrypt(nonce, ct, aad)
+                        except InvalidTag as exc:
+                            raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）") from exc
+                        total_plain += len(plain)
+                        if total_plain > max_plain:
+                            raise ValueError("迁移包解压流超出安全上限")
+                        wf.write(plain)
+                        chunk_idx += 1
+                        if is_final == 1:
+                            saw_final = True
+                            if rf.read(1):
+                                raise ValueError("迁移包解密或认证校验失败（存在多余尾部字节）")
+                            break
+                    if not saw_final:
+                        raise ValueError("迁移包解密或认证校验失败（流被截断）")
+                else:
+                    raise ValueError("无效的 .bhpack 迁移包格式（魔数或长度不合法）")
+            os.replace(tmp_path, dst_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -316,6 +332,7 @@ def export_bundle(
     output_file: Path,
     passphrase: str,
     include_qq_state: bool = False,
+    include_weixin_state: bool = False,
     include_admin_token: bool = True,
     qdrant_url: str = "",
     qdrant_collection: str = "botheart_memories",
@@ -365,6 +382,10 @@ def export_bundle(
             raw_entries.append(("state/persona.yaml", dd / "persona.yaml", False))
         for arc, p in _collect_dir_files(dd / "companion_attachments", "state/companion_attachments"):
             raw_entries.append((arc, p, False))
+        for arc, p in _collect_dir_files(dd / "reading", "state/reading"):
+            raw_entries.append((arc, p, False))
+        for arc, p in _collect_dir_files(dd / "reading-full-round1", "state/reading-full-round1"):
+            raw_entries.append((arc, p, False))
         for arc, p in _collect_dir_files(dd / "napcat_config", "state/napcat_config"):
             raw_entries.append((arc, p, False))
         for arc, p in _collect_dir_files(dd / "extensions", "extensions"):
@@ -377,6 +398,9 @@ def export_bundle(
             raw_entries.append(("secrets/admin_token.txt", dd / "admin_token.txt", False))
         if include_qq_state:
             for arc, p in _collect_dir_files(dd / "qq", "secrets/qq"):
+                raw_entries.append((arc, p, False))
+        if include_weixin_state:
+            for arc, p in _collect_dir_files(dd / "weixin", "secrets/weixin"):
                 raw_entries.append((arc, p, False))
 
         if (root / ".env").is_file() and not (root / ".env").is_symlink():
@@ -392,9 +416,14 @@ def export_bundle(
 
         snap_root = stage / "_snapshot"
         entries: list[tuple[str, Path]] = []
+        seen_folded: set[str] = set()
         total_payload_bytes = 0
         for arc, src, already_staged in raw_entries:
-            _validate_tar_member_name(arc)
+            norm_arc = _validate_tar_member_name(arc)
+            folded = norm_arc.casefold()
+            if folded in seen_folded:
+                raise ValueError(f"迁移包导出检测到大小写折叠重名冲突：{norm_arc!r}（无法安全跨平台恢复）")
+            seen_folded.add(folded)
             if already_staged:
                 staged_path = src
             else:
@@ -513,14 +542,13 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
     """流式解密、校验全部安全约束与 SHA-256，并在隔离临时目录验证 SQLite 完整性。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     dec_tar = dest_dir / f".bh-dec-{secrets.token_hex(4)}.tar.gz"
-    decrypt_file_to_stream(bundle_path, dec_tar, passphrase)
-
     total_written = 0
     member_count = 0
     extracted: dict[str, Path] = {}
     seen_folded: set[str] = set()
     dest_resolved = dest_dir.resolve()
     try:
+        decrypt_file_to_stream(bundle_path, dec_tar, passphrase)
         with gzip.GzipFile(filename=dec_tar, mode="rb") as gz_raw:
             limited_gz = _LimitedReadStream(gz_raw, _MAX_EXTRACT_BYTES + 32 * 1024 * 1024)
             with tarfile.open(fileobj=limited_gz, mode="r|") as tf:
@@ -744,11 +772,14 @@ def import_bundle(
 
             for src_rel, dst_sub, is_priv in (
                 ("state/companion_attachments", "companion_attachments", True),
+                ("state/reading", "reading", False),
+                ("state/reading-full-round1", "reading-full-round1", False),
                 ("state/napcat_config", "napcat_config", True),
                 ("extensions", "extensions", False),
                 ("plugins", "plugins", True),
                 ("secrets/files", "secrets", True),
                 ("secrets/qq", "qq", True),
+                ("secrets/weixin", "weixin", True),
                 ("vectors", "qdrant_snapshots", False),
             ):
                 src_sub = stage / src_rel
@@ -777,42 +808,73 @@ def import_bundle(
 
             for src_env, dst_env in env_ops:
                 _safe_copy_file(src_env, dst_env, mode=0o600)
-        except BaseException:
+
+            from botheart.ops.doctor import run_doctor
+
+            # 在删除旧实例备份 prev_data 之前先执行恢复后体检；若 FAIL 则触发事务回滚保留旧环境（P1-5）
+            post_report = run_doctor(repo_root=target, data_dir=target / "data", post_import=True)
+            if post_report.overall == "FAIL":
+                raise RuntimeError("post_import_doctor_failed")
+        except BaseException as exc:
             # 事务性回滚：恢复原 data 与原 .env 文件
+            rollback_errors: list[str] = []
             for dst_env, old_bytes in reversed(env_backups):
                 try:
                     if old_bytes is None:
                         dst_env.unlink(missing_ok=True)
                     else:
                         _assert_safe_dest(dst_env)
+                        if dst_env.is_file() and dst_env.read_bytes() == old_bytes:
+                            continue
                         dst_env.parent.mkdir(parents=True, exist_ok=True)
-                        dst_env.write_bytes(old_bytes)
-                except OSError:
-                    pass
+                        tmp_env = dst_env.parent / f".bh-env-rb-{secrets.token_hex(4)}"
+                        fd = os.open(str(tmp_env), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        try:
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(old_bytes)
+                            os.replace(tmp_env, dst_env)
+                        except BaseException:
+                            tmp_env.unlink(missing_ok=True)
+                            raise
+                except OSError as rb_exc:
+                    rollback_errors.append(f"{dst_env}: {rb_exc}")
             if swapped_data:
                 try:
                     if data_dst.exists():
-                        shutil.rmtree(data_dst, ignore_errors=True)
+                        shutil.rmtree(data_dst)
                     if prev_data.exists():
                         os.rename(prev_data, data_dst)
-                except OSError:
-                    pass
+                except OSError as rb_exc:
+                    rollback_errors.append(f"原数据目录仍保存在 {prev_data}，回滚失败: {rb_exc}")
             elif prev_data.exists() and not data_dst.exists():
                 try:
                     os.rename(prev_data, data_dst)
-                except OSError:
-                    pass
+                except OSError as rb_exc:
+                    rollback_errors.append(f"原数据目录仍保存在 {prev_data}，回滚失败: {rb_exc}")
             shutil.rmtree(staged_data, ignore_errors=True)
+            if rollback_errors:
+                raise RuntimeError(
+                    f"迁移导入失败且回滚不完整（{'; '.join(rollback_errors)}）"
+                ) from exc
+            if isinstance(exc, RuntimeError) and str(exc) == "post_import_doctor_failed":
+                return {
+                    "ok": False,
+                    "rolled_back": True,
+                    "target_root": str(target),
+                    "sqlite_schema_version": manifest["sqlite_schema_version"],
+                    "extensions_restored": [],
+                    "doctor_overall": post_report.overall,
+                    "doctor_counts": post_report.counts,
+                    "switchover_notice": "恢复后体检 FAIL，已自动回滚至原实例目录。",
+                }
             raise
         else:
             if prev_data.exists():
                 shutil.rmtree(prev_data, ignore_errors=True)
 
-    from botheart.ops.doctor import run_doctor
-
-    post_report = run_doctor(repo_root=target, data_dir=target / "data", post_import=True)
     return {
-        "ok": post_report.overall != "FAIL",
+        "ok": True,
+        "rolled_back": False,
         "target_root": str(target),
         "sqlite_schema_version": manifest["sqlite_schema_version"],
         "extensions_restored": manifest.get("extensions") or [],
@@ -843,6 +905,7 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--output", type=Path, required=True)
     p_exp.add_argument("--passphrase-env", default="BOTHEART_MIGRATE_PASSPHRASE")
     p_exp.add_argument("--include-qq-state", action="store_true")
+    p_exp.add_argument("--include-weixin-state", action="store_true")
     p_exp.add_argument(
         "--exclude-admin-token",
         action="store_true",
@@ -853,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_imp = sub.add_parser("import", help="预检或隔离恢复 .bhpack 迁移包")
     p_imp.add_argument("bundle", type=Path)
-    p_imp.add_argument("--check", action="store_true", help="仅解密并校验完整性，不落盘")
+    p_imp.add_argument("--check", action="store_true", help="仅在私有临时目录解密校验，不写入目标生产目录")
     p_imp.add_argument("--target", type=Path, default=None, help="隔离恢复的新实例根目录")
     p_imp.add_argument("--passphrase-env", default="BOTHEART_MIGRATE_PASSPHRASE")
     p_imp.add_argument("--force-overwrite", action="store_true")
@@ -869,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_file=args.output,
                 passphrase=pw,
                 include_qq_state=args.include_qq_state,
+                include_weixin_state=args.include_weixin_state,
                 include_admin_token=not args.exclude_admin_token,
                 qdrant_url=args.qdrant_url,
                 qdrant_collection=args.qdrant_collection,
