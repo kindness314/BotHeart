@@ -45,4 +45,17 @@ public class PhoneActionSupportTest {
         assertEquals("b站", InstalledAppIndex.normalize("  B 站 "));
         assertEquals("wechat", InstalledAppIndex.normalize("We-Chat"));
     }
+
+    @Test
+    public void filtersSensitiveNotificationsAndHighRiskUiLabels() {
+        assertTrue(HeartNotificationListener.isSensitiveNotification("工商银行", "您的登录验证码为 123456"));
+        assertTrue(HeartNotificationListener.isSensitiveNotification("Security", "One-Time verification code 8899"));
+        assertFalse(HeartNotificationListener.isSensitiveNotification("微信", "张三：晚上一起吃饭吗？"));
+
+        assertTrue(HeartAccessibilityService.isHighRiskLabel("确认支付 ¥99.00"));
+        assertTrue(HeartAccessibilityService.isHighRiskLabel("删除全部聊天记录"));
+        assertTrue(HeartAccessibilityService.isHighRiskLabel("发送"));
+        assertFalse(HeartAccessibilityService.isHighRiskLabel("打开设置"));
+        assertFalse(HeartAccessibilityService.isHighRiskLabel("返回"));
+    }
 }

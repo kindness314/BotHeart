@@ -37,6 +37,12 @@ _PHONE_CONTROL_TARGETS = frozenset({
 _PHONE_CONTROL_ACTIONS = frozenset({"on", "off", "toggle", "set", "up", "down", "open"})
 _NAVIGATE_MODES = frozenset({"driving", "walking", "transit", "riding"})
 _COMMUNICATE_KINDS = frozenset({"dial", "sms"})
+_UI_ACT_OPS = frozenset({"click_text", "click_id", "input_text", "scroll_down", "scroll_up", "back", "home"})
+_HIGH_RISK_UI_KEYWORDS = (
+    "支付", "付款", "转账", "确认支付", "立即支付", "发红包", "下单", "提交订单", "立即购买",
+    "删除", "清空", "注销", "卸载", "重置", "格式化", "恢复出厂", "发送",
+    "pay", "transfer", "checkout", "delete", "remove", "uninstall", "send",
+)
 
 PHONE_TOOL_TO_ACTION: dict[str, str] = {
     "phone_set_alarm": "set_alarm",
@@ -47,6 +53,10 @@ PHONE_TOOL_TO_ACTION: dict[str, str] = {
     "phone_navigate": "navigate",
     "phone_communicate": "communicate",
     "phone_calendar_add": "calendar_add",
+    "phone_read_notifications": "read_notifications",
+    "phone_reply_notification": "reply_notification",
+    "phone_ui_inspect": "ui_inspect",
+    "phone_ui_act": "ui_act",
 }
 PHONE_TOOL_NAMES = frozenset(PHONE_TOOL_TO_ACTION)
 
@@ -195,6 +205,69 @@ PHONE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_read_notifications",
+            "description": "读取主人手机当前未读系统通知（需主人已在系统开启 BotHeart 通知使用权；自动跳过验证码/银行/支付类敏感通知），用于语音摘要播报。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {"type": "string", "description": "可选按应用筛选，如「微信」「QQ」「短信」"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最多返回条数（默认 8）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_reply_notification",
+            "description": "通过系统通知快捷回复（RemoteInput）免切屏回复某条聊天消息。安全分级：手机端会弹窗请主人点击确认后再发出。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "notification_key": {"type": "string", "description": "来自 phone_read_notifications 返回的 notification_key"},
+                    "reply_text": {"type": "string", "description": "要发送的回复正文"},
+                    "recipient_label": {"type": "string", "description": "收件人/会话名称（用于手机端确认卡片展示）"},
+                },
+                "required": ["notification_key", "reply_text", "recipient_label"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_ui_inspect",
+            "description": "通过按需开启的无障碍服务查看当前手机屏幕的可点击控件与可见文本（自动跳过密码/验证码框）。用于跨 App 精准操作前的页面探查。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_nodes": {"type": "integer", "minimum": 1, "maximum": 80, "description": "最多返回的控件节点数（默认 40）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_ui_act",
+            "description": "通过按需开启的无障碍服务在当前手机界面执行受控操作（点击文字/控件、输入文字、上下滚动、返回、回桌面）。涉及支付/转账/删除/提交订单/发送等高风险动作会强制暂停请主人确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": sorted(_UI_ACT_OPS),
+                        "description": "操作类型：click_text / click_id / input_text / scroll_down / scroll_up / back / home",
+                    },
+                    "target": {"type": "string", "description": "目标按钮文字或控件 ID（click_text / click_id / input_text 时需要）"},
+                    "text": {"type": "string", "description": "要输入的文本（仅 input_text 时使用）"},
+                },
+                "required": ["op"],
+            },
+        },
+    },
 ]
 
 
@@ -324,6 +397,57 @@ def validate_phone_action(action_type: str, params: dict[str, Any]) -> tuple[dic
             },
             False,
             f"写入系统日历「{title}」",
+        )
+
+    if action_type == "read_notifications":
+        app_name = _clean_text(params.get("app_name", ""), 60)
+        limit = _require_int(params.get("limit", 8), "limit", 1, 20)
+        label = f"（{app_name}）" if app_name else ""
+        return {"app_name": app_name, "limit": limit}, False, f"读取未读通知{label}"
+
+    if action_type == "reply_notification":
+        key = _clean_text(params.get("notification_key", ""), 160)
+        reply_text = _clean_text(params.get("reply_text", ""), 300)
+        recipient = _clean_text(params.get("recipient_label", ""), 60)
+        if not key or not reply_text or not recipient:
+            raise ValueError("notification_key、reply_text、recipient_label 均不能为空")
+        return (
+            {"notification_key": key, "reply_text": reply_text, "recipient_label": recipient},
+            True,
+            f"快捷回复「{recipient}」：{reply_text[:40]}",
+        )
+
+    if action_type == "ui_inspect":
+        max_nodes = _require_int(params.get("max_nodes", 40), "max_nodes", 1, 80)
+        return {"max_nodes": max_nodes}, False, "读取当前页面控件结构"
+
+    if action_type == "ui_act":
+        op = _clean_text(params.get("op", ""), 20).lower()
+        if op not in _UI_ACT_OPS:
+            raise ValueError(f"不支持的界面操作：{op}")
+        target = _clean_text(params.get("target", ""), 120)
+        text = _clean_text(params.get("text", ""), 300)
+        if op in {"click_text", "click_id"} and not target:
+            raise ValueError(f"{op} 必须提供 target")
+        if op == "input_text" and not text:
+            raise ValueError("input_text 必须提供 text")
+        combined_lower = f"{target} {text}".lower()
+        is_high_risk = op in {"click_text", "click_id", "input_text"} and any(
+            kw in combined_lower for kw in _HIGH_RISK_UI_KEYWORDS
+        )
+        summary_map = {
+            "click_text": f"点击界面按钮「{target}」",
+            "click_id": f"点击控件 {target}",
+            "input_text": f"在「{target or '当前输入框'}」输入：{text[:32]}",
+            "scroll_down": "向下滚动当前页面",
+            "scroll_up": "向上滚动当前页面",
+            "back": "返回上一页",
+            "home": "回到手机桌面",
+        }
+        return (
+            {"op": op, "target": target, "text": text},
+            is_high_risk,
+            summary_map[op],
         )
 
     raise ValueError(f"不支持的手机动作类型：{action_type}")
@@ -572,15 +696,23 @@ class PhoneActionBroker:
         self._pending.pop(request_id, None)
         payload: dict[str, Any] = {
             "ok": bool(ok),
-            "message": _clean_text(message, 240) or ("已在手机上完成。" if ok else "手机端执行失败。"),
+            "message": _clean_text(message, 400) or ("已在手机上完成。" if ok else "手机端执行失败。"),
             "action": entry.action_type,
         }
         if isinstance(details, dict) and details:
             safe_details: dict[str, Any] = {}
-            for k, v in list(details.items())[:8]:
+            total_str_chars = 0
+            for k, v in list(details.items())[:12]:
                 if isinstance(k, str) and len(k) <= 40:
-                    if isinstance(v, (str, int, float, bool)) or v is None:
-                        safe_details[k] = v[:160] if isinstance(v, str) else v
+                    if isinstance(v, str):
+                        budget = max(0, 2800 - total_str_chars)
+                        if budget <= 0:
+                            continue
+                        clipped = v[:budget]
+                        total_str_chars += len(clipped)
+                        safe_details[k] = clipped
+                    elif isinstance(v, (int, float, bool)) or v is None:
+                        safe_details[k] = v
             if safe_details:
                 payload["details"] = safe_details
         entry.future.set_result(payload)

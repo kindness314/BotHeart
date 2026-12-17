@@ -115,7 +115,7 @@ class DeviceCapabilitiesInput(BaseModel):
 class DeviceActionResultInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     ok: bool = Field(strict=True)
-    message: str = Field(default='', max_length=240)
+    message: str = Field(default='', max_length=400)
     details: dict[str, str | int | float | bool | None] | None = None
 
 

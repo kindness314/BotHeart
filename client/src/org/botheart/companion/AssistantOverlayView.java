@@ -325,13 +325,14 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     public void onSessionShown(boolean autoListen) {
+        WakeWordService.setMicYielded(true);
         loadConnectionAsync();
         if (autoListen && !busy && AssistantStatusHelper.isAutoListenEnabled(appContext)) {
             main.postDelayed(() -> {
                 if (!busy && !voice.isListening()) {
                     voice.startListening();
                 }
-            }, 180L);
+            }, 220L);
         }
     }
 
@@ -364,6 +365,7 @@ public final class AssistantOverlayView extends FrameLayout {
         capturedScreenshotJpeg = null;
         includeScreen = false;
         refreshScreenChip();
+        WakeWordService.setMicYielded(false);
     }
 
     public void destroy() {
@@ -579,7 +581,7 @@ public final class AssistantOverlayView extends FrameLayout {
             PhoneActionExecutor.postResultAsync(conn, rid, new PhoneActionExecutor.Result(false, "主人取消了该操作。", null));
             return;
         }
-        PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj);
+        PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, true);
         actionBadgeView.setVisibility(VISIBLE);
         actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
         PhoneActionExecutor.postResultAsync(conn, rid, res);

@@ -44,6 +44,10 @@ public final class PhoneActionExecutor {
     private PhoneActionExecutor() {}
 
     public static Result execute(Context context, JSONObject actionObj) {
+        return execute(context, actionObj, false);
+    }
+
+    public static Result execute(Context context, JSONObject actionObj, boolean confirmedByUser) {
         if (context == null || actionObj == null) {
             return Result.fail("手机端动作参数为空。");
         }
@@ -61,6 +65,16 @@ public final class PhoneActionExecutor {
                 case "navigate" -> navigate(app, params);
                 case "communicate" -> communicate(app, params);
                 case "calendar_add" -> addCalendarEvent(app, params);
+                case "read_notifications" -> HeartNotificationListener.readNotifications(
+                        app, params.optString("app_name", ""), params.optInt("limit", 8));
+                case "reply_notification" -> HeartNotificationListener.replyNotification(
+                        params.optString("notification_key", ""), params.optString("reply_text", ""));
+                case "ui_inspect" -> HeartAccessibilityService.inspectScreen(params.optInt("max_nodes", 40));
+                case "ui_act" -> HeartAccessibilityService.performUiAct(
+                        params.optString("op", ""),
+                        params.optString("target", ""),
+                        params.optString("text", ""),
+                        confirmedByUser);
                 default -> Result.fail("手机端不支持该动作：" + action);
             };
         } catch (Exception err) {

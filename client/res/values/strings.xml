@@ -7,4 +7,5 @@
     <string name="shortcut_chat_long">打开 BotHeart 私聊</string>
     <string name="shortcut_calendar_short">今日日程</string>
     <string name="shortcut_calendar_long">查看今日课表与日程</string>
+    <string name="heart_accessibility_desc">仅在主人向「心」下达跨应用操作指令时按需使用，跳过密码框，支付/转账/删除/发送均强制确认。</string>
 </resources>

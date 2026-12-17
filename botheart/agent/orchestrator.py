@@ -1441,8 +1441,9 @@ class AgentOrchestrator:
             turn_blocks.append(
                 "# 手机端伴侣直连能力\n"
                 "你当前正以手机系统助理身份连接主人本机，可直接调用 phone_set_alarm / phone_set_timer / phone_show_alarms / "
-                "phone_open_app / phone_control / phone_navigate / phone_communicate / phone_calendar_add 控制手机。"
-                "收到明确控机指令时优先直接执行并按真实回执用简短自然口语回复；其中拨号与短信会由手机端弹窗请主人确认。"
+                "phone_open_app / phone_control / phone_navigate / phone_communicate / phone_calendar_add / "
+                "phone_read_notifications / phone_reply_notification / phone_ui_inspect / phone_ui_act 控制手机。"
+                "收到明确控机指令时优先直接执行并按真实回执用简短自然口语回复；其中拨号、短信、通知回复及涉及支付/删除/发送的界面操作会由手机端弹窗请主人确认。"
             )
         if msg.companion_screen_context:
             turn_blocks.append(

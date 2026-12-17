@@ -135,6 +135,17 @@ class ComposeActivity : ComponentActivity() {
         readPermissions()
         window.decorView.postDelayed({ readPermissions() }, 350L)
     }
+    private val wakeWordMicPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            if (!WakeWordService.setEnabled(this, true)) {
+                attachmentNotice("系统暂时阻止了语音唤醒服务启动，请重试。")
+            }
+        } else {
+            attachmentNotice("需要麦克风权限才能启用离线唤醒词「小心小心」。")
+        }
+        readPermissions()
+        window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -190,6 +201,7 @@ class ComposeActivity : ComponentActivity() {
         }
         session.refreshIfStale(15_000L)
         FocusService.reconcile(this)
+        WakeWordService.startIfReady(this)
         readPermissions()
         window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
     }
@@ -524,6 +536,10 @@ class ComposeActivity : ComponentActivity() {
             hideFromRecents = store.hideFromRecents(),
             defaultAssistant = AssistantStatusHelper.isDefaultAssistant(this),
             autoListenOnWake = AssistantStatusHelper.isAutoListenEnabled(this),
+            wakeWordEnabled = WakeWordService.isEnabled(this),
+            wakeWordLive = WakeWordService.isLive(),
+            notificationListenerGranted = HeartNotificationListener.isPermissionGranted(this),
+            accessibilityConnected = HeartAccessibilityService.isConnected(),
         )
         applyRecentsVisibility()
     }
@@ -553,6 +569,30 @@ class ComposeActivity : ComponentActivity() {
     private fun toggleAutoListen(enabled: Boolean) {
         AssistantStatusHelper.setAutoListenEnabled(this, enabled)
         readPermissions()
+    }
+
+    private fun toggleWakeWord(enable: Boolean) {
+        if (enable) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                wakeWordMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+                return
+            }
+            if (!WakeWordService.setEnabled(this, true)) {
+                attachmentNotice("无法启动离线唤醒服务，请检查通知与麦克风权限。")
+            }
+        } else {
+            WakeWordService.setEnabled(this, false)
+        }
+        readPermissions()
+        window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
+    }
+
+    private fun openNotificationListenerSettings() {
+        HeartNotificationListener.openSettings(this)
+    }
+
+    private fun openAccessibilitySettings() {
+        HeartAccessibilityService.openSettings(this)
     }
 
     private fun toggleKeepAlive(enable: Boolean) {
@@ -763,6 +803,9 @@ class ComposeActivity : ComponentActivity() {
                                             openAssistantSettings = ::openAssistantSettings,
                                             launchAssistantOverlay = ::launchAssistantOverlay,
                                             toggleAutoListen = ::toggleAutoListen,
+                                            toggleWakeWord = ::toggleWakeWord,
+                                            openNotificationListenerSettings = ::openNotificationListenerSettings,
+                                            openAccessibilitySettings = ::openAccessibilitySettings,
                                             revoke = { confirmation = DestructiveAction.Revoke },
                                             endCheck = { confirmation = DestructiveAction.EndCheck },
                                             goToChat = { navigate(Destination.Chat) },

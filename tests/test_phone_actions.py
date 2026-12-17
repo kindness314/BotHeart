@@ -33,6 +33,35 @@ def test_validate_phone_actions_allowlist_and_bounds():
     assert confirm is True
     assert params == {"kind": "sms", "target": "13800138000", "body": "马上到"}
 
+    # Phase 3 notifications & RemoteInput reply
+    params, confirm, _ = validate_phone_action("read_notifications", {"app_name": "微信", "limit": 5})
+    assert confirm is False
+    assert params == {"app_name": "微信", "limit": 5}
+
+    params, confirm, summary = validate_phone_action(
+        "reply_notification",
+        {"notification_key": "0|com.tencent.mm|1|null|100", "reply_text": "马上到", "recipient_label": "张三"},
+    )
+    assert confirm is True
+    assert "张三" in summary
+
+    # Phase 4 Accessibility UI inspect & act safety gate
+    params, confirm, _ = validate_phone_action("ui_inspect", {"max_nodes": 30})
+    assert confirm is False
+    assert params == {"max_nodes": 30}
+
+    _, confirm_low, _ = validate_phone_action("ui_act", {"op": "click_text", "target": "设置"})
+    assert confirm_low is False
+
+    _, confirm_pay, _ = validate_phone_action("ui_act", {"op": "click_text", "target": "立即支付"})
+    assert confirm_pay is True
+
+    _, confirm_del, _ = validate_phone_action("ui_act", {"op": "click_text", "target": "删除聊天记录"})
+    assert confirm_del is True
+
+    _, confirm_send, _ = validate_phone_action("ui_act", {"op": "click_text", "target": "发送"})
+    assert confirm_send is True
+
     with pytest.raises(ValueError):
         validate_phone_action("set_alarm", {"hour": 25, "minute": 0})
     with pytest.raises(ValueError):

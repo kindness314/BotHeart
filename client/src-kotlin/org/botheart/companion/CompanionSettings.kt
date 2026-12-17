@@ -50,6 +50,10 @@ internal data class CompanionPermissions(
     val hideFromRecents: Boolean = true,
     val defaultAssistant: Boolean = false,
     val autoListenOnWake: Boolean = true,
+    val wakeWordEnabled: Boolean = false,
+    val wakeWordLive: Boolean = false,
+    val notificationListenerGranted: Boolean = false,
+    val accessibilityConnected: Boolean = false,
 )
 
 @Composable
@@ -66,6 +70,9 @@ internal fun CompanionSettingsPage(
     openAssistantSettings: () -> Unit,
     launchAssistantOverlay: () -> Unit,
     toggleAutoListen: (Boolean) -> Unit,
+    toggleWakeWord: (Boolean) -> Unit,
+    openNotificationListenerSettings: () -> Unit,
+    openAccessibilitySettings: () -> Unit,
     revoke: () -> Unit,
     endCheck: () -> Unit,
     goToChat: () -> Unit,
@@ -143,6 +150,43 @@ internal fun CompanionSettingsPage(
                 symbol = CompanionSymbol.Pulse,
                 actionLabel = "唤起",
                 action = launchAssistantOverlay,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "离线语音唤醒「${WakeWordService.WAKE_WORD_LABEL}」",
+                detail = when {
+                    permissions.wakeWordEnabled && permissions.wakeWordLive ->
+                        "监听中 · 亮屏喊「${WakeWordService.WAKE_WORD_LABEL}」即刻唤起「心」（100% 本地离线，息屏自动休眠）"
+                    permissions.wakeWordEnabled -> "已开启 · 等待麦克风服务就绪"
+                    else -> "已关闭 · 开启后亮屏喊「${WakeWordService.WAKE_WORD_LABEL}」免按键唤醒"
+                },
+                symbol = CompanionSymbol.Pulse,
+                actionLabel = if (permissions.wakeWordEnabled) "关闭" else "开启",
+                action = { toggleWakeWord(!permissions.wakeWordEnabled) },
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "通知摘要与免切屏回复",
+                detail = if (permissions.notificationListenerGranted) {
+                    "已授权 · 可让「心」语音播报未读通知并经确认后快捷回复（自动跳过验证码/银行通知）"
+                } else {
+                    "未授权 · 按需开启后可让「心」读微信/QQ 未读通知并免切屏回复"
+                },
+                symbol = CompanionSymbol.Bell,
+                actionLabel = if (permissions.notificationListenerGranted) "管理" else "去授权",
+                action = openNotificationListenerSettings,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "跨 App 精准操作（无障碍 · 按需）",
+                detail = if (permissions.accessibilityConnected) {
+                    "已开启 · 支持受控跨应用点击/滚动/填字（支付/转账/删除/发送强制确认）"
+                } else {
+                    "未开启 · 仅在需要让「心」操作应用内按钮时按需开启"
+                },
+                symbol = CompanionSymbol.Lock,
+                actionLabel = if (permissions.accessibilityConnected) "管理" else "去开启",
+                action = openAccessibilitySettings,
             )
             HorizontalDivider(color = colors.outlineVariant)
             SettingsRow(

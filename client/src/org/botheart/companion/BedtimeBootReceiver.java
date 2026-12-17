@@ -26,6 +26,7 @@ public final class BedtimeBootReceiver extends BroadcastReceiver {
             }
             MonitorWatchdogJob.update(context);
             MailAlertJob.restore(context);
+            WakeWordService.startIfReady(context);
         } else if (FocusService.ACTION_CONFIRM_BEDTIME_IDLE.equals(action)) {
             if (!FocusService.confirmBedtimeIdleIfLive()) {
                 var pending = goAsync();
