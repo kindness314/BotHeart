@@ -85,13 +85,11 @@ def show_startup_error(hint: str) -> None:
 
 
 def read_token() -> str:
-    """读取面板鉴权 token：优先 data/admin_token.txt，其次 .env 的 BOTHEART_ADMIN_TOKEN。"""
+    """读取本地面板鉴权 token：与 Hub 保持一致，优先环境变量 / .env 的 BOTHEART_ADMIN_TOKEN，其次 data/admin_token.txt。"""
+    env_val = os.environ.get("BOTHEART_ADMIN_TOKEN", "").strip()
+    if env_val:
+        return env_val
     root = app_root()
-    token_file = root / "data" / "admin_token.txt"
-    if token_file.exists():
-        value = token_file.read_text(encoding="utf-8").strip()
-        if value:
-            return value
     env_file = root / ".env"
     if env_file.exists():
         for line in env_file.read_text(encoding="utf-8").splitlines():
@@ -100,6 +98,11 @@ def read_token() -> str:
                 value = line.split("=", 1)[1].strip().strip('"').strip("'")
                 if value:
                     return value
+    token_file = root / "data" / "admin_token.txt"
+    if token_file.exists():
+        value = token_file.read_text(encoding="utf-8").strip()
+        if value:
+            return value
     return ""
 
 

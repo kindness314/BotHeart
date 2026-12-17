@@ -149,7 +149,8 @@ async def test_vision_denial_propagates_instead_of_ocr_fallback(guardrails, monk
 async def test_asr_success_without_usage_pauses(guardrails, monkeypatch):
     from botheart.core import asr
     monkeypatch.setattr(settings, "guardrail_lock_on_unknown_usage", True)
-    price(guardrails, operation="asr")
+    # asr 需配置 per_request；此处传 1.01 触发超阈暂停（或未配 per_request 直接在请求前阻断）
+    price(guardrails, operation="asr", per_request="1.01")
     monkeypatch.setattr(settings, "asr_model", "m")
     monkeypatch.setattr(settings, "asr_base_url", "http://endpoint/v1")
     monkeypatch.setattr(settings, "asr_api_key", "sk-test")
@@ -163,6 +164,8 @@ async def test_asr_success_without_usage_pauses(guardrails, monkeypatch):
         async def json(self, **kwargs):
             return {"text": "你好"}
     class Session(Response):
+        def __init__(self, *args, **kwargs):
+            pass
         def post(self, *args, **kwargs):
             return Response()
     monkeypatch.setattr(asr.aiohttp, "ClientSession", Session)
@@ -182,6 +185,16 @@ async def test_paid_search_settles_fixed_price_and_propagates_pause(guardrails, 
     monkeypatch.setattr(settings, "search_provider", provider)
     monkeypatch.setattr(settings, "search_api_key", "sk-test")
     sent = []
+    class StreamResp:
+        encoding = "utf-8"
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        def raise_for_status(self):
+            return None
+        async def aiter_bytes(self, chunk_size=65536):
+            yield b"{}"
     class Session:
         def __init__(self, **kwargs):
             pass
@@ -189,6 +202,9 @@ async def test_paid_search_settles_fixed_price_and_propagates_pause(guardrails, 
             return self
         async def __aexit__(self, *args):
             return False
+        def stream(self, method, *args, **kwargs):
+            sent.append((method, *args))
+            return StreamResp()
         async def post(self, *args, **kwargs):
             sent.append(args)
             return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})
@@ -345,7 +361,10 @@ async def test_guardrail_reaches_caller_without_failure_fallback(guardrails, con
         elif consumer == "summary":
             consolidator = object.__new__(MemoryConsolidator)
             consolidator.llm = SimpleNamespace(chat=blocked)
-            async def claimed(*args):
+            async def _noop_exec(*args, **kwargs):
+                return 0
+            consolidator.db = SimpleNamespace(execute=_noop_exec, execute_mod=_noop_exec)
+            async def claimed(*args, **kwargs):
                 return True
             consolidator._claim_generation = claimed
             await consolidator._summarize_channel("console:private:x", [{"id":"m","role":"user","content":"记住我喜欢茶"}], "p")
@@ -487,7 +506,7 @@ async def test_free_bing_search_works_without_prices(guardrails, monkeypatch):
 async def test_asr_http_failure_preserves_placeholder_fallback_without_cost_incident(guardrails, monkeypatch):
     import aiohttp
     from botheart.core import asr
-    price(guardrails, operation="asr")
+    price(guardrails, operation="asr", per_request="0.05")
     monkeypatch.setattr(settings, "asr_model", "m")
     monkeypatch.setattr(settings, "asr_base_url", "http://endpoint/v1")
     monkeypatch.setattr(settings, "asr_api_key", "sk-test")

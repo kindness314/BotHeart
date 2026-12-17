@@ -57,9 +57,22 @@ _REFRESH_TOKEN_CODES = {4004, *_SESSION_CLEAR_CODES}
 _RATE_LIMIT_CODES = {4008}
 
 
+_MAX_LANE_EVENTS = 64
+_CONTROL_EVENT_TYPES = frozenset({
+    "READY",
+    "RESUMED",
+    "C2C_MSG_REJECT",
+    "C2C_MSG_RECEIVE",
+    "GROUP_ADD_ROBOT",
+    "GROUP_DEL_ROBOT",
+    "FRIEND_ADD",
+    "FRIEND_DEL",
+})
+
+
 @dataclass
 class _EventLane:
-    events: deque[tuple[str, dict, asyncio.Task | None]] = field(default_factory=lambda: deque(maxlen=64))
+    events: deque[tuple[str, dict, asyncio.Task | None]] = field(default_factory=deque)
     worker: asyncio.Task | None = None
 
 
@@ -114,7 +127,9 @@ class QQBotGateway:
         self.session_id = ""
         self.last_seq: int | None = None
         self._lane_drop_count = 0
-        self._lane_drop_last_log = 0.0
+        self._lane_drop_last_log = float("-inf")
+        self._lane_event_drop_count = 0
+        self._lane_event_drop_last_log = float("-inf")
         self._stop = False
         self._ws: Any = None
         self._run_task: asyncio.Task | None = None
@@ -365,9 +380,47 @@ class QQBotGateway:
                     )
                 return
             lane = self._event_lanes[key] = _EventLane()
+        if len(lane.events) >= _MAX_LANE_EVENTS:
+            is_ctrl = event_type in _CONTROL_EVENT_TYPES
+            if is_ctrl:
+                # 控制事件（开关/入群/退群）绝不被普通消息静默挤出：优先淘汰最旧的非控制事件
+                evicted = False
+                for idx, (et, _, _) in enumerate(lane.events):
+                    if et not in _CONTROL_EVENT_TYPES:
+                        del lane.events[idx]
+                        evicted = True
+                        break
+                if evicted:
+                    self._record_lane_event_drop(key, event_type)
+            else:
+                # 普通消息队列满时：淘汰最旧的非控制消息并计数告警；若队列全为控制事件则丢弃当前普通消息
+                evicted = False
+                for idx, (et, _, _) in enumerate(lane.events):
+                    if et not in _CONTROL_EVENT_TYPES:
+                        del lane.events[idx]
+                        evicted = True
+                        break
+                self._record_lane_event_drop(key, event_type)
+                if not evicted:
+                    return
         lane.events.append((event_type, data, control.worker if control is not None else None))
         if lane.worker is None:
             lane.worker = asyncio.create_task(self._event_worker(key, lane))
+
+    def _record_lane_event_drop(self, key: tuple[str, str] | None, event_type: str) -> None:
+        self._lane_event_drop_count += 1
+        now = time.monotonic()
+        if now - self._lane_event_drop_last_log >= 10.0:
+            dropped = self._lane_event_drop_count
+            self._lane_event_drop_count = 0
+            self._lane_event_drop_last_log = now
+            log.warning(
+                "QQ 网关单会话队列达到上限（%d），近 10s 已淘汰 %d 条普通事件（channel=%s，最新=%s）",
+                _MAX_LANE_EVENTS,
+                dropped,
+                key,
+                event_type,
+            )
 
     async def _event_worker(self, key: tuple[str, str] | None, lane: _EventLane) -> None:
         """Handle each conversation in receive order without serializing other conversations."""

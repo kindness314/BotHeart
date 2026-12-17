@@ -108,14 +108,14 @@ async def test_compaction_summarizes_and_prunes(db, tmp_path):
     reply = json.dumps({"summary": "他们聊了很久的天", "key_messages": ["她喜欢年糕"]}, ensure_ascii=False)
     orch, _ = await make_orch(db, tmp_path, StubLLM(reply))
     ch = "qq:private:10001"
-    # 灌入 70 条历史（超过默认阈值 60）
+    # 灌入 70 条历史（超过默认阈值 60），其中包含关键原话“她喜欢年糕”以匹配原话保真校验
     for i in range(70):
         await orch._save_history(
             ChatMessage(
                 platform=Platform.QQ,
                 channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
                 sender_id="10001", sender_name="小明",
-                raw_text=f"第 {i} 句话", timestamp=time.time() + i,
+                raw_text="她喜欢年糕" if i == 5 else f"第 {i} 句话", timestamp=time.time() + i,
             ),
             "user",
         )
@@ -173,9 +173,10 @@ async def test_compaction_archives_by_id_not_ts(db, tmp_path):
 async def test_compaction_parses_fenced_json(db, tmp_path):
     """容忍 LLM 输出带 ```json 围栏。"""
     orch, _ = await make_orch(db, tmp_path, StubLLM("```json\n{\"summary\": \"有围栏的摘要\"}\n```"))
-    summary, key_msgs = orch._parse_compaction("```json\n{\"summary\": \"有围栏的摘要\", \"key_messages\": []}\n```")
+    summary, key_msgs, structured = orch._parse_compaction("```json\n{\"summary\": \"有围栏的摘要\", \"key_messages\": []}\n```")
     assert summary == "有围栏的摘要"
     assert key_msgs == []
+    assert structured is True
 
 
 async def test_compaction_skipped_in_mock_mode(db, tmp_path, llm_mock):
@@ -199,8 +200,12 @@ async def test_compaction_skipped_in_mock_mode(db, tmp_path, llm_mock):
 async def test_sensitive_tool_requires_approval(db, tmp_path):
     """敏感工具被闸门拦截并生成审批单。"""
     orch, cap = await make_orch(db, tmp_path, StubLLM())
-    orch.plugins.is_sensitive = lambda name: name == "danger_tool"
+    async def _allow_tool(*args, **kwargs):
+        return ""
+    orch.plugins.authorize_tool = _allow_tool
+    orch.plugins.requires_approval = lambda name, **kw: name == "danger_tool"
     msg = make_msg()
+    await orch._save_history(msg, "user")
     text = await orch._exec_tool("danger_tool", '{"x": 1}', msg)
     assert "审批中" in text
     items = await orch.approval.list(status="pending")
@@ -210,9 +215,16 @@ async def test_sensitive_tool_requires_approval(db, tmp_path):
 async def test_approval_approved_auto_executes(db, tmp_path):
     """审批通过后自动执行并主动告知来源会话。"""
     orch, cap = await make_orch(db, tmp_path, StubLLM())
-    orch.plugins.is_sensitive = lambda name: name == "danger_tool"
-    orch.plugins.invoke_tool = lambda name, args: "已执行 danger_tool"
+    async def _allow_tool(*args, **kwargs):
+        return ""
+    orch.plugins.authorize_tool = _allow_tool
+    orch.plugins.requires_approval = lambda name, **kw: name == "danger_tool"
+    async def _invoke(name, args, **kwargs):
+        return "已执行 danger_tool"
+    orch.plugins.invoke_tool = _invoke
     msg = make_msg()
+    await db.kv_set(msg.channel.key(), "0")
+    await orch._save_history(msg, "user")
     await orch._exec_tool("danger_tool", "{}", msg)
     aid = (await orch.approval.list(status="pending"))[0]["id"]
     await orch.approval.decide(aid, "approve", "主人")
@@ -234,7 +246,7 @@ async def test_compaction_persists_summary_memory(db, tmp_path):
                 platform=Platform.QQ,
                 channel=ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="10001"),
                 sender_id="10001", sender_name="小明",
-                raw_text=f"第 {i} 句话", timestamp=time.time() + i,
+                raw_text="她喜欢年糕" if i == 5 else f"第 {i} 句话", timestamp=time.time() + i,
             ),
             "user",
         )

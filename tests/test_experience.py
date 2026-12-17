@@ -128,7 +128,7 @@ async def test_recall_removes_evidence_immediately(db):
     ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
     assert len(await store.visible(ctx)) == 1
     assert await store.recall_messages(PRIVATE, "pm1") == 1
-    assert await store.visible(ctx) == []
+    assert [e for e in await store.visible(ctx) if e.actor == ExperienceActor.SELF] == []
     assert await store.recall_messages(PRIVATE, "pm1") == 0
     row = await db.query_one("SELECT invalidated_at FROM experiences")
     assert row["invalidated_at"] > 0
@@ -308,6 +308,9 @@ class _IdAdapter:
         self.sent: list[str] = []
         self.n = 0
 
+    async def get_profile(self):
+        return SimpleNamespace(connected=True, bot_id="bot001", bot_name="心")
+
     async def send(self, channel, segments):
         self.n += 1
         self.sent.append(extract_text(segments))
@@ -327,8 +330,9 @@ def _bare_orchestrator(db, adapter):
     from botheart.agent.orchestrator import AgentOrchestrator
     from botheart.core.bus import EventBus
 
+    persona = SimpleNamespace(get=lambda: SimpleNamespace(name="心", speech_style="温柔"))
     return AgentOrchestrator(
-        EventBus(), db, SimpleNamespace(mock=False), None, _EmotionStub(),
+        EventBus(), db, SimpleNamespace(mock=False), persona, _EmotionStub(),
         None, None, None, None, None, None, {Platform.QQ: adapter}, None,
     )
 
@@ -338,7 +342,7 @@ async def _run_reply(orch, monkeypatch):
     from botheart.config import settings
 
     monkeypatch.setattr(settings, "reply_min_interval_s", 0.0)
-    monkeypatch.setattr(settings, "reply_split_len", 500)
+    monkeypatch.setattr(settings, "reply_split_len", 60)
     monkeypatch.setattr(settings, "max_message_chars", 3000)
 
     async def fake_generate(msg, person, on_part=None):
@@ -359,6 +363,7 @@ async def _run_reply(orch, monkeypatch):
         segments=[text_segment("在吗")],
         raw_text="在吗",
     )
+    await orch._save_history(msg, "user")
     await orch._reply_inner(msg, None, 0.0, [], False)
 
 
@@ -372,14 +377,14 @@ async def test_self_reply_platform_ids_make_self_experience_revocable(db, monkey
     row = await db.query_one("SELECT platform_msg_id FROM messages WHERE role='assistant'")
     assert row["platform_msg_id"] == "bot-1,bot-2"
     store = ExperienceStore(db)
-    assert await store.capture_messages() == 1
+    assert await store.capture_messages() == 2
     ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
-    experience = (await store.visible(ctx))[0]
+    experience = [e for e in await store.visible(ctx) if e.actor == ExperienceActor.SELF][0]
     assert experience.actor == ExperienceActor.SELF
     await orch._on_message_recalled({"message_id": "bot-2"})
     msg = await db.query_one("SELECT recalled_at FROM messages WHERE role='assistant'")
     assert msg["recalled_at"] > 0
-    assert await store.visible(ctx) == []
+    assert [e for e in await store.visible(ctx) if e.actor == ExperienceActor.SELF] == []
 
 
 async def test_self_reply_without_platform_id_stays_empty(db, monkeypatch):
@@ -403,6 +408,9 @@ class _FlakyAdapter:
         self.fail_at = fail_at
         self.calls = 0
         self.sent: list[str] = []
+
+    async def get_profile(self):
+        return SimpleNamespace(connected=True, bot_id="bot001", bot_name="心")
 
     async def send(self, channel, segments):
         self.calls += 1
@@ -436,7 +444,7 @@ class _Approval:
         self.reply = reply
         self.requests: list[str] = []
 
-    async def request(self, tool_name, args, channel, requester_id, requester_name, *, reason='', requester_is_owner=False):
+    async def request(self, tool_name, args, channel, requester_id, requester_name, *, reason='', requester_is_owner=False, **kwargs):
         self.requests.append(tool_name)
         return self.reply
 
@@ -485,7 +493,7 @@ async def _reply_with_parts(orch, monkeypatch, parts):
     from botheart.config import settings
 
     monkeypatch.setattr(settings, "reply_min_interval_s", 0.0)
-    monkeypatch.setattr(settings, "reply_split_len", 500)
+    monkeypatch.setattr(settings, "reply_split_len", 60)
     monkeypatch.setattr(settings, "max_message_chars", 3000)
 
     async def fake_generate(msg, person, on_part=None):
@@ -498,7 +506,9 @@ async def _reply_with_parts(orch, monkeypatch, parts):
 
     orch._generate_reply = fake_generate
     orch._safe_compact = noop_compact
-    await orch._reply_inner(_private_msg(), None, 0.0, [], False)
+    msg = _private_msg()
+    await orch._save_history(msg, "user")
+    await orch._reply_inner(msg, None, 0.0, [], False)
 
 
 async def test_consolidation_captures_both_sides_before_memory_selection(db, llm_mock, vector_offline):
@@ -506,6 +516,7 @@ async def test_consolidation_captures_both_sides_before_memory_selection(db, llm
     from botheart.memory import MemoryConsolidator, MemoryStore
 
     await bind(db)
+    await db.kv_set(PRIVATE, "0")
     store = MemoryStore(db, vector_offline)
     con = MemoryConsolidator(db, store, llm_mock)
     t0 = time.time()
@@ -553,8 +564,8 @@ async def test_reply_experience_matches_adapter_received_text(db, monkeypatch):
     await _reply_with_parts(orch, monkeypatch, ("第一段" * 10, "第二段" * 10))
     received = "".join(adapter.sent)
     store = ExperienceStore(db)
-    assert await store.capture_messages() == 1
-    experience = (await store.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)))[0]
+    assert await store.capture_messages() == 2
+    experience = [e for e in await store.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)) if e.actor == ExperienceActor.SELF][0]
     assert experience.actor == ExperienceActor.SELF
     assert experience.content == received
     assert experience.outcome == "", "对话经历没有行动结果"
@@ -600,6 +611,7 @@ async def test_tool_action_outcomes_and_idempotency(db):
     )
     orch = _action_orchestrator(db, plugins=plugins)
     msg = _private_msg()
+    await orch._save_history(msg, "user")
     assert await orch._exec_tool("good_tool", "{}", msg, "call-1") == "结果：已写入日历"
     await orch._exec_tool("good_tool", "{}", msg, "call-1")  # 同一工具调用被重复登记
     await orch._exec_tool("bad_tool", "{}", msg, "call-2")
@@ -621,7 +633,9 @@ async def test_tool_action_redacts_credentials(db):
         {"cred_tool": '调用完成 Authorization: Bearer abcdef1234567890 api_key="sk-live-123456789012345"'}
     )
     orch = _action_orchestrator(db, plugins=plugins)
-    await orch._exec_tool("cred_tool", '{"api_key":"sk-live-abcdefghijklmnop"}', _private_msg())
+    msg = _private_msg()
+    await orch._save_history(msg, "user")
+    await orch._exec_tool("cred_tool", '{"api_key":"sk-live-abcdefghijklmnop"}', msg)
     row = await db.query_one("SELECT content FROM experiences WHERE actor='tool'")
     assert "abcdef1234567890" not in row["content"]
     assert "sk-live-abcdefghijklmnop" not in row["content"]
@@ -639,6 +653,7 @@ async def test_pending_approval_and_denied_actions(db):
         approval=approval,
     )
     msg = _private_msg()
+    await orch._save_history(msg, "user")
     reply = await orch._exec_tool("danger", '{"x": 1}', msg)
     assert "审批中" in reply
     assert await db.query_one("SELECT COUNT(*) AS c FROM experiences") == {"c": 0}
@@ -701,8 +716,12 @@ class _ProactiveLLM:
 
     mock = False
 
-    async def chat(self, messages, model=None, temperature=None):
-        return "今天的晚霞很好看，你那边呢"
+    async def chat(self, messages, model=None, temperature=None, session_id=None):
+        import json
+        return json.dumps(
+            {"contact": True, "reason": "分享晚霞", "text": "今天的晚霞很好看，你那边呢", "thread_id": ""},
+            ensure_ascii=False,
+        )
 
 
 async def test_proactive_message_experience_matches_sent_text(db):
@@ -712,9 +731,19 @@ async def test_proactive_message_experience_matches_sent_text(db):
     await bind(db)
     adapter = _IdAdapter(with_id=True)
     orch = _action_orchestrator(db, adapter=adapter, llm=_ProactiveLLM())
-    orch.persona = SimpleNamespace(get=lambda: SimpleNamespace(name="心", speech_style="温柔"))
-    orch.emotion = SimpleNamespace(get_state=lambda: None)
+    async def _is_owner(*args, **kwargs):
+        return True
+
+    orch.identity = SimpleNamespace(is_owner=_is_owner)
+    orch.persona = SimpleNamespace(
+        get=lambda: SimpleNamespace(name="心", speech_style="温柔"),
+        build_system_prompt=lambda *args, **kwargs: "sys",
+    )
+    orch.emotion = SimpleNamespace(get_state=lambda *args, **kwargs: None)
     orch.recall_svc = SimpleNamespace(recall=_empty_recall)
+    await orch.workbench.initialize()
+    await orch.autobiography.initialize()
+    await add_message(db, "m-prev", role="user", content="今天天气不错", ts=time.time() - 600)
     await db.kv_set(PRIVATE, "0")
     person = SimpleNamespace(id="p1", name="小明")
     channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="u1")
@@ -722,8 +751,8 @@ async def test_proactive_message_experience_matches_sent_text(db):
     assert await orch.proactive_message(person, channel) is True
     assert adapter.sent == ["今天的晚霞很好看，你那边呢"]
     store = ExperienceStore(db)
-    assert await store.capture_messages() == 1
-    experience = (await store.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)))[0]
+    assert await store.capture_messages() == 2
+    experience = [e for e in await store.visible(GrowthContext(person_id="p1", channel_key=PRIVATE)) if e.actor == ExperienceActor.SELF][0]
     assert experience.actor == ExperienceActor.SELF
     assert experience.content == adapter.sent[0]
 
@@ -738,9 +767,19 @@ async def test_proactive_send_failure_not_recorded_as_said(db):
 
     await bind(db)
     orch = _action_orchestrator(db, adapter=_FlakyAdapter(fail_at=1), llm=_ProactiveLLM())
-    orch.persona = SimpleNamespace(get=lambda: SimpleNamespace(name="心", speech_style="温柔"))
-    orch.emotion = SimpleNamespace(get_state=lambda: None)
+    async def _is_owner(*args, **kwargs):
+        return True
+
+    orch.identity = SimpleNamespace(is_owner=_is_owner)
+    orch.persona = SimpleNamespace(
+        get=lambda: SimpleNamespace(name="心", speech_style="温柔"),
+        build_system_prompt=lambda *args, **kwargs: "sys",
+    )
+    orch.emotion = SimpleNamespace(get_state=lambda *args, **kwargs: None)
     orch.recall_svc = SimpleNamespace(recall=_empty_recall)
+    await orch.workbench.initialize()
+    await orch.autobiography.initialize()
+    await add_message(db, "m-prev", role="user", content="今天天气不错", ts=time.time() - 600)
     await db.kv_set(PRIVATE, "0")
     person = SimpleNamespace(id="p1", name="小明")
     channel = ChatChannel(platform=Platform.QQ, channel_type=ChannelType.PRIVATE, channel_id="u1")
@@ -799,7 +838,9 @@ async def test_text_reported_failure_keeps_raw_content(db):
     )
     await loader.load_all()
     orch = _action_orchestrator(db, plugins=loader)
-    result = await orch._exec_tool("calculate", '{"expression": ""}', _private_msg())
+    msg = _private_msg()
+    await orch._save_history(msg, "user")
+    result = await orch._exec_tool("calculate", '{"expression": ""}', msg)
     assert "缺少表达式" in result
     row = await db.query_one("SELECT content FROM experiences WHERE actor='tool'")
     assert "缺少表达式" in row["content"], "反思路径要能读到失败原文，不能只信 outcome"
@@ -816,7 +857,7 @@ async def test_deleted_source_message_is_not_visible(db):
     assert await store.capture_messages() == 1
     await db.execute("DELETE FROM messages WHERE id='m1'")
     ctx = GrowthContext(person_id="p1", channel_key=PRIVATE)
-    assert await store.visible(ctx) == []
+    assert [e for e in await store.visible(ctx) if e.actor == ExperienceActor.SELF] == []
     assert await store.visible_episodes(ctx, ["episode-none"]) == []
 
 

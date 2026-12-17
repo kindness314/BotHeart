@@ -110,27 +110,27 @@ function Test-BotHeartIdentity {
 }
 
 function Stop-StaleBotHeartTunnel {
-    param([int]$Port, [int]$RemotePort, [string]$TargetHost)
-    # 只清理明确属于本启动器映射规则（-L 127.0.0.1:<Port>:127.0.0.1:<RemotePort> 且目标一致）的失联 ssh.exe，
-    # 绝不误杀其他程序或其他 SSH 隧道。
-    $forwardSpec = "127.0.0.1:${Port}:127.0.0.1:${RemotePort}"
+    param(
+        [int]$Port,
+        [int]$RemotePort,
+        [string]$TargetHost,
+        [string]$ConnectHost = "",
+        [string]$HostKeyAlias = "",
+        [string]$SshExecutablePath = "",
+        [string[]]$ExpectedArgs = @()
+    )
+    # Fail-closed：先复用 Test-BotHeartTunnelOwner 做唯一监听者、ssh.exe 路径与精确 argv 校验，
+    # 无法确认归属时绝不结束任何进程。
     $stopped = $false
     try {
+        if (-not (Test-BotHeartTunnelOwner -Port $Port -RemotePort $RemotePort -TargetHost $TargetHost -ConnectHost $ConnectHost -HostKeyAlias $HostKeyAlias -SshExecutablePath $SshExecutablePath -ExpectedArgs $ExpectedArgs)) {
+            return $false
+        }
         $conns = Get-NetTCPConnection -LocalAddress "127.0.0.1" -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
         $pids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique)
-        foreach ($ownerPid in $pids) {
-            if (-not $ownerPid) { continue }
-            $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
-            if ($null -eq $proc -or $proc.Name -ne "ssh.exe") { continue }
-            $cmd = [string]$proc.CommandLine
-            if (
-                $cmd.IndexOf($forwardSpec, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and
-                $cmd.IndexOf($TargetHost, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
-            ) {
-                Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
-                $stopped = $true
-            }
-        }
+        if ($pids.Count -ne 1 -or -not $pids[0]) { return $false }
+        Stop-Process -Id $pids[0] -Force -ErrorAction SilentlyContinue
+        $stopped = $true
     } catch {
         return $false
     }
@@ -326,7 +326,7 @@ try {
     # ---------- 1. 复用或建立隧道 ----------
     $existingStatus = Get-ApiStatusCode -Url $probeUrl -TimeoutMs 5000
     if ($existingStatus -eq 0 -and (Test-PortOpen -Port $LocalPort)) {
-        if (Stop-StaleBotHeartTunnel -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost) {
+        if (Stop-StaleBotHeartTunnel -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -SshExecutablePath $sshPath -ExpectedArgs $sshArgs) {
             Write-Host "[1/3] 检测到残留失联的旧 BotHeart SSH 隧道，已自动清理并重建。" -ForegroundColor Yellow
         }
     }
@@ -446,7 +446,7 @@ try {
             Stop-Process -Id $sshProcess.Id -Force -ErrorAction SilentlyContinue
             $sshProcess.WaitForExit()
         } elseif (Test-PortOpen -Port $LocalPort) {
-            [void](Stop-StaleBotHeartTunnel -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost)
+            [void](Stop-StaleBotHeartTunnel -Port $LocalPort -RemotePort $RemoteApiPort -TargetHost $SshHost -ConnectHost $SshConnectHost -HostKeyAlias $SshHostKeyAlias -SshExecutablePath $sshPath -ExpectedArgs $sshArgs)
         }
         # 端口仍被其他外部程序占用时等待，不能盲目接管或杀掉其他应用。
         if (Test-PortOpen -Port $LocalPort) { continue }

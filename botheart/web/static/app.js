@@ -5398,6 +5398,7 @@ let qqChatListSeq = 0;
 let qqRequestListSeq = 0;
 const qqRequestWrites = new Map();
 let qqSending = false;
+let qqDraftVersion = 0;
 const qqPendingImages = []; // base64（不含 data: 前缀）
 const qqPendingFaces = []; // QQ 小黄脸 id
 
@@ -5636,7 +5637,8 @@ async function selectQqChat(chat) {
   const switching = !qqCurrent || qqCurrent.type !== chat.type || qqCurrent.id !== chat.id;
   qqCurrent = chat;
   if (switching) {
-    /* 切换会话立即清空待发图片与表情，防止误串发到另一个好友/群 */
+    /* 切换会话递增草稿代次并清空待发图片与表情，防止异步读取/发送完成时误串发或误清另一会话草稿 */
+    qqDraftVersion += 1;
     qqPendingImages.length = 0;
     qqPendingFaces.length = 0;
     updateQqPendingHint();
@@ -5747,8 +5749,11 @@ $("#qqChatImage").addEventListener("change", (e) => {
     toast("图片不能超过 10MB", true);
     return;
   }
+  const targetAtPick = qqCurrent;
+  const draftVerAtPick = qqDraftVersion;
   const reader = new FileReader();
   reader.onload = () => {
+    if (draftVerAtPick !== qqDraftVersion || qqCurrent !== targetAtPick) return;
     qqPendingImages.push(String(reader.result).split(",")[1] || "");
     updateQqPendingHint();
   };
@@ -5758,6 +5763,7 @@ $("#qqChatImage").addEventListener("change", (e) => {
 async function sendQqMessage() {
   if (qqSending) return;
   const target = qqCurrent;
+  const draftVer = qqDraftVersion;
   if (!target) {
     toast("先选择左侧会话", true);
     return;
@@ -5784,11 +5790,13 @@ async function sendQqMessage() {
     qqSending = false;
     btn.disabled = false;
   }
-  if (input.value === draft) input.value = "";
-  qqPendingImages.splice(0, body.images.length);
-  qqPendingFaces.splice(0, body.faces.length);
-  updateQqPendingHint();
-  if (qqCurrent === target) await loadQqHistory(false);
+  if (draftVer === qqDraftVersion && qqCurrent === target) {
+    if (input.value === draft) input.value = "";
+    qqPendingImages.splice(0, body.images.length);
+    qqPendingFaces.splice(0, body.faces.length);
+    updateQqPendingHint();
+    await loadQqHistory(false);
+  }
 }
 
 $("#btnQqChatSend").addEventListener("click", sendQqMessage);

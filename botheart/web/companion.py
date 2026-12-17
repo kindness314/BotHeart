@@ -55,7 +55,10 @@ class Pairing(BaseModel):
 
 
 MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
-MAX_UPLOAD_BODY = 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3) + 4096
+_MAX_B64_CHARS = 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3)
+# Android org.json.JSONObject 会将 Base64 中的 '/' 转义为 '\/'，放宽原始 JSON 请求体上限以兼容所有合法 12 MiB 附件；
+# 解码后的 Base64 长度与二进制字节数仍严格受 _MAX_B64_CHARS 与 MAX_ATTACHMENT_BYTES 约束。
+MAX_UPLOAD_BODY = _MAX_B64_CHARS * 2 + 4096
 MAX_ATTACHMENT_STORAGE_BYTES = 256 * 1024 * 1024
 MAX_CHAT_TEXT_CHARS = 4000
 HISTORY_PAGE_SIZE = 50
@@ -66,7 +69,7 @@ AttachmentID = Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{32}$')]
 class AttachmentUpload(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
     mime: str = Field(min_length=1, max_length=127, pattern=r'^[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+$')
-    data: str = Field(min_length=1, max_length=MAX_UPLOAD_BODY)
+    data: str = Field(min_length=1, max_length=_MAX_B64_CHARS)
 
 
 def _attachment_blob_dir(db) -> Path:

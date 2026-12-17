@@ -38,6 +38,9 @@ def test_settings_snapshot_covers_all_editable_keys():
         class Settings:
             pass
 
+        growth = None
+        reading = None
+        adapters = None
         settings = Settings()
         # 用真实 config 值填充
         from botheart.config import settings as real
@@ -45,7 +48,7 @@ def test_settings_snapshot_covers_all_editable_keys():
         for _key in _EDITABLE_KEYS:
             setattr(settings, _key, getattr(real, _key, None))
 
-    snap = _settings_snapshot(FakeDeps())
+    snap = _settings_snapshot(FakeDeps(), {})
     missing = [k for k in _EDITABLE_KEYS if k not in snap]
     assert not missing, f"快照缺键: {missing}"
     # 敏感字段打码
@@ -64,7 +67,7 @@ async def test_sandbox_invoke_retries_on_failure(monkeypatch):
 
     async def fake_run(code):
         calls["n"] += 1
-        return SandboxResult(ok=True) if calls["n"] >= 3 else SandboxResult(ok=False, error="boom")
+        return SandboxResult(ok=True) if calls["n"] >= 3 else SandboxResult(ok=False, error="boom", infra_error=True)
 
     monkeypatch.setattr(mgr, "run", fake_run)
     out = await mgr.invoke("print(1)")
@@ -83,7 +86,7 @@ async def test_sandbox_invoke_retry_exhausted(monkeypatch):
 
     async def fake_run(code):
         calls["n"] += 1
-        return SandboxResult(ok=False, error="boom")
+        return SandboxResult(ok=False, error="boom", infra_error=True)
 
     monkeypatch.setattr(mgr, "run", fake_run)
     out = await mgr.invoke("print(1)")
@@ -116,6 +119,7 @@ def test_auth_no_token_loopback_allowed_nonloopback_denied():
     class FakeReq:
         def __init__(self, host):
             self.client = type("C", (), {"host": host})()
+            self.scope = {"type": "http", "client": (host, 12345), "headers": []}
 
     async def call(host):
         try:
@@ -147,10 +151,9 @@ def test_auth_with_token_validates_bearer():
         def __init__(self, auth):
             self.client = type("C", (), {"host": "10.0.0.5"})()
             self._auth = auth
-
-        def __getattr__(self, _):
-            # headers 只暴露 Authorization
-            return {"Authorization": self._auth}
+            hdrs = [(b"authorization", auth.encode("utf-8"))] if auth else []
+            self.scope = {"type": "http", "client": ("10.0.0.5", 12345), "headers": hdrs}
+            self.headers = {"Authorization": auth}
 
     async def call(auth):
         try:
@@ -260,10 +263,12 @@ def test_qq_account_get_returns_login_identity():
     assert body["bot_name"] == "心"
 
 
-def test_qq_account_put_calls_expected_actions():
+def test_qq_account_put_calls_expected_actions(monkeypatch):
     """PUT /api/qq/account 逐项调用昵称/签名/在线状态/头像 API。"""
     from botheart.schemas.message import Platform
+    from botheart.web import api as web_api
 
+    monkeypatch.setattr(web_api, "_validate_probe_url", lambda url, **kw: (True, ""))
     adapter = _QqAdapter(connected=True)
     adapter.platform = Platform.QQ
     c = _qq_client(adapter)
@@ -310,6 +315,11 @@ def _make_profile_deps(tmp_path, monkeypatch):
         llm_think_model = "old-think"
         llm_embed_model = "old-embed"
         llm_mock = False
+        llm_block_pro = False
+
+        def model_copy(self):
+            import copy
+            return copy.copy(self)
 
     class FakeLlm:
         def __init__(self):
@@ -324,6 +334,7 @@ def _make_profile_deps(tmp_path, monkeypatch):
         llm = FakeLlm()
         persona = memory = plugins = identity = orchestrator = None
         adapters = status_fn = approval = bus = napcat_manager = None
+        initiator = growth = reading = sandbox = None
 
     env_path = tmp_path / ".env"
     env_path.write_text("", encoding="utf-8")
@@ -505,8 +516,12 @@ def _qqadmin_client(onebot_client, connected=True, db=None):
         def get(self, platform):
             return adapter
 
+    class _EmptyDB:
+        async def query(self, _sql, _params=()):
+            return []
+
     adapter = FakeAdapter()
-    deps = WebDeps(db=db, llm=None, settings=FakeSettings(), adapters=FakeRegistry())
+    deps = WebDeps(db=db or _EmptyDB(), llm=None, settings=FakeSettings(), adapters=FakeRegistry())
     app = FastAPI()
     app.include_router(create_api_router(deps))
     c = TestClient(app)
@@ -526,8 +541,8 @@ def test_qq_chats_combines_friends_and_groups():
     body = r.json()
     assert body["self_id"] == "520060114"
     chats = body["chats"]
-    assert {"type": "private", "id": "100", "name": "明明"} in chats
-    assert {"type": "group", "id": "200", "name": "测试群", "member_count": 42} in chats
+    assert {"type": "private", "id": "100", "name": "明明", "denied": True} in chats
+    assert {"type": "group", "id": "200", "name": "测试群", "member_count": 42, "denied": True} in chats
 
 
 def test_qq_chat_history_normalizes_and_passes_seq():
@@ -611,22 +626,25 @@ def test_qq_requests_merges_local_db(tmp_path):
         )
 
     asyncio.run(_seed())
-    client = _FakeOneBotClient({
-        # NapCat 4.18.x 实测：好友系统消息接口返回 failed → data=None
-        "get_friend_system_msg": {"status": "failed", "retcode": 1404, "msg": "不支持的API"},
-        "get_group_system_msg": {"join_requests": [], "invited_requests": []},
-    })
-    c, _ = _qqadmin_client(client, db=db)
-    r = c.get("/api/qq/requests")
-    assert r.status_code == 200
-    reqs = r.json()["requests"]
-    assert len(reqs) == 1
-    assert reqs[0]["kind"] == "friend" and reqs[0]["flag"] == "lf1"
-    assert reqs[0]["user_id"] == "500" and reqs[0]["handled"] is False
-    # 处理后：落库记录标记 handled，列表不再出现
-    r = c.post("/api/qq/requests/handle", json={"kind": "friend", "flag": "lf1", "approve": True})
-    assert r.status_code == 200
-    assert c.get("/api/qq/requests").json()["requests"] == []
+    try:
+        client = _FakeOneBotClient({
+            # NapCat 4.18.x 实测：好友系统消息接口返回 failed → data=None
+            "get_friend_system_msg": {"status": "failed", "retcode": 1404, "msg": "不支持的API"},
+            "get_group_system_msg": {"join_requests": [], "invited_requests": []},
+        })
+        c, _ = _qqadmin_client(client, db=db)
+        r = c.get("/api/qq/requests")
+        assert r.status_code == 200
+        reqs = r.json()["requests"]
+        assert len(reqs) == 1
+        assert reqs[0]["kind"] == "friend" and reqs[0]["flag"] == "lf1"
+        assert reqs[0]["user_id"] == "500" and reqs[0]["handled"] is False
+        # 处理后：落库记录标记 handled，列表不再出现
+        r = c.post("/api/qq/requests/handle", json={"kind": "friend", "flag": "lf1", "approve": True})
+        assert r.status_code == 200
+        assert c.get("/api/qq/requests").json()["requests"] == []
+    finally:
+        asyncio.run(db.close())
 
 
 def test_qq_manage_disconnected_409():
@@ -660,13 +678,20 @@ async def test_sandbox_usage_counts_every_attempt_and_restores():
 
     mgr.enabled = True
     mgr._docker = object()
-    mgr._containers = [object()]
+    mgr._containers = {"c1": object(), "c2": object()}
     results = iter([SandboxResult(ok=True), SandboxResult(ok=False, error="boom")])
 
-    async def fake_exec(container, task_id, code, timeout):
+    async def fake_exec(client, container, task_id, code, timeout):
         return next(results)
 
+    def fake_schedule(client, name, *, retirement=None):
+        if retirement is not None:
+            _, fut = retirement
+            if not fut.done():
+                fut.set_result(True)
+
     mgr._exec = fake_exec
+    mgr._schedule_worker = fake_schedule
     assert (await mgr.run("print(1)")).ok is True
     assert (await mgr.run("print(1)")).ok is False
     assert mgr.usage_snapshot() == {"calls": 3, "errors": 2}
@@ -692,7 +717,7 @@ def test_status_exposes_sandbox_usage(tmp_path):
     settings = SimpleNamespace(
         admin_token="testtoken", data_dir=tmp_path,
         llm_base_url="http://x/v1", llm_chat_model="m", napcat_ws_url="ws://x",
-        sandbox_enabled=True, initiator_enabled=False,
+        sandbox_enabled=True, initiator_enabled=False, llm_block_pro=False,
     )
     sandbox = SimpleNamespace(usage_snapshot=lambda: {"calls": 8, "errors": 2})
     deps = WebDeps(db=FakeDB(), llm=None, settings=settings, sandbox=sandbox)

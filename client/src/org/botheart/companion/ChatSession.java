@@ -482,7 +482,6 @@ public final class ChatSession {
                     && response.optJSONArray("messages") != null) {
                 var identified = new ChatConnection(current.origin(), current.token(), identity);
                 var saved = readChat(identified);
-                identified.save(context);
                 return new History(response, identified, saved);
             }
             return new History(response, null, null);
@@ -500,6 +499,8 @@ public final class ChatSession {
             }
             String updatedStatus = readyStatus;
             if (result.identified() != null) {
+                if (current != connection) return;
+                result.identified().save(context);
                 updatedStatus = installChat(result.identified(), result.saved(), readyStatus);
                 if (pending != null) {
                     refresh(updatedStatus);
