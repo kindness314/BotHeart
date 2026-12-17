@@ -229,14 +229,23 @@ async def _run_local_precheck(op: str = 'heal_reload') -> int:
         auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar(),
     ) as session:
         async with session.post(url, json={'op': op}, allow_redirects=False, headers=headers) as resp:
-            raw = await resp.content.read(16 * 1024)
-            body = raw.decode('utf-8', errors='replace')
+            buf = bytearray()
+            if hasattr(resp.content, 'iter_chunked'):
+                async for chunk in resp.content.iter_chunked(4096):
+                    remain = (16 * 1024) - len(buf)
+                    if remain <= 0:
+                        break
+                    buf.extend(chunk[:remain])
+            else:
+                buf.extend(await resp.content.read(16 * 1024))
+            body = bytes(buf).decode('utf-8', errors='replace')
             if resp.status != 200:
                 _log.error('douyin precheck HTTP %s: %s', resp.status, body[:200])
                 return 1
             data = json.loads(body)
-            _log.warning('douyin precheck op=%s status=%s message=%s', op, data.get('status'), data.get('message'))
-            return 0
+            st = str(data.get('status') or '')
+            _log.warning('douyin precheck op=%s status=%s message=%s', op, st, data.get('message'))
+            return 0 if st in ('ok', 'ready', 'healthy', 'healed') else 1
 
 
 def main() -> None:

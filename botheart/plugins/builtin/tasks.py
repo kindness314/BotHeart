@@ -544,18 +544,24 @@ def _is_task_visible_in_context(
     return (bool(src) and src == reader.channel_key) or is_own
 
 
-async def _claim(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
+def _mutation_reply(ok: bool, result: str, *, for_tool: bool = False) -> str:
+    if for_tool and not ok and not result.startswith(("操作失败：", "执行失败")):
+        return f"操作失败：{result}"
+    return result
+
+
+async def _claim(ctx: PluginContext, msg: ChatMessage, args: str, *, for_tool: bool = False) -> str:
     tid, _ = _parse_id(args)
     if not tid:
-        return "用法：/认领 <编号>，例如 /认领 T-0001"
+        return _mutation_reply(False, "用法：/认领 <编号>，例如 /认领 T-0001", for_tool=for_tool)
     store = await _store(ctx)
     task = await store.get(tid)
     reader = await _member_read(ctx, msg)
     if task is None or not _is_task_visible_in_context(task, msg, reader):
-        return f"找不到任务 {tid}"
+        return _mutation_reply(False, f"找不到任务 {tid}", for_tool=for_tool)
     pid, name = await _actor(ctx, msg)
     ok, result = await store.claim(tid, pid, name, redact_assignee=reader is not None)
-    return result
+    return _mutation_reply(ok, result, for_tool=for_tool)
 
 
 async def _done(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
@@ -565,32 +571,32 @@ async def _done(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
     return await _set_status(ctx, msg, tid, STATUS_DONE, note)
 
 
-async def _release(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
+async def _release(ctx: PluginContext, msg: ChatMessage, args: str, *, for_tool: bool = False) -> str:
     tid, _ = _parse_id(args)
     if not tid:
-        return "用法：/放弃 <编号>"
+        return _mutation_reply(False, "用法：/放弃 <编号>", for_tool=for_tool)
     store = await _store(ctx)
     task = await store.get(tid)
     reader = await _member_read(ctx, msg)
     if task is None or not _is_task_visible_in_context(task, msg, reader):
-        return f"找不到任务 {tid}"
+        return _mutation_reply(False, f"找不到任务 {tid}", for_tool=for_tool)
     pid, name = await _actor(ctx, msg)
     ok, result = await store.release(tid, pid, name, is_owner=await _owner(ctx, msg))
-    return result
+    return _mutation_reply(ok, result, for_tool=for_tool)
 
 
-async def _assign(ctx: PluginContext, msg: ChatMessage, task_id: str, assignee: str) -> str:
+async def _assign(ctx: PluginContext, msg: ChatMessage, task_id: str, assignee: str, *, for_tool: bool = False) -> str:
     if not await _owner(ctx, msg):
-        return "只有主人能指派任务"
+        return _mutation_reply(False, "只有主人能指派任务", for_tool=for_tool)
     if not task_id or not assignee.strip():
-        return "用法：/任务 指派 <编号> <qq:账号|person_id|姓名>"
+        return _mutation_reply(False, "用法：/任务 指派 <编号> <qq:账号|person_id|姓名>", for_tool=for_tool)
     store = await _store(ctx)
     task = await store.get(task_id)
     if task is None or not _is_task_visible_in_context(task, msg, None):
-        return f"找不到任务 {task_id}"
+        return _mutation_reply(False, f"找不到任务 {task_id}", for_tool=for_tool)
     pid, name = await _actor(ctx, msg)
     ok, result = await store.assign(task_id, assignee.strip(), pid, name)
-    return result
+    return _mutation_reply(ok, result, for_tool=for_tool)
 
 
 async def _status_command(ctx: PluginContext, msg: ChatMessage, args: str) -> str:
@@ -607,22 +613,24 @@ async def _set_status(
     task_id: str,
     status_text: str,
     note: str = "",
+    *,
+    for_tool: bool = False,
 ) -> str:
     if not task_id:
-        return "请提供任务编号，例如 T-0001"
+        return _mutation_reply(False, "请提供任务编号，例如 T-0001", for_tool=for_tool)
     status = normalize_status(status_text, default="")
     if not status:
-        return f"未知状态：{status_text or '（空）'}；可用：待认领/进行中/阻塞/已完成/已取消"
+        return _mutation_reply(False, f"未知状态：{status_text or '（空）'}；可用：待认领/进行中/阻塞/已完成/已取消", for_tool=for_tool)
     store = await _store(ctx)
     task = await store.get(task_id)
     reader = await _member_read(ctx, msg)
     if task is None or not _is_task_visible_in_context(task, msg, reader):
-        return f"找不到任务 {task_id}"
+        return _mutation_reply(False, f"找不到任务 {task_id}", for_tool=for_tool)
     pid, name = await _actor(ctx, msg)
     ok, result = await store.update_status(
         task_id, status, pid, name, note=note, is_owner=await _owner(ctx, msg)
     )
-    return result
+    return _mutation_reply(ok, result, for_tool=for_tool)
 
 
 async def _detail(ctx: PluginContext, task_id: str, mode: str = "command") -> str:
@@ -812,8 +820,8 @@ async def tool_list(ctx: PluginContext, status: str = "", mine: bool = False, li
 async def tool_claim(ctx: PluginContext, task_id: str) -> str:
     msg = _tool_actor(ctx)
     if msg is None:
-        return "无法确定当前会话"
-    return await _claim(ctx, msg, task_id)
+        return "操作失败：无法确定当前会话"
+    return await _claim(ctx, msg, task_id, for_tool=True)
 
 
 @plugin.tool(
@@ -831,8 +839,8 @@ async def tool_claim(ctx: PluginContext, task_id: str) -> str:
 async def tool_assign(ctx: PluginContext, task_id: str, assignee: str) -> str:
     msg = _tool_actor(ctx)
     if msg is None:
-        return "无法确定当前会话"
-    return await _assign(ctx, msg, normalize_task_id(task_id), assignee)
+        return "操作失败：无法确定当前会话"
+    return await _assign(ctx, msg, normalize_task_id(task_id), assignee, for_tool=True)
 
 
 @plugin.tool(
@@ -847,8 +855,8 @@ async def tool_assign(ctx: PluginContext, task_id: str, assignee: str) -> str:
 async def tool_release(ctx: PluginContext, task_id: str) -> str:
     msg = _tool_actor(ctx)
     if msg is None:
-        return "无法确定当前会话"
-    return await _release(ctx, msg, task_id)
+        return "操作失败：无法确定当前会话"
+    return await _release(ctx, msg, task_id, for_tool=True)
 
 
 @plugin.tool(
@@ -867,9 +875,9 @@ async def tool_release(ctx: PluginContext, task_id: str) -> str:
 async def tool_update_status(ctx: PluginContext, task_id: str, status: str, note: str = "") -> str:
     msg = _tool_actor(ctx)
     if msg is None:
-        return "无法确定当前会话"
+        return "操作失败：无法确定当前会话"
     tid = normalize_task_id(task_id)
-    return await _set_status(ctx, msg, tid, status, note)
+    return await _set_status(ctx, msg, tid, status, note, for_tool=True)
 
 
 @plugin.tool(

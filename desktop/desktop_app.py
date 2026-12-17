@@ -437,8 +437,11 @@ def main() -> int:
             token = read_token()
             server_first = True
 
-        # 显式启动状态机：校验目标中心身份与兼容性；失败进入内置 Recovery UI 而不静默降级
+        # 显式启动状态机：校验目标中心身份与兼容性；非法 URL 直接展示具体诊断，其他失败进入内置 Recovery UI
         ok_hub, code, title, detail = verify_remote_hub(target_url)
+        if not ok_hub and code == "invalid_url":
+            show_startup_error(f"{title}：{detail}")
+            return 1
         initial_recovery = None if ok_hub else {"code": code, "title": title, "detail": detail}
 
         try:

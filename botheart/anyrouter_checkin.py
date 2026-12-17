@@ -1487,7 +1487,16 @@ async def run_http_checkin(
                 headers['Cookie'] = f'session={rotated_session}'
 
         async def _read_resp(resp) -> dict[str, Any]:
-            raw_bytes = await resp.content.read(64 * 1024)
+            buf = bytearray()
+            if hasattr(resp.content, 'iter_chunked'):
+                async for chunk in resp.content.iter_chunked(8192):
+                    remain = (64 * 1024) - len(buf)
+                    if remain <= 0:
+                        break
+                    buf.extend(chunk[:remain])
+            else:
+                buf.extend(await resp.content.read(64 * 1024))
+            raw_bytes = bytes(buf)
             text = raw_bytes.decode('utf-8', errors='replace')
             parsed = None
             try:
@@ -1537,10 +1546,14 @@ async def run_http_checkin(
                         ) as resp:
                             sign_resp = await _read_resp(resp)
                     if sign_resp['status'] == 200 and sign_resp['json'] and sign_resp['json'].get('success') is True:
-                        async with client.get(f'{origin}/api/user/self', headers=headers, allow_redirects=False) as resp:
-                            after_resp = await _read_resp(resp)
-                        if after_resp['status'] == 200 and after_resp['json'] and after_resp['json'].get('success') is True:
-                            user_data = after_resp['json'].get('data') or user_data
+                        try:
+                            async with client.get(f'{origin}/api/user/self', headers=headers, allow_redirects=False) as resp:
+                                after_resp = await _read_resp(resp)
+                            if after_resp['status'] == 200 and after_resp['json'] and after_resp['json'].get('success') is True:
+                                user_data = after_resp['json'].get('data') or user_data
+                        except (aiohttp.ClientError, OSError, TimeoutError):
+                            # 签到已成功时，后续余额刷新失败绝不覆盖签到成功结果
+                            pass
                     status, msg = _evaluate_http_exchange(sign_resp, step='sign_in', user_data=user_data)
                     record = _make_record(
                         date_str=today, status=status, message=msg,

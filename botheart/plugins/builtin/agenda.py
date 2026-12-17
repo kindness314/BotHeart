@@ -120,14 +120,22 @@ def _time_is_explicit(text: str, value: str, message_at: float) -> bool:
     when = datetime.fromisoformat(value).astimezone(tz)
     today = datetime.fromtimestamp(message_at, tz).date()
     day = when.date()
-    relative = {'今天': 0, '明天': 1, '后天': 2, '大后天': 3}
     date_matches = (
         day.isoformat() in text
         or f'{day.month}月{day.day}日' in text
         or f'{day.month}月{day.day}号' in text
         or f'{day.month:02d}-{day.day:02d}' in text
     )
-    date_matches |= any(word in text and today + timedelta(days=days) == day for word, days in relative.items())
+    relative_patterns = (
+        (r'今天', 0),
+        (r'明天', 1),
+        (r'(?<!大)后天', 2),
+        (r'大后天', 3),
+    )
+    date_matches |= any(
+        bool(re.search(pat, text)) and today + timedelta(days=days) == day
+        for pat, days in relative_patterns
+    )
     weekday = re.search(r'(这|本|下)?(?:周|星期)([一二三四五六日天])', text)
     if weekday:
         target = min('一二三四五六日天'.index(weekday[2]), 6)
@@ -254,7 +262,7 @@ async def _change_campus_event(ctx: PluginContext, channel: str, action: str, ev
         day = datetime.fromisoformat(date)
         dated |= any(label in selector for label in (date, date[5:], f'{day.month}月{day.day}日', f'{day.month}月{day.day}号'))
     if (not re.search(intent[action], text) or (event_id not in selector and (not _title_matches_text(event['title'], selector) or not dated))
-            or re.search(r'可能|也许|要不要|如果|别取消|不要取消', text)):
+            or re.search(r'可能|也许|要不要|如果|别取消|不要取消|不用取消|别删|不要删|别改|不要改', text)):
         raise ValueError('请明确给出要改的课程名称和原场次日期，或提供日程编号。')
     changes = None if action == 'restore' else {'cancelled': action == 'cancel'}
     if action == 'update':

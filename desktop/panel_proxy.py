@@ -660,7 +660,17 @@ class PanelProxy:
                     timeout=aiohttp.ClientTimeout(total=8.0),
                 ) as resp:
                     if resp.status == 200:
-                        raw_meta = await resp.content.read(16384)
+                        buf = bytearray()
+                        if hasattr(resp.content, "iter_chunked"):
+                            async for chunk in resp.content.iter_chunked(4096):
+                                buf.extend(chunk)
+                                if len(buf) > 16384:
+                                    return JSONResponse({"ok": False, "detail": "中心元数据超出大小上限"}, status_code=502)
+                        else:
+                            buf.extend(await resp.content.read(16385))
+                            if len(buf) > 16384:
+                                return JSONResponse({"ok": False, "detail": "中心元数据超出大小上限"}, status_code=502)
+                        raw_meta = bytes(buf)
                         try:
                             data = json.loads(raw_meta.decode("utf-8"))
                         except (ValueError, UnicodeDecodeError):
@@ -909,20 +919,33 @@ class PanelProxy:
         drop = _drop_headers(upstream.headers)
         status = upstream.status
         raw: list[tuple[bytes, bytes]] = []
+        raw_pairs = getattr(upstream, "raw_headers", None)
+        if raw_pairs:
+            for raw_name, raw_value in raw_pairs:
+                low = raw_name.decode("latin-1").lower()
+                if low in drop:
+                    continue
+                if low == "set-cookie":
+                    cookie_key = raw_value.split(b"=", 1)[0].strip().lower()
+                    if cookie_key == _DESKTOP_SESSION_COOKIE.lower().encode("ascii"):
+                        continue
+                if low == "content-length" and (status < 200 or status in (204, 304)):
+                    continue
+                if low in ("date", "server"):
+                    continue
+                raw.append((low.encode("ascii"), raw_value))
+            return raw
         for name, value in upstream.headers.items():
             low = name.lower()
             if low in drop:
                 continue
-            # 严禁上游通过 Set-Cookie 覆盖桌面网关本地会话 Cookie（防 Cookie 固定攻击，含 `name = val` 变体）
             if low == "set-cookie" and value.split("=", 1)[0].strip().lower() == _DESKTOP_SESSION_COOKIE.lower():
                 continue
-            # 204/304/1xx 无响应体，长度头不可透传；分组编码由本层重新决定。
             if low == "content-length" and (status < 200 or status in (204, 304)):
                 continue
-            # 避免透传上游 date / server 与代理层 Uvicorn 自动附加的头重复
             if low in ("date", "server"):
                 continue
-            raw.append((low.encode("latin-1"), value.encode("latin-1")))
+            raw.append((low.encode("latin-1"), value.encode("utf-8", errors="surrogateescape")))
         return raw
 
     async def _forward(
@@ -1060,14 +1083,18 @@ class PanelProxy:
                             break
 
                 tasks = [asyncio.create_task(_c2u()), asyncio.create_task(_u2c())]
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in pending:
-                    t.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await t
-                for t in done:
-                    with contextlib.suppress(Exception):
-                        t.result()
+                try:
+                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for t in done:
+                        with contextlib.suppress(Exception):
+                            t.result()
+                finally:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    for t in tasks:
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await t
         except Exception as exc:
             logger.debug("面板代理 WebSocket 结束：%s", type(exc).__name__)
         finally:

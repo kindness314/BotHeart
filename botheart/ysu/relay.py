@@ -62,17 +62,20 @@ def create_app(token: str, execute, *, login=None, credential_file: Path | None 
         if generation and pause_file is not None:
             try:
                 already_paused = pause_file.read_text(encoding='ascii') == generation
-            except FileNotFoundError:
+            except (OSError, UnicodeDecodeError):
                 already_paused = False
         if is_background and already_paused:
             return web.Response(text=CAS_LOGIN_REQUIRED, headers={'Cache-Control': 'no-store'})
         result = await execute(operation)
         if result == CAS_LOGIN_REQUIRED:
-            if generation and pause_file is not None and not already_paused:
-                from botheart.ysu.cas_storage import save_cas_file
-                save_cas_file(pause_file, generation.encode('ascii'))
-            if login is not None and not is_background:
-                await login.on_cas_rejected()
+            current_gen = credential_generation(credential_file) if credential_file is not None else ''
+            # 若查询在途期间已完成重新认证（凭据代次已更新），绝不用旧查询失败覆盖新登录态
+            if not generation or not current_gen or current_gen == generation:
+                if generation and pause_file is not None and not already_paused:
+                    from botheart.ysu.cas_storage import save_cas_file
+                    save_cas_file(pause_file, generation.encode('ascii'))
+                if login is not None and not is_background:
+                    await login.on_cas_rejected()
         return web.Response(text=result, headers={'Cache-Control': 'no-store'})
 
     app = web.Application(client_max_size=_REQUEST_LIMIT + 1)
