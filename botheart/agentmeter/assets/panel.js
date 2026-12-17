@@ -5,7 +5,7 @@
  * - 纯 DOM textContent 渲染（无 innerHTML 拼接）
  */
 (function () {
-  const H = window.BotHeartExt;
+  const H = window.BH || window.BotHeartExt;
   if (!H) return;
   const $ = (id) => document.getElementById(id);
 
@@ -17,6 +17,13 @@
   let alertsEnabled = false;
   let selectedWindow = "today";
   let lastData = null;
+
+  if (typeof H.onResourceChanged === "function") {
+    const offRes = H.onResourceChanged(() => {
+      if (alive() && !document.hidden) refresh({ silent: true });
+    });
+    H.registerCleanup(offRes);
+  }
 
   const WINDOWS = [
     ["today", "今日"],
@@ -80,11 +87,11 @@
   function makeTile(label, value, accent) {
     const tile = document.createElement("div");
     tile.style.cssText =
-      "padding:10px 12px;border-radius:10px;border:1px solid var(--line);" +
+      "padding:10px 12px;border-radius:10px;border:1px solid var(--border);" +
       "background:var(--surface-2,rgba(255,255,255,0.03));display:flex;flex-direction:column;gap:4px;";
-    if (accent === "danger") tile.style.borderColor = "var(--err,#d9534f)";
-    if (accent === "warn") tile.style.borderColor = "var(--warn,#e0a800)";
-    if (accent === "good") tile.style.borderColor = "var(--ok,#2e9e6f)";
+    if (accent === "danger") tile.style.borderColor = "var(--danger,#ff5b5b)";
+    if (accent === "warn") tile.style.borderColor = "var(--warn,#ffb020)";
+    if (accent === "good") tile.style.borderColor = "var(--ok,#4ffaa5)";
     const vEl = document.createElement("div");
     vEl.style.cssText = "font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;";
     vEl.textContent = String(value);
@@ -110,7 +117,7 @@
     if (!data.configured) {
       const p = document.createElement("p");
       p.className = "hint";
-      p.textContent = "尚未配置 AgentMeter 连接（BOTHEART_AGENTMETER_ENDPOINT / TOKEN）。";
+      p.textContent = "尚未配置 AgentMeter 连接，请先在设置中完成本机监控服务配置。";
       box.appendChild(p);
       return;
     }
@@ -205,7 +212,7 @@
         const row = document.createElement("div");
         row.style.cssText =
           "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;" +
-          "border-radius:8px;border:1px solid var(--line);font-size:13px;";
+          "border-radius:8px;border:1px solid var(--border);font-size:13px;";
         const left = document.createElement("strong");
         left.textContent = String(item.tool);
         const mid = document.createElement("span");

@@ -2037,6 +2037,14 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
   .reading-note { grid-template-columns: minmax(0, 1fr); }
 }
 
+.fc-ext-frame {
+  display: block;
+  width: 100%;
+  min-height: 160px;
+  border: 0;
+  background: transparent;
+}
+
 .btn:focus-visible,
 #tabbar .tab:focus-visible,
 .pager .arrow:focus-visible,

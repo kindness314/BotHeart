@@ -110,7 +110,7 @@ async def test_extension_web_console_and_companion_slots(tmp_path, monkeypatch):
                 # Public webhook route accessible without admin token
                 assert tc.post("/api/ext/demo/webhook").json() == {"ok": True, "public": True}
 
-                # Panels & assets (+ path traversal rejected)
+                # Panels & assets (+ path traversal rejected) + sandboxed iframe panel ticket
                 rp = tc.get("/api/extensions/panels", headers=hdr)
                 assert rp.status_code == 200
                 assert rp.json()["panels"][0]["id"] == "demo"
@@ -118,6 +118,30 @@ async def test_extension_web_console_and_companion_slots(tmp_path, monkeypatch):
                 assert ra.status_code == 200
                 assert "demo" in ra.text
                 assert tc.get("/api/extensions/demo/asset/..secret", headers=hdr).status_code == 404
+
+                # Catalog 不下发原始 html/script_url，仅声明 frame=True；/ext-panel 强制票据与 sandbox CSP
+                cat = tc.get("/api/extensions/catalog", headers=hdr)
+                assert cat.status_code == 200
+                demo_entry = [e for e in cat.json()["extensions"] if e["id"] == "demo"][0]
+                assert demo_entry["custom_panel"] == {"frame": True}
+
+                assert tc.post("/api/extensions/demo/panel-ticket").status_code == 401
+                assert tc.get("/ext-panel/demo/").status_code == 401
+                assert tc.get("/ext-panel/demo/?t=1.forged").status_code == 401
+                tk_resp = tc.post("/api/extensions/demo/panel-ticket", headers=hdr)
+                assert tk_resp.status_code == 200
+                tk_data = tk_resp.json()
+                assert tk_data["url"].startswith("/ext-panel/demo/?t=")
+                frame_resp = tc.get(tk_data["url"])
+                assert frame_resp.status_code == 200
+                frame_csp = frame_resp.headers.get("content-security-policy", "")
+                assert "sandbox allow-scripts" in frame_csp
+                assert "connect-src 'none'" in frame_csp
+                assert "/ext-panel/demo/bridge.js?t=" in frame_resp.text
+                assert tc.get(f"/ext-panel/demo/bridge.js?t={tk_data['ticket']}").status_code == 200
+                assert tc.get(f"/ext-panel/demo/asset/panel.js?t={tk_data['ticket']}").status_code == 200
+                # 跨扩展复用票据必须被拒（404 或 401）
+                assert tc.get(f"/ext-panel/other/?t={tk_data['ticket']}").status_code in (401, 404)
 
                 # Console session + cookie auth
                 assert tc.get("/ext-console/demo/").status_code == 401

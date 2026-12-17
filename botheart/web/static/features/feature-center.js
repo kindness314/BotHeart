@@ -44,7 +44,30 @@ let mountSeq = 0;
 const activeCleanups = [];
 let activeDeclarativeHandle = null;
 
+let activeFramePost = null;
+
+function isAllowedExtPath(extId, rawPath) {
+  const p = String(rawPath || "").trim();
+  if (!p || p.includes("://") || p.includes("\\") || p.includes("..")) return false;
+  return p.startsWith(`/api/ext/${extId}/`) || p.startsWith(`/api/extensions/${extId}/`);
+}
+
+function collectThemeVars() {
+  const cs = getComputedStyle(document.documentElement);
+  const keys = [
+    "--bg", "--bg-card", "--bg-input", "--border", "--text", "--fg-hi", "--fg-dim",
+    "--muted", "--theme", "--human", "--ok", "--warn", "--danger", "--sans", "--mono",
+  ];
+  const out = {};
+  for (const k of keys) {
+    const v = cs.getPropertyValue(k).trim();
+    if (v) out[k] = v;
+  }
+  return out;
+}
+
 function runActiveCleanups() {
+  activeFramePost = null;
   if (activeDeclarativeHandle) {
     try { activeDeclarativeHandle.dispose(); } catch (_) {}
     activeDeclarativeHandle = null;
@@ -260,59 +283,140 @@ async function mountActiveExtension() {
   }
 
   if (surface === "custom" && ext.custom_panel) {
-    // 兼容既有的自定义扩展脚本（如 MAA / AgentMeter）：在其处于功能中心当前页时映射 getCurrentTab() === "status"
-    window.BotHeartExt = {
-      api: (...a) => P().api(...a),
-      esc: (v) => P().esc(v),
-      toast: (m, isErr) => P().toast(m, isErr),
-      uiConfirm: (m, opts) => P().uiConfirm(m, opts),
-      reasonOf: (e) => P().reasonOf(e),
-      getToken: () => P().getToken(),
-      getCurrentTab: () => (P().getCurrentTab() === "features" ? "status" : P().getCurrentTab()),
-      isActive: () => P().getCurrentTab() === "features" && activeExtId === ext.id,
-      authGen: () => authGen,
-      openConsole: (id, title) => window.BHExtHost?.openConsole?.(id, title),
-      registerCleanup: (fn) => {
-        if (typeof fn === "function") activeCleanups.push(fn);
-      },
-    };
-
     const wrap = document.createElement("div");
     wrap.className = "card rv seen";
     wrap.dataset.extPanelId = ext.id;
-    wrap.innerHTML = String(ext.custom_panel.html || "");
+    const loading = document.createElement("p");
+    loading.className = "hint";
+    loading.textContent = "正在隔离沙箱中加载扩展面板…";
+    wrap.appendChild(loading);
     stage.appendChild(wrap);
 
-    const scriptUrl = String(ext.custom_panel.script_url || "");
-    if (scriptUrl) {
-      try {
-        const parsedScript = new URL(scriptUrl, window.location.origin);
-        if (parsedScript.origin !== window.location.origin || !parsedScript.pathname.startsWith("/api/extensions/")) {
-          throw new Error("已拦截非同源或越界扩展脚本地址");
-        }
-        const tok = P().getToken();
-        const hdr = tok ? { Authorization: "Bearer " + tok } : {};
-        const resp = await fetch(parsedScript.pathname + parsedScript.search, { headers: hdr, cache: "no-store" });
-        if (!resp.ok || mySeq !== mountSeq || myGen !== authGen) return;
-        const code = await resp.text();
+    try {
+      const ticketRes = await P().api(`/api/extensions/${encodeURIComponent(ext.id)}/panel-ticket`, { method: "POST" });
+      if (mySeq !== mountSeq || myGen !== authGen) return;
+      const frameUrl = String(ticketRes?.url || "");
+      if (!frameUrl.startsWith(`/ext-panel/${encodeURIComponent(ext.id)}/`)) {
+        throw new Error("扩展面板沙箱地址无效");
+      }
+
+      const iframe = document.createElement("iframe");
+      iframe.className = "fc-ext-frame";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.setAttribute("referrerpolicy", "no-referrer");
+      iframe.title = `${ext.title} 扩展面板`;
+      iframe.style.height = "260px";
+
+      let inFlightCalls = 0;
+      const MAX_CONCURRENT = 6;
+      const MAX_BODY_BYTES = 1024 * 1024;
+
+      const postToFrame = (payload) => {
+        try {
+          if (iframe.contentWindow) {
+            iframe.contentWindow.postMessage(Object.assign({ __bhExt: 1 }, payload), "*");
+          }
+        } catch (_) {}
+      };
+      activeFramePost = postToFrame;
+
+      const onMessage = async (event) => {
+        if (event.source !== iframe.contentWindow) return;
         if (mySeq !== mountSeq || myGen !== authGen) return;
-        const blobUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
-        let revoked = false;
-        const revokeBlob = () => {
-          if (revoked) return;
-          revoked = true;
-          URL.revokeObjectURL(blobUrl);
-        };
-        activeCleanups.push(revokeBlob);
-        const s = document.createElement("script");
-        s.src = blobUrl;
-        s.onload = revokeBlob;
-        s.onerror = revokeBlob;
-        stage.appendChild(s);
-      } catch (e) {
-        if (mySeq === mountSeq && myGen === authGen) {
-          P().toast("加载扩展脚本失败：" + P().reasonOf(e), true);
+        const msg = event.data;
+        if (!msg || msg.__bhExt !== 1) return;
+
+        if (msg.method === "ext.ready") {
+          postToFrame({ event: "theme", vars: collectThemeVars() });
+          postToFrame({
+            event: "state",
+            tab: P().getCurrentTab() === "features" ? "status" : P().getCurrentTab(),
+            active: P().getCurrentTab() === "features" && activeExtId === ext.id,
+            authGen,
+          });
+          return;
         }
+        if (msg.method === "ext.resize") {
+          const h = Math.max(120, Math.min(2400, Math.ceil(Number(msg.height) || 260)));
+          iframe.style.height = `${h}px`;
+          return;
+        }
+        if (msg.method === "ext.toast") {
+          P().toast(String(msg.message || ""), Boolean(msg.isError));
+          return;
+        }
+        if (msg.method === "ext.openConsole") {
+          window.BHExtHost?.openConsole?.(ext.id, String(msg.title || ext.title));
+          return;
+        }
+        if (msg.method === "ext.confirm" && typeof msg.id === "number") {
+          try {
+            const ok = await P().uiConfirm(String(msg.message || ""), msg.opts || {});
+            postToFrame({ id: msg.id, ok: true, data: Boolean(ok) });
+          } catch (e) {
+            postToFrame({ id: msg.id, ok: false, error: P().reasonOf(e) });
+          }
+          return;
+        }
+        if (msg.method === "ext.call" && typeof msg.id === "number") {
+          const reqPath = String(msg.path || "");
+          const httpMethod = String(msg.httpMethod || "GET").toUpperCase();
+          if (!isAllowedExtPath(ext.id, reqPath)) {
+            postToFrame({ id: msg.id, ok: false, status: 403, error: "已拦截越界扩展接口路径" });
+            return;
+          }
+          if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(httpMethod)) {
+            postToFrame({ id: msg.id, ok: false, status: 405, error: "不支持的请求方法" });
+            return;
+          }
+          if (msg.body !== undefined) {
+            try {
+              const serialized = JSON.stringify(msg.body);
+              if (serialized && serialized.length > MAX_BODY_BYTES) {
+                postToFrame({ id: msg.id, ok: false, status: 413, error: "请求体超过 1MiB 限制" });
+                return;
+              }
+            } catch (_) {
+              postToFrame({ id: msg.id, ok: false, status: 400, error: "请求体不可序列化" });
+              return;
+            }
+          }
+          if (inFlightCalls >= MAX_CONCURRENT) {
+            postToFrame({ id: msg.id, ok: false, status: 429, error: "扩展并发请求数过多" });
+            return;
+          }
+          inFlightCalls++;
+          try {
+            const opts = { method: httpMethod };
+            if (msg.body !== undefined && httpMethod !== "GET") opts.body = msg.body;
+            const res = await P().api(reqPath, opts);
+            if (mySeq === mountSeq && myGen === authGen) {
+              postToFrame({ id: msg.id, ok: true, data: res });
+            }
+          } catch (e) {
+            if (mySeq === mountSeq && myGen === authGen) {
+              postToFrame({ id: msg.id, ok: false, status: e?.status, error: P().reasonOf(e) });
+            }
+          } finally {
+            inFlightCalls--;
+          }
+        }
+      };
+
+      window.addEventListener("message", onMessage);
+      activeCleanups.push(() => {
+        window.removeEventListener("message", onMessage);
+        postToFrame({ event: "dispose" });
+        iframe.src = "about:blank";
+      });
+
+      wrap.replaceChildren(iframe);
+      iframe.src = frameUrl;
+    } catch (e) {
+      if (mySeq === mountSeq && myGen === authGen) {
+        loading.className = "hint error-state";
+        loading.textContent = "加载扩展面板失败：" + P().reasonOf(e);
+        P().toast("加载扩展面板失败：" + P().reasonOf(e), true);
       }
     }
   }
@@ -366,7 +470,7 @@ function wireFeatureCenter() {
 
   const syncBadge = $("#fcSyncBadge");
   const syncClient = createSyncClient({
-    getToken: () => P().getToken(),
+    fetchStream: (path, init) => P().fetchRaw(path, init),
     onState(st) {
       if (!syncBadge) return;
       const map = {
@@ -383,11 +487,11 @@ function wireFeatureCenter() {
       if (P().getCurrentTab() === "features" && activeExtId && res === `extension:${activeExtId}:state`) {
         if (activeDeclarativeHandle) {
           activeDeclarativeHandle.refresh();
-        } else {
-          // 通知自定义面板立即触发一次轻量刷新（若存在约定刷新按钮）
-          document.dispatchEvent(new CustomEvent("bh:resourcechanged", { detail: ev }));
+        } else if (typeof activeFramePost === "function") {
+          activeFramePost({ event: "resource.changed", detail: ev });
         }
       }
+      document.dispatchEvent(new CustomEvent("bh:resourcechanged", { detail: ev }));
     },
   });
 

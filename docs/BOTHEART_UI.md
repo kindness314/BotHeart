@@ -163,7 +163,7 @@
 
 | 端 | 必测矩阵 | 必检证据（含自动化几何门禁） | 当前已知未覆盖项 |
 |---|---|---|---|
-| **Web / Desktop** | 视口 `480 / 900 / 960 / 1280 / 1800px`；浏览器缩放 `80/100/125%`；OS DPI 独立记录；减少动态；后台标签页 | **1. 几何防碰撞门禁**：非满出血 `.card` 任意可见子元素满足 `left - card.left >= 12px`、`card.right - right >= 12px`、`top - card.top >= 10px`、`card.bottom - bottom >= 10px`；单行工具条/标题栏内同排可见控件垂直中心偏差 `<= 3px`。<br>**2. 静态与安全不变量**：禁止 `.card { padding: 1px }` 伪边距回归；全局 `[hidden] { display: none !important; }`；17 屏 `index.html` / `app.js` / `story.js` / `story-art.js` 单一事实源一致；CSP 允许 `blob:` 且禁止 `unsafe-eval`。<br>**3. 交互与运行态**：17 屏 0 占位符 0 横向溢出；滚轮/划选不劫持；焦点与高对比度可见；后台 `rAF` 暂停；Desktop 离线返回 `/__desktop/recovery`。 | OS 缩放 100%/125% 桌面壳人工目测、NVDA 完整朗读走查 |
+| **Web / Desktop** | 视口 `480 / 900 / 960 / 1280 / 1800px`；浏览器缩放 `80/100/125%`；OS DPI 独立记录；减少动态；后台标签页 | **1. 几何防碰撞门禁**：非满出血 `.card` 任意可见子元素满足 `left - card.left >= 12px`、`card.right - right >= 12px`、`top - card.top >= 10px`、`card.bottom - bottom >= 10px`；单行工具条/标题栏内同排可见控件垂直中心偏差 `<= 3px`。<br>**2. 静态与安全不变量**：禁止 `.card { padding: 1px }` 伪边距回归；全局 `[hidden] { display: none !important; }`；17 屏 `index.html` / `app.js` / `story.js` / `story-art.js` 单一事实源一致；主面板 CSP 禁止 `blob:` 与 `unsafe-eval`，扩展自定义面板运行在 `sandbox allow-scripts` iframe 沙箱中且无法获取管理员令牌。<br>**3. 交互与运行态**：17 屏 0 占位符 0 横向溢出；滚轮/划选不劫持；焦点与高对比度可见；后台 `rAF` 暂停；Desktop 离线返回 `/__desktop/recovery`。 | OS 缩放 100%/125% 桌面壳人工目测、NVDA 完整朗读走查 |
 | **Android Companion** | `minSdk 34 / targetSdk 35`；宽度 `360dp / 412dp / 680dp`；Light + Dark；字号 `1.0x / 1.5x`；IME 展开；断网 | 无双倍键盘留白与弹窗裁切；发送中可浏览与取消；离线快照只读诚实；功能中心声明式卡片与 Hub 协议对齐；解绑后私有目录零残留；防截屏与验证码明文 | TalkBack 完整人工走查、Compose 自动化截图回归套件 |
 
 ---

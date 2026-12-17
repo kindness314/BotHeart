@@ -5371,7 +5371,7 @@ document.addEventListener("bh:desktop-mode", () => {
 
 $("#btnLoginOk").addEventListener("click", () => {
   const t = $("#loginToken").value.trim();
-  const isDesktop = Boolean(window.__BH_DESKTOP_MODE__ || (window.pywebview && window.pywebview.api));
+  const isDesktop = Boolean(window.BHHost && typeof window.BHHost.isDesktopSync === "function" && window.BHHost.isDesktopSync());
   // 桌面端允许未绑定设备在会话内存内手动输入令牌认证，但绝不明文落盘到 localStorage（已绑定设备由 PanelProxy 强制覆盖 Authorization）
   token = t;
   tokenFromStorage = false;
@@ -5440,9 +5440,20 @@ function renderSegments(container, segments, { skipText = false } = {}) {
   });
 }
 
-/* 模块化扩展桥接（供 panel-extensions.js / panel-qq.js 等拆出模块复用基础能力，避免继续膨胀 app.js） */
+function fetchRaw(path, init = {}) {
+  const url = String(path || "");
+  if (!url.startsWith("/api/")) {
+    return Promise.reject(new Error("仅允许访问同源 /api/ 路径"));
+  }
+  const headers = Object.assign({}, init.headers || {});
+  if (token && !headers.Authorization) headers.Authorization = "Bearer " + token;
+  return fetch(url, Object.assign({ credentials: "same-origin" }, init, { headers }));
+}
+
+/* 模块化扩展桥接（供 panel-extensions.js / panel-qq.js 等拆出模块复用基础能力，避免继续膨胀 app.js；严禁暴露原始管理员令牌） */
 window.BHPanel = {
   api,
+  fetchRaw,
   toast,
   esc,
   fmtTime,
@@ -5455,6 +5466,5 @@ window.BHPanel = {
   switchTab,
   renderSegments,
   QQ_FACE_EMOJI,
-  getToken: () => token,
   getCurrentTab: () => currentTab,
 };

@@ -772,10 +772,19 @@ def create_app() -> FastAPI:
             # 强制覆写防上游控制台自发宽泛 frame-ancestors 覆盖点击劫持防护
             resp.headers["Content-Security-Policy"] = "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
             resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+        elif request.url.path.startswith("/ext-panel/"):
+            # 沙箱扩展面板强制保留 sandbox allow-scripts 隔离头，绝不放宽为同源执行
+            resp.headers.setdefault(
+                "Content-Security-Policy",
+                "sandbox allow-scripts; default-src 'self'; script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'none'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'",
+            )
+            resp.headers["X-Frame-Options"] = "SAMEORIGIN"
         else:
             resp.headers.setdefault("Content-Security-Policy",
                 "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; "
-                "script-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
+                "script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
             resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")

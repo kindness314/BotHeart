@@ -769,6 +769,18 @@ class PanelProxy:
             # /ext-console/* 明确不注入全局管理员 Authorization（与主面板认证隔离，只走其受限 bh_ext_console Cookie）
             return await self._forward(request, inject_auth=False)
 
+        @app.get("/ext-panel/{path:path}", include_in_schema=False)
+        async def ext_panel_path(request: Request, path: str) -> Response:
+            # 沙箱 iframe 为不透明源，无法携带桌面 Cookie；凭据由 Hub 短期绑定票据校验，绝不注入管理员 Authorization
+            err = self._check_gateway_security(request, require_session=False)
+            if err is not None:
+                return err
+            if self._recovery_state:
+                return JSONResponse({"detail": "中心未通过身份校验，已阻断转发"}, status_code=503)
+            if not self._is_safe_prefix_path(request, "/ext-panel"):
+                return JSONResponse({"detail": "拒绝非法路径穿越"}, status_code=400)
+            return await self._forward(request, inject_auth=False)
+
         if self.server_first:
             @app.get("/static/{path:path}", include_in_schema=False)
             async def remote_static(request: Request, path: str) -> Response:

@@ -179,10 +179,7 @@
     const btn = $("#btnExtSqliteDownload");
     btn.disabled = true;
     try {
-      const headers = {};
-      const tok = P().getToken();
-      if (tok) headers["Authorization"] = "Bearer " + tok;
-      const resp = await fetch("/api/export/sqlite", { headers });
+      const resp = await P().fetchRaw("/api/export/sqlite");
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);

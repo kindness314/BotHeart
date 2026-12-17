@@ -88,7 +88,12 @@
     return { ok: true };
   }
 
+  function isDesktopSync() {
+    return Boolean(window.__BH_DESKTOP_MODE__ || (window.pywebview && window.pywebview.api));
+  }
+
   window.BHHost = {
+    isDesktopSync,
     getInfo,
     hasCapability,
     openExternal,

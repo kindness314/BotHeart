@@ -7,11 +7,11 @@
 
 /**
  * @param {object} opts
- * @param {() => string} opts.getToken
+ * @param {(path: string, init?: RequestInit) => Promise<Response>} [opts.fetchStream]
  * @param {(ev: {type: string, resource: string, revision: number, updated_at: number, actor?: string}) => void} opts.onEvent
  * @param {(state: "connected" | "reconnecting" | "paused" | "offline") => void} [opts.onState]
  */
-export function createSyncClient({ getToken, onEvent, onState }) {
+export function createSyncClient({ fetchStream, onEvent, onState }) {
   let active = false;
   let controller = null;
   let retryTimer = null;
@@ -63,16 +63,22 @@ export function createSyncClient({ getToken, onEvent, onState }) {
     const ctrl = new AbortController();
     controller = ctrl;
     const headers = { Accept: "text/event-stream" };
-    const tok = typeof getToken === "function" ? String(getToken() || "") : "";
-    if (tok) headers["Authorization"] = "Bearer " + tok;
 
     try {
-      const resp = await fetch("/api/sync/events", {
-        method: "GET",
-        headers,
-        cache: "no-store",
-        signal: ctrl.signal,
-      });
+      const resp = typeof fetchStream === "function"
+        ? await fetchStream("/api/sync/events", {
+            method: "GET",
+            headers,
+            cache: "no-store",
+            signal: ctrl.signal,
+          })
+        : await fetch("/api/sync/events", {
+            method: "GET",
+            headers,
+            cache: "no-store",
+            credentials: "same-origin",
+            signal: ctrl.signal,
+          });
       if (!resp.ok || !resp.body) {
         if (resp.status === 401 || resp.status === 403) {
           setState("offline");

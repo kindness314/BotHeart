@@ -20,15 +20,17 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import html as _html
 import json
 import mimetypes
+import secrets
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 from botheart.config import settings
 from botheart.core.extensions import ExtensionRegistry, extensions as default_extensions
@@ -37,8 +39,78 @@ from botheart.web.body_limits import panel_authorized
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _CONSOLE_COOKIE = "bh_ext_console"
+_PANEL_TICKET_TTL_S = 300
+_PROCESS_PANEL_SECRET = secrets.token_hex(32)
 _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+_EXT_PANEL_CSP = (
+    "sandbox allow-scripts; default-src 'self'; script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'none'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'"
+)
+
+
+def _panel_signing_secret(deps: Any) -> str:
+    return _deps_admin_token(deps) or _PROCESS_PANEL_SECRET
+
+
+def _panel_ticket_value(secret: str, ext_id: str, exp: int) -> str:
+    payload = f"botheart:ext-panel:v1:{ext_id}:{exp}".encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _verify_panel_ticket(offered: str, secret: str, ext_id: str) -> bool:
+    if not secret or not offered or "." not in offered:
+        return False
+    exp_str, sig = offered.split(".", 1)
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    expected = _panel_ticket_value(secret, ext_id, exp).split(".", 1)[1]
+    return bool(sig and hmac.compare_digest(sig, expected))
+
+
+def _render_sandbox_panel_html(ext_id: str, title: str, body_html: str, script_asset: str, ticket: str) -> str:
+    q_ticket = quote(ticket, safe="")
+    q_ext = quote(ext_id, safe="")
+    script_tag = (
+        f'<script src="/ext-panel/{q_ext}/asset/{quote(script_asset, safe="")}?t={q_ticket}" defer></script>'
+        if script_asset
+        else ""
+    )
+    return (
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\">"
+        f"<title>{_html.escape(title)}</title>"
+        "<style>"
+        ":root{--bg:#0c0d0f;--bg-card:#181b1f;--bg-input:rgba(12,14,18,.78);--border:#24272b;"
+        "--text:#d7dade;--fg-hi:#f1f4f6;--fg-dim:#9da2a8;--muted:#8a9097;"
+        "--theme:#18d1ff;--human:#e66a86;--ok:#4ffaa5;--warn:#ffb020;--danger:#ff5b5b;"
+        "--surface-2:rgba(255,255,255,.03);--sans:'Microsoft YaHei UI','PingFang SC',system-ui,sans-serif;"
+        "--mono:'JetBrains Mono',Consolas,ui-monospace,monospace;}"
+        "*{box-sizing:border-box;}html,body{margin:0;padding:0;background:transparent;color:var(--text);"
+        "font:400 14px/1.6 var(--sans);}#extRoot{padding:2px;}"
+        "h3{margin:0 0 10px;font-size:15px;color:var(--fg-hi);}"
+        ".row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}"
+        ".hint{color:var(--muted);font-size:12.5px;}"
+        ".badge{display:inline-flex;align-items:center;padding:2px 8px;border:1px solid var(--border);"
+        "font:500 11.5px var(--mono);color:var(--fg-dim);}"
+        ".btn{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 12px;"
+        "border:1px solid var(--border);background:var(--bg-input);color:var(--text);cursor:pointer;"
+        "font:500 12.5px var(--sans);}.btn:hover{border-color:var(--theme);color:var(--fg-hi);}"
+        ".btn:disabled{opacity:.5;cursor:not-allowed;}"
+        ".btn-primary{background:var(--theme);border-color:var(--theme);color:#0a0b0c;font-weight:700;}"
+        ".btn-sm{min-height:28px;padding:0 10px;font-size:12px;}"
+        "</style>"
+        f'<script src="/ext-panel/{q_ext}/bridge.js?t={q_ticket}"></script>'
+        f"{script_tag}"
+        f"</head><body><div id=\"extRoot\">{body_html}</div></body></html>"
+    )
 
 
 def _deps_admin_token(deps: Any) -> str:
@@ -168,7 +240,7 @@ def register_extension_routes(
             entry["has_console"] = console is not None
             entry["preferred_surface"] = "custom" if panel is not None else ("declarative" if card is not None else "none")
             entry["custom_panel"] = (
-                {"html": panel.html, "script_url": script_url}
+                {"frame": True}
                 if panel is not None
                 else None
             )
@@ -347,6 +419,80 @@ def register_extension_routes(
         data_dir = Path(getattr(deps.settings, "data_dir", settings.data_dir))
         report = await asyncio.to_thread(run_doctor, data_dir=data_dir, pre_export=bool(pre_export))
         return report.to_dict()
+
+    @api.post("/extensions/{ext_id}/panel-ticket", dependencies=[Depends(require_owner)])
+    async def issue_extension_panel_ticket(ext_id: str, response: Response) -> dict[str, Any]:
+        """签发绑定单个扩展的短期沙箱面板票据（仅用于 iframe 加载隔离 HTML/脚本，不含管理员令牌）。"""
+        response.headers.update(_NO_STORE)
+        panel = reg.get_panel(ext_id)
+        if panel is None:
+            raise HTTPException(status_code=404, detail="扩展自定义面板不存在")
+        exp = int(time.time()) + _PANEL_TICKET_TTL_S
+        ticket = _panel_ticket_value(_panel_signing_secret(deps), panel.id, exp)
+        return {
+            "ok": True,
+            "ticket": ticket,
+            "exp": exp,
+            "url": f"/ext-panel/{quote(panel.id, safe='')}/?t={quote(ticket, safe='')}",
+        }
+
+    @router.get("/ext-panel/{ext_id}/", include_in_schema=False)
+    async def serve_extension_panel_frame(ext_id: str, t: str = "") -> Response:
+        panel = reg.get_panel(ext_id)
+        if panel is None:
+            raise HTTPException(status_code=404, detail="扩展自定义面板不存在")
+        if not _verify_panel_ticket(t, _panel_signing_secret(deps), panel.id):
+            raise HTTPException(status_code=401, detail="扩展面板票据无效或已过期")
+        doc = _render_sandbox_panel_html(panel.id, panel.title, panel.html, panel.script_asset, t)
+        return HTMLResponse(
+            content=doc,
+            headers={
+                **_NO_STORE,
+                "Content-Security-Policy": _EXT_PANEL_CSP,
+                "X-Frame-Options": "SAMEORIGIN",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
+    @router.get("/ext-panel/{ext_id}/bridge.js", include_in_schema=False)
+    async def serve_extension_panel_bridge(ext_id: str, t: str = "") -> Response:
+        panel = reg.get_panel(ext_id)
+        if panel is None:
+            raise HTTPException(status_code=404, detail="扩展自定义面板不存在")
+        if not _verify_panel_ticket(t, _panel_signing_secret(deps), panel.id):
+            raise HTTPException(status_code=401, detail="扩展面板票据无效或已过期")
+        bridge_path = _STATIC_DIR / "core" / "ext-bridge.js"
+        if not bridge_path.is_file():
+            raise HTTPException(status_code=404, detail="桥接脚本不存在")
+        return FileResponse(
+            bridge_path,
+            media_type="application/javascript",
+            headers={**_NO_STORE, "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get("/ext-panel/{ext_id}/asset/{filename}", include_in_schema=False)
+    async def serve_extension_panel_asset(ext_id: str, filename: str, t: str = "") -> Response:
+        panel = reg.get_panel(ext_id)
+        if panel is None:
+            raise HTTPException(status_code=404, detail="扩展自定义面板不存在")
+        if not _verify_panel_ticket(t, _panel_signing_secret(deps), panel.id):
+            raise HTTPException(status_code=401, detail="扩展面板票据无效或已过期")
+        asset_path = reg.resolve_asset(panel.id, filename)
+        if asset_path is None:
+            raise HTTPException(status_code=404, detail="扩展资源不存在")
+        suffix = asset_path.suffix.lower()
+        ctype, _ = mimetypes.guess_type(str(asset_path))
+        headers = {**_NO_STORE, "X-Content-Type-Options": "nosniff"}
+        if suffix in {".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml"}:
+            headers["Content-Disposition"] = f'attachment; filename="{asset_path.name}"'
+            headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+            ctype = "application/octet-stream"
+        return FileResponse(
+            asset_path,
+            media_type=ctype or "application/octet-stream",
+            headers=headers,
+        )
 
     @api.get("/extensions/{ext_id}/asset/{filename}", dependencies=[Depends(require_owner)])
     async def get_extension_asset(ext_id: str, filename: str) -> Response:

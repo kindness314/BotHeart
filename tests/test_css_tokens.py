@@ -184,3 +184,17 @@ async def test_gzip_middleware_and_legacy_static_301_redirect(tmp_path, monkeypa
             # 3. 路径穿越必须拒绝
             bad = await client.get("/static/../../config.py", follow_redirects=False)
             assert bad.status_code == 404
+
+
+def test_host_bridge_encapsulation_and_no_raw_token_leak():
+    """A1 + A2 护栏：window.pywebview 仅允许出现在 core/host.js；BHPanel 严禁暴露 getToken；feature-center 严禁使用 blob:。"""
+    for path in sorted(STATIC_DIR.rglob("*.js")):
+        rel = str(path.relative_to(STATIC_DIR)).replace("\\", "/")
+        text = path.read_text(encoding="utf-8")
+        if rel != "core/host.js":
+            assert "window.pywebview" not in text, f"{rel} 违规直接访问 window.pywebview，应改经 BHHost"
+        assert "getToken" not in text, f"{rel} 违规暴露或引用 getToken"
+    fc = (STATIC_DIR / "features" / "feature-center.js").read_text(encoding="utf-8")
+    assert "createObjectURL" not in fc
+    assert 'sandbox", "allow-scripts"' in fc
+

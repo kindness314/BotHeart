@@ -5,7 +5,7 @@
 2. display:flex/inline-flex 覆盖 HTML [hidden] 导致隐藏按钮泄漏显示；
 3. 工具条/标题栏行内按钮、输入框、复选框基线错位；
 4. 17 屏页面清单在 index.html / app.js / story.js / story-art.js / BOTHEART_UI.md 之间漂移；
-5. Hub CSP 阻断功能中心扩展动态脚本（blob:）或放松出 unsafe-eval。
+5. Hub CSP 严格禁止 blob: 与 unsafe-eval，扩展自定义面板在 sandbox allow-scripts iframe 沙箱中隔离运行。
 """
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ def test_seventeen_screens_single_source_of_truth_parity():
 
 
 @pytest.mark.asyncio
-async def test_hub_csp_allows_blob_extension_scripts_without_unsafe_directives(tmp_path, monkeypatch):
+async def test_hub_csp_blocks_blob_and_unsafe_directives(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     monkeypatch.setattr(settings, "admin_token", "ui-invariant-admin-token")
     monkeypatch.setattr(settings, "sandbox_enabled", False)
@@ -99,7 +99,8 @@ async def test_hub_csp_allows_blob_extension_scripts_without_unsafe_directives(t
             resp = await client.get("/")
             assert resp.status_code == 200
             csp = resp.headers.get("content-security-policy", "")
-            assert "script-src 'self' blob:" in csp
+            assert "script-src 'self';" in csp
+            assert "blob:" not in csp
             assert "unsafe-eval" not in csp
             assert "object-src 'none'" in csp
 
