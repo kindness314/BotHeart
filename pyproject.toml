@@ -1,6 +1,6 @@
 [project]
 name = "botheart"
-version = "0.12.0"
+version = "0.12.1"
 description = "BotHeart — 一个有心的 AI 家人：跨平台、有记忆、有人格"
 requires-python = ">=3.11"
 dependencies = [

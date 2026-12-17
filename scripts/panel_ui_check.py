@@ -2274,9 +2274,16 @@ class PageSession:
                 "(() => { const b = document.getElementById('boot'); return !b || b.classList.contains('gone'); })()",
                 timeout=8.0,
             )
-        token = await self.evaluate(f"(() => {{ try {{ return localStorage.getItem({json.dumps(TOKEN_KEY)}); }} catch (err) {{ return null; }} }})()")
-        if token != self.token:
-            raise FixtureError(f"localStorage 令牌未注入（实际 {token!r}），页面后续 API 会 401")
+        # C1：旧 localStorage 令牌会在启动时自动换取 HttpOnly 会话 Cookie 并清除明文
+        remnant = await self.evaluate(f"(() => {{ try {{ return localStorage.getItem({json.dumps(TOKEN_KEY)}); }} catch (err) {{ return null; }} }})()")
+        if remnant is not None:
+            raise FixtureError(f"localStorage 仍残留明文令牌（{remnant!r}），C1 会话迁移未生效")
+        auth_ok = await self.evaluate(
+            "(async () => { const r = await fetch('/api/status', { credentials: 'same-origin' }); return r.status; })()",
+            await_promise=True,
+        )
+        if auth_ok != 200:
+            raise FixtureError(f"HttpOnly 会话 Cookie 未就绪（/api/status 返回 {auth_ok!r}）")
 
     # ---- 求值 ----
 

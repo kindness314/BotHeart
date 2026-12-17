@@ -98,56 +98,56 @@ public final class AssistantOverlayView extends FrameLayout {
             this.dark = dark;
             if (dark) {
                 scrim = Color.argb(136, 6, 8, 12);
-                sheetBg = Color.argb(246, 26, 29, 36); // 对齐 BOTHEART_UI.md #1A1D24
+                sheetBg = withAlpha(CompanionColorTokens.DARK_SURFACE, 246);
                 sheetBorder = Color.argb(42, 255, 255, 255);
-                dockBg = Color.rgb(34, 38, 48);
+                dockBg = CompanionColorTokens.DARK_SURFACE_VARIANT;
                 dockBorder = Color.argb(32, 255, 255, 255);
-                chipBg = Color.rgb(34, 39, 50);
+                chipBg = CompanionColorTokens.DARK_SURFACE_VARIANT;
                 chipBorder = Color.argb(30, 255, 255, 255);
-                accent = Color.rgb(230, 106, 134); // #E66A86
+                accent = CompanionColorTokens.DARK_PRIMARY;
                 accentActive = Color.rgb(214, 62, 96);
-                accentSoft = Color.argb(46, 230, 106, 134);
-                confirmOkText = Color.rgb(62, 11, 26); // #3E0B1A on #E66A86，对比度 > 5.7:1
-                cyan = Color.rgb(106, 168, 230); // #6AA8E6
-                cyanSoft = Color.argb(40, 106, 168, 230);
+                accentSoft = withAlpha(CompanionColorTokens.DARK_PRIMARY, 46);
+                confirmOkText = CompanionColorTokens.DARK_ON_PRIMARY; // 对比度 > 5.7:1
+                cyan = CompanionColorTokens.DARK_SECONDARY_STEEL;
+                cyanSoft = withAlpha(CompanionColorTokens.DARK_SECONDARY_STEEL, 40);
                 okText = Color.rgb(92, 214, 158);
                 okBg = Color.argb(38, 74, 201, 140);
                 warnBg = Color.rgb(48, 28, 34);
-                warnBorder = Color.rgb(230, 106, 134);
+                warnBorder = CompanionColorTokens.DARK_PRIMARY;
                 warnTitle = Color.rgb(255, 178, 194);
-                textPrimary = Color.rgb(242, 240, 236);
+                textPrimary = CompanionColorTokens.DARK_ON_SURFACE;
                 textSecondary = Color.rgb(214, 211, 218);
-                textMuted = Color.rgb(166, 163, 174);
+                textMuted = CompanionColorTokens.DARK_ON_SURFACE_VARIANT;
                 handleColor = Color.argb(72, 255, 255, 255);
                 idleLine = Color.argb(56, 162, 159, 170);
                 iconBtnBg = Color.argb(24, 255, 255, 255);
                 rippleColor = Color.argb(48, 255, 255, 255);
             } else {
                 scrim = Color.argb(92, 24, 20, 24);
-                sheetBg = Color.argb(248, 252, 250, 247); // #FCFAF7
-                sheetBorder = Color.argb(36, 165, 49, 79);
-                dockBg = Color.rgb(243, 236, 232);
-                dockBorder = Color.rgb(230, 219, 214);
-                chipBg = Color.rgb(246, 240, 237);
-                chipBorder = Color.rgb(232, 222, 218);
-                accent = Color.rgb(165, 49, 79); // #A5314F
+                sheetBg = withAlpha(CompanionColorTokens.LIGHT_BACKGROUND, 248);
+                sheetBorder = withAlpha(CompanionColorTokens.LIGHT_PRIMARY, 36);
+                dockBg = CompanionColorTokens.LIGHT_SURFACE_VARIANT;
+                dockBorder = CompanionColorTokens.LIGHT_OUTLINE_VARIANT;
+                chipBg = CompanionColorTokens.LIGHT_SURFACE_VARIANT;
+                chipBorder = CompanionColorTokens.LIGHT_OUTLINE_VARIANT;
+                accent = CompanionColorTokens.LIGHT_PRIMARY;
                 accentActive = Color.rgb(198, 42, 78);
-                accentSoft = Color.argb(34, 165, 49, 79);
-                confirmOkText = Color.WHITE; // #FFFFFF on #A5314F，对比度 ~6.6:1
-                cyan = Color.rgb(31, 110, 122); // #1F6E7A
-                cyanSoft = Color.argb(30, 31, 110, 122);
+                accentSoft = withAlpha(CompanionColorTokens.LIGHT_PRIMARY, 34);
+                confirmOkText = Color.WHITE; // 对比度 ~6.6:1
+                cyan = CompanionColorTokens.LIGHT_CYAN_ACCENT;
+                cyanSoft = withAlpha(CompanionColorTokens.LIGHT_CYAN_ACCENT, 30);
                 okText = Color.rgb(25, 122, 79);
                 okBg = Color.rgb(230, 245, 238);
-                warnBg = Color.rgb(251, 231, 233);
-                warnBorder = Color.rgb(166, 44, 62);
-                warnTitle = Color.rgb(129, 28, 49);
-                textPrimary = Color.rgb(31, 28, 36);
+                warnBg = CompanionColorTokens.LIGHT_ERROR_CONTAINER;
+                warnBorder = CompanionColorTokens.LIGHT_ERROR;
+                warnTitle = CompanionColorTokens.LIGHT_ON_ERROR_CONTAINER;
+                textPrimary = CompanionColorTokens.LIGHT_ON_SURFACE;
                 textSecondary = Color.rgb(66, 60, 72);
-                textMuted = Color.rgb(104, 96, 108);
+                textMuted = CompanionColorTokens.LIGHT_ON_SURFACE_VARIANT;
                 handleColor = Color.argb(68, 96, 86, 94);
                 idleLine = Color.argb(60, 130, 118, 126);
-                iconBtnBg = Color.rgb(242, 235, 231);
-                rippleColor = Color.argb(36, 165, 49, 79);
+                iconBtnBg = CompanionColorTokens.LIGHT_SURFACE_VARIANT;
+                rippleColor = withAlpha(CompanionColorTokens.LIGHT_PRIMARY, 36);
             }
         }
     }
@@ -325,25 +325,25 @@ public final class AssistantOverlayView extends FrameLayout {
         autoContinue = AssistantStatusHelper.isAutoContinueEnabled(appContext);
         autoContinueBtn = makeHeaderIconButton(context, AssistantIcons.Kind.AUTO_LOOP, "连续对话");
         autoContinueBtn.setOnClickListener(v -> toggleAutoContinue());
-        header.addView(autoContinueBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
+        header.addView(autoContinueBtn, lpFixed(dp(48), dp(48), 0, 0, 0, 0));
 
         muteBtn = makeHeaderIconButton(context, AssistantIcons.Kind.SPEAKER_ON, "语音播报");
         muteBtn.setOnClickListener(v -> toggleMute());
-        header.addView(muteBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
+        header.addView(muteBtn, lpFixed(dp(48), dp(48), 0, 0, 0, 0));
 
         var openAppBtn = makeHeaderIconButton(context, AssistantIcons.Kind.OPEN_CHAT, "进入完整对话");
         openAppBtn.setOnClickListener(v -> openFullChat());
-        header.addView(openAppBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
+        header.addView(openAppBtn, lpFixed(dp(48), dp(48), 0, 0, 0, 0));
 
         var closeBtn = makeHeaderIconButton(context, AssistantIcons.Kind.CLOSE, "收起语音助理");
         closeBtn.setOnClickListener(v -> dismissOverlay());
-        header.addView(closeBtn, lpFixed(dp(44), dp(48), dp(2), 0, 0, 0));
+        header.addView(closeBtn, lpFixed(dp(48), dp(48), 0, 0, 0, 0));
 
         // 屏幕上下文胶囊（隐私优先：默认关闭，用户主动点亮才附带）
         screenChip = new TextView(context);
         screenChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        screenChip.setPadding(dp(12), dp(8), dp(12), dp(8));
-        screenChip.setMinHeight(dp(40));
+        screenChip.setPadding(dp(12), dp(10), dp(12), dp(10));
+        screenChip.setMinHeight(dp(48));
         screenChip.setGravity(Gravity.CENTER_VERTICAL);
         screenChip.setSingleLine(true);
         screenChip.setEllipsize(TextUtils.TruncateAt.END);

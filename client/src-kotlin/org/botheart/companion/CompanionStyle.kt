@@ -48,66 +48,110 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/**
+ * Android 伴侣端单一色彩令牌真相源（Compose 页面与语音助理浮层共用，严格对齐 docs/BOTHEART_UI.md §3.1）。
+ */
+object CompanionColorTokens {
+    // Light
+    @JvmField val LIGHT_PRIMARY: Int = 0xFFA5314F.toInt()
+    @JvmField val LIGHT_PRIMARY_CONTAINER: Int = 0xFFF9E5EB.toInt()
+    @JvmField val LIGHT_ON_PRIMARY_CONTAINER: Int = 0xFF79243E.toInt()
+    @JvmField val LIGHT_SECONDARY: Int = 0xFF785963.toInt()
+    @JvmField val LIGHT_TERTIARY_AMBER: Int = 0xFF9A5B13.toInt()
+    @JvmField val LIGHT_TERTIARY_CONTAINER: Int = 0xFFFAEBD6.toInt()
+    @JvmField val LIGHT_ON_TERTIARY_CONTAINER: Int = 0xFF4F2B00.toInt()
+    @JvmField val LIGHT_CYAN_ACCENT: Int = 0xFF1F6E7A.toInt()
+    @JvmField val LIGHT_BACKGROUND: Int = 0xFFFCFAF7.toInt()
+    @JvmField val LIGHT_ON_SURFACE: Int = 0xFF24212A.toInt()
+    @JvmField val LIGHT_SURFACE_VARIANT: Int = 0xFFF4ECE8.toInt()
+    @JvmField val LIGHT_ON_SURFACE_VARIANT: Int = 0xFF655B63.toInt()
+    @JvmField val LIGHT_OUTLINE_VARIANT: Int = 0xFFE9DFDC.toInt()
+    @JvmField val LIGHT_ERROR: Int = 0xFFA62C3E.toInt()
+    @JvmField val LIGHT_ERROR_CONTAINER: Int = 0xFFFBE7E9.toInt()
+    @JvmField val LIGHT_ON_ERROR_CONTAINER: Int = 0xFF811C31.toInt()
+
+    // Dark（对齐 BotHeart 工业暗色基因 + Web --human 玫红双极）
+    @JvmField val DARK_PRIMARY: Int = 0xFFE66A86.toInt()
+    @JvmField val DARK_ON_PRIMARY: Int = 0xFF3E0B1A.toInt()
+    @JvmField val DARK_PRIMARY_CONTAINER: Int = 0xFF591B2E.toInt()
+    @JvmField val DARK_ON_PRIMARY_CONTAINER: Int = 0xFFFFD9E2.toInt()
+    @JvmField val DARK_SECONDARY_STEEL: Int = 0xFF6AA8E6.toInt()
+    @JvmField val DARK_ON_SECONDARY: Int = 0xFF0A2440.toInt()
+    @JvmField val DARK_SECONDARY_CONTAINER: Int = 0xFF1A314A.toInt()
+    @JvmField val DARK_ON_SECONDARY_CONTAINER: Int = 0xFFD4E8FF.toInt()
+    @JvmField val DARK_TERTIARY_AMBER: Int = 0xFFE0A458.toInt()
+    @JvmField val DARK_ON_TERTIARY: Int = 0xFF3B2200.toInt()
+    @JvmField val DARK_TERTIARY_CONTAINER: Int = 0xFF4D3212.toInt()
+    @JvmField val DARK_ON_TERTIARY_CONTAINER: Int = 0xFFFFE1BD.toInt()
+    @JvmField val DARK_BACKGROUND: Int = 0xFF121418.toInt()
+    @JvmField val DARK_SURFACE: Int = 0xFF1A1D24.toInt()
+    @JvmField val DARK_ON_SURFACE: Int = 0xFFECEAE6.toInt()
+    @JvmField val DARK_SURFACE_VARIANT: Int = 0xFF222630.toInt()
+    @JvmField val DARK_ON_SURFACE_VARIANT: Int = 0xFFA7A3AC.toInt()
+    @JvmField val DARK_OUTLINE_VARIANT: Int = 0xFF2A2F3A.toInt()
+    @JvmField val DARK_ERROR: Int = 0xFFF27474.toInt()
+}
+
 private val LightCompanionColors = lightColorScheme(
-    primary = Color(0xFFA5314F),
+    primary = Color(CompanionColorTokens.LIGHT_PRIMARY),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFF9E5EB),
-    onPrimaryContainer = Color(0xFF79243E),
-    secondary = Color(0xFF785963),
+    primaryContainer = Color(CompanionColorTokens.LIGHT_PRIMARY_CONTAINER),
+    onPrimaryContainer = Color(CompanionColorTokens.LIGHT_ON_PRIMARY_CONTAINER),
+    secondary = Color(CompanionColorTokens.LIGHT_SECONDARY),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFF4E9EC),
     onSecondaryContainer = Color(0xFF503841),
-    tertiary = Color(0xFF1F6E7A),
+    tertiary = Color(CompanionColorTokens.LIGHT_TERTIARY_AMBER),
     onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFDCEDF0),
-    onTertiaryContainer = Color(0xFF134850),
-    background = Color(0xFFFCFAF7),
-    onBackground = Color(0xFF24212A),
+    tertiaryContainer = Color(CompanionColorTokens.LIGHT_TERTIARY_CONTAINER),
+    onTertiaryContainer = Color(CompanionColorTokens.LIGHT_ON_TERTIARY_CONTAINER),
+    background = Color(CompanionColorTokens.LIGHT_BACKGROUND),
+    onBackground = Color(CompanionColorTokens.LIGHT_ON_SURFACE),
     surface = Color.White,
-    onSurface = Color(0xFF24212A),
-    surfaceVariant = Color(0xFFF4ECE8),
-    onSurfaceVariant = Color(0xFF655B63),
+    onSurface = Color(CompanionColorTokens.LIGHT_ON_SURFACE),
+    surfaceVariant = Color(CompanionColorTokens.LIGHT_SURFACE_VARIANT),
+    onSurfaceVariant = Color(CompanionColorTokens.LIGHT_ON_SURFACE_VARIANT),
     surfaceContainerLowest = Color.White,
     surfaceContainerLow = Color(0xFFFBF6F3),
     surfaceContainer = Color(0xFFF5EEEA),
     surfaceContainerHigh = Color(0xFFF0E6E2),
     surfaceContainerHighest = Color(0xFFEBDFDC),
     outline = Color(0xFF83737A),
-    outlineVariant = Color(0xFFE9DFDC),
-    error = Color(0xFFA62C3E),
+    outlineVariant = Color(CompanionColorTokens.LIGHT_OUTLINE_VARIANT),
+    error = Color(CompanionColorTokens.LIGHT_ERROR),
     onError = Color.White,
-    errorContainer = Color(0xFFFBE7E9),
-    onErrorContainer = Color(0xFF811C31),
+    errorContainer = Color(CompanionColorTokens.LIGHT_ERROR_CONTAINER),
+    onErrorContainer = Color(CompanionColorTokens.LIGHT_ON_ERROR_CONTAINER),
     scrim = Color(0xFF2D2027),
 )
 
 private val DarkCompanionColors = darkColorScheme(
-    primary = Color(0xFFE06C88),
-    onPrimary = Color(0xFF3E0B1A),
-    primaryContainer = Color(0xFF591B2E),
-    onPrimaryContainer = Color(0xFFFFD9E2),
-    secondary = Color(0xFFCBB4BC),
-    onSecondary = Color(0xFF36252B),
-    secondaryContainer = Color(0xFF2B2429),
-    onSecondaryContainer = Color(0xFFEEDBE1),
-    tertiary = Color(0xFF5AC4D4),
-    onTertiary = Color(0xFF0A3238),
-    tertiaryContainer = Color(0xFF164750),
-    onTertiaryContainer = Color(0xFFC7EFF5),
-    background = Color(0xFF121418),
-    onBackground = Color(0xFFECEAE6),
-    surface = Color(0xFF191C22),
-    onSurface = Color(0xFFECEAE6),
-    surfaceVariant = Color(0xFF232730),
-    onSurfaceVariant = Color(0xFFA7A3AC),
+    primary = Color(CompanionColorTokens.DARK_PRIMARY),
+    onPrimary = Color(CompanionColorTokens.DARK_ON_PRIMARY),
+    primaryContainer = Color(CompanionColorTokens.DARK_PRIMARY_CONTAINER),
+    onPrimaryContainer = Color(CompanionColorTokens.DARK_ON_PRIMARY_CONTAINER),
+    secondary = Color(CompanionColorTokens.DARK_SECONDARY_STEEL),
+    onSecondary = Color(CompanionColorTokens.DARK_ON_SECONDARY),
+    secondaryContainer = Color(CompanionColorTokens.DARK_SECONDARY_CONTAINER),
+    onSecondaryContainer = Color(CompanionColorTokens.DARK_ON_SECONDARY_CONTAINER),
+    tertiary = Color(CompanionColorTokens.DARK_TERTIARY_AMBER),
+    onTertiary = Color(CompanionColorTokens.DARK_ON_TERTIARY),
+    tertiaryContainer = Color(CompanionColorTokens.DARK_TERTIARY_CONTAINER),
+    onTertiaryContainer = Color(CompanionColorTokens.DARK_ON_TERTIARY_CONTAINER),
+    background = Color(CompanionColorTokens.DARK_BACKGROUND),
+    onBackground = Color(CompanionColorTokens.DARK_ON_SURFACE),
+    surface = Color(CompanionColorTokens.DARK_SURFACE),
+    onSurface = Color(CompanionColorTokens.DARK_ON_SURFACE),
+    surfaceVariant = Color(CompanionColorTokens.DARK_SURFACE_VARIANT),
+    onSurfaceVariant = Color(CompanionColorTokens.DARK_ON_SURFACE_VARIANT),
     surfaceContainerLowest = Color(0xFF0F1115),
     surfaceContainerLow = Color(0xFF171A20),
     surfaceContainer = Color(0xFF1D2028),
     surfaceContainerHigh = Color(0xFF252932),
     surfaceContainerHighest = Color(0xFF2E333E),
     outline = Color(0xFF6B6E78),
-    outlineVariant = Color(0xFF2F3440),
-    error = Color(0xFFFF7A85),
+    outlineVariant = Color(CompanionColorTokens.DARK_OUTLINE_VARIANT),
+    error = Color(CompanionColorTokens.DARK_ERROR),
     onError = Color(0xFF4F0914),
     errorContainer = Color(0xFF5C1722),
     onErrorContainer = Color(0xFFFFD9DD),
