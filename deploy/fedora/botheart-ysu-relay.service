@@ -1,0 +1,21 @@
+[Unit]
+Description=BotHeart YSU Campus Read-Only Query & CAS Reauth Relay (127.0.0.1:18892)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/lib/botheart-ysu
+EnvironmentFile=%h/.config/botheart-ysu/relay.env
+ExecStart=%h/.local/lib/botheart-ysu/.venv/bin/python -m botheart.ysu.relay
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/.local/lib/botheart-ysu
+BindPaths=%h/.config/botheart-ysu
+UMask=0077
+
+[Install]
+WantedBy=default.target

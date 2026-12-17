@@ -1,7 +1,7 @@
 """Synchronous, bounded task board PNG rendering (call via asyncio.to_thread)."""
 from __future__ import annotations
 
-from functools import lru_cache
+from collections import OrderedDict
 import re
 import threading
 from io import BytesIO
@@ -27,14 +27,44 @@ _ACCENT = "#2463a5"
 _SECTION_COLORS = ("#2463a5", "#28776a", "#7855a1", "#98651d", "#a14f65", "#526b83")
 
 
-@lru_cache(maxsize=16)
-def _load_font_cached(resolved_path: str, mtime_ns: int, file_size: int, size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(resolved_path, size)
+_THREAD_LOCAL = threading.local()
+_MAX_FONT_CACHE = 16
+_MAX_ADVANCE_CACHE = 4096
+FontKey = tuple[str, int, int, int]
 
 
-@lru_cache(maxsize=4096)
-def _char_advance(font: ImageFont.FreeTypeFont, char: str) -> float:
-    return float(font.getlength(char))
+def _load_font_for_thread(font_key: FontKey) -> ImageFont.FreeTypeFont:
+    """Per-thread FreeTypeFont cache so concurrent workers never share an FT_Face."""
+    cache: OrderedDict[FontKey, ImageFont.FreeTypeFont] | None = getattr(_THREAD_LOCAL, "fonts", None)
+    if cache is None:
+        cache = OrderedDict()
+        _THREAD_LOCAL.fonts = cache
+    font = cache.get(font_key)
+    if font is not None:
+        cache.move_to_end(font_key)
+        return font
+    font = ImageFont.truetype(font_key[0], font_key[3])
+    cache[font_key] = font
+    if len(cache) > _MAX_FONT_CACHE:
+        cache.popitem(last=False)
+    return font
+
+
+def _char_advance(font: ImageFont.FreeTypeFont, font_key: FontKey, char: str) -> float:
+    cache: OrderedDict[tuple[FontKey, str], float] | None = getattr(_THREAD_LOCAL, "advances", None)
+    if cache is None:
+        cache = OrderedDict()
+        _THREAD_LOCAL.advances = cache
+    key = (font_key, char)
+    val = cache.get(key)
+    if val is not None:
+        cache.move_to_end(key)
+        return val
+    val = float(font.getlength(char))
+    cache[key] = val
+    if len(cache) > _MAX_ADVANCE_CACHE:
+        cache.popitem(last=False)
+    return val
 
 
 def _section_order(value: str) -> list[tuple[int, int | str]]:
@@ -64,7 +94,13 @@ def _task_sections(tasks: list[dict], project: str) -> dict[str, dict[str, list[
     return sections
 
 
-def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> Iterator[str]:
+def _wrap(
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    width: int,
+    *,
+    font_key: FontKey | None = None,
+) -> Iterator[str]:
     """O(L) cached-advance glyph wrapping, retaining characters and explicit lines."""
     line = ""
     line_width = 0.0
@@ -74,14 +110,23 @@ def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> Iterator[str]:
             line = ""
             line_width = 0.0
             continue
-        adv = _char_advance(font, char)
+        adv = _char_advance(font, font_key, char) if font_key is not None else float(font.getlength(char))
         if line and (len(line) >= 256 or line_width + adv > width):
             # 仅在接近换行边界时对整行做一次精确度量，兼顾 kerning 精度与 O(L) 性能
-            if len(line) >= 256 or font.getlength(line + char) > width:
+            if len(line) >= 256:
                 yield line
                 line = char
                 line_width = adv
                 continue
+            measured = float(font.getlength(line + char))
+            if measured > width:
+                yield line
+                line = char
+                line_width = adv
+                continue
+            line += char
+            line_width = measured
+            continue
         line += char
         line_width += adv
     yield line
@@ -126,9 +171,13 @@ def _render_task_group_locked(
     try:
         st = path.stat()
         resolved = str(path.resolve())
-        heading_font = _load_font_cached(resolved, st.st_mtime_ns, st.st_size, 38)
-        body_font = _load_font_cached(resolved, st.st_mtime_ns, st.st_size, 28)
-        meta_font = _load_font_cached(resolved, st.st_mtime_ns, st.st_size, 23)
+        heading_key: FontKey = (resolved, st.st_mtime_ns, st.st_size, 38)
+        body_key: FontKey = (resolved, st.st_mtime_ns, st.st_size, 28)
+        meta_key: FontKey = (resolved, st.st_mtime_ns, st.st_size, 23)
+        heading_font = _load_font_for_thread(heading_key)
+        body_font = _load_font_for_thread(body_key)
+        meta_font = _load_font_for_thread(meta_key)
+        font_keys = {id(heading_font): heading_key, id(body_font): body_key, id(meta_font): meta_key}
     except OSError as exc:
         raise OSError(
             f"无法加载任务板中文字体：{path}；请检查 BOTHEART_TASK_BOARD_FONT"
@@ -144,7 +193,7 @@ def _render_task_group_locked(
         nonlocal y
         ascent, descent = font.getmetrics()
         line_height = ascent + descent + 9
-        for line in _wrap(text, font, _WIDTH - 2 * (_MARGIN + inset)):
+        for line in _wrap(text, font, _WIDTH - 2 * (_MARGIN + inset), font_key=font_keys.get(id(font))):
             text_runs.append((_MARGIN + inset, y, line, font, color))
             y += line_height
             if y + _MARGIN > MAX_HEIGHT:

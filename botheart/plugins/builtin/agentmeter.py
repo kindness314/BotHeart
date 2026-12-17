@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import time
 from pathlib import Path
 from typing import Any
@@ -491,7 +492,10 @@ async def _bg_channel_allowed(ctx: PluginContext, db: Any, ch: ChatChannel) -> b
     perm = getattr(ctx, "send_permission", None)
     if callable(perm):
         try:
-            if not await perm(ch):
+            allowed = perm(ch)
+            if inspect.isawaitable(allowed):
+                allowed = await allowed
+            if not allowed:
                 return False
         except Exception:
             return False

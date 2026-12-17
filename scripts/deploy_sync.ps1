@@ -7,9 +7,10 @@
       BOTHEART_DEPLOY_CLOUD_HOST    e.g. root@<cloud-tailscale-ip>
       BOTHEART_DEPLOY_CLOUD_DIR     e.g. /home/botheart/botheart
       BOTHEART_DEPLOY_CONTAINER     default: botheart
-      BOTHEART_DEPLOY_FEDORA_HOST   e.g. user@<fedora-tailscale-ip>
-      BOTHEART_DEPLOY_FEDORA_KEY    e.g. C:\Users\<user>\.ssh\botheart_fedora
-      BOTHEART_DEPLOY_FEDORA_DIR    e.g. /home/<user>/.local/lib/botheart-automation
+      BOTHEART_DEPLOY_FEDORA_HOST    e.g. user@<fedora-tailscale-ip>
+      BOTHEART_DEPLOY_FEDORA_KEY     e.g. C:\Users\<user>\.ssh\botheart_fedora
+      BOTHEART_DEPLOY_FEDORA_DIR     e.g. /home/<user>/.local/lib/botheart-automation
+      BOTHEART_DEPLOY_FEDORA_YSU_DIR e.g. /home/<user>/.local/lib/botheart-ysu
 #>
 [CmdletBinding()]
 param(
@@ -19,7 +20,9 @@ param(
     [string]$FedoraHost = $env:BOTHEART_DEPLOY_FEDORA_HOST,
     [string]$FedoraKey = $env:BOTHEART_DEPLOY_FEDORA_KEY,
     [string]$FedoraDir = $env:BOTHEART_DEPLOY_FEDORA_DIR,
+    [string]$FedoraYsuDir = $env:BOTHEART_DEPLOY_FEDORA_YSU_DIR,
     [string]$SinceRef = "HEAD~1",
+    [switch]$RebuildImage,
     [switch]$VerifyOnly
 )
 
@@ -62,17 +65,27 @@ try {
     if ($CloudDir -and $CloudDir -notmatch '^/[A-Za-z0-9_./-]+$') { throw "Invalid CloudDir: $CloudDir" }
     if ($FedoraHost -and $FedoraHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._:@-]*$') { throw "Invalid FedoraHost: $FedoraHost" }
     if ($FedoraDir -and $FedoraDir -notmatch '^/[A-Za-z0-9_./-]+$') { throw "Invalid FedoraDir: $FedoraDir" }
+    if ($FedoraYsuDir -and $FedoraYsuDir -notmatch '^/[A-Za-z0-9_./-]+$') { throw "Invalid FedoraYsuDir: $FedoraYsuDir" }
     if ($FedoraKey -and ($FedoraKey -match '^-' -or -not (Test-Path -LiteralPath $FedoraKey -PathType Leaf))) {
         throw "Invalid FedoraKey path: $FedoraKey"
     }
 
-    $changed = @(git -c core.quotepath=false diff --name-only --diff-filter=AM $SinceRef HEAD -- botheart/ | Where-Object { $_ })
-    if ($changed.Count -eq 0) {
-        Write-Host "No changed botheart/ files since $SinceRef."
+    $changed = @(git -c core.quotepath=false diff --no-renames --name-only --diff-filter=AM $SinceRef HEAD -- botheart/ | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) { throw "git diff (AM) failed for ref '$SinceRef'" }
+    $deleted = @(git -c core.quotepath=false diff --no-renames --name-only --diff-filter=D $SinceRef HEAD -- botheart/ | Where-Object { $_ })
+    if ($LASTEXITCODE -ne 0) { throw "git diff (D) failed for ref '$SinceRef'" }
+    if ($changed.Count -eq 0 -and $deleted.Count -eq 0) {
+        Write-Host "No changed or deleted botheart/ files since $SinceRef."
         return
     }
-    Write-Host "Files to sync/verify ($($changed.Count)):"
-    $changed | ForEach-Object { Write-Host "  - $_" }
+    if ($changed.Count -gt 0) {
+        Write-Host "Files to sync/verify ($($changed.Count)):"
+        $changed | ForEach-Object { Write-Host "  + $_" }
+    }
+    if ($deleted.Count -gt 0) {
+        Write-Host "Files to remove ($($deleted.Count)):"
+        $deleted | ForEach-Object { Write-Host "  - $_" }
+    }
     $localHashes = Get-LocalHashes $changed
 
     if ($CloudHost) {
@@ -82,71 +95,144 @@ try {
         $tarPath = Join-Path $env:TEMP ("bh-cloud-" + [guid]::NewGuid().ToString("N") + ".tar")
         try {
             if (-not $VerifyOnly) {
-                & tar -cf $tarPath -- @changed
-                if ($LASTEXITCODE -ne 0) { throw "tar create failed" }
-                $remoteTar = "/tmp/bh-sync-" + [guid]::NewGuid().ToString("N") + ".tar"
-                $qRemoteTar = Quote-Sh $remoteTar
-                scp -q -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $tarPath "${CloudHost}:${remoteTar}"
-                if ($LASTEXITCODE -ne 0) { throw "scp cloud tar failed" }
-                $remoteCmd = "set -e; trap 'rm -f $remoteTar' EXIT; tar -xf $qRemoteTar -C $qCloudDir; docker exec -i $qContainer tar -xf - -C /app < $qRemoteTar; docker restart $qContainer >/dev/null"
+                $cloudSteps = @("set -e")
+                if ($changed.Count -gt 0) {
+                    & tar -cf $tarPath -- @changed
+                    if ($LASTEXITCODE -ne 0) { throw "tar create failed" }
+                    $remoteTar = "/tmp/bh-sync-" + [guid]::NewGuid().ToString("N") + ".tar"
+                    $qRemoteTar = Quote-Sh $remoteTar
+                    scp -q -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $tarPath "${CloudHost}:${remoteTar}"
+                    if ($LASTEXITCODE -ne 0) { throw "scp cloud tar failed" }
+                    $cloudSteps += "trap 'rm -f $remoteTar' EXIT"
+                    $cloudSteps += "tar -xf $qRemoteTar -C $qCloudDir"
+                    if (-not $RebuildImage) {
+                        $cloudSteps += "docker exec -i $qContainer tar -xf - -C /app < $qRemoteTar"
+                    }
+                }
+                if ($deleted.Count -gt 0) {
+                    $delHost = ($deleted | ForEach-Object { Quote-Sh "$cleanCloudDir/$_" }) -join " "
+                    $cloudSteps += "rm -f -- $delHost"
+                    if (-not $RebuildImage) {
+                        $delCtr = ($deleted | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
+                        $cloudSteps += "docker exec $qContainer rm -f -- $delCtr"
+                    }
+                }
+                if ($RebuildImage) {
+                    $cloudSteps += "cd $qCloudDir/docker && docker compose up -d --build $qContainer"
+                } else {
+                    $cloudSteps += "docker restart $qContainer >/dev/null"
+                }
+                $remoteCmd = $cloudSteps -join "; "
                 ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost $remoteCmd
                 if ($LASTEXITCODE -ne 0) { throw "cloud unpack/restart failed" }
-            }
-            $remotePaths = ($changed | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
-            $remoteLines = @(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sha256sum $remotePaths")
-            if ($LASTEXITCODE -ne 0) { throw "cloud sha256sum failed" }
-            $remoteMap = Parse-RemoteHashes $remoteLines "/app/"
-            $mismatches = 0
-            foreach ($f in $changed) {
-                if ($remoteMap[$f] -ne $localHashes[$f]) {
-                    Write-Warning "CLOUD MISMATCH: $f (local=$($localHashes[$f]) remote=$($remoteMap[$f]))"
-                    $mismatches++
+                if (-not $RebuildImage) {
+                    Write-Host "Note: Hot-synced to container writable layer; run with -RebuildImage before recreating container."
                 }
             }
-            if ($mismatches -gt 0) { throw "Cloud SHA-256 verification failed ($mismatches mismatches)" }
-            Write-Host "Cloud SHA-256 OK ($($changed.Count)/$($changed.Count))."
+            if ($changed.Count -gt 0) {
+                $remotePaths = ($changed | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
+                $remoteLines = @(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sha256sum $remotePaths")
+                if ($LASTEXITCODE -ne 0) { throw "cloud sha256sum failed" }
+                $remoteMap = Parse-RemoteHashes $remoteLines "/app/"
+                $mismatches = 0
+                foreach ($f in $changed) {
+                    if ($remoteMap[$f] -ne $localHashes[$f]) {
+                        Write-Warning "CLOUD MISMATCH: $f (local=$($localHashes[$f]) remote=$($remoteMap[$f]))"
+                        $mismatches++
+                    }
+                }
+                if ($mismatches -gt 0) { throw "Cloud SHA-256 verification failed ($mismatches mismatches)" }
+                Write-Host "Cloud SHA-256 OK ($($changed.Count)/$($changed.Count))."
+            }
+            if ($deleted.Count -gt 0) {
+                $delCheck = ($deleted | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
+                ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sh -c 'for p in $delCheck; do [ ! -e \"\$p\" ] || exit 1; done'"
+                if ($LASTEXITCODE -ne 0) { throw "Cloud deletion verification failed" }
+                Write-Host "Cloud deletion OK ($($deleted.Count) removed)."
+            }
         } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $tarPath
         }
     }
 
-    if ($FedoraHost -and $FedoraDir) {
-        $cleanFedoraDir = $FedoraDir.TrimEnd("/")
-        $qFedoraDir = Quote-Sh $cleanFedoraDir
-        $fedoraFiles = @($changed | Where-Object { $_ -match "^botheart/(douyin_|anyrouter_)" })
-        if ($fedoraFiles.Count -gt 0) {
-            $sshOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes")
-            if ($FedoraKey) { $sshOpts += @("-i", $FedoraKey) }
-            $ftPath = Join-Path $env:TEMP ("bh-fedora-" + [guid]::NewGuid().ToString("N") + ".tar")
-            try {
-                if (-not $VerifyOnly) {
-                    & tar -cf $ftPath -- @fedoraFiles
-                    if ($LASTEXITCODE -ne 0) { throw "fedora tar create failed" }
-                    $fRemoteTar = "/tmp/bh-fedora-sync-" + [guid]::NewGuid().ToString("N") + ".tar"
+    function Sync-FedoraGroup(
+        [string]$Label,
+        [string]$TargetDir,
+        [string[]]$AddFiles,
+        [string[]]$DelFiles,
+        [string[]]$Services
+    ) {
+        if ($AddFiles.Count -eq 0 -and $DelFiles.Count -eq 0) { return }
+        if (-not $TargetDir) {
+            throw "Fedora $Label files changed but target directory is not configured."
+        }
+        $cleanTarget = $TargetDir.TrimEnd("/")
+        $qTarget = Quote-Sh $cleanTarget
+        $sshOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes")
+        if ($FedoraKey) { $sshOpts += @("-i", $FedoraKey) }
+        $ftPath = Join-Path $env:TEMP ("bh-fedora-" + $Label + "-" + [guid]::NewGuid().ToString("N") + ".tar")
+        try {
+            if (-not $VerifyOnly) {
+                $qServices = ($Services | ForEach-Object { Quote-Sh $_ }) -join " "
+                $remoteParts = @('set -e; dest_dir="$1"')
+                $posArgs = @($qTarget)
+                if ($AddFiles.Count -gt 0) {
+                    & tar -cf $ftPath -- @AddFiles
+                    if ($LASTEXITCODE -ne 0) { throw "fedora $Label tar create failed" }
+                    $fRemoteTar = "/tmp/bh-fedora-$Label-" + [guid]::NewGuid().ToString("N") + ".tar"
                     $qFRemoteTar = Quote-Sh $fRemoteTar
                     scp -q @sshOpts -- $ftPath "${FedoraHost}:${fRemoteTar}"
-                    if ($LASTEXITCODE -ne 0) { throw "scp fedora tar failed" }
-                    # 通过位置参数传入远端路径，彻底避免单引号嵌套与 fish login shell 语法差异
-                    $fedoraScript = 'set -e; tar_path="$1"; dest_dir="$2"; cleanup() { rm -f "$tar_path"; }; trap cleanup EXIT; tar -xf "$tar_path" -C "$dest_dir"; systemctl --user restart botheart-douyin-relay.service botheart-anyrouter-relay.service; systemctl --user is-active botheart-douyin-relay.service botheart-anyrouter-relay.service'
-                    ssh @sshOpts -- $FedoraHost "sh -c $(Quote-Sh $fedoraScript) _ $qFRemoteTar $qFedoraDir"
-                    if ($LASTEXITCODE -ne 0) { throw "fedora unpack/restart failed" }
+                    if ($LASTEXITCODE -ne 0) { throw "scp fedora $Label tar failed" }
+                    $remoteParts += 'tar_path="$2"; cleanup() { rm -f "$tar_path"; }; trap cleanup EXIT; tar -xf "$tar_path" -C "$dest_dir"'
+                    $posArgs += $qFRemoteTar
                 }
-                $fRemotePaths = ($fedoraFiles | ForEach-Object { Quote-Sh "$cleanFedoraDir/$_" }) -join " "
+                if ($DelFiles.Count -gt 0) {
+                    $delList = ($DelFiles | ForEach-Object { Quote-Sh "$cleanTarget/$_" }) -join " "
+                    $remoteParts += "rm -f -- $delList"
+                }
+                $remoteParts += "systemctl --user restart $qServices"
+                $remoteParts += "systemctl --user is-active $qServices"
+                $fedoraScript = $remoteParts -join "; "
+                $argStr = $posArgs -join " "
+                ssh @sshOpts -- $FedoraHost "sh -c $(Quote-Sh $fedoraScript) _ $argStr"
+                if ($LASTEXITCODE -ne 0) { throw "fedora $Label unpack/restart failed" }
+            }
+            if ($AddFiles.Count -gt 0) {
+                $fRemotePaths = ($AddFiles | ForEach-Object { Quote-Sh "$cleanTarget/$_" }) -join " "
                 $fLines = @(ssh @sshOpts -- $FedoraHost "sha256sum $fRemotePaths")
-                if ($LASTEXITCODE -ne 0) { throw "fedora sha256sum failed" }
-                $fMap = Parse-RemoteHashes $fLines "$cleanFedoraDir/"
+                if ($LASTEXITCODE -ne 0) { throw "fedora $Label sha256sum failed" }
+                $fMap = Parse-RemoteHashes $fLines "$cleanTarget/"
                 $fm = 0
-                foreach ($f in $fedoraFiles) {
+                foreach ($f in $AddFiles) {
                     if ($fMap[$f] -ne $localHashes[$f]) {
-                        Write-Warning "FEDORA MISMATCH: $f (local=$($localHashes[$f]) remote=$($fMap[$f]))"
+                        Write-Warning "FEDORA $Label MISMATCH: $f (local=$($localHashes[$f]) remote=$($fMap[$f]))"
                         $fm++
                     }
                 }
-                if ($fm -gt 0) { throw "Fedora SHA-256 verification failed ($fm mismatches)" }
-                Write-Host "Fedora SHA-256 OK ($($fedoraFiles.Count)/$($fedoraFiles.Count))."
-            } finally {
-                Remove-Item -Force -ErrorAction SilentlyContinue $ftPath
+                if ($fm -gt 0) { throw "Fedora $Label SHA-256 verification failed ($fm mismatches)" }
+                Write-Host "Fedora $Label SHA-256 OK ($($AddFiles.Count)/$($AddFiles.Count))."
             }
+        } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $ftPath
+        }
+    }
+
+    if ($FedoraHost) {
+        $autoChanged = @($changed | Where-Object { $_ -match "^botheart/(douyin_|anyrouter_)" })
+        $autoDeleted = @($deleted | Where-Object { $_ -match "^botheart/(douyin_|anyrouter_)" })
+        if ($autoChanged.Count -gt 0 -or $autoDeleted.Count -gt 0) {
+            Sync-FedoraGroup -Label "automation" -TargetDir $FedoraDir -AddFiles $autoChanged -DelFiles $autoDeleted -Services @("botheart-douyin-recovery.service", "botheart-anyrouter-relay.service")
+        }
+
+        $ysuChanged = @($changed | Where-Object { $_ -match "^botheart/ysu/" })
+        $ysuDeleted = @($deleted | Where-Object { $_ -match "^botheart/ysu/" })
+        if ($ysuChanged.Count -gt 0 -or $ysuDeleted.Count -gt 0) {
+            $resolvedYsuDir = $FedoraYsuDir
+            if (-not $resolvedYsuDir -and $FedoraDir) {
+                $parentDir = ($FedoraDir.TrimEnd("/") -replace '/[^/]+$', '')
+                if ($parentDir) { $resolvedYsuDir = "$parentDir/botheart-ysu" }
+            }
+            Sync-FedoraGroup -Label "ysu" -TargetDir $resolvedYsuDir -AddFiles $ysuChanged -DelFiles $ysuDeleted -Services @("botheart-ysu-relay.service")
         }
     }
 } finally {

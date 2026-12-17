@@ -228,6 +228,7 @@ def export_bundle(
     output_file: Path,
     passphrase: str,
     include_qq_state: bool = False,
+    include_admin_token: bool = True,
     qdrant_url: str = "",
     qdrant_collection: str = "botheart_memories",
 ) -> ExportSummary:
@@ -240,34 +241,87 @@ def export_bundle(
 
     with tempfile.TemporaryDirectory(prefix="bh-export-") as tmp_str:
         stage = Path(tmp_str)
-        # 1. SQLite 在线热备 + 完整性校验
+        # 1. SQLite 在线热备 + 完整性校验（主库 + Guardrails 护栏库 + 独立阅读语料库）
         db_stage = stage / "databases"
         receipt = create_verified_backup(db_path, db_stage, filename="botheart.sqlite3")
+        guardrails_receipt = None
+        guardrails_path = dd / "guardrails.sqlite3"
+        if guardrails_path.is_file():
+            guardrails_receipt = create_verified_backup(
+                guardrails_path, db_stage, filename="guardrails.sqlite3"
+            )
+        corpus_receipt = None
+        corpus_path = dd / "reading_corpus.sqlite3"
+        if corpus_path.is_file():
+            corpus_receipt = create_verified_backup(
+                corpus_path, db_stage, filename="reading_corpus.sqlite3"
+            )
 
         # 2. Qdrant 官方快照（若指定地址）
         qdrant_info = _try_qdrant_snapshot(qdrant_url, qdrant_collection, stage / "vectors")
 
-        # 3. 归集所有受控文件（arcname -> actual Path）
-        entries: list[tuple[str, Path]] = [
-            ("databases/botheart.sqlite3", Path(receipt.backup_file)),
+        # 3. 归集所有受控文件（arcname -> actual Path），非 DB 活文件先快照到临时区消除哈希/归档 TOCTOU
+        raw_entries: list[tuple[str, Path, bool]] = [
+            ("databases/botheart.sqlite3", Path(receipt.backup_file), True),
         ]
+        if guardrails_receipt is not None:
+            raw_entries.append(("databases/guardrails.sqlite3", Path(guardrails_receipt.backup_file), True))
+        if corpus_receipt is not None:
+            raw_entries.append(("databases/reading_corpus.sqlite3", Path(corpus_receipt.backup_file), True))
         if qdrant_info.get("status") == "captured":
-            entries.append((qdrant_info["file"], stage / qdrant_info["file"]))
+            raw_entries.append((qdrant_info["file"], stage / qdrant_info["file"], True))
 
-        if (dd / "nodes.json").is_file():
-            entries.append(("state/nodes.json", dd / "nodes.json"))
-        entries.extend(_collect_dir_files(dd / "napcat_config", "state/napcat_config"))
-        entries.extend(_collect_dir_files(dd / "extensions", "extensions"))
-        entries.extend(_collect_dir_files(dd / "secrets", "secrets/files"))
+        if (dd / "nodes.json").is_file() and not (dd / "nodes.json").is_symlink():
+            raw_entries.append(("state/nodes.json", dd / "nodes.json", False))
+        if (dd / "persona.yaml").is_file() and not (dd / "persona.yaml").is_symlink():
+            raw_entries.append(("state/persona.yaml", dd / "persona.yaml", False))
+        for arc, p in _collect_dir_files(dd / "companion_attachments", "state/companion_attachments"):
+            raw_entries.append((arc, p, False))
+        for arc, p in _collect_dir_files(dd / "napcat_config", "state/napcat_config"):
+            raw_entries.append((arc, p, False))
+        for arc, p in _collect_dir_files(dd / "extensions", "extensions"):
+            raw_entries.append((arc, p, False))
+        for arc, p in _collect_dir_files(dd / "plugins", "plugins"):
+            raw_entries.append((arc, p, False))
+        for arc, p in _collect_dir_files(dd / "secrets", "secrets/files"):
+            raw_entries.append((arc, p, False))
+        if include_admin_token and (dd / "admin_token.txt").is_file() and not (dd / "admin_token.txt").is_symlink():
+            raw_entries.append(("secrets/admin_token.txt", dd / "admin_token.txt", False))
         if include_qq_state:
-            entries.extend(_collect_dir_files(dd / "qq", "secrets/qq"))
+            for arc, p in _collect_dir_files(dd / "qq", "secrets/qq"):
+                raw_entries.append((arc, p, False))
 
-        if (root / ".env").is_file():
-            entries.append(("config/root.env", root / ".env"))
-        if (root / "docker" / ".env").is_file():
-            entries.append(("config/docker.env", root / "docker" / ".env"))
+        if (root / ".env").is_file() and not (root / ".env").is_symlink():
+            raw_entries.append(("config/root.env", root / ".env", False))
+        if (root / "docker" / ".env").is_file() and not (root / "docker" / ".env").is_symlink():
+            raw_entries.append(("config/docker.env", root / "docker" / ".env", False))
 
-        # 4. 计算逐文件校验和与扩展清单
+        # 导出前预检导入条目数与总大小预算，避免生成无法通过自身导入校验的包
+        if len(raw_entries) + 2 > _MAX_EXTRACT_MEMBERS:
+            raise ValueError(
+                f"迁移包文件数量（{len(raw_entries) + 2}）超过导入上限（{_MAX_EXTRACT_MEMBERS}），请先清理旧文件或分批归档"
+            )
+
+        snap_root = stage / "_snapshot"
+        entries: list[tuple[str, Path]] = []
+        total_payload_bytes = 0
+        for arc, src, already_staged in raw_entries:
+            _validate_tar_member_name(arc)
+            if already_staged:
+                staged_path = src
+            else:
+                staged_path = snap_root / arc
+                staged_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, staged_path)
+            fsize = staged_path.stat().st_size
+            total_payload_bytes += fsize
+            if total_payload_bytes > _MAX_EXTRACT_BYTES:
+                raise ValueError(
+                    f"迁移包未压缩总大小超过导入上限（{_MAX_EXTRACT_BYTES // (1024 * 1024)} MiB），已中止导出"
+                )
+            entries.append((arc, staged_path))
+
+        # 4. 计算逐文件校验和与扩展清单（基于稳定快照，杜绝热写 TOCTOU）
         checksums: dict[str, str] = {}
         file_records: list[dict[str, Any]] = []
         for arc, src in entries:
@@ -292,9 +346,12 @@ def export_bundle(
             "sqlite_schema_version": receipt.schema_version,
             "sqlite_sha256": receipt.sha256,
             "sqlite_foreign_key_violations": receipt.foreign_key_violations,
+            "guardrails_sha256": guardrails_receipt.sha256 if guardrails_receipt is not None else "",
+            "reading_corpus_sha256": corpus_receipt.sha256 if corpus_receipt is not None else "",
             "qdrant": qdrant_info,
             "extensions": ext_names,
             "includes_qq_state": bool(include_qq_state),
+            "includes_admin_token": any(arc == "secrets/admin_token.txt" for arc, _ in entries),
             "excluded_by_policy": [
                 {"id": "dind_dockerd_volume", "policy": "rebuild_on_target_host"},
                 {"id": "desktop_device_token", "policy": "rebind_per_windows_machine"},
@@ -306,6 +363,8 @@ def export_bundle(
         manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
         checksum_lines = "\n".join(f"{h}  {p}" for p, h in sorted(checksums.items())) + "\n"
         checksum_bytes = checksum_lines.encode("utf-8")
+        if total_payload_bytes + len(manifest_bytes) + len(checksum_bytes) > _MAX_EXTRACT_BYTES:
+            raise ValueError("迁移包总大小（含清单）超过导入上限（2 GiB），已中止导出")
 
         tar_buf = io.BytesIO()
         with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
@@ -447,6 +506,17 @@ def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Pat
     if len(expected_db_sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_db_sha):
         raise ValueError("迁移包 manifest 缺少有效的 sqlite_sha256 校验和")
     verify_sqlite_backup(db_file, expected_sha256=expected_db_sha)
+
+    for sec_arc, sha_field in (
+        ("databases/guardrails.sqlite3", "guardrails_sha256"),
+        ("databases/reading_corpus.sqlite3", "reading_corpus_sha256"),
+    ):
+        sec_file = extracted.get(sec_arc)
+        if sec_file is not None:
+            expected_sec = str(manifest.get(sha_field) or "").strip()
+            if len(expected_sec) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sec):
+                raise ValueError(f"迁移包 manifest 缺少有效的 {sha_field} 校验和")
+            verify_sqlite_backup(sec_file, expected_sha256=expected_sec)
     return manifest
 
 
@@ -500,10 +570,10 @@ def import_bundle(
                     if _is_reparse_or_link(anc):
                         raise ValueError(f"拒绝穿过符号链接或目录联接写入：{anc}")
 
+        target.mkdir(parents=True, exist_ok=True)
         data_dst = target / "data"
         _assert_safe_dest(data_dst)
-        data_dst.mkdir(parents=True, exist_ok=True)
-        if not data_dst.resolve().is_relative_to(target):
+        if data_dst.exists() and not data_dst.resolve().is_relative_to(target):
             raise ValueError(f"拒绝越界写入数据目录：{data_dst}")
 
         def _safe_copy_file(src: Path, dst: Path, *, mode: int | None = None) -> None:
@@ -547,32 +617,105 @@ def import_bundle(
                 elif item.is_file():
                     _safe_copy_file(item, dst_item, mode=0o600 if private_mode else None)
 
-        db_dst = data_dst / "botheart.db"
-        # 覆盖恢复前必须清理旧 WAL/SHM/Journal，防止 SQLite 把旧帧重放到新恢复的库造成损坏（R9-05）
-        for suffix in ("-wal", "-shm", "-journal"):
-            sidecar = data_dst / f"botheart.db{suffix}"
-            if sidecar.exists() or sidecar.is_symlink():
-                sidecar.unlink(missing_ok=True)
-        _safe_copy_file(stage / "databases" / "botheart.sqlite3", db_dst, mode=0o600)
+        # 在 target 同分区先完整组装 data 暂存树，验证无误后整目录原子切换，避免 --force-overwrite 中途损毁原实例
+        tx_token = secrets.token_hex(6)
+        staged_data = target / f".bh-import-data-{tx_token}"
+        prev_data = target / f".bh-import-prev-{tx_token}"
+        _assert_safe_dest(staged_data)
+        staged_data.mkdir(parents=True, exist_ok=False)
 
-        if (stage / "state" / "nodes.json").is_file():
-            _safe_copy_file(stage / "state" / "nodes.json", data_dst / "nodes.json", mode=0o600)
+        env_backups: list[tuple[Path, bytes | None]] = []
+        swapped_data = False
+        try:
+            _safe_copy_file(stage / "databases" / "botheart.sqlite3", staged_data / "botheart.db", mode=0o600)
+            if (stage / "databases" / "guardrails.sqlite3").is_file():
+                _safe_copy_file(
+                    stage / "databases" / "guardrails.sqlite3",
+                    staged_data / "guardrails.sqlite3",
+                    mode=0o600,
+                )
+            if (stage / "databases" / "reading_corpus.sqlite3").is_file():
+                _safe_copy_file(
+                    stage / "databases" / "reading_corpus.sqlite3",
+                    staged_data / "reading_corpus.sqlite3",
+                    mode=0o600,
+                )
+            if (stage / "state" / "nodes.json").is_file():
+                _safe_copy_file(stage / "state" / "nodes.json", staged_data / "nodes.json", mode=0o600)
+            if (stage / "state" / "persona.yaml").is_file():
+                _safe_copy_file(stage / "state" / "persona.yaml", staged_data / "persona.yaml", mode=0o600)
+            if (stage / "secrets" / "admin_token.txt").is_file():
+                _safe_copy_file(
+                    stage / "secrets" / "admin_token.txt",
+                    staged_data / "admin_token.txt",
+                    mode=0o600,
+                )
 
-        for src_rel, dst_rel, is_priv in (
-            ("state/napcat_config", "data/napcat_config", True),
-            ("extensions", "data/extensions", False),
-            ("secrets/files", "data/secrets", True),
-            ("secrets/qq", "data/qq", True),
-            ("vectors", "data/qdrant_snapshots", False),
-        ):
-            src_sub = stage / src_rel
-            if src_sub.is_dir():
-                _safe_copy_tree(src_sub, target / dst_rel, private_mode=is_priv)
+            for src_rel, dst_sub, is_priv in (
+                ("state/companion_attachments", "companion_attachments", True),
+                ("state/napcat_config", "napcat_config", True),
+                ("extensions", "extensions", False),
+                ("plugins", "plugins", True),
+                ("secrets/files", "secrets", True),
+                ("secrets/qq", "qq", True),
+                ("vectors", "qdrant_snapshots", False),
+            ):
+                src_sub = stage / src_rel
+                if src_sub.is_dir():
+                    _safe_copy_tree(src_sub, staged_data / dst_sub, private_mode=is_priv)
 
-        if (stage / "config" / "root.env").is_file():
-            _safe_copy_file(stage / "config" / "root.env", target / ".env", mode=0o600)
-        if (stage / "config" / "docker.env").is_file():
-            _safe_copy_file(stage / "config" / "docker.env", target / "docker" / ".env", mode=0o600)
+            # 校验目标 .env / docker/.env 路径安全并记录原内容以便失败回滚
+            env_ops: list[tuple[Path, Path]] = []
+            if (stage / "config" / "root.env").is_file():
+                dst_env = target / ".env"
+                _assert_safe_dest(dst_env)
+                env_ops.append((stage / "config" / "root.env", dst_env))
+            if (stage / "config" / "docker.env").is_file():
+                dst_denv = target / "docker" / ".env"
+                _assert_safe_dest(dst_denv)
+                env_ops.append((stage / "config" / "docker.env", dst_denv))
+
+            for _, dst_env in env_ops:
+                env_backups.append((dst_env, dst_env.read_bytes() if dst_env.is_file() else None))
+
+            # 整目录切换 data（旧目录移入 prev_data 以便任何后续失败都能完整回滚）
+            if data_dst.exists():
+                os.rename(data_dst, prev_data)
+            os.rename(staged_data, data_dst)
+            swapped_data = True
+
+            for src_env, dst_env in env_ops:
+                _safe_copy_file(src_env, dst_env, mode=0o600)
+        except BaseException:
+            # 事务性回滚：恢复原 data 与原 .env 文件
+            for dst_env, old_bytes in reversed(env_backups):
+                try:
+                    if old_bytes is None:
+                        dst_env.unlink(missing_ok=True)
+                    else:
+                        _assert_safe_dest(dst_env)
+                        dst_env.parent.mkdir(parents=True, exist_ok=True)
+                        dst_env.write_bytes(old_bytes)
+                except OSError:
+                    pass
+            if swapped_data:
+                try:
+                    if data_dst.exists():
+                        shutil.rmtree(data_dst, ignore_errors=True)
+                    if prev_data.exists():
+                        os.rename(prev_data, data_dst)
+                except OSError:
+                    pass
+            elif prev_data.exists() and not data_dst.exists():
+                try:
+                    os.rename(prev_data, data_dst)
+                except OSError:
+                    pass
+            shutil.rmtree(staged_data, ignore_errors=True)
+            raise
+        else:
+            if prev_data.exists():
+                shutil.rmtree(prev_data, ignore_errors=True)
 
     from botheart.ops.doctor import run_doctor
 
@@ -609,6 +752,11 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--output", type=Path, required=True)
     p_exp.add_argument("--passphrase-env", default="BOTHEART_MIGRATE_PASSPHRASE")
     p_exp.add_argument("--include-qq-state", action="store_true")
+    p_exp.add_argument(
+        "--exclude-admin-token",
+        action="store_true",
+        help="不导出 data/admin_token.txt，要求目标实例重新签发本地管理员令牌",
+    )
     p_exp.add_argument("--qdrant-url", default="")
     p_exp.add_argument("--qdrant-collection", default="botheart_memories")
 
@@ -630,6 +778,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_file=args.output,
                 passphrase=pw,
                 include_qq_state=args.include_qq_state,
+                include_admin_token=not args.exclude_admin_token,
                 qdrant_url=args.qdrant_url,
                 qdrant_collection=args.qdrant_collection,
             )

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import re
 import time
@@ -559,7 +560,10 @@ async def _bg_channel_enabled(ctx: PluginContext, channel: ChatChannel) -> bool:
     perm = getattr(ctx, "send_permission", None)
     if callable(perm):
         try:
-            if not await perm(channel):
+            allowed = perm(channel)
+            if inspect.isawaitable(allowed):
+                allowed = await allowed
+            if not allowed:
                 return False
         except Exception:
             return False
