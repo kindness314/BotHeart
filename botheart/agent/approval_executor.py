@@ -89,16 +89,22 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
     async def finish(text: str, *, blocked: bool = False) -> None:
         await orch.approval.complete_decision(approval_id, channel_key, redact_secrets(text), blocked=blocked)
 
+    source_msg_ids = [str(mid) for mid in (payload.get("source_message_ids") or []) if mid]
+
     if status in ("rejected", "timeout"):
         notice = "主人拒绝了这次操作，未执行。" if status == "rejected" else "审批已超时，未执行。"
         await orch._log_action(
-            source_key=action_key, name=tool_name, outcome="denied", detail=notice, channel_key=channel_key
+            source_key=action_key,
+            name=tool_name,
+            outcome="denied",
+            detail=notice,
+            channel_key=channel_key,
+            source_message_ids=source_msg_ids,
         )
         await finish(notice)
         return
     if status != "approved":
         return
-    source_msg_ids = [str(mid) for mid in (payload.get("source_message_ids") or []) if mid]
 
     async def _source_is_withdrawn() -> bool:
         if payload.get("source_withdrawn"):
@@ -119,7 +125,12 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
     if await _source_is_withdrawn():
         notice = "主人批准了，但触发该请求的原始消息已撤回或删除，未执行。"
         await orch._log_action(
-            source_key=action_key, name=tool_name, outcome="denied", detail=notice, channel_key=channel_key
+            source_key=action_key,
+            name=tool_name,
+            outcome="denied",
+            detail=notice,
+            channel_key=channel_key,
+            source_message_ids=source_msg_ids,
         )
         await finish(notice, blocked=True)
         return
@@ -206,6 +217,19 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
                     paired_qq=paired_qq,
                     companion_device_id=origin_device_id,
                 )
+            # 伴侣配对查询等异步步骤完成后、实际调用插件工具前最终复核撤证状态（R3-P1-1）
+            if await _source_is_withdrawn():
+                notice = "主人批准了，但触发该请求的原始消息已撤回或删除，未执行。"
+                await orch._log_action(
+                    source_key=action_key,
+                    name=tool_name,
+                    outcome="denied",
+                    detail=notice,
+                    channel_key=channel_key,
+                    source_message_ids=source_msg_ids,
+                )
+                await finish(notice, blocked=True)
+                return
             result = await orch.plugins.invoke_tool(
                 tool_name, json.dumps(args, ensure_ascii=False), msg=requester, channel_key=channel_key
             )
@@ -226,6 +250,7 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
             outcome="denied",
             detail=str(exc),
             channel_key=channel_key,
+            source_message_ids=source_msg_ids,
         )
         text = f"对外 API 请求已暂停：{exc}。请在管理面板的禁令页处理。"
     except Exception as exc:
@@ -235,6 +260,7 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
             outcome="failed",
             detail=f"{type(exc).__name__}: {exc}",
             channel_key=channel_key,
+            source_message_ids=source_msg_ids,
         )
         text = f"主人批准了，但我执行失败了：{exc}"
     await finish(text)

@@ -188,8 +188,10 @@ def test_proxy_templates_allow_32mib_escaped_upload_only_on_attachments_route():
     haproxy = (ROOT / "deploy" / "haproxy" / "botheart-gateway.cfg.template").read_text(encoding="utf-8")
 
     assert "/companion/v1/attachments" in caddy
-    assert "max_size 33MB" in caddy
+    assert "max_size 33MiB" in caddy
     assert "max_size 24MB" in caddy
+    # 确认全局顶层不再存在早于 handle 执行的 request_body 24MB
+    assert caddy.index("handle @bad_path") < caddy.index("handle @companion_upload") < caddy.index("max_size 24MB")
 
     assert "acl is_upload    path /companion/v1/attachments" in haproxy
     assert "gt 33558528" in haproxy

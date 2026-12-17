@@ -478,7 +478,7 @@ async def _immediate_transaction(conn: aiosqlite.Connection) -> AsyncIterator[No
         await _finish_sqlite_operation(conn.commit())
         committed = True
     except BaseException:
-        if not committed and conn.in_transaction:
+        if not committed:
             await _finish_sqlite_operation(conn.rollback())
         raise
 

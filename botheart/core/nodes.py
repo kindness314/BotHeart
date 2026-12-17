@@ -837,13 +837,21 @@ class NodeHub:
                 declared_services=declared,
             )
             if welcome_limits is not None:
-                await sess.send_json({
-                    "v": 1,
-                    "type": "welcome",
-                    "session_id": sess.session_id,
-                    "generation": sess.generation,
-                    "limits": welcome_limits,
-                })
+                try:
+                    await asyncio.wait_for(
+                        sess.send_json({
+                            "v": 1,
+                            "type": "welcome",
+                            "session_id": sess.session_id,
+                            "generation": sess.generation,
+                            "limits": welcome_limits,
+                        }),
+                        timeout=5.0,
+                    )
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await sess.close("welcome_failed")
+                    raise
             # welcome 发送让出事件循环后二次复验节点存在与凭据未轮换，阻断吊销/轮换窗口旧节点复活（P1-6）
             recheck = self._nodes.get(rec.node_id)
             expected_hash = _hash_token(token) if token is not None else rec.token_hash

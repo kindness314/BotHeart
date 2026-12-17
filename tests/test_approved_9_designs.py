@@ -262,9 +262,11 @@ async def test_burst_coalescing_persists_individual_messages_and_respects_recall
             captured_reply_msgs.append(reply_msg)
             return True
 
+        import time
+
         orch._reply = fake_reply
         # Pre-mark p1 as recalled before burst admission
-        orch._pending_recalls["p1"] = 9999999999.0
+        orch._pending_recalls[(ch.key(), "p1")] = time.monotonic()
 
         await orch._handle_message_locked(merged)
 
@@ -581,7 +583,7 @@ async def test_p1_omp_review_regressions_backend(tmp_path: Path):
 
         m_b = ChatMessage(platform=Platform.QQ, channel=ch3, sender_id="10001", sender_name="我",
                           msg_id="rec_b", raw_text="已撤回", segments=[text_segment("已撤回")])
-        orch3._pending_recalls["rec_b"] = 9999999999.0
+        orch3._pending_recalls[(ch3.key(), "rec_b")] = time.monotonic()
         replied = []
         orch3._reply = AsyncMock(side_effect=lambda m, p: replied.append(m) or True)
         await orch3._handle_message_locked(_merge_burst([m_a, m_b]))

@@ -131,4 +131,4 @@ def test_deploy_sync_preserves_isolated_rebuild_and_uses_positional_deletion_che
     assert '$diffPaths += "docker/"' in ps1
     # 确认已消除旧版单引号嵌套的删除校验
     assert "for p in $delCheck" not in ps1
-    assert 'for p in "$@"; do [ ! -e "$p" ] || exit 1; done' in ps1
+    assert "os.path.exists(p) for p in sys.argv[1:]" in ps1

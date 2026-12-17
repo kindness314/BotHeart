@@ -395,12 +395,15 @@
       qqSending = false;
       btn.disabled = false;
     }
+    const targetKey = `${target.type}:${target.id}`;
     if (draftVer === qqDraftVersion) {
       if (input.value === draft) input.value = "";
-      if (typeof qqTextDrafts !== "undefined") qqTextDrafts.delete(`${target.type}:${target.id}`);
+      if (typeof qqTextDrafts !== "undefined") qqTextDrafts.delete(targetKey);
       qqPendingImages.splice(0, body.images.length);
       qqPendingFaces.splice(0, body.faces.length);
       updateQqPendingHint();
+    } else if (typeof qqTextDrafts !== "undefined" && qqTextDrafts.get(targetKey) === draft) {
+      qqTextDrafts.delete(targetKey);
     }
     if (qqCurrent === target) {
       await loadQqHistory(false);

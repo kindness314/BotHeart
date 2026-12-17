@@ -10,14 +10,20 @@
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
     }
+    @bad_path {
+        path_regexp (?i)(\.\.|%2e|%2f|%5c|%00|\x00|\\|//)
+    }
+    handle @bad_path {
+        respond "Bad Request" 400
+    }
     @companion_upload {
         method POST
         path /companion/v1/attachments
     }
     handle @companion_upload {
-        # 12 MiB 原始附件 Base64+JSON 转义（最坏 \/ 膨胀 2x）上限 32 MiB + 4 KiB
+        # 12 MiB 原始附件 Base64+JSON 转义（最坏 \/ 膨胀 2x）上限 32 MiB + 4 KiB = 33,558,528 B
         request_body {
-            max_size 33MB
+            max_size 33MiB
         }
         reverse_proxy {{UPSTREAM_ADDR}} {
             flush_interval -1
@@ -29,15 +35,6 @@
                 response_header_timeout 210s
             }
         }
-    }
-    request_body {
-        max_size 24MB
-    }
-    @bad_path {
-        path_regexp (?i)(\.\.|%2e|%2f|%5c|%00|\x00|\\|//)
-    }
-    handle @bad_path {
-        respond "Bad Request" 400
     }
     # 若独立作为公网入口且上游无 HAProxy/Cloudflare 限流，强烈建议安装 caddy-ratelimit 插件并启用：
     # rate_limit {
@@ -58,6 +55,9 @@
         path /api/nodes/ws
     }
     handle @allowed {
+        request_body {
+            max_size 24MB
+        }
         reverse_proxy {{UPSTREAM_ADDR}} {
             flush_interval -1
             header_down -Server

@@ -221,6 +221,7 @@ class ApprovalService:
                     f"approval_sources:{aid}",
                     json.dumps(clean_src, ensure_ascii=False),
                 )
+                await self.db.kv_set(f"approval_has_sources:{aid}", "1")
         notice = {
             "id": aid,
             "tool_name": tool_name,
@@ -388,6 +389,7 @@ class ApprovalService:
             f"approval_origin:{approval_id}",
             f"approval_raw_text:{approval_id}",
             f"approval_sources:{approval_id}",
+            f"approval_has_sources:{approval_id}",
             f"approval_withdrawn:{approval_id}",
         ):
             try:
@@ -425,7 +427,38 @@ class ApprovalService:
             pending = []
             for row in rows:
                 if is_adapter_ready(row['platform']):
-                    await self._dispatch_approved(row['id'])
+                    aid = row['id']
+                    # 防护：重启恢复队列中的 queued 单若已撤证、曾绑定来源但来源缺失、或原消息已撤回/删除，禁止自动执行（R3-P1-2）
+                    withdrawn = (await self.db.kv_get(f"approval_withdrawn:{aid}")) == "1"
+                    has_sources = (await self.db.kv_get(f"approval_has_sources:{aid}")) == "1"
+                    src_raw = await self.db.kv_get(f"approval_sources:{aid}")
+                    sources_invalid = False
+                    if has_sources and not src_raw:
+                        sources_invalid = True
+                    elif src_raw:
+                        try:
+                            src_ids = [str(x) for x in json.loads(src_raw) if x]
+                        except (TypeError, ValueError):
+                            src_ids = []
+                            sources_invalid = True
+                        if src_ids:
+                            s_ph = ",".join("?" for _ in src_ids)
+                            alive = await self.db.query(
+                                f"SELECT id FROM messages WHERE id IN ({s_ph})"
+                                " AND COALESCE(recalled_at,0)=0 AND COALESCE(restored_at,0)=0",
+                                tuple(src_ids),
+                            )
+                            if len(alive) != len(src_ids):
+                                sources_invalid = True
+                    if withdrawn or sources_invalid:
+                        await self.db.execute_mod(
+                            "UPDATE approvals SET dispatch_state='blocked',"
+                            " result_text='重启恢复时原消息来源已失效或缺失，为安全起见未自动执行，请重新发起。'"
+                            " WHERE id=? AND status='approved' AND dispatch_state='queued'",
+                            (aid,),
+                        )
+                        continue
+                    await self._dispatch_approved(aid)
                 else:
                     pending.append(row)
             if not pending or not wait:

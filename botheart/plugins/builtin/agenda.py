@@ -262,7 +262,7 @@ async def _change_campus_event(ctx: PluginContext, channel: str, action: str, ev
         day = datetime.fromisoformat(date)
         dated |= any(label in selector for label in (date, date[5:], f'{day.month}月{day.day}日', f'{day.month}月{day.day}号'))
     if (not re.search(intent[action], text) or (event_id not in selector and (not _title_matches_text(event['title'], selector) or not dated))
-            or re.search(r'可能|也许|要不要|如果|别取消|不要取消|不用取消|别删|不要删|别改|不要改', text)):
+            or re.search(r'可能|也许|要不要|如果|别把|不要把|不用把|别取消|不要取消|不用取消|不取消|别删|不要删|不用删|别改|不要改|不用改|别移除|不要移除|别撤销|不要撤销|别去掉|不要去掉|别作废|不要作废', text)):
         raise ValueError('请明确给出要改的课程名称和原场次日期，或提供日程编号。')
     changes = None if action == 'restore' else {'cancelled': action == 'cancel'}
     if action == 'update':
@@ -567,7 +567,10 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                 if (
                     not _WRITE_REQUESTS[action].search(text)
                     or _TENTATIVE.search(text)
-                    or re.search(r'别取消|不要取消|不用取消|不取消|别删|不要删|不用删|别改|不要改|不用改', text)
+                    or re.search(
+                        r'别把|不要把|不用把|别取消|不要取消|不用取消|不取消|别删|不要删|不用删|别改|不要改|不用改|别移除|不要移除|别撤销|不要撤销|别去掉|不要去掉|别作废|不要作废',
+                        text,
+                    )
                 ):
                     raise ValueError('请先确认本人明确要求修改或取消该日程。')
                 event = events.get(event_id)

@@ -127,13 +127,15 @@ try {
                 if ($RebuildImage) {
                     if ($Isolated) {
                         $composeArgs = "-f docker-compose.yml -f docker-compose.isolated.yml"
-                        # 隔离重建前校验合并配置中 botheart 严禁退回 privileged: true（P0-4）
-                        $privGuard = Quote-Sh 'docker compose -f docker-compose.yml -f docker-compose.isolated.yml config | awk "/^  botheart:/{f=1} f && /^  [a-zA-Z0-9_-]+:/ && !/^  botheart:/{f=0} f && /privileged: true/{exit 1}"'
-                        $cloudSteps += "cd $qCloudDir/docker && sh -c $privGuard && docker compose $composeArgs up -d --build"
+                        # 隔离重建前校验合并配置、重建后核验实际容器均严禁为 privileged: true（R3-P0-1）
+                        $privCheckAwk = '/^  botheart:/{f=1} f && /^  [a-zA-Z0-9_-]+:/ && !/^  botheart:/{f=0} f && /privileged: true/{exit 1}'
+                        $privGuard = Quote-Sh ("docker compose -f docker-compose.yml -f docker-compose.isolated.yml config | awk " + (Quote-Sh $privCheckAwk))
+                        $postVerify = Quote-Sh 'priv=$(docker inspect -f {{.HostConfig.Privileged}} $1 2>/dev/null || true); [ x$priv = xfalse ] || { echo REFUSE_REBUILT_CONTAINER_PRIVILEGED >&2; exit 2; }'
+                        $cloudSteps += "cd $qCloudDir/docker && sh -c $privGuard && docker compose $composeArgs up -d --build && sh -c $postVerify _ $qContainer"
                     } else {
-                        # 防御：若远端容器当前正以非特权隔离模式运行，拒绝未带 -Isolated 的单文件重建静默退回特权模式（P0-4）
-                        $detectIso = Quote-Sh "priv=\$(docker inspect -f '{{.HostConfig.Privileged}}' $qContainer 2>/dev/null || true); if [ \"\$priv\" = 'false' ]; then echo 'REFUSE: remote container runs non-privileged; pass -Isolated to preserve isolated compose overlay' >&2; exit 2; fi"
-                        $cloudSteps += "sh -c $detectIso"
+                        # 防御：若远端容器当前以非特权隔离模式运行，拒绝未带 -Isolated 的单文件重建静默退回特权模式（R3-P0-1）
+                        $detectScript = Quote-Sh 'priv=$(docker inspect -f {{.HostConfig.Privileged}} $1 2>/dev/null || true); if [ x$priv = xfalse ]; then echo REFUSE_NON_PRIVILEGED_DOWNGRADE >&2; exit 2; fi'
+                        $cloudSteps += "sh -c $detectScript _ $qContainer"
                         $cloudSteps += "cd $qCloudDir/docker && docker compose up -d --build $qContainer"
                     }
                 } else {
@@ -163,8 +165,8 @@ try {
             }
             if ($appDeleted.Count -gt 0) {
                 $delCheck = ($appDeleted | ForEach-Object { Quote-Sh "/app/$_" }) -join " "
-                $delScript = Quote-Sh 'for p in "$@"; do [ ! -e "$p" ] || exit 1; done'
-                ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer sh -c $delScript _ $delCheck"
+                $delPy = Quote-Sh 'import os,sys; sys.exit(1 if any(os.path.exists(p) for p in sys.argv[1:]) else 0)'
+                ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -- $CloudHost "docker exec $qContainer /opt/venv/bin/python -c $delPy $delCheck"
                 if ($LASTEXITCODE -ne 0) { throw "Cloud deletion verification failed" }
                 Write-Host "Cloud deletion OK ($($appDeleted.Count) removed)."
             }
@@ -232,8 +234,8 @@ try {
             }
             if ($DelFiles.Count -gt 0) {
                 $fDelCheck = ($DelFiles | ForEach-Object { Quote-Sh "$cleanTarget/$_" }) -join " "
-                $fDelScript = Quote-Sh 'for p in "$@"; do [ ! -e "$p" ] || exit 1; done'
-                ssh @sshOpts -- $FedoraHost "sh -c $fDelScript _ $fDelCheck"
+                $fDelPy = Quote-Sh 'import os,sys; sys.exit(1 if any(os.path.exists(p) for p in sys.argv[1:]) else 0)'
+                ssh @sshOpts -- $FedoraHost "python3 -c $fDelPy $fDelCheck"
                 if ($LASTEXITCODE -ne 0) { throw "Fedora $Label deletion verification failed" }
                 Write-Host "Fedora $Label deletion OK ($($DelFiles.Count) removed)."
             }

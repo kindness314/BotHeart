@@ -156,10 +156,22 @@ def _count(value: Any) -> int:
 class UsageCall:
     """单个外发请求，价格在进入上下文时冻结。"""
 
-    def __init__(self, provider: str, model: str, operation: str, billable: bool, price: dict | None, epoch: int, task: asyncio.Task | None) -> None:
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        operation: str,
+        billable: bool,
+        price: dict | None,
+        epoch: int,
+        task: asyncio.Task | None,
+        *,
+        tracked_in_store: bool = True,
+    ) -> None:
         self.id = uuid4().hex
         self.provider, self.model, self.operation = provider, model, operation
         self.billable, self.price, self.epoch, self.task = billable, price, epoch, task
+        self.tracked_in_store = tracked_in_store
         self.created_at = _now()
         self.usage: dict | None = None
         self.usage_received = False
@@ -448,7 +460,16 @@ class GuardrailService:
             matched = next((row for row in self._prices if (row["provider"], row["model"], row["operation"]) == (provider, model, operation)), None)
             if cost_enabled and billable and (matched is None or (operation in ("search", "asr") and matched["per_request"] is None)):
                 raise GuardrailBlocked(f"尚未明确配置供应商 {provider} / {model} / {operation} 的计费价格，请先在禁令管理页配置")
-            call = UsageCall(provider, model, operation, billable, copy.deepcopy(matched), self._epoch, asyncio.current_task())
+            call = UsageCall(
+                provider,
+                model,
+                operation,
+                billable,
+                copy.deepcopy(matched),
+                self._epoch,
+                asyncio.current_task(),
+                tracked_in_store=cost_enabled,
+            )
             self._active[call.id] = call
             if cost_enabled:
                 try:
@@ -510,7 +531,8 @@ class GuardrailService:
                             if active.id != call.id:
                                 active.cancel_requested = True
                                 active.incident_id = existing["id"]
-                                self._store.put_call(conn, active.audit("in_flight"))
+                                if active.tracked_in_store:
+                                    self._store.put_call(conn, active.audit("in_flight"))
                     audit = call.audit(status, cost, basis)
                     audit["settled_at"] = _now()
                     if unknown_usage and not lock_unknown:
