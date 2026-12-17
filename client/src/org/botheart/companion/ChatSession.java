@@ -1042,17 +1042,36 @@ public final class ChatSession {
     private void unpair() {
         String previousScope = scope;
         SharedPreferences previousConv = conversation;
+        java.io.File trashViewers = null;
+        java.io.File trashDrafts = null;
         synchronized (ChatConnection.PAIRING_NOTIFY_LOCK) {
-            sessionGeneration++;
+            long gen = ++sessionGeneration;
             performSeq++;
             if (previousConv != null) {
-                previousConv.edit().clear().commit();
+                previousConv.edit().clear().apply();
             } else if (previousScope != null && !previousScope.isEmpty()) {
-                context.getSharedPreferences("chat_conversation_" + previousScope, Context.MODE_PRIVATE).edit().clear().commit();
+                context.getSharedPreferences("chat_conversation_" + previousScope, Context.MODE_PRIVATE).edit().clear().apply();
             }
-            deleteTree(new java.io.File(context.getCacheDir(), "chat-viewers"));
-            deleteTree(new java.io.File(context.getFilesDir(), "chat-drafts"));
+            // 主线程 O(1) 原子重命名隔离旧目录，递归删除下沉至后台线程避免主线程磁盘 I/O 卡顿（A-08）
+            java.io.File viewers = new java.io.File(context.getCacheDir(), "chat-viewers");
+            if (viewers.exists()) {
+                java.io.File candidate = new java.io.File(context.getCacheDir(), "chat-viewers-trash-" + gen);
+                trashViewers = viewers.renameTo(candidate) ? candidate : viewers;
+            }
+            java.io.File drafts = new java.io.File(context.getFilesDir(), "chat-drafts");
+            if (drafts.exists()) {
+                java.io.File candidate = new java.io.File(context.getFilesDir(), "chat-drafts-trash-" + gen);
+                trashDrafts = drafts.renameTo(candidate) ? candidate : drafts;
+            }
             ChatConnection.clear(context);
+        }
+        final java.io.File bgViewers = trashViewers;
+        final java.io.File bgDrafts = trashDrafts;
+        if (bgViewers != null || bgDrafts != null) {
+            worker.execute(() -> {
+                deleteTree(bgViewers);
+                deleteTree(bgDrafts);
+            });
         }
         busy = false;
         sending = false;

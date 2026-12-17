@@ -1,0 +1,66 @@
+# ============================================================
+# BotHeart 隔离安全部署覆写（非特权 Hub + 独立内网 DinD 沙箱）
+#
+# 目标：
+#   - 消除单容器 `privileged: true` 与敏感卷（../data、../.env）共存的边界风险；
+#   - `botheart` 主容器以 `privileged: false` + `no-new-privileges:true` + 裁剪高危 capabilities 运行；
+#   - 特权 DinD 隔离到独立容器 `sandbox-dind`，仅挂载 `dockerd-data:/var/lib/docker`，
+#     不挂载任何业务数据/密钥，且仅接入 `internal: true` 的隔离内网 `sandbox-net`（无外网、无宿主机端口暴露）。
+#
+# 使用方式：
+#   cd docker
+#   docker compose -f docker-compose.yml -f docker-compose.isolated.yml up -d --build
+# ============================================================
+services:
+  botheart:
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - SYS_ADMIN
+      - SYS_MODULE
+      - SYS_RAWIO
+      - SYS_PTRACE
+      - NET_ADMIN
+      - NET_RAW
+      - MKNOD
+    environment:
+      BOTHEART_EMBEDDED_DIND: "0"
+      DOCKER_HOST: tcp://sandbox-dind:2375
+    depends_on:
+      sandbox-dind:
+        condition: service_healthy
+    networks:
+      - default
+      - sandbox-net
+
+  sandbox-dind:
+    container_name: botheart-sandbox-dind
+    image: ${DIND_IMAGE:-docker:27-dind}
+    privileged: true
+    environment:
+      # 仅在 internal: true 的 sandbox-net 内暴露 2375，禁止绑定宿主机端口
+      DOCKER_TLS_CERTDIR: ""
+    command:
+      - --host=tcp://0.0.0.0:2375
+      - --iptables=false
+      - --bridge=none
+    volumes:
+      # 独立沙箱数据卷，严禁与主容器共享或挂载 ../data、../.env
+      - sandbox-dind-data:/var/lib/docker
+    networks:
+      - sandbox-net
+    healthcheck:
+      test: ["CMD-SHELL", "docker -H tcp://127.0.0.1:2375 info >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  sandbox-dind-data:
+
+networks:
+  sandbox-net:
+    internal: true

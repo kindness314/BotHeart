@@ -632,6 +632,8 @@ async def _teardown(ctx: AppContext) -> None:
                 await finish('接入适配器', adapter.stop)
         if ctx.napcat_manager is not None:
             await finish('NapCat', ctx.napcat_manager.stop)
+        from botheart.core.nodes import node_hub
+        await finish('节点中枢连接池', node_hub.close)
         if ctx._usage_restored:
             await finish('使用记录', ctx._persist_usage)
     finally:

@@ -590,8 +590,41 @@ class NodeHub:
         self._generations: dict[str, int] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._http_sessions: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, aiohttp.ClientSession]] = {}
         if store_path is not None:
             self.load(store_path)
+
+    def _get_pooled_session(
+        self, pool_key: tuple[str, str], connector_factory
+    ) -> aiohttp.ClientSession:
+        """按传输目标与事件循环复用 Direct/UnixSocket 连接池，避免每次请求新建连接器（N-09）。"""
+        loop = asyncio.get_running_loop()
+        entry = self._http_sessions.get(pool_key)
+        if entry is not None:
+            old_loop, sess = entry
+            if old_loop is loop and not sess.closed:
+                return sess
+            self._http_sessions.pop(pool_key, None)
+        connector = connector_factory()
+        sess = aiohttp.ClientSession(
+            trust_env=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            **({"connector": connector} if connector is not None else {}),
+        )
+        self._http_sessions[pool_key] = (loop, sess)
+        return sess
+
+    async def close(self) -> None:
+        """关闭所有池化 HTTP 会话与在途 Reverse WS 会话。"""
+        for _, (_, sess) in list(self._http_sessions.items()):
+            with contextlib.suppress(Exception):
+                if not sess.closed:
+                    await sess.close()
+        self._http_sessions.clear()
+        for sess in list(self._sessions.values()):
+            with contextlib.suppress(Exception):
+                await sess.close("hub_shutdown")
+        self._sessions.clear()
 
     def configure_store(self, store_path: Path) -> None:
         self._store_path = store_path
@@ -956,7 +989,8 @@ class NodeHub:
             if not real_sock or st is None or not _stat.S_ISSOCK(st.st_mode):
                 raise NodeCallError("NODE_OFFLINE", f"节点 {nid} Unix Socket 不可达或路径校验失败")
             base_url = "http://localhost"
-            skw: dict[str, Any] = {"connector": aiohttp.UnixConnector(path=real_sock)}
+            pool_key = ("unix", real_sock)
+            connector_factory = lambda sock=real_sock: aiohttp.UnixConnector(path=sock, limit=16)
             if rec.direct_host_header:
                 clean_hdrs["host"] = rec.direct_host_header
             transport_name = "unix_socket"
@@ -968,10 +1002,12 @@ class NodeHub:
             is_loopback = host in ("127.0.0.1", "localhost", "::1")
             is_ts = host.endswith(".ts.net") and len(host) > len(".ts.net")
             if is_loopback or is_ts:
-                skw = {}
+                pool_key = ("direct", "trusted")
+                connector_factory = lambda: aiohttp.TCPConnector(limit=32)
             else:
                 from botheart.media.images import _PublicResolver
-                skw = {"connector": aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False)}
+                pool_key = ("direct", "public")
+                connector_factory = lambda: aiohttp.TCPConnector(resolver=_PublicResolver(), use_dns_cache=False, limit=32)
             transport_name = "direct"
 
         if rec.direct_token_env:
@@ -984,33 +1020,35 @@ class NodeHub:
         url = f"{base_url}{clean_path}" + (f"?{qs}" if qs else "")
         timeout = aiohttp.ClientTimeout(total=eff_timeout)
         try:
-            async with aiohttp.ClientSession(
+            session = self._get_pooled_session(pool_key, connector_factory)
+            async with session.request(
+                m,
+                url,
+                headers=clean_hdrs,
+                data=payload if payload else None,
+                allow_redirects=False,
                 timeout=timeout,
-                trust_env=False,
-                cookie_jar=aiohttp.DummyCookieJar(),
-                **skw,
-            ) as session:
-                async with session.request(
-                    m,
-                    url,
-                    headers=clean_hdrs,
-                    data=payload if payload else None,
-                    allow_redirects=False,
-                ) as resp:
-                    buf = bytearray()
-                    async for chunk in resp.content.iter_chunked(65536):
-                        buf.extend(chunk)
-                        if len(buf) > _MAX_RESPONSE_BYTES:
-                            raise NodeCallError("RESPONSE_TOO_LARGE", "节点响应超过 8 MiB 上限")
-                    out_hdrs = {k.lower(): v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
-                    return NodeHttpResponse(
-                        status=resp.status,
-                        headers=out_hdrs,
-                        body=bytes(buf),
-                        route_id=route.id,
-                        semantics=route.semantics,
-                        transport=transport_name,
-                    )
+            ) as resp:
+                ctype = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                is_json = ctype == "application/json" or ctype.endswith("+json")
+                max_bytes = _MAX_JSON_RESPONSE_BYTES if is_json else _MAX_RESPONSE_BYTES
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise NodeCallError(
+                            "RESPONSE_TOO_LARGE",
+                            "节点 JSON 响应超过 1 MiB 上限" if is_json else "节点响应超过 8 MiB 上限",
+                        )
+                out_hdrs = {k.lower(): v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
+                return NodeHttpResponse(
+                    status=resp.status,
+                    headers=out_hdrs,
+                    body=bytes(buf),
+                    route_id=route.id,
+                    semantics=route.semantics,
+                    transport=transport_name,
+                )
         except NodeCallError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -1026,6 +1064,7 @@ class NodeHub:
         self._nodes.clear()
         self._sessions.clear()
         self._generations.clear()
+        self._http_sessions.clear()
 
 
 node_hub = NodeHub()

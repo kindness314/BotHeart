@@ -19,6 +19,7 @@ import os
 import platform
 import secrets
 import shutil
+import struct
 import tarfile
 import tempfile
 import time
@@ -36,11 +37,15 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from botheart.ops.sqlite_backup import create_verified_backup, verify_sqlite_backup
 
 _MAGIC = b"BHPK\x01"
+_MAGIC_V2 = b"BHPK\x02"
 _SALT_LEN = 16
 _NONCE_LEN = 12
+_NONCE_PREFIX_LEN = 8
+_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB 流式分块加密，避免大迁移包整包驻留内存
 _PBKDF2_ITERS = 600_000
 _FORMAT_VERSION = 1
 _MAX_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB 解压上限防炸弹
+_MAX_CIPHERTEXT_BYTES = _MAX_EXTRACT_BYTES + 64 * 1024 * 1024
 _MAX_EXTRACT_MEMBERS = 20_000
 _WINDOWS_RESERVED_NAMES = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -110,6 +115,88 @@ def decrypt_bundle_bytes(blob: bytes, passphrase: str) -> bytes:
         return AESGCM(key).decrypt(nonce, ct, header)
     except InvalidTag as exc:
         raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）") from exc
+
+
+def encrypt_stream_to_file(src_path: Path, dst_path: Path, passphrase: str) -> None:
+    """v2 有序认证分块流式加密（BHPK\\x02）：4 MiB 分块 AES-256-GCM，AAD 绑定块序与终结标记。"""
+    salt = secrets.token_bytes(_SALT_LEN)
+    nonce_prefix = secrets.token_bytes(_NONCE_PREFIX_LEN)
+    header = _MAGIC_V2 + salt + nonce_prefix
+    aesgcm = AESGCM(_derive_key(passphrase, salt))
+    with src_path.open("rb") as rf, dst_path.open("wb") as wf:
+        wf.write(header)
+        chunk_idx = 0
+        current = rf.read(_CHUNK_SIZE)
+        while True:
+            nxt = rf.read(_CHUNK_SIZE) if current else b""
+            is_final = 1 if not nxt else 0
+            nonce = nonce_prefix + struct.pack(">I", chunk_idx)
+            aad = header + struct.pack(">IB", chunk_idx, is_final)
+            ct = aesgcm.encrypt(nonce, current, aad)
+            wf.write(struct.pack(">IB", len(ct), is_final))
+            wf.write(ct)
+            if is_final:
+                break
+            current = nxt
+            chunk_idx += 1
+
+
+def decrypt_file_to_stream(src_path: Path, dst_path: Path, passphrase: str) -> None:
+    """流式解密 .bhpack（兼容 v1 整包 BHPK\\x01 与 v2 分块流式 BHPK\\x02），先校验密文大小上限。"""
+    resolved = src_path.resolve()
+    fsize = resolved.stat().st_size
+    if fsize > _MAX_CIPHERTEXT_BYTES:
+        raise ValueError("迁移包密文大小超出安全上限")
+    with resolved.open("rb") as rf:
+        magic = rf.read(len(_MAGIC))
+        if magic == _MAGIC:
+            rf.seek(0)
+            plaintext = decrypt_bundle_bytes(rf.read(), passphrase)
+            dst_path.write_bytes(plaintext)
+            return
+        if magic != _MAGIC_V2:
+            raise ValueError("无效的 .bhpack 迁移包格式（魔数或长度不合法）")
+        salt = rf.read(_SALT_LEN)
+        nonce_prefix = rf.read(_NONCE_PREFIX_LEN)
+        if len(salt) != _SALT_LEN or len(nonce_prefix) != _NONCE_PREFIX_LEN:
+            raise ValueError("无效的 .bhpack 迁移包格式（魔数或长度不合法）")
+        header = _MAGIC_V2 + salt + nonce_prefix
+        aesgcm = AESGCM(_derive_key(passphrase, salt))
+        chunk_idx = 0
+        total_plain = 0
+        max_plain = _MAX_EXTRACT_BYTES + 32 * 1024 * 1024
+        saw_final = False
+        with dst_path.open("wb") as wf:
+            while True:
+                meta = rf.read(5)
+                if not meta:
+                    break
+                if len(meta) != 5:
+                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
+                ct_len, is_final = struct.unpack(">IB", meta)
+                if is_final not in (0, 1) or ct_len < 16 or ct_len > _CHUNK_SIZE + 16:
+                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
+                ct = rf.read(ct_len)
+                if len(ct) != ct_len:
+                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）")
+                nonce = nonce_prefix + struct.pack(">I", chunk_idx)
+                aad = header + struct.pack(">IB", chunk_idx, is_final)
+                try:
+                    plain = aesgcm.decrypt(nonce, ct, aad)
+                except InvalidTag as exc:
+                    raise ValueError("迁移包解密或认证校验失败（口令错误或文件已被篡改）") from exc
+                total_plain += len(plain)
+                if total_plain > max_plain:
+                    raise ValueError("迁移包解压流超出安全上限")
+                wf.write(plain)
+                chunk_idx += 1
+                if is_final == 1:
+                    saw_final = True
+                    if rf.read(1):
+                        raise ValueError("迁移包解密或认证校验失败（存在多余尾部字节）")
+                    break
+        if not saw_final:
+            raise ValueError("迁移包解密或认证校验失败（流被截断）")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -366,8 +453,8 @@ def export_bundle(
         if total_payload_bytes + len(manifest_bytes) + len(checksum_bytes) > _MAX_EXTRACT_BYTES:
             raise ValueError("迁移包总大小（含清单）超过导入上限（2 GiB），已中止导出")
 
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        tar_stage = stage / "bundle.tar.gz"
+        with tarfile.open(tar_stage, mode="w:gz") as tf:
             for meta_name, meta_bytes in (("manifest.json", manifest_bytes), ("checksums.sha256", checksum_bytes)):
                 ti = tarfile.TarInfo(name=meta_name)
                 ti.size = len(meta_bytes)
@@ -377,14 +464,13 @@ def export_bundle(
             for arc, src in entries:
                 tf.add(src, arcname=arc, recursive=False)
 
-        encrypted = encrypt_bundle_bytes(tar_buf.getvalue(), passphrase)
         out = output_file.resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_out = tempfile.mkstemp(prefix=".bhpack-", suffix=".tmp", dir=str(out.parent))
         os.close(fd)
         tmp_out_path = Path(tmp_out)
         try:
-            tmp_out_path.write_bytes(encrypted)
+            encrypt_stream_to_file(tar_stage, tmp_out_path, passphrase)
             os.replace(tmp_out_path, out)
         except BaseException:
             tmp_out_path.unlink(missing_ok=True)
@@ -423,56 +509,59 @@ def _validate_tar_member_name(name: str) -> str:
 
 
 def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Path) -> dict[str, Any]:
-    """解密、校验全部安全约束与 SHA-256，并在隔离临时目录验证 SQLite 完整性。"""
-    raw = bundle_path.resolve().read_bytes()
-    tar_gz_bytes = decrypt_bundle_bytes(raw, passphrase)
+    """流式解密、校验全部安全约束与 SHA-256，并在隔离临时目录验证 SQLite 完整性。"""
+    dec_tar = dest_dir / f".bh-dec-{secrets.token_hex(4)}.tar.gz"
+    decrypt_file_to_stream(bundle_path, dec_tar, passphrase)
 
     total_written = 0
     member_count = 0
     extracted: dict[str, Path] = {}
     seen_folded: set[str] = set()
     dest_resolved = dest_dir.resolve()
-    with gzip.GzipFile(fileobj=io.BytesIO(tar_gz_bytes), mode="rb") as gz_raw:
-        limited_gz = _LimitedReadStream(gz_raw, _MAX_EXTRACT_BYTES + 32 * 1024 * 1024)
-        with tarfile.open(fileobj=limited_gz, mode="r|") as tf:
-            for member in tf:
-                member_count += 1
-                if member_count > _MAX_EXTRACT_MEMBERS:
-                    raise ValueError("迁移包归档条目数超出安全上限")
-                if member.issym() or member.islnk() or member.isdev() or member.isfifo() or member.issparse():
-                    raise ValueError(f"拒绝不安全的归档成员类型：{member.name!r}")
-                if member.isdir():
-                    continue
-                if not member.isfile():
-                    raise ValueError(f"拒绝非普通文件成员：{member.name!r}")
-                rel = _validate_tar_member_name(member.name)
-                folded = rel.casefold()
-                if rel in extracted or folded in seen_folded:
-                    raise ValueError(f"迁移包包含重复或大小写冲突归档成员：{rel!r}")
-                seen_folded.add(folded)
-                if member.size < 0 or total_written + int(member.size) > _MAX_EXTRACT_BYTES:
-                    raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
-                out_path = (dest_dir / rel).resolve()
-                try:
-                    out_path.relative_to(dest_resolved)
-                except ValueError:
-                    raise ValueError(f"检测到越界解包目标：{member.name!r}") from None
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                fobj = tf.extractfile(member)
-                if fobj is None:
-                    continue
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(str(out_path), flags, 0o600)
-                with fobj, os.fdopen(fd, "wb") as wf:
-                    while True:
-                        chunk = fobj.read(65536)
-                        if not chunk:
-                            break
-                        total_written += len(chunk)
-                        if total_written > _MAX_EXTRACT_BYTES:
-                            raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
-                        wf.write(chunk)
-                extracted[rel] = out_path
+    try:
+        with gzip.GzipFile(filename=dec_tar, mode="rb") as gz_raw:
+            limited_gz = _LimitedReadStream(gz_raw, _MAX_EXTRACT_BYTES + 32 * 1024 * 1024)
+            with tarfile.open(fileobj=limited_gz, mode="r|") as tf:
+                for member in tf:
+                    member_count += 1
+                    if member_count > _MAX_EXTRACT_MEMBERS:
+                        raise ValueError("迁移包归档条目数超出安全上限")
+                    if member.issym() or member.islnk() or member.isdev() or member.isfifo() or member.issparse():
+                        raise ValueError(f"拒绝不安全的归档成员类型：{member.name!r}")
+                    if member.isdir():
+                        continue
+                    if not member.isfile():
+                        raise ValueError(f"拒绝非普通文件成员：{member.name!r}")
+                    rel = _validate_tar_member_name(member.name)
+                    folded = rel.casefold()
+                    if rel in extracted or folded in seen_folded:
+                        raise ValueError(f"迁移包包含重复或大小写冲突归档成员：{rel!r}")
+                    seen_folded.add(folded)
+                    if member.size < 0 or total_written + int(member.size) > _MAX_EXTRACT_BYTES:
+                        raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
+                    out_path = (dest_dir / rel).resolve()
+                    try:
+                        out_path.relative_to(dest_resolved)
+                    except ValueError:
+                        raise ValueError(f"检测到越界解包目标：{member.name!r}") from None
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(str(out_path), flags, 0o600)
+                    with fobj, os.fdopen(fd, "wb") as wf:
+                        while True:
+                            chunk = fobj.read(65536)
+                            if not chunk:
+                                break
+                            total_written += len(chunk)
+                            if total_written > _MAX_EXTRACT_BYTES:
+                                raise ValueError("迁移包解压总大小超出安全上限（2 GiB）")
+                            wf.write(chunk)
+                    extracted[rel] = out_path
+    finally:
+        dec_tar.unlink(missing_ok=True)
 
     if "manifest.json" not in extracted or "checksums.sha256" not in extracted:
         raise ValueError("迁移包缺少 manifest.json 或 checksums.sha256")

@@ -50,15 +50,24 @@ for i in $(seq 1 30); do
 done
 curl -sf http://127.0.0.1:6333/healthz >/dev/null 2>&1 && log "Qdrant 就绪" || log "警告: Qdrant 未就绪，向量记忆将降级"
 
-# ---------- 5. 内嵌 dockerd(沙箱 DinD) ----------
+# ---------- 5. 沙箱 Docker 守护进程（内嵌 DinD 或外部隔离 DinD） ----------
+# 默认模式（BOTHEART_EMBEDDED_DIND=1 且未指定 DOCKER_HOST）：容器内启动内嵌 dockerd，
 # 数据落命名卷 /var/lib/docker(overlay2 需要 POSIX 文件系统,Windows 挂载的 /app/data 不行);
 # 沙箱容器全部 network=none,关闭网桥/iptables 避免 netfilter 依赖。
+# 隔离部署模式（docker-compose.isolated.yml：BOTHEART_EMBEDDED_DIND=0 + DOCKER_HOST=tcp://sandbox-dind:2375）：
+# 主容器以非特权（privileged: false）运行，不启动内嵌 dockerd，改由独立内网 sandbox-dind 容器提供沙箱。
 # 注意:dockerd ping 通≠能建容器——DinD 外层 cgroup 委派异步就绪,实测 dockerd
 # 启动后头几分钟建容器失败(runc 报 cgroup 非法状态),之后自愈;重启 dockerd 无效。
 # 启动失败的容器由 SandboxManager._warmup 后台退避补起,此处不阻塞主程序。
-rm -f /var/run/docker.pid /run/docker.pid 2>/dev/null || true
-dockerd --iptables=false --bridge=none >/app/data/dockerd.log 2>&1 &
-log "dockerd 已启动(内嵌,沙箱专用),等待就绪..."
+if [ "${BOTHEART_EMBEDDED_DIND:-1}" != "0" ] && [ -z "${DOCKER_HOST:-}" ]; then
+    rm -f /var/run/docker.pid /run/docker.pid 2>/dev/null || true
+    dockerd --iptables=false --bridge=none >/app/data/dockerd.log 2>&1 &
+    log "dockerd 已启动(内嵌,沙箱专用),等待就绪..."
+    STAMP_FILE="/var/lib/docker/.sandbox-rootfs.sha256"
+else
+    log "跳过内嵌 dockerd，使用外部沙箱守护进程 (DOCKER_HOST=${DOCKER_HOST:-default})，等待就绪..."
+    STAMP_FILE="/app/data/.sandbox-rootfs.sha256"
+fi
 for i in $(seq 1 30); do
     docker info >/dev/null 2>&1 && break
     sleep 1
@@ -67,7 +76,6 @@ if docker info >/dev/null 2>&1; then
     log "dockerd 就绪"
     # 沙箱镜像：按 /opt/sandbox-rootfs.tar 的 SHA-256 决定是否重新导入，防止升级主镜像后沙箱永久停留在旧版（R10-08）
     ROOTFS_HASH="$(sha256sum /opt/sandbox-rootfs.tar 2>/dev/null | awk '{print $1}')"
-    STAMP_FILE="/var/lib/docker/.sandbox-rootfs.sha256"
     OLD_HASH="$(cat "$STAMP_FILE" 2>/dev/null || true)"
     if ! docker image inspect botheart-sandbox:latest >/dev/null 2>&1 || [ -n "$ROOTFS_HASH" -a "$ROOTFS_HASH" != "$OLD_HASH" ]; then
         log "导入/更新沙箱镜像(rootfs 约数十秒)..."
@@ -79,7 +87,7 @@ if docker info >/dev/null 2>&1; then
         fi
     fi
 else
-    log "警告: dockerd 未就绪(需 privileged),沙箱将不可用"
+    log "警告: dockerd 未就绪(内嵌模式需 privileged，隔离模式需 sandbox-dind 可达),沙箱将不可用"
 fi
 
 # ---------- 6. BotHeart 主程序(前台) ----------
