@@ -559,7 +559,7 @@
       /* 仅保留显式横向触控板轻扫切页；彻底取消纵向滚轮到顶/到底自动跳页，避免误触丢阅读上下文 */
       if (Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.5 && Math.abs(event.deltaX) >= 12) {
         var cur = pages[index];
-        if (cur && nestedScrollCanConsume(event.target, cur.el, event.deltaX, event.deltaY)) return;
+        if (cur && nestedScrollCanConsume(event.target, cur.element, event.deltaX, event.deltaY)) return;
         event.preventDefault();
         if (Date.now() < wheelLockUntil) return;
         wheelLockUntil = Date.now() + WHEEL_LOCK_HORIZONTAL;

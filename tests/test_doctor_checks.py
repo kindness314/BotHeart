@@ -53,3 +53,15 @@ def test_doctor_new_domains_negative_controls(tmp_path, monkeypatch):
     )
     by = _by_code(doctor.run_doctor(repo_root=Path.cwd(), data_dir=tmp_path))
     assert by["NODES_RUNTIME_HEALTH"].level == "FAIL"
+
+
+def test_doctor_config_accepts_admin_token_file(tmp_path, monkeypatch):
+    from botheart.ops.doctor import run_doctor
+
+    monkeypatch.delenv("BOTHEART_ADMIN_TOKEN", raising=False)
+    (tmp_path / "admin_token.txt").write_text("a" * 32, encoding="utf-8")
+    report = run_doctor(repo_root=tmp_path, data_dir=tmp_path)
+    by = {c.code: c for c in report.checks}
+    assert by["CONFIG_ADMIN_TOKEN"].level == "PASS"
+    assert by["CONFIG_ADMIN_TOKEN"].details.get("source") == "admin_token.txt"
+

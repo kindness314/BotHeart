@@ -94,7 +94,12 @@ async def test_desktop_gateway_server_first_session_isolation_and_recovery():
         return web.json_response({"ok": True})
 
     async def handle_ext_console(req: web.Request) -> web.Response:
-        seen_requests.append({"path": req.path, "auth": req.headers.get("Authorization"), "cookie": req.headers.get("Cookie")})
+        seen_requests.append({
+            "path": req.path,
+            "auth": req.headers.get("Authorization"),
+            "cookie": req.headers.get("Cookie"),
+            "origin": req.headers.get("Origin"),
+        })
         return web.json_response({"console_auth_header": req.headers.get("Authorization")})
 
     async def handle_ext_panel(req: web.Request) -> web.Response:
@@ -161,13 +166,15 @@ async def test_desktop_gateway_server_first_session_isolation_and_recovery():
                 assert r.status == 403
 
             # 6. /ext-console/* 与 /ext-panel/* 绝不注入全局管理员 Authorization（认证隔离）
-            async with client.get(f"{proxy.url}/ext-console/demo/") as r:
+            async with client.get(f"{proxy.url}/ext-console/demo/", headers={"Origin": proxy.url}) as r:
                 assert r.status == 200
                 assert (await r.json())["console_auth_header"] is None
             async with aiohttp.ClientSession() as no_cookie_client:
-                async with no_cookie_client.get(f"{proxy.url}/ext-panel/demo/?t=sig") as r:
+                async with no_cookie_client.get(f"{proxy.url}/ext-panel/demo/?t=sig", headers={"Origin": "null"}) as r:
                     assert r.status == 200
                     assert "SANDBOX_PANEL" in await r.text()
+                async with no_cookie_client.get(f"{proxy.url}/ext-panel/demo/?t=sig", headers={"Origin": "https://evil.example"}) as r:
+                    assert r.status == 403
 
             # 7. 核验上游实际收到的请求头边界
             by_path = {x["path"]: x for x in seen_requests}
@@ -176,6 +183,7 @@ async def test_desktop_gateway_server_first_session_isolation_and_recovery():
             assert by_path["/api/status"]["auth"] == "Bearer SECRET_ADMIN_TOKEN"
             assert "bh_desktop_session" not in (by_path["/api/status"]["cookie"] or "")
             assert by_path["/ext-console/demo/"]["auth"] is None
+            assert by_path["/ext-console/demo/"]["origin"] == f"http://127.0.0.1:{up_port}"
             assert by_path["/ext-panel/demo/"]["auth"] is None
 
             # 8. 探针在中心在线时返回 ok=True；中心停机后 `/` 自动呈现 Recovery UI 且 probe 返回 ok=False

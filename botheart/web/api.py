@@ -30,11 +30,13 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool, ValidationError
 from botheart.web.body_limits import (
     PANEL_SESSION_COOKIE,
     PANEL_SESSION_TTL_S,
+    _same_origin_for_cookie_write,
     issue_panel_session_cookie,
     panel_authorized,
     parse_panel_session_cookie,
@@ -1412,9 +1414,12 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         parsed = parse_panel_session_cookie(request.headers.get("cookie", ""))
         if parsed is not None:
             admin_token = (deps.settings.admin_token or "").strip()
-            if admin_token and not panel_authorized(request.scope, admin_token):
+            headers = Headers(scope=request.scope)
+            is_valid_session = bool(admin_token and panel_authorized(request.scope, admin_token))
+            if admin_token and not is_valid_session and not _same_origin_for_cookie_write(headers):
                 raise HTTPException(status_code=403, detail="跨源注销请求已被拦截")
-            revoke_panel_session_sid(parsed[0])
+            if is_valid_session:
+                revoke_panel_session_sid(parsed[0])
         response.delete_cookie(key=PANEL_SESSION_COOKIE, path="/")
         return {"ok": True}
 
@@ -1542,7 +1547,7 @@ def create_api_router(deps: WebDeps) -> APIRouter:
     _status_data_lock = asyncio.Lock()
 
     @api.get("/status")
-    async def get_status() -> dict:
+    async def get_status(fresh: bool = False) -> dict:
         """运行状态总览。"""
         llm = deps.llm
         services: dict[str, Any] = {
@@ -1573,13 +1578,13 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         try:
             now_mono = time.monotonic()
             cached_data = _status_data_cache["data"]
-            if cached_data is not None and (now_mono - _status_data_cache["ts"]) < 2.0:
+            if (not fresh) and cached_data is not None and (now_mono - _status_data_cache["ts"]) < 2.0:
                 status["data"] = dict(cached_data)
             else:
                 async with _status_data_lock:
                     now_mono = time.monotonic()
                     cached_data = _status_data_cache["data"]
-                    if cached_data is not None and (now_mono - _status_data_cache["ts"]) < 2.0:
+                    if (not fresh) and cached_data is not None and (now_mono - _status_data_cache["ts"]) < 2.0:
                         status["data"] = dict(cached_data)
                     else:
                         raw_db_path = getattr(deps.db, "path", "") or ""
@@ -3675,19 +3680,21 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         import hashlib
 
         h = hashlib.sha256()
-        for rel in (
-            "index.html",
-            "style.css",
-            "navigation.js",
-            "app.js",
-            "panel-extensions.js",
-            "core/host.js",
-            "core/sync.js",
-            "features/declarative-card.js",
-            "features/feature-center.js",
-        ):
-            p = STATIC_DIR / rel
-            if p.is_file():
+        base = STATIC_DIR.resolve()
+        if base.is_dir():
+            rel_files: list[tuple[str, Path]] = []
+            for p in base.rglob("*"):
+                if not p.is_file():
+                    continue
+                try:
+                    rel_parts = p.relative_to(base).parts
+                except ValueError:
+                    continue
+                if any(part.startswith(".") for part in rel_parts):
+                    continue
+                rel_files.append(("/".join(rel_parts), p))
+            rel_files.sort(key=lambda item: item[0])
+            for rel, p in rel_files:
                 try:
                     st = p.stat()
                     h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
@@ -3778,7 +3785,15 @@ def create_api_router(deps: WebDeps) -> APIRouter:
             raise HTTPException(status_code=404, detail="Not Found") from None
         if not candidate.is_file():
             raise HTTPException(status_code=404, detail="Not Found")
-        ctype, _ = mimetypes.guess_type(str(candidate))
+        static_mime_fallback = {
+            ".js": "application/javascript",
+            ".mjs": "application/javascript",
+            ".css": "text/css",
+            ".woff2": "font/woff2",
+            ".svg": "image/svg+xml",
+            ".json": "application/json",
+        }
+        ctype = static_mime_fallback.get(candidate.suffix.lower()) or mimetypes.guess_type(str(candidate))[0]
         return FileResponse(
             candidate,
             media_type=ctype or "application/octet-stream",

@@ -10,6 +10,14 @@ const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const modalLayers = [];
 const modalBackground = () => $$("header.topbar, .news, #guardrailBanner, #syncConflictBanner, #viewport, .pager");
 
+export function hasOpenModal() {
+  return modalLayers.length > 0;
+}
+
+export function getTopModal() {
+  return modalLayers.at(-1)?.modal || null;
+}
+
 export function openModalLayer(modal, focus) {
   if (!modal || !modal.classList.contains("hidden")) return;
   const background = modalLayers.length ? [modalLayers.at(-1).modal] : modalBackground();
@@ -78,6 +86,7 @@ export function openDialog({
     modal.onkeydown = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         finish(promptMode ? null : false);
       }
     };
@@ -143,6 +152,8 @@ export function readErrorHtml(reason) {
 }
 
 window.BHCoreUI = Object.freeze({
+  hasOpenModal,
+  getTopModal,
   openModalLayer,
   closeModalLayer,
   openDialog,

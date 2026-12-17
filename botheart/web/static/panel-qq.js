@@ -421,4 +421,5 @@
   });
 
   window.loadQqAdmin = loadQqAdmin;
+  window.loadQqAccount = loadQqAccount;
 })();

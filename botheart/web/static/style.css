@@ -9,7 +9,7 @@
   font-style: normal;
   font-weight: 400 900;
   font-display: swap;
-  src: url("/static/fonts/cinzel-latin.woff2") format("woff2");
+  src: url("./fonts/cinzel-latin.woff2") format("woff2");
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
@@ -17,7 +17,7 @@
   font-style: normal;
   font-weight: 100 800;
   font-display: swap;
-  src: url("/static/fonts/jetbrainsmono-latin.woff2") format("woff2");
+  src: url("./fonts/jetbrainsmono-latin.woff2") format("woff2");
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
@@ -333,6 +333,19 @@ code {
 }
 body:has(.guardrail-banner:not(.hidden)) main.viewport {
   height: calc(100vh - var(--hdr) - var(--news) - var(--pager) - 54px);
+}
+body:has(#guardrailBanner:not(.hidden)):has(#syncConflictBanner:not(.hidden)) main.viewport {
+  height: calc(100vh - var(--hdr) - var(--news) - var(--pager) - 108px);
+}
+#syncConflictBanner {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  min-height: 54px;
+  height: auto;
+  color: var(--warn);
+  border-bottom-color: var(--warn);
 }
 .guardrail-detail { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); }
 #guardrailPrices { min-height: 240px; font-family: var(--mono); }
@@ -1553,6 +1566,7 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
   background: rgba(4, 5, 7, .78);
   backdrop-filter: blur(3px);
 }
+#loginModal { z-index: 110; }
 
 .modal {
   position: relative;

@@ -25,7 +25,7 @@ def issue_panel_session_cookie(admin_token: str, *, ttl_s: int = PANEL_SESSION_T
     clean_tok = (admin_token or "").strip()
     if not clean_tok:
         raise ValueError("admin_token 未配置")
-    now = int(time.time())
+    now = max(int(time.time()), _REVOKED_ALL_BEFORE)
     sid = secrets.token_urlsafe(18)
     exp = now + max(60, int(ttl_s))
     payload = f"botheart:panel-session:v1:{sid}:{now}:{exp}".encode("utf-8")
@@ -66,7 +66,7 @@ def revoke_panel_session_sid(sid: str) -> None:
 
 def revoke_all_panel_sessions() -> None:
     global _REVOKED_ALL_BEFORE
-    _REVOKED_ALL_BEFORE = int(time.time()) + 1
+    _REVOKED_ALL_BEFORE = max(int(time.time()) + 1, _REVOKED_ALL_BEFORE + 1)
     _REVOKED_SIDS.clear()
 
 

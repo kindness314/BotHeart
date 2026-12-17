@@ -90,6 +90,26 @@ async def test_auth_session_cookie_lifecycle_and_csrf_guard(tmp_path, monkeypatc
             assert rev_all.status_code == 200
             assert (await client.get("/api/status", cookies={PANEL_SESSION_COOKIE: c2})).status_code == 401
 
+            # 7b. 同秒内重新登录（revoke_all 之后立刻 POST /api/auth/session）必须立即可用，不能永久 401
+            ok3 = await client.post("/api/auth/session", json={"token": admin_tok})
+            assert ok3.status_code == 200
+            c3 = ok3.cookies.get(PANEL_SESSION_COOKIE)
+            assert (await client.get("/api/status", cookies={PANEL_SESSION_COOKIE: c3})).status_code == 200
+
+            # 7b-2. 同秒内再次全会话吊销，必须使刚签发的 c3 立即 401
+            rev_all2 = await client.delete("/api/auth/sessions", headers={"Authorization": f"Bearer {admin_tok}"})
+            assert rev_all2.status_code == 200
+            assert (await client.get("/api/status", cookies={PANEL_SESSION_COOKIE: c3})).status_code == 401
+
+            # 7c. 携带已吊销/过期 Cookie 同源注销必须返回 200 并清除 Cookie（不能误报 403）
+            stale_logout = await client.delete(
+                "/api/auth/session",
+                headers={"Origin": "http://test"},
+                cookies={PANEL_SESSION_COOKIE: c2},
+            )
+            assert stale_logout.status_code == 200
+            assert f"{PANEL_SESSION_COOKIE}=" in (stale_logout.headers.get("set-cookie") or "")
+
             # 8. Bearer 模式（桌面网关 / 脚本）仍完全不受影响
             assert (await client.get("/api/status", headers={"Authorization": f"Bearer {admin_tok}"})).status_code == 200
     finally:

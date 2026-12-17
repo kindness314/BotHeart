@@ -321,10 +321,20 @@ def _check_nodes_registry(ctx: DoctorContext) -> list[CheckResult]:
 @check("storage.backup")
 def _check_storage_backup(ctx: DoctorContext) -> list[CheckResult]:
     backup_dir = ctx.data_dir / "backups"
-    snaps = sorted(backup_dir.glob("*.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True) if backup_dir.is_dir() else []
+    snaps: list[tuple[float, Path]] = []
+    if backup_dir.is_dir():
+        try:
+            for p in backup_dir.glob("*.sqlite3"):
+                try:
+                    snaps.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+        except OSError:
+            snaps = []
+    snaps.sort(key=lambda item: item[0], reverse=True)
     if snaps:
-        latest = snaps[0]
-        age_h = max(0.0, (time.time() - latest.stat().st_mtime) / 3600.0)
+        latest_mtime, latest = snaps[0]
+        age_h = max(0.0, (time.time() - latest_mtime) / 3600.0)
         return [
             CheckResult(
                 domain="storage",
@@ -370,6 +380,16 @@ def _check_config(ctx: DoctorContext) -> list[CheckResult]:
         )
 
     admin_tok = (os.environ.get("BOTHEART_ADMIN_TOKEN") or ctx.root_kv.get("BOTHEART_ADMIN_TOKEN") or "").strip()
+    token_source = "env" if admin_tok else ""
+    if not admin_tok:
+        tok_file = ctx.data_dir / "admin_token.txt"
+        try:
+            if tok_file.is_file():
+                admin_tok = tok_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if admin_tok:
+                    token_source = "admin_token.txt"
+        except OSError:
+            admin_tok = ""
     if not admin_tok:
         tok_lvl: Level = "WARN"
         tok_msg = "未配置 BOTHEART_ADMIN_TOKEN（面板将处于无鉴权状态，仅限可信回环）"
@@ -378,14 +398,18 @@ def _check_config(ctx: DoctorContext) -> list[CheckResult]:
         tok_msg = "BOTHEART_ADMIN_TOKEN 长度偏短（建议 >= 16 字符）"
     else:
         tok_lvl = "PASS"
-        tok_msg = "BOTHEART_ADMIN_TOKEN 已配置且长度满足基线"
+        tok_msg = (
+            "BOTHEART_ADMIN_TOKEN 已配置且长度满足基线"
+            if token_source == "env"
+            else "已通过 data/admin_token.txt 自动启用管理员令牌且长度满足基线"
+        )
     out.append(
         CheckResult(
             domain="config",
             code="CONFIG_ADMIN_TOKEN",
             level=tok_lvl,
             summary=tok_msg,
-            details={"configured": bool(admin_tok), "length_ok": len(admin_tok) >= 16},
+            details={"configured": bool(admin_tok), "length_ok": len(admin_tok) >= 16, "source": token_source or "none"},
         )
     )
 
@@ -407,18 +431,30 @@ def _check_extensions(ctx: DoctorContext) -> list[CheckResult]:
     out: list[CheckResult] = []
     ext_dir = ctx.extra_plugins_dir
     if ext_dir.is_dir():
-        ext_entries = sorted(
-            p.name for p in ext_dir.iterdir() if p.is_dir() and not p.name.startswith((".", "__"))
-        )
-        out.append(
-            CheckResult(
-                domain="extensions",
-                code="EXTENSIONS_EXTRA_DIR",
-                level="PASS",
-                summary=f"外部扩展目录就绪（发现 {len(ext_entries)} 个目录）：{ext_dir}",
-                details={"path": str(ext_dir), "count": len(ext_entries), "names": ext_entries},
+        try:
+            ext_entries = sorted(
+                p.name for p in ext_dir.iterdir() if p.is_dir() and not p.name.startswith((".", "__"))
             )
-        )
+        except OSError as exc:
+            out.append(
+                CheckResult(
+                    domain="extensions",
+                    code="EXTENSIONS_EXTRA_DIR",
+                    level="WARN",
+                    summary=f"外部扩展目录不可读：{exc}",
+                    details={"path": str(ext_dir), "count": 0},
+                )
+            )
+        else:
+            out.append(
+                CheckResult(
+                    domain="extensions",
+                    code="EXTENSIONS_EXTRA_DIR",
+                    level="PASS",
+                    summary=f"外部扩展目录就绪（发现 {len(ext_entries)} 个目录）：{ext_dir}",
+                    details={"path": str(ext_dir), "count": len(ext_entries), "names": ext_entries},
+                )
+            )
     else:
         out.append(
             CheckResult(

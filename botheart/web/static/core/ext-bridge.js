@@ -94,11 +94,13 @@
 
   async function call(path, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
+    const httpMethod = String(o.method || "GET").toUpperCase();
+    const timeoutMs = (httpMethod === "GET" || httpMethod === "HEAD") ? 20000 : 120000;
     return invoke("ext.call", {
       path: String(path || ""),
-      httpMethod: String(o.method || "GET").toUpperCase(),
+      httpMethod,
       body: o.body !== undefined ? o.body : undefined,
-    });
+    }, timeoutMs);
   }
 
   function toast(message, isError) {

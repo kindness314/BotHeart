@@ -572,7 +572,13 @@ class PanelProxy:
     def _allowed_origins(self) -> set[str]:
         return {f"http://{h}" for h in self._allowed_hosts()}
 
-    def _check_gateway_security(self, request: Request, *, require_session: bool) -> JSONResponse | None:
+    def _check_gateway_security(
+        self,
+        request: Request,
+        *,
+        require_session: bool,
+        allow_null_origin: bool = False,
+    ) -> JSONResponse | None:
         """校验本地回环网关安全边界：防 DNS Rebinding、跨站 CSRF 与外部本地进程借用。"""
         if not self.require_desktop_session:
             return None
@@ -581,7 +587,8 @@ class PanelProxy:
             return JSONResponse({"detail": "拒绝缺失或非本机回环 Host 请求"}, status_code=403)
         origin = (request.headers.get("origin") or "").strip().lower()
         if origin and origin not in self._allowed_origins():
-            return JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
+            if not (allow_null_origin and origin == "null"):
+                return JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
         if require_session:
             supplied = request.cookies.get(_DESKTOP_SESSION_COOKIE, "")
             if not supplied or not hmac.compare_digest(supplied, self._session_id):
@@ -771,8 +778,8 @@ class PanelProxy:
 
         @app.get("/ext-panel/{path:path}", include_in_schema=False)
         async def ext_panel_path(request: Request, path: str) -> Response:
-            # 沙箱 iframe 为不透明源，无法携带桌面 Cookie；凭据由 Hub 短期绑定票据校验，绝不注入管理员 Authorization
-            err = self._check_gateway_security(request, require_session=False)
+            # 沙箱 iframe 为不透明源（可能携带 Origin: null），无法携带桌面 Cookie；凭据由 Hub 短期绑定票据校验，绝不注入管理员 Authorization
+            err = self._check_gateway_security(request, require_session=False, allow_null_origin=True)
             if err is not None:
                 return err
             if self._recovery_state:
@@ -860,6 +867,7 @@ class PanelProxy:
         out: dict[str, str] = {}
         has_auth = False
         cookie_parts: list[str] = []
+        allowed_origins = self._allowed_origins()
         for name, value in request.headers.items():
             low = name.lower()
             if low in drop:
@@ -869,6 +877,19 @@ class PanelProxy:
                 if cleaned:
                     cookie_parts.append(cleaned)
                 continue
+            if low == "origin":
+                if value.strip().lower() in allowed_origins:
+                    out[name] = self._api_base
+                    continue
+            if low == "referer":
+                ref_parts = urlsplit(value.strip())
+                ref_origin = f"{ref_parts.scheme.lower()}://{ref_parts.netloc.lower()}" if ref_parts.scheme and ref_parts.netloc else ""
+                if ref_origin in allowed_origins:
+                    ref_tail = ref_parts.path or "/"
+                    if ref_parts.query:
+                        ref_tail = f"{ref_tail}?{ref_parts.query}"
+                    out[name] = f"{self._api_base}{ref_tail}"
+                    continue
             if low == "authorization":
                 has_auth = True
             out[name] = value
@@ -1064,11 +1085,16 @@ class PanelProxy:
         auth_val = ws.headers.get("authorization")
         if auth_val:
             fwd_headers["authorization"] = auth_val
+        raw_protos = ws.headers.get("sec-websocket-protocol") or ""
+        req_protocols = [p.strip() for p in raw_protos.split(",") if p.strip()]
         try:
             async with session.ws_connect(
-                target, headers=fwd_headers, max_msg_size=16 * 1024 * 1024
+                target,
+                headers=fwd_headers,
+                protocols=tuple(req_protocols) if req_protocols else (),
+                max_msg_size=16 * 1024 * 1024,
             ) as upstream:
-                await ws.accept()
+                await ws.accept(subprotocol=upstream.protocol or None)
 
                 async def _c2u() -> None:
                     try:

@@ -13,26 +13,24 @@ let tokenFromStorage = false;
   try {
     const legacy = localStorage.getItem(TOKEN_KEY) || "";
     if (legacy) {
-      token = legacy;
-      tokenFromStorage = true;
       const isDesk = Boolean(window.BHHost && typeof window.BHHost.isDesktopSync === "function" && window.BHHost.isDesktopSync());
       if (isDesk) {
         localStorage.removeItem(TOKEN_KEY);
       } else {
+        token = legacy;
+        tokenFromStorage = true;
         fetch("/api/auth/session", {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ token: legacy }),
         }).then((resp) => {
-          if (resp.ok) {
+          if (resp.ok || resp.status === 401) {
             try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
             if (token === legacy) {
               token = "";
               tokenFromStorage = false;
             }
-          } else if (resp.status === 401) {
-            try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
           }
         }).catch(() => {});
       }
@@ -45,6 +43,8 @@ const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 /* 公共 UI 与请求原语由原生 ES Modules（core/ui.js + core/api.js）提供，app.js 不保留重复实现 */
 const {
+  hasOpenModal,
+  getTopModal,
   openModalLayer,
   closeModalLayer,
   openDialog,
@@ -624,7 +624,7 @@ function setDraftDirty(page, dirty) {
   } else {
     dirtyPages.delete(page);
   }
-  $("#" + page + "DirtyHint").classList.toggle("hidden", !dirty);
+  $("#" + page + "DirtyHint")?.classList?.toggle?.("hidden", !dirty);
   if (dirtyPages.size) window.addEventListener("beforeunload", warnAboutDrafts);
   else window.removeEventListener("beforeunload", warnAboutDrafts);
 }
@@ -632,7 +632,8 @@ function setDraftDirty(page, dirty) {
 function setDraftSaving(page, saving) {
   if (saving) savingPages.add(page);
   else savingPages.delete(page);
-  $("#" + page + "DirtyHint button").disabled = saving;
+  const btn = $("#" + page + "DirtyHint button");
+  if (btn) btn.disabled = saving;
 }
 
 function watchDraft(page, root, fields, reload) {
@@ -680,7 +681,7 @@ const bhNav = window.BHNav.create({
     next: nextBtn,
     idx: idxEl,
   },
-  isBlocked: () => modalLayers.length > 0,
+  isBlocked: () => hasOpenModal(),
   onActivate(key, index, source) {
     currentTab = key;
     activeIdx = index;
@@ -730,12 +731,12 @@ function switchTab(name) {
 
 /* ---------------- 状态页 ---------------- */
 
-async function loadStatus() {
+async function loadStatus({ fresh = false } = {}) {
   let st;
   const metricsEpoch = ++runtimeMetricsEpoch;
   loadRuntimeAuxMetrics(metricsEpoch);
   try {
-    st = await api("/api/status");
+    st = await api(fresh ? "/api/status?fresh=1" : "/api/status");
   } catch (e) {
     /* 状态读不到时只陈述失败：不改 storyFacts，不猜测机器是否就绪 */
     const reason = reasonOf(e);
@@ -872,13 +873,13 @@ async function loadStatus() {
 
 }
 $("#btnRefreshStatus").addEventListener("click", () => {
-  loadStatus();
+  loadStatus({ fresh: true });
 });
 
 /* 导出数据备份：带鉴权下载 JSON 并校验完整标记 */
 $("#btnExport").addEventListener("click", async () => {
   try {
-    const r = await fetch("/api/export", { headers: token ? { Authorization: "Bearer " + token } : {} });
+    const r = await fetch("/api/export", { credentials: "same-origin", headers: token ? { Authorization: "Bearer " + token } : {} });
     if (r.status === 401) { showLogin(); throw new Error("请先登录管理面板"); }
     if (!r.ok) throw new Error("导出失败（HTTP " + r.status + "）");
     const text = await r.text();
@@ -1189,6 +1190,7 @@ function applySandboxSettings(settings) {
 }
 
 async function loadSandboxSettings() {
+  if (dirtyPages.has("sandbox") || savingPages.has("sandbox")) return;
   sandboxSettingsLoaded = false;
   $("#sandboxSettingsFields")?.setAttribute("aria-busy", "true");
   sandboxFeedback("sandboxSettingsFeedback", "正在读取沙盒设置…");
@@ -1223,21 +1225,26 @@ async function saveSandboxSettings() {
     sandbox_exec_timeout: Number(timeout.value),
   };
   sandboxSaving = true;
+  savingPages.add("sandbox");
   syncSandboxControls();
   sandboxFeedback("sandboxSettingsFeedback", "正在保存沙盒设置…");
   try {
     applySandboxSettings(await api("/api/settings", { method: "PUT", body }));
+    setDraftDirty("sandbox", false);
     sandboxFeedback("sandboxSettingsFeedback", "沙盒设置已保存。后端切换需重启；当前运行后端以上方运行状态为准。");
   } catch (error) {
     sandboxFeedback("sandboxSettingsFeedback", "保存失败：" + reasonOf(error) + "。可重试保存。", true);
   } finally {
     sandboxSaving = false;
+    savingPages.delete("sandbox");
     syncSandboxControls();
   }
 }
 
-$("#btnSandboxRefresh").addEventListener("click", loadSandbox);
+$("#btnSandboxRefresh").addEventListener("click", () => { setDraftDirty("sandbox", false); loadSandbox(); });
 $("#btnSandboxSave").addEventListener("click", saveSandboxSettings);
+$("#page-sandbox")?.addEventListener("input", () => setDraftDirty("sandbox", true));
+$("#page-sandbox")?.addEventListener("change", () => setDraftDirty("sandbox", true));
 
 /* ---------------- 设置页 ---------------- */
 
@@ -1706,7 +1713,18 @@ async function loadQqStatus(background = false) {
 }
 
 async function loadQQ(background = false) {
-  await Promise.all([loadQqStatus(background), background ? undefined : loadQqbot()]);
+  const tasks = [loadQqStatus(background), background ? undefined : loadQqbot()];
+  if (!background && typeof window !== "undefined" && typeof loadScriptOnce === "function") {
+    tasks.push(
+      (async () => {
+        if (typeof window.loadQqAccount !== "function") {
+          try { await loadScriptOnce("panel-qq.js"); } catch (_) { return; }
+        }
+        return window.loadQqAccount?.();
+      })()
+    );
+  }
+  await Promise.all(tasks);
 }
 
 function renderNapcatState(st) {
@@ -4426,6 +4444,7 @@ async function sendChat() {
     if (token) headers["Authorization"] = "Bearer " + token;
     const resp = await fetch("/api/chat/stream", {
       method: "POST",
+      credentials: "same-origin",
       headers,
       body: JSON.stringify({ text }),
     });
@@ -5066,7 +5085,11 @@ async function importTaskFile(file) {
 
 async function downloadTaskFile(path, filename) {
   const headers = token ? { Authorization: "Bearer " + token } : {};
-  const resp = await fetch(path, { headers });
+  const resp = await fetch(path, { credentials: "same-origin", headers });
+  if (resp.status === 401) {
+    showLogin();
+    throw new Error("未授权，请先登录");
+  }
   if (!resp.ok) throw new Error("下载失败：" + resp.status);
   const blob = await resp.blob();
   const a = document.createElement("a");
@@ -5098,12 +5121,15 @@ $("#taskEditModal").addEventListener("click", (e) => {
   if (e.target.id === "taskEditModal") closeTaskEdit();
 });
 document.addEventListener("keydown", (e) => {
-  const modal = modalLayers.at(-1)?.modal;
+  const modal = getTopModal();
   if (!modal) return;
   if (e.key === "Escape") {
+    if (modal.id === "dialogModal") return;
     e.preventDefault();
     if (modal.id === "loginModal") hideLogin();
-    else closeTaskEdit();
+    else if (modal.id === "taskEditModal") closeTaskEdit();
+    else if (modal.id === "extConsoleModal") window.BHExtHost?.closeConsole?.();
+    else closeModalLayer(modal);
   } else if (e.key === "Tab") {
     const controls = [...modal.querySelectorAll("button, input, textarea, select, a[href]")]
       .filter(el => !el.disabled && el.getClientRects().length);
@@ -5316,7 +5342,8 @@ $("#btnRevokeAllSessions")?.addEventListener("click", async () => {
     try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
     toast("已吊销所有浏览器会话");
     document.dispatchEvent(new CustomEvent("bh:authchanged", { detail: { hasToken: false } }));
-    showLogin();
+    const isDesk = Boolean(window.BHHost && typeof window.BHHost.isDesktopSync === "function" && window.BHHost.isDesktopSync());
+    if (!isDesk) showLogin();
   } catch (e) {
     toast("操作失败：" + reasonOf(e), true);
   }
@@ -5373,7 +5400,7 @@ function renderSegments(container, segments, { skipText = false } = {}) {
 const RESOURCE_TABS = {
   "reading:": ["reading"],
   "persona:": ["persona", "status"],
-  "settings:": ["settings", "sandbox", "plugins", "approvals"],
+  "settings:": ["settings", "sandbox", "plugins", "approvals", "qq"],
   "memory:": ["memories", "history", "status"],
   "tasks:": ["tasks"],
   "guardrails:": ["guardrails", "status"],
@@ -5382,6 +5409,17 @@ const RESOURCE_TABS = {
 const syncStaleTabs = new Set();
 const syncDebounceTimers = new Map();
 let syncConflictTab = "";
+
+function isTabDirtyOrSaving(tab) {
+  if (dirtyPages.has(tab) || savingPages.has(tab)) return true;
+  if (tab === "qq" && (dirtyPages.has("qqbot") || savingPages.has("qqbot"))) return true;
+  return false;
+}
+
+function clearTabDirty(tab) {
+  if (dirtyPages.has(tab)) setDraftDirty(tab, false);
+  if (tab === "qq" && dirtyPages.has("qqbot")) setDraftDirty("qqbot", false);
+}
 
 function tabsForResource(resource) {
   const res = String(resource || "");
@@ -5412,7 +5450,7 @@ function scheduleTabSyncRefresh(tab) {
       syncStaleTabs.add(tab);
       return;
     }
-    if (dirtyPages.has(tab) || savingPages.has(tab)) {
+    if (isTabDirtyOrSaving(tab)) {
       showSyncConflictBanner(tab);
       return;
     }
@@ -5428,7 +5466,7 @@ document.addEventListener("bh:resourcechanged", (domEv) => {
   const affected = tabsForResource(ev.resource);
   for (const tab of affected) {
     if (tab === currentTab) {
-      if (dirtyPages.has(tab) || savingPages.has(tab)) {
+      if (isTabDirtyOrSaving(tab)) {
         showSyncConflictBanner(tab);
       } else {
         scheduleTabSyncRefresh(tab);
@@ -5444,18 +5482,16 @@ document.addEventListener("bh:tabactivate", (domEv) => {
   if (syncConflictTab && key !== syncConflictTab) hideSyncConflictBanner();
   if (key && syncStaleTabs.has(key)) {
     syncStaleTabs.delete(key);
-    if (!dirtyPages.has(key) && !savingPages.has(key)) {
-      const loader = TAB_LOADERS[key];
-      if (typeof loader === "function") {
-        try { loader(); } catch (_) {}
-      }
+    if (isTabDirtyOrSaving(key)) {
+      showSyncConflictBanner(key);
     }
   }
 });
 
 $("#btnSyncBannerReload")?.addEventListener("click", () => {
   const tab = syncConflictTab || currentTab;
-  if (dirtyPages.has(tab)) setDraftDirty(tab, false);
+  if (savingPages.has(tab) || (tab === "qq" && savingPages.has("qqbot"))) return;
+  clearTabDirty(tab);
   hideSyncConflictBanner();
   const loader = TAB_LOADERS[tab];
   if (typeof loader === "function") loader();
@@ -5472,6 +5508,8 @@ window.BHPanel = {
   reasonOf,
   readErrorHtml,
   readFailed,
+  openModalLayer,
+  closeModalLayer,
   uiConfirm,
   uiPrompt,
   showLogin,

@@ -94,3 +94,59 @@ async def test_write_routes_bump_sync_bus_and_failed_writes_do_not(tmp_path, mon
     finally:
         sync_bus.unsubscribe(q)
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ext_panel_nonce_csp_and_ext_api_non2xx_no_bump(tmp_path):
+    """验证沙箱扩展面板使用一次性 nonce CSP，以及扩展 API 非 2xx 不触发 sync_bus.bump 且 dict 返回带 no-store。"""
+    import asyncio
+    import re
+    import httpx
+    from fastapi import APIRouter, FastAPI
+    from fastapi.responses import JSONResponse
+    from botheart.core.extensions import ExtensionRegistry, PanelSpec
+    from botheart.core.sync_bus import SyncBus
+    from botheart.web.extensions_routes import register_extension_routes
+
+    reg = ExtensionRegistry()
+    bus = SyncBus()
+    reg.register_panel(PanelSpec(id="demo", title="Demo", subtitle="", html="<div id='x'></div>", script_asset="p.js"))
+    reg.register_api("demo", "GET", "info", lambda req, deps: asyncio.sleep(0, result={"ok": True}))
+    reg.register_api("demo", "POST", "fail", lambda req, deps: asyncio.sleep(0, result=JSONResponse({"ok": False}, status_code=409)))
+
+    app = FastAPI()
+    router = APIRouter()
+    api = APIRouter(prefix="/api")
+
+    async def allow_owner():
+        return True
+
+    deps = SimpleNamespace(settings=SimpleNamespace(admin_token="ext-test-token"))
+    register_extension_routes(router, api, deps, allow_owner, registry=reg, bus=bus)
+    app.include_router(router)
+    app.include_router(api)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        tk = await client.post("/api/extensions/demo/panel-ticket")
+        assert tk.status_code == 200
+        frame = await client.get(tk.json()["url"])
+        assert frame.status_code == 200
+        csp = frame.headers.get("content-security-policy", "")
+        assert "sandbox allow-scripts" in csp
+        assert "script-src 'self'" not in csp
+        m = re.search(r"script-src 'nonce-([^']+)'", csp)
+        assert m, f"missing nonce in CSP: {csp}"
+        nonce = m.group(1)
+        assert frame.text.count(f'nonce="{nonce}"') == 2
+
+        hdr = {"Authorization": "Bearer ext-test-token"}
+        info = await client.get("/api/ext/demo/info", headers=hdr)
+        assert info.status_code == 200
+        assert "no-store" in (info.headers.get("cache-control") or "")
+
+        rev0 = bus.get_revision("extension:demo:state")
+        fail_res = await client.post("/api/ext/demo/fail", headers=hdr)
+        assert fail_res.status_code == 409
+        assert bus.get_revision("extension:demo:state") == rev0
+

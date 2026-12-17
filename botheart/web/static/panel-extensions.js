@@ -180,6 +180,10 @@
     btn.disabled = true;
     try {
       const resp = await P().fetchRaw("/api/export/sqlite");
+      if (resp.status === 401) {
+        P().showLogin?.();
+        throw new Error("未授权，请先登录");
+      }
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
@@ -298,7 +302,10 @@
     const modal = $("#extConsoleModal");
     const frame = $("#extConsoleFrame");
     if (frame) frame.src = "about:blank";
-    if (modal) modal.classList.add("hidden");
+    if (modal) {
+      if (typeof P()?.closeModalLayer === "function") P().closeModalLayer(modal);
+      else modal.classList.add("hidden");
+    }
     extConsoleUrl = "";
   }
 
@@ -344,9 +351,15 @@
       const modal = $("#extConsoleModal");
       const frame = $("#extConsoleFrame");
       const heading = $("#extConsoleTitle");
+      const newTabBtn = $("#btnExtConsoleNewTab");
+      const isDesk = Boolean(window.BHHost && typeof window.BHHost.isDesktopSync === "function" && window.BHHost.isDesktopSync());
+      if (newTabBtn) newTabBtn.classList.toggle("hidden", isDesk);
       if (heading) heading.textContent = title || "扩展控制台";
       if (frame) frame.src = safeInlineUrl;
-      if (modal) modal.classList.remove("hidden");
+      if (modal) {
+        if (typeof P()?.openModalLayer === "function") P().openModalLayer(modal, $("#btnExtConsoleClose"));
+        else modal.classList.remove("hidden");
+      }
     } catch (e) {
       P().toast("打开控制台失败：" + P().reasonOf(e), true);
     }
@@ -368,11 +381,13 @@
     $("#btnExtQqbotReload")?.addEventListener("click", reloadQqbot);
     $("#btnExtRevRefresh")?.addEventListener("click", loadPersonaRevisions);
     $("#btnExtConsoleClose")?.addEventListener("click", closeExtensionConsole);
-    $("#btnExtConsoleNewTab")?.addEventListener("click", () => {
+    $("#btnExtConsoleNewTab")?.addEventListener("click", async () => {
       if (!extConsoleUrl) return;
       const absUrl = new URL(extConsoleUrl, window.location.origin).href;
-      if (window.BHHost && typeof window.BHHost.openExternal === "function") {
-        window.BHHost.openExternal(absUrl);
+      const sameOrigin = absUrl.startsWith(window.location.origin + "/");
+      if (!sameOrigin && window.BHHost && typeof window.BHHost.openExternal === "function") {
+        const r = await window.BHHost.openExternal(absUrl);
+        if (r && r.ok === false) P().toast("无法打开外部页面：" + (r.error || "目标地址不在桌面白名单"), true);
       } else {
         window.open(absUrl, "_blank", "noopener,noreferrer");
       }

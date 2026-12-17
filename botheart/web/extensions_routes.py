@@ -45,11 +45,21 @@ _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-_EXT_PANEL_CSP = (
-    "sandbox allow-scripts; default-src 'self'; script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-    "connect-src 'none'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'"
-)
+_STATIC_MIME_FALLBACK = {
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".css": "text/css",
+    ".woff2": "font/woff2",
+    ".json": "application/json",
+}
+
+
+def _ext_panel_csp(nonce: str) -> str:
+    return (
+        f"sandbox allow-scripts; default-src 'none'; script-src 'nonce-{nonce}'; "
+        "style-src 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'none'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'"
+    )
 
 
 def _panel_signing_secret(deps: Any) -> str:
@@ -76,11 +86,12 @@ def _verify_panel_ticket(offered: str, secret: str, ext_id: str) -> bool:
     return bool(sig and hmac.compare_digest(sig, expected))
 
 
-def _render_sandbox_panel_html(ext_id: str, title: str, body_html: str, script_asset: str, ticket: str) -> str:
+def _render_sandbox_panel_html(ext_id: str, title: str, body_html: str, script_asset: str, ticket: str, nonce: str) -> str:
     q_ticket = quote(ticket, safe="")
     q_ext = quote(ext_id, safe="")
+    q_nonce = _html.escape(nonce, quote=True)
     script_tag = (
-        f'<script src="/ext-panel/{q_ext}/asset/{quote(script_asset, safe="")}?t={q_ticket}" defer></script>'
+        f'<script nonce="{q_nonce}" src="/ext-panel/{q_ext}/asset/{quote(script_asset, safe="")}?t={q_ticket}" defer></script>'
         if script_asset
         else ""
     )
@@ -117,7 +128,7 @@ def _render_sandbox_panel_html(ext_id: str, title: str, body_html: str, script_a
         "pre{margin:8px 0 0;padding:8px 10px;background:#0a0c10;border:1px solid var(--border);"
         "color:var(--fg-dim);font:400 12px/1.5 var(--mono);overflow:auto;white-space:pre-wrap;word-break:break-word;}"
         "</style>"
-        f'<script src="/ext-panel/{q_ext}/bridge.js?t={q_ticket}"></script>'
+        f'<script nonce="{q_nonce}" src="/ext-panel/{q_ext}/bridge.js?t={q_ticket}"></script>'
         f"{script_tag}"
         f"</head><body><div id=\"extRoot\">{body_html}</div></body></html>"
     )
@@ -453,12 +464,13 @@ def register_extension_routes(
             raise HTTPException(status_code=404, detail="扩展自定义面板不存在")
         if not _verify_panel_ticket(t, _panel_signing_secret(deps), panel.id):
             raise HTTPException(status_code=401, detail="扩展面板票据无效或已过期")
-        doc = _render_sandbox_panel_html(panel.id, panel.title, panel.html, panel.script_asset, t)
+        nonce = secrets.token_urlsafe(16)
+        doc = _render_sandbox_panel_html(panel.id, panel.title, panel.html, panel.script_asset, t, nonce)
         return HTMLResponse(
             content=doc,
             headers={
                 **_NO_STORE,
-                "Content-Security-Policy": _EXT_PANEL_CSP,
+                "Content-Security-Policy": _ext_panel_csp(nonce),
                 "X-Frame-Options": "SAMEORIGIN",
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
@@ -492,7 +504,7 @@ def register_extension_routes(
         if asset_path is None:
             raise HTTPException(status_code=404, detail="扩展资源不存在")
         suffix = asset_path.suffix.lower()
-        ctype, _ = mimetypes.guess_type(str(asset_path))
+        ctype = _STATIC_MIME_FALLBACK.get(suffix) or mimetypes.guess_type(str(asset_path))[0]
         headers = {**_NO_STORE, "X-Content-Type-Options": "nosniff"}
         if suffix in {".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml"}:
             headers["Content-Disposition"] = f'attachment; filename="{asset_path.name}"'
@@ -510,7 +522,7 @@ def register_extension_routes(
         if asset_path is None:
             raise HTTPException(status_code=404, detail="扩展资源不存在")
         suffix = asset_path.suffix.lower()
-        ctype, _ = mimetypes.guess_type(str(asset_path))
+        ctype = _STATIC_MIME_FALLBACK.get(suffix) or mimetypes.guess_type(str(asset_path))[0]
         headers = {**_NO_STORE, "X-Content-Type-Options": "nosniff"}
         if suffix in {".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml"}:
             headers["Content-Disposition"] = f'attachment; filename="{asset_path.name}"'
@@ -553,7 +565,7 @@ def register_extension_routes(
         }
 
     @router.api_route("/api/ext/{ext_id}/{subpath:path}", methods=_METHODS)
-    async def dispatch_extension_api(ext_id: str, subpath: str, request: Request) -> Any:
+    async def dispatch_extension_api(ext_id: str, subpath: str, request: Request, response: Response) -> Any:
         spec = reg.resolve_api(ext_id, request.method, subpath)
         if spec is None:
             raise HTTPException(status_code=404, detail="扩展接口不存在")
@@ -562,11 +574,14 @@ def register_extension_routes(
             if not admin_tok or not panel_authorized(request.scope, admin_tok):
                 raise HTTPException(status_code=401, detail="需要管理员认证")
         res = await spec.handler(request, deps)
-        if request.method in _WRITE_METHODS:
+        is_ok = (not isinstance(res, Response)) or (200 <= res.status_code < 300)
+        if request.method in _WRITE_METHODS and is_ok:
             with contextlib.suppress(Exception):
                 sbus.bump(f"extension:{spec.ext_id}:state", actor="web_ext_api")
         if isinstance(res, Response):
             res.headers.setdefault("Cache-Control", "no-store")
+        else:
+            response.headers.setdefault("Cache-Control", "no-store")
         return res
 
     @router.api_route("/ext-console/{ext_id}", methods=["GET"])
