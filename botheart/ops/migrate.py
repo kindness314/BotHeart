@@ -147,6 +147,7 @@ def decrypt_file_to_stream(src_path: Path, dst_path: Path, passphrase: str) -> N
     fsize = resolved.stat().st_size
     if fsize > _MAX_CIPHERTEXT_BYTES:
         raise ValueError("迁移包密文大小超出安全上限")
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
     with resolved.open("rb") as rf:
         magic = rf.read(len(_MAGIC))
         if magic == _MAGIC:
@@ -510,6 +511,7 @@ def _validate_tar_member_name(name: str) -> str:
 
 def _unpack_and_verify_to_temp(bundle_path: Path, passphrase: str, dest_dir: Path) -> dict[str, Any]:
     """流式解密、校验全部安全约束与 SHA-256，并在隔离临时目录验证 SQLite 完整性。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
     dec_tar = dest_dir / f".bh-dec-{secrets.token_hex(4)}.tar.gz"
     decrypt_file_to_stream(bundle_path, dec_tar, passphrase)
 

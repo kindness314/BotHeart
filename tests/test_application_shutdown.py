@@ -106,9 +106,10 @@ async def test_plugin_teardown_hooks_run_before_database_close(tmp_path, monkeyp
     (plugin_dir / 'fixture_shutdown.py').write_text(
         'from botheart.plugins.base import BotPlugin\n'
         'plugin = BotPlugin("fixture_shutdown")\n'
+        '@plugin.teardown\n'
         'async def teardown(ctx):\n'
-        '    await ctx.db.execute("INSERT INTO kv VALUES (?, ?)", ("shutdown-fixture", "closed"))\n'
-        'plugin._teardown = teardown\n', encoding='utf-8',
+        '    await ctx.db.execute("INSERT INTO kv VALUES (?, ?)", ("shutdown-fixture", "closed"))\n',
+        encoding='utf-8',
     )
     ctx = main.AppContext()
     await ctx.db.init()
