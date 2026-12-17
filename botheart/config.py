@@ -162,10 +162,10 @@ class Settings(BaseSettings):
     tts_base_url: str = ""
     tts_api_key: str = Field("", repr=False)
     tts_model: str = "tts-1"
-    # 默认贴合「心」自述声线：中低偏清亮、正常自然对话语速
-    tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    # 默认采用已选定的自然神经女声：晓伊（18岁清亮圆润，微调自然语速与略低音高）
+    tts_voice: str = "zh-CN-XiaoyiNeural"
     tts_rate: str = "+8%"
-    tts_pitch: str = "-4Hz"
+    tts_pitch: str = "-3Hz"
     tts_speed: float = Field(1.05, ge=0.5, le=2.0)
     # ---- GitHub 提醒与项目发现 ----
     # 监控仓库：逗号分隔的 owner/repo，例如 "NapNeko/NapCatQQ,owner/repo"（可留空，配合 github_owner_username 自动同步全部仓库）
