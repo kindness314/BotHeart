@@ -88,6 +88,7 @@ public final class HeartAssistantSession extends VoiceInteractionSession {
                 attrs.setBlurBehindRadius(24);
             }
             w.setAttributes(attrs);
+            w.getDecorView();
             WindowInsetsController ctrl = w.getInsetsController();
             if (ctrl != null) {
                 int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS

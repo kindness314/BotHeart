@@ -47,7 +47,6 @@ public final class HeartAssistantActivity extends Activity {
         overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0);
         setShowWhenLocked(true);
         setTurnScreenOn(true);
-        configureWindowAppearance();
 
         overlayView = new AssistantOverlayView(this, new AssistantOverlayView.HostCallbacks() {
             @Override
@@ -66,6 +65,7 @@ public final class HeartAssistantActivity extends Activity {
             }
         });
         setContentView(overlayView);
+        configureWindowAppearance();
         handleLaunchIntent(getIntent());
     }
 
@@ -113,9 +113,10 @@ public final class HeartAssistantActivity extends Activity {
         }
         w.setAttributes(attrs);
 
-        // P1-11：按浅/深主题同步顶部状态栏与底部导航栏图标极性（浅色背景配深色图标）
+        // P1-11：确保 DecorView 已挂载后再同步顶部状态栏与底部导航栏图标极性（浅色背景配深色图标）
         boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
+        w.getDecorView();
         WindowInsetsController ctrl = w.getInsetsController();
         if (ctrl != null) {
             int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
