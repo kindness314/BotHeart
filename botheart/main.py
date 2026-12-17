@@ -24,6 +24,7 @@ from botheart.agent.initiator import Initiator
 from botheart.agent.orchestrator import AgentOrchestrator
 from botheart.agent.persona import PersonaManager
 from botheart.agent.reading.service import ReadingService
+from botheart.agent.reading.auto_reviewer import run_reading_auto_review
 from botheart.agent.reading.autonomous_runner import run_autonomous_reading
 from botheart.agent.reading.autonomous_scheduler import AutonomousReadingScheduler
 from botheart.config import settings
@@ -501,9 +502,16 @@ async def _build(ctx: AppContext) -> None:
 
     # 定时提醒
     await ctx.scheduler.start()
-    if settings.reading_autonomous_enabled and ctx.reading is not None:
+    if (settings.reading_autonomous_enabled or settings.reading_auto_review_enabled) and ctx.reading is not None:
+        async def _reading_cycle() -> None:
+            plugin_ctx = ctx.make_plugin_ctx()
+            if settings.reading_autonomous_enabled:
+                await run_autonomous_reading(plugin_ctx)
+            if settings.reading_auto_review_enabled:
+                await run_reading_auto_review(plugin_ctx)
+
         ctx.reading_scheduler = AutonomousReadingScheduler(
-            lambda: run_autonomous_reading(ctx.make_plugin_ctx()), interval_seconds=60
+            _reading_cycle, interval_seconds=60
         )
         await ctx.reading_scheduler.start()
 

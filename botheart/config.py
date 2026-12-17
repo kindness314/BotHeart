@@ -271,6 +271,12 @@ class Settings(BaseSettings):
     reading_enabled: bool = False
     # 允许后台由心自行选择是否阅读已有材料；回应仍待复核。
     reading_autonomous_enabled: bool = False
+    # 原则自动审核：无原则问题自动采纳阅读反思，并在累计新反思后自动生成并审核自我总结；触红线或存疑时私聊提醒主人
+    reading_auto_review_enabled: bool = False
+    # 每累计多少篇新采纳反思自动重生成一版自我总结并送原则审核
+    reading_auto_review_summary_every: int = Field(10, ge=3, le=100)
+    # 单轮后台自动审核最多处理的待定反思条数（防突发额度峰值）
+    reading_auto_review_batch_limit: int = Field(5, ge=1, le=20)
     # 注入 prompt 的已采纳倾向上限
     reading_select_limit: int = Field(4, ge=1, le=10)
     # 每次生成候选的上限
