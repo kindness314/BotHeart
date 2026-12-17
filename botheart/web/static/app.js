@@ -15,18 +15,24 @@ let tokenFromStorage = false;
     if (legacy) {
       token = legacy;
       tokenFromStorage = true;
-      localStorage.removeItem(TOKEN_KEY);
       const isDesk = Boolean(window.BHHost && typeof window.BHHost.isDesktopSync === "function" && window.BHHost.isDesktopSync());
-      if (!isDesk) {
+      if (isDesk) {
+        localStorage.removeItem(TOKEN_KEY);
+      } else {
         fetch("/api/auth/session", {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ token: legacy }),
         }).then((resp) => {
-          if (resp.ok && token === legacy) {
-            token = "";
-            tokenFromStorage = false;
+          if (resp.ok) {
+            try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
+            if (token === legacy) {
+              token = "";
+              tokenFromStorage = false;
+            }
+          } else if (resp.status === 401) {
+            try { localStorage.removeItem(TOKEN_KEY); } catch (_) {}
           }
         }).catch(() => {});
       }
