@@ -37,232 +37,38 @@ let tokenFromStorage = false;
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-const modalLayers = [];
-const modalBackground = () => $$("header.topbar, .news, #guardrailBanner, #viewport, .pager");
+/* 公共 UI 与请求原语由原生 ES Modules（core/ui.js + core/api.js）提供，app.js 不保留重复实现 */
+const {
+  openModalLayer,
+  closeModalLayer,
+  openDialog,
+  uiConfirm,
+  uiPrompt,
+  toast,
+  fmtTime,
+  esc,
+  reasonOf,
+  readFailed,
+  readErrorHtml,
+} = window.BHCoreUI;
+const {
+  TAB_CLIENT_ID,
+  loadScriptOnce,
+  createApiClient,
+  startPoller,
+} = window.BHCoreAPI;
 
-function openModalLayer(modal, focus) {
-  if (!modal.classList.contains("hidden")) return;
-  const background = modalLayers.length ? [modalLayers.at(-1).modal] : modalBackground();
-  modalLayers.push({ modal, previous: document.activeElement, background });
-  for (const el of background) el.inert = true;
-  modal.classList.remove("hidden");
-  focus.focus({ preventScroll: true });
-}
+const { api, fetchRaw } = createApiClient({
+  readAuthHeader: () => (token ? "Bearer " + token : ""),
+  onUnauthorized: () => showLogin(),
+});
 
-function closeModalLayer(modal) {
-  if (modalLayers.at(-1)?.modal !== modal) return;
-  const { previous, background } = modalLayers.pop();
-  modal.classList.add("hidden");
-  for (const el of background) el.inert = false;
-  if (previous?.isConnected) previous.focus({ preventScroll: true });
-}
-
-/* 统一无障碍确认 / 输入弹窗（替代原生 window.confirm / window.prompt） */
-let dialogResolver = null;
-
-function openDialog({ title = "请确认", message = "", okText = "确认", cancelText = "取消", promptMode = false, defaultValue = "", placeholder = "" } = {}) {
-  const modal = $("#dialogModal");
-  if (!modal) {
-    return Promise.resolve(promptMode ? null : false);
-  }
-  if (dialogResolver) {
-    const prev = dialogResolver;
-    dialogResolver = null;
-    prev(promptMode ? null : false);
-  }
-  $("#dialogHeading").textContent = title;
-  $("#dialogMessage").textContent = message;
-  const input = $("#dialogInput");
-  const okBtn = $("#btnDialogOk");
-  const cancelBtn = $("#btnDialogCancel");
-  okBtn.textContent = okText;
-  cancelBtn.textContent = cancelText;
-  input.classList.toggle("hidden", !promptMode);
-  input.value = defaultValue || "";
-  input.placeholder = placeholder || "";
-  return new Promise((resolve) => {
-    const finish = (value) => {
-      if (!dialogResolver) return;
-      dialogResolver = null;
-      okBtn.onclick = null;
-      cancelBtn.onclick = null;
-      modal.onclick = null;
-      input.onkeydown = null;
-      modal.onkeydown = null;
-      closeModalLayer(modal);
-      resolve(value);
-    };
-    dialogResolver = finish;
-    okBtn.onclick = () => finish(promptMode ? input.value : true);
-    cancelBtn.onclick = () => finish(promptMode ? null : false);
-    modal.onclick = (e) => {
-      if (e.target === modal) finish(promptMode ? null : false);
-    };
-    modal.onkeydown = (e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        finish(promptMode ? null : false);
-      }
-    };
-    input.onkeydown = (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        finish(input.value);
-      }
-    };
-    openModalLayer(modal, promptMode ? input : okBtn);
-  });
-}
-
-function uiConfirm(message, opts = {}) {
-  return openDialog(Object.assign({ title: "请确认", message, promptMode: false }, opts));
-}
-
-function uiPrompt(message, opts = {}) {
-  return openDialog(Object.assign({ title: "请输入", message, promptMode: true }, opts));
-}
-
-/* ---------------- 通用工具 ---------------- */
-
-const TAB_CLIENT_ID = "web:" + Math.random().toString(36).slice(2, 10);
-
-async function api(path, options = {}, { background = false, timeoutMs = (options.method && options.method !== "GET" ? 120000 : 20000) } = {}) {
-  const headers = Object.assign({}, options.headers || {});
-  if (token) headers["Authorization"] = "Bearer " + token;
-  const method = String(options.method || "GET").toUpperCase();
-  if (method !== "GET" && method !== "HEAD" && !headers["X-BH-Client-Id"]) {
-    headers["X-BH-Client-Id"] = TAB_CLIENT_ID;
-  }
-  if (options.body !== undefined && !(options.body instanceof FormData)) {
-    headers["Content-Type"] = "application/json";
-    options = Object.assign({}, options, { body: JSON.stringify(options.body) });
-  }
-  const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null;
-  const activeSignal = timeout && options.signal ? AbortSignal.any([options.signal, timeout]) : options.signal || timeout;
-  try {
-    const resp = await fetch(path, Object.assign({ credentials: "same-origin" }, options, { headers, signal: activeSignal }));
-    if (resp.status === 401) {
-      if (!background && !activeSignal?.aborted) showLogin();
-      const err = new Error("未授权，请先登录");
-      err.unauthorized = true;
-      err.status = resp.status;
-      throw err;
-    }
-    if (!resp.ok) {
-      let detail = resp.status + " " + resp.statusText;
-      try {
-        const j = await resp.json();
-        if (j && j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
-      } catch (e) {
-        if (activeSignal?.aborted) throw e;
-      }
-      const err = new Error(detail);
-      err.status = resp.status;
-      throw err;
-    }
-    const text = await resp.text();
-    return text ? JSON.parse(text) : null;
-  } catch (e) {
-    if (activeSignal?.reason?.name === "TimeoutError") {
-      throw new Error(options.method && options.method !== "GET" ? "请求超时，结果未确认" : "请求超时");
-    }
-    throw e;
-  }
-}
-
-function startPoller({ fn, intervalMs, deadlineMs, onTimeout, onUnauthorized, immediate = false }) {
-  const deadline = deadlineMs == null ? Infinity : Date.now() + deadlineMs;
-  let stopped = false;
-  let timer;
-  let deadlineTimer;
-  let request;
-
-  function stop() {
-    stopped = true;
-    clearTimeout(timer);
-    clearTimeout(deadlineTimer);
-    request?.abort();
-  }
-
-  function expire() {
-    if (stopped) return;
-    stop();
-    onTimeout?.();
-  }
-
-  async function tick() {
-    if (stopped) return;
-    if (Date.now() >= deadline) {
-      expire();
-      return;
-    }
-    if (!document.hidden) {
-      request = new AbortController();
-      const controller = request;
-      const requestTimer = setTimeout(() => controller.abort(new DOMException("请求超时", "TimeoutError")), 10000);
-      try {
-        await fn(controller.signal);
-      } catch (e) {
-        if (!stopped && !controller.signal.aborted && e?.unauthorized) {
-          stop();
-          onUnauthorized?.();
-        }
-      } finally {
-        clearTimeout(requestTimer);
-        request = null;
-      }
-    }
-    if (!stopped) timer = setTimeout(tick, intervalMs);
-  }
-
-  if (deadlineMs != null) deadlineTimer = setTimeout(expire, deadlineMs);
-  timer = setTimeout(tick, immediate ? 0 : intervalMs);
-  return { stop };
-}
-
-function toast(msg, isError = false) {
-  const el = $("#toast");
-  el.textContent = msg;
-  const announcement = $(isError ? "#toastAlert" : "#toastStatus");
-  $(isError ? "#toastStatus" : "#toastAlert").textContent = "";
-  announcement.replaceChildren(document.createTextNode(msg));
-  el.classList.toggle("error", Boolean(isError));
-  el.classList.remove("hidden");
-  clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => el.classList.add("hidden"), 2600);
-}
-
-function fmtTime(ts) {
-  if (!ts) return "-";
-  return new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false });
-}
-
-function esc(s) {
-  return String(s == null ? "" : s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-/* 四屏（运行状态 / 测试对话 / 会话 / 记忆库）统一状态语言：
-   加载、空、失败、成功都写在屏内。失败只陈述“哪次读取没拿到 + 可重试”，
-   不推断数据是否安全，也不靠颜色表达状态。 */
-function reasonOf(e) {
-  const raw = String((e && e.message) || "").trim();
-  if (!raw) return "未知原因";
-  if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) return "网络不可用";
-  return raw;
-}
-
-function readFailed(reason) {
-  return "读取失败：" + reason + "。可稍后重试。";
-}
-
-function readErrorHtml(reason) {
-  return "<p class='empty-state error-state' role='status'>" + esc(readFailed(reason)) + "</p>";
-}
+/* 首屏绘制后异步懒加载 83KB 叙事画布脚本，避免阻塞首屏关键渲染路径 */
+requestAnimationFrame(() => {
+  loadScriptOnce("story-art.js")
+    .then(() => { window.BHStory?.redraw?.(); })
+    .catch(() => {});
+});
 
 function setVal(id, v) {
   const el = $("#" + id);
@@ -759,7 +565,17 @@ const TAB_LOADERS = {
   history: loadHistory,
   tasks: loadTasks,
   qq: loadQQ,
-  qqadmin: () => window.loadQqAdmin?.(),
+  qqadmin: async () => {
+    if (typeof window.loadQqAdmin !== "function") {
+      try {
+        await loadScriptOnce("panel-qq.js");
+      } catch (e) {
+        toast("QQ 管理模块加载失败：" + reasonOf(e), true);
+        return;
+      }
+    }
+    return window.loadQqAdmin?.();
+  },
   logs: loadLogs,
 };
 
@@ -5516,16 +5332,6 @@ function renderSegments(container, segments, { skipText = false } = {}) {
       container.appendChild(document.createTextNode(seg.label || "[?]"));
     }
   });
-}
-
-function fetchRaw(path, init = {}) {
-  const url = String(path || "");
-  if (!url.startsWith("/api/")) {
-    return Promise.reject(new Error("仅允许访问同源 /api/ 路径"));
-  }
-  const headers = Object.assign({}, init.headers || {});
-  if (token && !headers.Authorization) headers.Authorization = "Bearer " + token;
-  return fetch(url, Object.assign({ credentials: "same-origin" }, init, { headers }));
 }
 
 /* 多端状态同步：全局监听 bh:resourcechanged，按 300ms 合并刷新，编辑中绝不覆盖表单 */

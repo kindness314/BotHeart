@@ -507,6 +507,8 @@ def _check_static_release(ctx: DoctorContext) -> list[CheckResult]:
         "app.js",
         "navigation.js",
         "core/host.js",
+        "core/ui.js",
+        "core/api.js",
         "core/sync.js",
         "core/boot-sync.js",
         "core/ext-bridge.js",

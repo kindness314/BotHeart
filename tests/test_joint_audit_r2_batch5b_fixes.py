@@ -70,8 +70,11 @@ async def test_douyin_precheck_end_to_end_http_exit_codes(monkeypatch):
 
 
 def test_index_html_cache_bust_matches_split_panel_qq():
-    """P1-3 + B9：index.html 退役手写 ?v=，由 /static/releases/<id> 统一版本化 app.js 与 panel-qq.js。"""
+    """P1-3 + B9 + C2：index.html 退役手写 ?v=，使用 data-release-base 统一版本化并按需懒加载 panel-qq.js。"""
     html = (ROOT / "botheart" / "web" / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "botheart" / "web" / "static" / "app.js").read_text(encoding="utf-8")
     assert "?v=" not in html
+    assert 'data-release-base="/static/"' in html
     assert 'src="/static/app.js"' in html
-    assert 'src="/static/panel-qq.js"' in html
+    assert 'src="/static/panel-qq.js"' not in html
+    assert 'loadScriptOnce("panel-qq.js")' in app_js

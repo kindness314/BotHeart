@@ -448,5 +448,9 @@
     draw(performance.now(), 0);
   }
 
-  window.BHStory = Object.freeze({ update: update, getState: getState });
+  window.BHStory = Object.freeze({
+    update: update,
+    getState: getState,
+    redraw: function () { draw(performance.now(), 0); },
+  });
 })();

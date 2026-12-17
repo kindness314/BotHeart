@@ -5,17 +5,19 @@ const vm = require('node:vm');
 
 const source = readFileSync('botheart/web/static/app.js', 'utf8');
 const qqSource = readFileSync('botheart/web/static/panel-qq.js', 'utf8');
-const allSources = [source, qqSource];
+const coreApiSource = readFileSync('botheart/web/static/core/api.js', 'utf8');
+const coreUiSource = readFileSync('botheart/web/static/core/ui.js', 'utf8');
+const allSources = [source, qqSource, coreApiSource, coreUiSource];
 
 function panelFunction(name) {
   for (const src of allSources) {
-    const match = src.match(new RegExp(`^([ ]*)(?:async )?function ${name}\\(`, 'm'));
+    const match = src.match(new RegExp(`^([ ]*)(?:export )?(?:async )?function ${name}\\(`, 'm'));
     if (match) {
       const indent = match[1];
       const start = match.index;
       const end = src.indexOf(`\n${indent}}`, start);
       assert.ok(end >= 0, `${name} end`);
-      return src.slice(start, end + indent.length + 2);
+      return src.slice(start, end + indent.length + 2).replace(/^([ ]*)export /, '$1');
     }
   }
   assert.fail(name);
