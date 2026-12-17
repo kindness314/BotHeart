@@ -1,6 +1,7 @@
 package org.botheart.companion;
 
 import android.Manifest;
+import android.app.KeyguardManager;
 import android.app.NotificationManager;
 import android.content.ContentValues;
 import android.content.Context;
@@ -62,6 +63,9 @@ public final class PhoneActionExecutor {
         String action = actionObj.optString("action", "").trim();
         JSONObject params = actionObj.optJSONObject("params");
         if (params == null) params = new JSONObject();
+        if (requiresUnlockedDevice(action) && isDeviceLocked(app)) {
+            return Result.fail("手机当前处于锁屏状态，请先解锁后再为你执行这项涉及隐私的操作。");
+        }
         try {
             return switch (action) {
                 case "set_alarm" -> setAlarm(app, params);
@@ -92,6 +96,24 @@ public final class PhoneActionExecutor {
             String reason = err.getMessage();
             return Result.fail("执行失败：" + (reason == null || reason.isBlank() ? err.getClass().getSimpleName() : reason));
         }
+    }
+
+    private static boolean isDeviceLocked(Context ctx) {
+        try {
+            KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean requiresUnlockedDevice(String action) {
+        if (action == null) return false;
+        return switch (action) {
+            case "open_app", "read_notifications", "reply_notification",
+                    "find_contact", "communicate", "ui_inspect", "ui_act", "navigate" -> true;
+            default -> false;
+        };
     }
 
     public static void postResultAsync(ChatConnection connection, String requestId, Result result) {

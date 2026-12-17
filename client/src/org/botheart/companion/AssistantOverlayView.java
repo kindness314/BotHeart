@@ -517,6 +517,21 @@ public final class AssistantOverlayView extends FrameLayout {
         if (queryText == null || queryText.isBlank()) return;
         if (busy) cancelActiveRequest();
 
+        // 毫秒级本机直通快路径（仅匹配完全无歧义的纯硬件/媒体/电量短指令，断网/电梯内也秒响应）
+        if (capturedPhotoJpeg == null && !includeScreen) {
+            LocalFastCommandRouter.Match fast = LocalFastCommandRouter.tryMatch(queryText);
+            if (fast != null) {
+                PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, fast.actionPayload(), false);
+                actionBadgeView.setVisibility(VISIBLE);
+                actionBadgeView.setText((res.ok() ? "⚡ " : "✕ ") + res.message());
+                replyView.setText(res.message());
+                statusView.setText("本机极速执行完成");
+                voice.resetStreamingSpeech();
+                voice.feedStreamingReply(res.message(), true);
+                return;
+            }
+        }
+
         ChatConnection conn = this.connection;
         if (conn == null) {
             try {

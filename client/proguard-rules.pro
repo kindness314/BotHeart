@@ -17,3 +17,5 @@
 -keep class org.botheart.companion.HeartNotificationListener { *; }
 -keep class org.botheart.companion.HeartAccessibilityService { *; }
 -keep class org.botheart.companion.AssistantStatusHelper { *; }
+-keep class org.botheart.companion.AsrTextNormalizer { *; }
+-keep class org.botheart.companion.LocalFastCommandRouter { *; }

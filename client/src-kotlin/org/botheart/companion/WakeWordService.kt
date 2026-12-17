@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -30,6 +31,8 @@ import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import java.util.ArrayList
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -63,6 +66,18 @@ class WakeWordService : Service() {
         private val micActive = AtomicBoolean(false)
         private val micLock = Object()
         private val lastTriggerMs = AtomicLong(0L)
+        private val oneShotBuffer = ConcurrentLinkedQueue<FloatArray>()
+        private const val MAX_ONE_SHOT_CHUNKS = 24 // ~1.44s bridge across Activity startup
+
+        @JvmStatic
+        fun drainOneShotAudio(): List<FloatArray> {
+            val out = ArrayList<FloatArray>()
+            while (true) {
+                val chunk = oneShotBuffer.poll() ?: break
+                out.add(chunk)
+            }
+            return out
+        }
 
         @JvmStatic
         fun isEnabled(context: Context): Boolean =
@@ -165,6 +180,7 @@ class WakeWordService : Service() {
     private var workerThread: Thread? = null
     private var spotter: KeywordSpotter? = null
     private var cachedInCall = false
+    private var cachedLandscape = false
     private var lastModeCheckMs = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -289,8 +305,9 @@ class WakeWordService : Service() {
             cachedInCall = (mode == AudioManager.MODE_IN_CALL
                     || mode == AudioManager.MODE_IN_COMMUNICATION
                     || mode == AudioManager.MODE_RINGTONE)
+            cachedLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         }
-        return !cachedInCall
+        return !cachedInCall && !cachedLandscape
     }
 
     private fun markMicReleased() {
@@ -385,7 +402,20 @@ class WakeWordService : Service() {
                         if (now - lastTriggerMs.get() >= COOLDOWN_MS) {
                             lastTriggerMs.set(now)
                             Log.i(TAG, "Wake word detected: ${res.keyword}")
-                            micYielded.set(true)
+                            oneShotBuffer.clear()
+                            // 立刻拉起浮层；在 LocalStreamingAsr 接管前继续桥接最多 480ms 音频，实现「小心小心+指令」一句话连说不断字
+                            onWakeWordTriggered()
+                            val bridgeDeadline = System.currentTimeMillis() + 480L
+                            while (!stopRequested.get() && !micYielded.get() && System.currentTimeMillis() < bridgeDeadline) {
+                                val r2 = recorder.read(pcmBuffer, 0, pcmBuffer.size)
+                                if (r2 <= 0) break
+                                val copy = FloatArray(r2)
+                                for (i in 0 until r2) copy[i] = pcmBuffer[i] / 32768.0f
+                                oneShotBuffer.offer(copy)
+                                while (oneShotBuffer.size > MAX_ONE_SHOT_CHUNKS) {
+                                    oneShotBuffer.poll()
+                                }
+                            }
                             triggered = true
                             break
                         }
@@ -408,9 +438,12 @@ class WakeWordService : Service() {
                 runCatching { stream?.release() }
                 markMicReleased()
             }
-            if (triggered) {
-                // 先确保 AudioRecord 已彻底释放，再立即唤起「心」浮层，零抢麦延迟
-                onWakeWordTriggered()
+            if (triggered && !stopRequested.get()) {
+                try {
+                    Thread.sleep(400L)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }
         running.set(false)

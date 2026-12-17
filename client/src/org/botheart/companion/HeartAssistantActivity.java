@@ -29,6 +29,8 @@ public final class HeartAssistantActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        setShowWhenLocked(true);
+        setTurnScreenOn(true);
         var w = getWindow();
         if (w != null) {
             w.setStatusBarColor(Color.TRANSPARENT);

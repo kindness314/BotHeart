@@ -58,4 +58,31 @@ public class PhoneActionSupportTest {
         assertFalse(HeartAccessibilityService.isHighRiskLabel("打开设置"));
         assertFalse(HeartAccessibilityService.isHighRiskLabel("返回"));
     }
+
+    @Test
+    public void normalizesAsrHomophonesAndStripsLeadingWakeWord() {
+        assertEquals("打开手电筒", AsrTextNormalizer.normalize("小心小心打开手电同"));
+        assertEquals("打开高德地图", AsrTextNormalizer.normalize("小心小心，打开高得地图"));
+        assertEquals("查看燕大课表", AsrTextNormalizer.normalize("查看烟大课表"));
+        assertEquals("打开哔哩哔哩", AsrTextNormalizer.normalize("打开必理必理"));
+        assertEquals("打开明日方舟", AsrTextNormalizer.normalize("打开明日放舟"));
+    }
+
+    @Test
+    public void routesLocalInstantFastCommandsSafely() {
+        assertEquals("control", LocalFastCommandRouter.tryMatch("帮我打开手电筒").actionPayload().optString("action"));
+        assertEquals("media_control", LocalFastCommandRouter.tryMatch("下一首").actionPayload().optString("action"));
+        assertEquals("device_status", LocalFastCommandRouter.tryMatch("还有多少电？").actionPayload().optString("action"));
+        // Normal conversation and complex commands MUST NOT be intercepted
+        assertEquals(null, LocalFastCommandRouter.tryMatch("你今天心情怎么样"));
+        assertEquals(null, LocalFastCommandRouter.tryMatch("明天早上八点叫我起床"));
+        assertEquals(null, LocalFastCommandRouter.tryMatch("帮我打开微信给妈妈发消息"));
+
+        // Lock-screen privacy boundary
+        assertTrue(PhoneActionExecutor.requiresUnlockedDevice("read_notifications"));
+        assertTrue(PhoneActionExecutor.requiresUnlockedDevice("open_app"));
+        assertFalse(PhoneActionExecutor.requiresUnlockedDevice("set_alarm"));
+        assertFalse(PhoneActionExecutor.requiresUnlockedDevice("media_control"));
+        assertFalse(PhoneActionExecutor.requiresUnlockedDevice("device_status"));
+    }
 }

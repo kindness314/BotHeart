@@ -212,6 +212,24 @@ object LocalStreamingAsr {
             val startedAtMs = lastSpeechAtMs
             var sawSpeech = false
 
+            // 优先灌入 One-Shot 唤醒过渡期桥接的 PCM 音频帧，保证喊完「小心小心」连说不断字
+            val bridged = WakeWordService.drainOneShotAudio()
+            if (bridged.isNotEmpty()) {
+                for (chunk in bridged) {
+                    stream.acceptWaveform(chunk, SAMPLE_RATE)
+                    while (rec.isReady(stream)) {
+                        rec.decode(stream)
+                    }
+                }
+                val preText = AsrTextNormalizer.normalize(rec.getResult(stream).text)
+                if (preText.isNotEmpty()) {
+                    lastPartial = preText
+                    sawSpeech = true
+                    lastSpeechAtMs = System.currentTimeMillis()
+                    main.post { callback.onPartial(preText) }
+                }
+            }
+
             while (active.get() && !finishRequested.get() && !cancelRequested.get()) {
                 val read = audioRecord.read(pcm, 0, pcm.size)
                 if (read <= 0) {
@@ -234,7 +252,7 @@ object LocalStreamingAsr {
                 while (rec.isReady(stream)) {
                     rec.decode(stream)
                 }
-                val current = rec.getResult(stream).text.trim()
+                val current = AsrTextNormalizer.normalize(rec.getResult(stream).text)
                 val now = System.currentTimeMillis()
                 if (current.isNotEmpty() && current != lastPartial) {
                     lastPartial = current
@@ -272,7 +290,7 @@ object LocalStreamingAsr {
             while (rec.isReady(stream)) {
                 rec.decode(stream)
             }
-            val finalText = rec.getResult(stream).text.trim().ifEmpty { lastPartial }
+            val finalText = AsrTextNormalizer.normalize(rec.getResult(stream).text).ifEmpty { lastPartial }
             main.post {
                 callback.onRmsLevel(0f)
                 if (finalText.isNotBlank()) {

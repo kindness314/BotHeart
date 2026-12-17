@@ -30,6 +30,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -61,7 +62,8 @@ public final class AssistantVoiceController {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Listener listener;
     private final AudioManager audioManager;
-    private final ExecutorService ttsExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService ttsSynthExecutor = Executors.newFixedThreadPool(2);
+    private final ExecutorService ttsPlayExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger speechGen = new AtomicInteger(0);
     private final AtomicInteger pendingSentences = new AtomicInteger(0);
     private final AtomicBoolean replyFinalized = new AtomicBoolean(false);
@@ -400,30 +402,40 @@ public final class AssistantVoiceController {
     private void enqueueSentence(String sentence, int gen) {
         if (sentence.isEmpty() || destroyed || muted) return;
         pendingSentences.incrementAndGet();
-        ttsExecutor.execute(() -> {
-            if (destroyed || muted || gen != speechGen.get()) {
-                pendingSentences.decrementAndGet();
-                return;
-            }
-            ChatConnection conn = this.connection;
-            if (conn != null && !cloudTtsDisabledThisSession) {
-                try {
-                    JSONObject resp = conn.call("POST", "tts", new JSONObject().put("text", sentence));
-                    String b64 = resp.optString("data", "");
-                    if (!b64.isEmpty() && gen == speechGen.get() && !destroyed && !muted) {
-                        byte[] audioBytes = Base64.decode(b64, Base64.DEFAULT);
-                        if (playAudioBytesSync(audioBytes, gen)) {
-                            onOneSentenceFinished(gen);
-                            return;
+        // 预合成流水线：在后台并发提前合成下一句音频，播放线程按顺序无缝接播，消除句间 1 秒停顿
+        Future<File> prefetched = ttsSynthExecutor.submit(() -> synthesizeCloudToTempFile(sentence, gen));
+        ttsPlayExecutor.execute(() -> {
+            File tmp = null;
+            try {
+                if (destroyed || muted || gen != speechGen.get()) {
+                    if (prefetched.isDone() && !prefetched.isCancelled()) {
+                        try {
+                            File stale = prefetched.get();
+                            if (stale != null) {
+                                //noinspection ResultOfMethodCallIgnored
+                                stale.delete();
+                            }
+                        } catch (Throwable ignored) {
                         }
+                    } else {
+                        prefetched.cancel(true);
                     }
-                } catch (ChatConnection.Failure f) {
-                    if (f.code == 404 || f.code == 503) {
-                        cloudTtsDisabledThisSession = true;
+                    pendingSentences.decrementAndGet();
+                    return;
+                }
+                tmp = prefetched.get(16, TimeUnit.SECONDS);
+                if (tmp != null && gen == speechGen.get() && !destroyed && !muted) {
+                    if (playTempFileSync(tmp, gen)) {
+                        onOneSentenceFinished(gen);
+                        return;
                     }
-                    Log.w(TAG, "Cloud TTS failed (HTTP " + f.code + "), falling back to local TTS");
-                } catch (Throwable t) {
-                    Log.w(TAG, "Cloud TTS error, falling back to local TTS: " + t.getMessage());
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Prefetched TTS playback wait failed: " + t.getMessage());
+            } finally {
+                if (tmp != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
                 }
             }
             if (gen != speechGen.get() || destroyed || muted) {
@@ -434,14 +446,42 @@ public final class AssistantVoiceController {
         });
     }
 
-    private boolean playAudioBytesSync(byte[] audioBytes, int gen) {
-        File tmp = null;
-        MediaPlayer mp = null;
+    private File synthesizeCloudToTempFile(String sentence, int gen) {
+        ChatConnection conn = this.connection;
+        if (conn == null || cloudTtsDisabledThisSession || destroyed || muted || gen != speechGen.get()) {
+            return null;
+        }
         try {
-            tmp = File.createTempFile("heart_tts_", ".mp3", context.getCacheDir());
+            JSONObject resp = conn.call("POST", "tts", new JSONObject().put("text", sentence));
+            if (destroyed || muted || gen != speechGen.get()) return null;
+            String b64 = resp.optString("data", "");
+            if (b64.isEmpty()) return null;
+            byte[] audioBytes = Base64.decode(b64, Base64.DEFAULT);
+            File tmp = File.createTempFile("heart_tts_", ".mp3", context.getCacheDir());
             try (var fos = new FileOutputStream(tmp)) {
                 fos.write(audioBytes);
             }
+            if (destroyed || muted || gen != speechGen.get()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                return null;
+            }
+            return tmp;
+        } catch (ChatConnection.Failure f) {
+            if (f.code == 404 || f.code == 503) {
+                cloudTtsDisabledThisSession = true;
+            }
+            Log.w(TAG, "Cloud TTS failed (HTTP " + f.code + "), falling back to local TTS");
+            return null;
+        } catch (Throwable t) {
+            Log.w(TAG, "Cloud TTS error, falling back to local TTS: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private boolean playTempFileSync(File tmp, int gen) {
+        MediaPlayer mp = null;
+        try {
             if (gen != speechGen.get() || destroyed || muted) return false;
             requestAudioFocus();
             mp = new MediaPlayer();
@@ -471,10 +511,6 @@ public final class AssistantVoiceController {
             if (mp != null) {
                 try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
                 try { mp.release(); } catch (Exception ignored) {}
-            }
-            if (tmp != null) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
             }
         }
     }
@@ -570,7 +606,8 @@ public final class AssistantVoiceController {
         destroyed = true;
         stopListeningInternal(true);
         stopSpeaking();
-        ttsExecutor.shutdownNow();
+        ttsSynthExecutor.shutdownNow();
+        ttsPlayExecutor.shutdownNow();
         if (localTts != null) {
             try { localTts.shutdown(); } catch (Exception ignored) {}
             localTts = null;
