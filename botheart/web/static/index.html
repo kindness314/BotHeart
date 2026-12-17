@@ -50,6 +50,7 @@
       <div class="res">
         <div class="cell"><i>人设</i><b id="resPersona">-</b></div>
         <div class="cell"><i>记忆</i><b id="resMemories">-</b></div>
+        <div class="cell stage-cell" id="resStage" title="六层历程：读取中"><i>历程</i><span class="stage-ticks" id="stageTicks" aria-label="六层历程">—</span></div>
         <button id="btnLogin" class="btn btn-ghost" type="button">登录</button>
       </div>
     </div>
@@ -439,39 +440,14 @@
         <button id="btnPersonaDiscard" class="btn btn-sm" type="button">放弃修改并重读</button>
       </div>
       <div id="personaLoadStatus" role="status"></div>
-      <div class="card grid-2">
-        <label>名字 <input type="text" id="pName"></label>
-        <label>头像表情 <input type="text" id="pEmoji"></label>
-        <label>性别 <input type="text" id="pGender"></label>
-        <label>年龄 <input type="text" id="pAge"></label>
-      </div>
-      <div class="card">
-        <h3>基础设定</h3>
-        <label>背景故事 <textarea id="pBackground" rows="2"></textarea></label>
-        <label>性格（逗号分隔）<input type="text" id="pPersonality"></label>
-        <label>说话风格 <textarea id="pSpeechStyle" rows="2"></textarea></label>
-        <label>喜好（逗号分隔）<input type="text" id="pLikes"></label>
-        <label>讨厌（逗号分隔）<input type="text" id="pDislikes"></label>
-        <label>习惯（逗号分隔）<input type="text" id="pHabits"></label>
-        <label>关系描述 <textarea id="pRelationship" rows="2"></textarea></label>
-        <label>规则（每行一条）<textarea id="pRules" rows="4"></textarea></label>
-        <label>人格宪法（最高优先级，完整覆盖其余设定）<textarea id="pConstitution" rows="12" placeholder="粘贴人格宪法全文，留空则只用上方字段"></textarea></label>
-      </div>
-      <div class="card">
-        <div class="page-head">
-          <h3>对话示例</h3>
-          <button id="btnAddExample" class="btn" type="button" disabled>+ 添加示例</button>
-        </div>
-        <div id="exampleList"></div>
-      </div>
       <div class="card growth-card">
-        <div class="page-head">
-          <h3>成长记录</h3>
-          <button id="btnGrowthRefresh" class="btn" type="button">刷新成长</button>
+        <div class="row">
+          <h3>心的档案 · 三层成长</h3>
+          <button id="btnGrowthRefresh" class="btn btn-sm" type="button">刷新成长</button>
         </div>
-        <p class="hint">三层：根基（不变，只能人工编辑人设文件）、初始气质（成长起点）、经历形成的认识（可检验、可纠正）。面板只能查看与纠正第三层，不提供任何改根基的入口。</p>
+        <p class="hint">三层：根基（只读锁定，只能人工编辑人设文件）、初始气质（成长起点）、经历形成的认识（按时间沉淀，可检验、可纠正）。面板仅查看与纠正第三层，不提供修改根基的入口。</p>
         <div class="growth-layers">
-          <div class="growth-layer">
+          <div class="growth-layer growth-layer-root">
             <div class="growth-layer-head"><span class="growth-layer-name">根基</span><span class="growth-layer-note">只读 · 面板不可修改</span></div>
             <div id="growthRoot" class="growth-layer-body">读取中…</div>
           </div>
@@ -507,6 +483,32 @@
         </div>
         <p class="hint">所有待审修订均需人工显式批准后才会落盘并广播；驳回会保留历史审计记录。</p>
         <div id="extRevBody" role="status" aria-live="polite"><p class="hint">正在读取人设修订记录…</p></div>
+      </div>
+
+      <div class="card grid-2">
+        <label>名字 <input type="text" id="pName"></label>
+        <label>头像表情 <input type="text" id="pEmoji"></label>
+        <label>性别 <input type="text" id="pGender"></label>
+        <label>年龄 <input type="text" id="pAge"></label>
+      </div>
+      <div class="card">
+        <h3>基础设定</h3>
+        <label>背景故事 <textarea id="pBackground" rows="2"></textarea></label>
+        <label>性格（逗号分隔）<input type="text" id="pPersonality"></label>
+        <label>说话风格 <textarea id="pSpeechStyle" rows="2"></textarea></label>
+        <label>喜好（逗号分隔）<input type="text" id="pLikes"></label>
+        <label>讨厌（逗号分隔）<input type="text" id="pDislikes"></label>
+        <label>习惯（逗号分隔）<input type="text" id="pHabits"></label>
+        <label>关系描述 <textarea id="pRelationship" rows="2"></textarea></label>
+        <label>规则（每行一条）<textarea id="pRules" rows="4"></textarea></label>
+        <label>人格宪法（最高优先级，完整覆盖其余设定）<textarea id="pConstitution" rows="12" placeholder="粘贴人格宪法全文，留空则只用上方字段"></textarea></label>
+      </div>
+      <div class="card">
+        <div class="page-head">
+          <h3>对话示例</h3>
+          <button id="btnAddExample" class="btn" type="button" disabled>+ 添加示例</button>
+        </div>
+        <div id="exampleList"></div>
       </div>
     </div></section>
 

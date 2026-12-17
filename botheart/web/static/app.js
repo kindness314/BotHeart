@@ -382,10 +382,37 @@ const PAGE_LABELS = { status: "运行状态", sandbox: "沙盒", settings: "设�
 
 const storyFacts = { machineReady: false, humanPresent: false, memoryCount: 0, sessionCount: 0, personCount: 0, activeDays: 0, preferenceCount: 0, correctionCount: 0 };
 
+const STORY_LAYER_NAMES = ["机器", "人", "成长", "陪伴", "爱", "心"];
+
+function renderStageTicks(st) {
+  const el = $("#stageTicks");
+  const cell = $("#resStage");
+  if (!el) return;
+  const level = Number(st?.level || 0);
+  if (!Number.isFinite(level) || level <= 0) {
+    el.textContent = "—";
+    if (cell) cell.title = "六层历程：暂无运行数据";
+    return;
+  }
+  const reached = STORY_LAYER_NAMES.slice(0, Math.min(6, level));
+  let html = "";
+  for (let i = 1; i <= 6; i++) {
+    const cls = i === 6
+      ? (level >= 6 ? "heart-core on-g" : "heart-core")
+      : (level >= i ? (i <= 2 ? "on-m" : "on-h") : "");
+    html += "<i" + (cls ? " class='" + cls + "'" : "") + " aria-hidden='true'></i>";
+  }
+  el.innerHTML = html;
+  el.setAttribute("aria-label", "六层历程：已达 " + reached.join(" · "));
+  if (cell) {
+    cell.title = "六层历程：" + reached.join(" · ") + "（由真实运行与共同经历事实驱动）";
+  }
+}
+
 function syncStory() {
   storyFacts.humanPresent = storyFacts.sessionCount > 0 || storyFacts.personCount > 0;
   if (!window.BHStory) return;
-  window.BHStory.update({
+  const st = window.BHStory.update({
     machineReady: storyFacts.machineReady,
     humanPresent: storyFacts.humanPresent,
     memoryCount: storyFacts.memoryCount,
@@ -394,6 +421,7 @@ function syncStory() {
     preferenceCount: storyFacts.preferenceCount,
     correctionCount: storyFacts.correctionCount,
   });
+  renderStageTicks(st);
 }
 
 async function loadStoryFacts() {
@@ -2510,14 +2538,15 @@ async function loadMemories() {
   const kindNames = { core: "核心", episodic: "事件", semantic: "语义" };
   rows.forEach((m) => {
     const card = document.createElement("div");
-    card.className = "mem rv";
+    const isHumanMem = Boolean(m.person_id && m.person_id !== "global");
+    card.className = "mem rv" + (isHumanMem ? " mem-human" : "");
     const statusMark = m.status && m.status !== "active" ? "（" + esc(m.status) + "）" : "";
     card.innerHTML =
       "<div class='mb'>" +
       "<div class='meta'><b>" + esc(kindNames[m.kind] || m.kind) + statusMark + "</b>" +
       "<span class='imp'>重要度 " + esc(Number(m.importance || 0).toFixed(2)) + "</span>" +
       "<span>来源 " + esc(srcText(m)) + "</span>" +
-      "<span>人物 " + esc(m.person_id) + "</span>" +
+      "<span class='mem-person'>人物 " + esc(m.person_id) + "</span>" +
       "<span>" + esc(fmtTime(m.created_at)) + "</span>" +
       "</div>" +
       "<div class='body'>" + esc(m.content) + "</div>" +
@@ -2836,7 +2865,7 @@ const READING_SOURCE_LABELS = {
 const READING_STATUS = {
   candidate: { label: "自动候选", cls: "badge-unknown", note: "结构门禁写入、尚未进入审阅队列" },
   observing: { label: "待审阅", cls: "badge-warn", note: "人工采纳后才会进入提示词注入" },
-  adopted: { label: "已采纳", cls: "badge-ok", note: "正在注入对话；可撤回" },
+  adopted: { label: "已采纳", cls: "badge-human", note: "正在注入对话；可撤回" },
   rejected: { label: "已拒绝", cls: "badge-err", note: "保留理由，不注入" },
   retired: { label: "已撤回", cls: "badge-unknown", note: "曾采纳，已停止注入" },
 };
@@ -3750,7 +3779,7 @@ function readingReflectionHtml(row) {
         "' data-revision='" + esc(row.revision) + "'>采纳</button>" +
       "<button class='btn btn-sm' type='button' data-reflection='reject' data-id='" + esc(row.id) +
         "' data-revision='" + esc(row.revision) + "'>否决</button>";
-  return "<article class='reading-reflection' data-id='" + esc(row.id) + "'>" +
+  return "<article class='reading-reflection" + (decision === "adopt" ? " is-adopted" : "") + "' data-id='" + esc(row.id) + "'>" +
     "<header><b>" + esc(row.topic) + "</b>" +
     "<span class='muted'>" + esc(fmtTime(row.created_at)) + " · " + esc(label) + "</span></header>" +
     "<p class='reading-reflection-question'>" + esc(row.question) + "</p>" +
