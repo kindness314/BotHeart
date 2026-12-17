@@ -14,6 +14,7 @@ import android.net.Uri;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
 import android.provider.Settings;
+import android.util.Log;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -79,7 +80,9 @@ public final class PhoneActionExecutor {
                     body.put("details", result.details());
                 }
                 connection.call("POST", "device-actions/" + requestId + "/result", body);
-            } catch (Exception ignored) {
+                Log.i("BotHeart", "phone action result posted: rid=" + requestId + " ok=" + result.ok());
+            } catch (Throwable err) {
+                Log.w("BotHeart", "phone action result post failed: rid=" + requestId + " " + err.getMessage(), err);
             }
         });
     }

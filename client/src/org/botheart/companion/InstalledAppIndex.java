@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.util.Log;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -68,8 +69,15 @@ public final class InstalledAppIndex {
         map.put("图库", new String[]{"com.miui.gallery"});
         map.put("时钟", new String[]{"com.android.deskclock"});
         map.put("闹钟", new String[]{"com.android.deskclock"});
+        map.put("clock", new String[]{"com.android.deskclock"});
+        map.put("alarm", new String[]{"com.android.deskclock"});
         map.put("日历", new String[]{"com.android.calendar", "com.xiaomi.calendar"});
+        map.put("calendar", new String[]{"com.android.calendar", "com.xiaomi.calendar"});
         map.put("计算器", new String[]{"com.miui.calculator", "com.android.calculator2"});
+        map.put("calculator", new String[]{"com.miui.calculator", "com.android.calculator2"});
+        map.put("camera", new String[]{"com.android.camera"});
+        map.put("gallery", new String[]{"com.miui.gallery", "com.google.android.apps.photos"});
+        map.put("notes", new String[]{"com.miui.notes"});
         map.put("笔记", new String[]{"com.miui.notes"});
         map.put("备忘录", new String[]{"com.miui.notes"});
         map.put("浏览器", new String[]{"com.android.browser", "com.microsoft.emmx", "com.android.chrome"});
@@ -185,8 +193,10 @@ public final class InstalledAppIndex {
             try {
                 boolean active = AssistantStatusHelper.isDefaultAssistant(appCtx);
                 JSONObject payload = toCapabilitiesJson(appCtx, active);
-                connection.call("POST", "device-capabilities", payload);
-            } catch (Exception ignored) {
+                JSONObject resp = connection.call("POST", "device-capabilities", payload);
+                Log.i("BotHeart", "syncCapabilities ok: " + resp);
+            } catch (Throwable err) {
+                Log.w("BotHeart", "syncCapabilities failed: " + err.getClass().getSimpleName() + ": " + err.getMessage(), err);
                 LAST_SYNC_MS.compareAndSet(now, 0L);
             }
         });
