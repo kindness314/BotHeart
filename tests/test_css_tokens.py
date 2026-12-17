@@ -18,8 +18,11 @@ STATIC_DIR = ROOT / "botheart" / "web" / "static"
 # 运行时由 navigation.js 动态写入 style 属性的过渡变量，不在 :root 静态声明
 RUNTIME_CSS_VARS = {"--shot-dir", "--shot-o", "--shot-p", "--shot-u", "--shot-x"}
 
-# 已退役的重复别名（禁止重新引入）
-RETIRED_ALIAS_VARS = ("--fg", "--success", "--primary", "--cyan")
+# 已退役的重复别名与无叙事装饰令牌（禁止重新引入）
+RETIRED_ALIAS_VARS = ("--fg", "--success", "--primary", "--cyan", "--orange", "--pink", "--cat-mask")
+
+# --heart-gold 仅允许在 :root 定义及白名单心核选择器中引用
+HEART_GOLD_ALLOWED_SELECTORS = (":root", ".heart-core", ".story-heart")
 
 
 def _parse_root_vars(css_text: str) -> set[str]:
@@ -75,11 +78,37 @@ def test_retired_css_aliases_are_gone():
 def test_index_html_has_no_manual_cache_bust_or_dev_jargon():
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     assert "?v=" not in html, "index.html 不应保留手写 ?v= 版本号（由 /static/releases/<id> 接管）"
-    login_m = re.search(r'id="loginModal".*?</div>\s*</div>', html, re.S)
-    assert login_m, "未找到登录弹窗"
-    login_html = login_m.group(0)
-    for jargon in (".env", "BOTHEART_ADMIN_TOKEN", "localStorage"):
-        assert jargon not in login_html, f"登录弹窗不应暴露内部运维术语：{jargon}"
+    for jargon in (
+        ".env",
+        "BOTHEART_ADMIN_TOKEN",
+        "localStorage",
+        "BOTHEART_SANDBOX_ENABLED",
+        "Runtime status",
+        "测试 bot",
+        'class="spark',
+    ):
+        assert jargon not in html, f"index.html 不应暴露内部运维术语或已退役装饰：{jargon}"
+
+
+def test_bipolar_semantic_tokens_and_heart_gold_whitelist():
+    css = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
+    root_vars = _parse_root_vars(css)
+    for required in ("--theme", "--human", "--human-dim", "--human-line", "--heart-gold"):
+        assert required in root_vars, f"缺少双极语义令牌：{required}"
+
+    # 检查 --heart-gold 只出现在 :root 或白名单选择器内
+    for path in sorted(STATIC_DIR.rglob("*")):
+        if path.suffix not in (".css", ".js", ".html"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for line_no, line in enumerate(text.splitlines(), 1):
+            if "--heart-gold" not in line:
+                continue
+            if path.name == "style.css" and re.match(r"^\s*--heart-gold\s*:", line):
+                continue
+            assert any(sel in line for sel in HEART_GOLD_ALLOWED_SELECTORS), (
+                f"{path.name}:{line_no} 违规将 --heart-gold 用作普通装饰：{line.strip()}"
+            )
 
 
 def test_pager_dots_use_native_buttons_with_24px_hit_target():

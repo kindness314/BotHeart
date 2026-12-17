@@ -48,16 +48,18 @@
   --mute-deep: #4d535a;
   /* 滚动条 */
   --scroll-thumb: #333840;
-  /* 状态色 */
+  /* 双极语义色：青色 = 机器/系统，玫红 = 人/经历，金色 = 心（仅用于 level=6） */
   --theme: #18d1ff;
   --blue: #0098dc;
-  --orange: #ff9433;
+  --human: #e66a86;
+  --human-dim: rgba(230, 106, 134, .18);
+  --human-line: rgba(230, 106, 134, .42);
+  --heart-gold: #ffd787;
   --primary-hover: #48ddff;
   --ok: #4ffaa5;
-  --warn: #ffd800;
+  --warn: #ffb020;
   --danger: #ff5b5b;
   --danger-bg: #8f1414;
-  --pink: #ff9ec4;
   /* 线（白，按透明度分级） */
   --w-03: rgba(255, 255, 255, .03);
   --w-05: rgba(255, 255, 255, .05);
@@ -90,7 +92,6 @@
   --ease: cubic-bezier(.2, .8, .2, 1);
   --halo: rgba(24, 209, 255, .10);
   --ink-on-accent: rgba(0, 0, 0, .42);
-  --cat-mask: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2036%2036%22%3E%3Cpath%20fill%3D%22%23FFCC4D%22%20d%3D%22M32.348%2013.999s3.445-8.812%201.651-11.998c-.604-1.073-8%201.998-10.723%205.442%200%200-2.586-.86-5.276-.86s-5.276.86-5.276.86C10.001%203.999%202.605.928%202.001%202.001.207%205.187%203.652%2013.999%203.652%2013.999c-.897%201.722-1.233%204.345-1.555%207.16-.354%203.086.35%205.546.658%206.089.35.617%202.123%202.605%204.484%204.306%203.587%202.583%208.967%203.445%2010.761%203.445s7.174-.861%2010.761-3.445c2.361-1.701%204.134-3.689%204.484-4.306.308-.543%201.012-3.003.659-6.089-.324-2.814-.659-5.438-1.556-7.16z%22%2F%3E%3Cpath%20fill%3D%22%23F18F26%22%20d%3D%22M2.359%202.971c.2-.599%205.348%202.173%206.518%205.404%200%200-3.808%202.624-4.528%204.624%200%200-2.99-7.028-1.99-10.028z%22%2F%3E%3Cpath%20fill%3D%22%23FFCC4D%22%20d%3D%22M5.98%207.261c0-1.414%205.457%202.733%204.457%203.733s-1.255.72-2.255%201.72S5.98%208.261%205.98%207.261z%22%2F%3E%3Cpath%20fill%3D%22%23F18F26%22%20d%3D%22M33.641%202.971c-.2-.599-5.348%202.173-6.518%205.404%200%200%203.808%202.624%204.528%204.624%200%200%202.99-7.028%201.99-10.028z%22%2F%3E%3Cpath%20fill%3D%22%23FFCC4D%22%20d%3D%22M30.02%207.261c0-1.414-5.457%202.733-4.457%203.733s1.255.72%202.255%201.72%202.202-4.453%202.202-5.453z%22%2F%3E%3Cpath%20fill%3D%22%23292F33%22%20d%3D%22M14.001%2020.001c0%201.105-.896%201.999-2%201.999s-2-.894-2-1.999c0-1.104.896-1.999%202-1.999s2%20.896%202%201.999zm11.998%200c0%201.105-.896%201.999-2%201.999-1.105%200-2-.894-2-1.999%200-1.104.895-1.999%202-1.999s2%20.896%202%201.999z%22%2F%3E%3Cpath%20fill%3D%22%23FEE7B8%22%20d%3D%22M2.201%2030.458c-.148%200-.294-.065-.393-.19-.171-.217-.134-.531.083-.702.162-.127%204.02-3.12%2010.648-2.605.275.021.481.261.46.536-.021.275-.257.501-.537.46-6.233-.474-9.915%202.366-9.951%202.395-.093.07-.202.106-.31.106zm8.868-4.663c-.049%200-.1-.007-.149-.022-4.79-1.497-8.737-.347-8.777-.336-.265.081-.543-.07-.623-.335-.079-.265.071-.543.335-.622.173-.052%204.286-1.247%209.362.338.264.083.411.363.328.627-.066.213-.263.35-.476.35zm22.73%204.663c.148%200%20.294-.065.393-.19.171-.217.134-.531-.083-.702-.162-.127-4.02-3.12-10.648-2.605-.275.021-.481.261-.46.536.022.275.257.501.537.46%206.233-.474%209.915%202.366%209.951%202.395.093.07.202.106.31.106zm-8.868-4.663c.049%200%20.1-.007.149-.022%204.79-1.497%208.737-.347%208.777-.336.265.081.543-.07.623-.335.079-.265-.071-.543-.335-.622-.173-.052-4.286-1.247-9.362.338-.264.083-.411.363-.328.627.066.213.263.35.476.35z%22%2F%3E%3Cpath%20fill%3D%22%2367757F%22%20d%3D%22M24.736%2030.898c-.097-.258-.384-.392-.643-.294-.552.206-1.076.311-1.559.311-1.152%200-1.561-.306-2.033-.659-.451-.338-.956-.715-1.99-.803v-2.339c0-.276-.224-.5-.5-.5s-.5.224-.5.5v2.373c-.81.115-1.346.439-1.816.743-.568.367-1.059.685-2.083.685-.482%200-1.006-.104-1.558-.311-.258-.095-.547.035-.643.294-.097.259.035.547.293.644.664.247%201.306.373%201.907.373%201.319%200%202.014-.449%202.627-.845.524-.339.98-.631%201.848-.635.992.008%201.358.278%201.815.621.538.403%201.147.859%202.633.859.601%200%201.244-.126%201.908-.373.259-.097.391-.385.294-.644z%22%2F%3E%3Cpath%20fill%3D%22%23E75A70%22%20d%3D%22M19.4%2024.807h-2.8c-.64%200-1.163.523-1.163%201.163%200%20.639.523%201.163%201.163%201.163h.237v.345c0%20.639.523%201.163%201.163%201.163s1.163-.523%201.163-1.163v-.345h.237c.639%200%201.163-.523%201.163-1.163s-.524-1.163-1.163-1.163z%22%2F%3E%3Cpath%20fill%3D%22%23F18F26%22%20d%3D%22M18.022%2017.154c-.276%200-.5-.224-.5-.5V8.37c0-.276.224-.5.5-.5s.5.224.5.5v8.284c0%20.277-.223.5-.5.5zM21%2015.572c-.276%200-.5-.224-.5-.5%200-2.882%201.232-5.21%201.285-5.308.13-.244.435-.334.677-.204.243.13.334.433.204.677-.012.021-1.166%202.213-1.166%204.835%200%20.276-.224.5-.5.5zm-6%200c-.276%200-.5-.224-.5-.5%200-2.623-1.155-4.814-1.167-4.835-.13-.244-.038-.546.205-.677.242-.131.545-.039.676.204.053.098%201.285%202.426%201.285%205.308.001.276-.223.5-.499.5z%22%2F%3E%3C%2Fsvg%3E");
   --glass-hdr: rgba(12, 13, 15, .86);
   --glass-pager: rgba(12, 13, 15, .92);
   --grain: radial-gradient(rgba(255, 255, 255, .05) 1px, transparent 1.3px);
@@ -285,11 +286,11 @@ code {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--fg-hi);
-  color: var(--ink-0);
+  background: var(--bg-deep);
+  color: var(--fg-dim);
   overflow-x: auto;
   overflow-y: hidden;
-  border-bottom: 1px solid var(--ink);
+  border-bottom: 1px solid var(--border);
   scrollbar-width: none;
 }
 .news::-webkit-scrollbar { display: none; }
@@ -300,11 +301,11 @@ code {
   white-space: nowrap;
   font: 600 11px var(--mono);
   letter-spacing: .02em;
-  border-left: 1px solid var(--w-16);
+  border-left: 1px solid var(--w-09);
 }
 .news .metric:first-child { border-left: 0; }
-.news #metricBasic[data-health="good"] { color: #146c60; }
-.news #metricBasic[data-health="bad"] { color: #b74635; }
+.news #metricBasic[data-health="good"] { color: var(--fg-dim); }
+.news #metricBasic[data-health="bad"] { color: var(--danger); }
 @media (max-width: 1100px) {
   .news { justify-content: flex-start; }
   .news .metric { padding: 0 10px; font-size: 10.5px; }
@@ -668,24 +669,6 @@ h2 { font: 700 18px var(--serif-cn); letter-spacing: .08em; color: var(--fg-hi);
 .banner .plate::after { top: var(--s2); left: var(--s2); border-width: 1px 0 0 1px; }
 .banner .br2 { bottom: var(--s2); right: calc(14% + var(--s2)); border-width: 0 1px 1px 0; }
 
-.banner .sweep { display: none; }
-
-.banner .glitch {
-  position: absolute;
-  left: 0; top: 0;
-  width: 110px; height: 36px;
-  opacity: .12;
-  background: repeating-conic-gradient(var(--ink) 0 25%, var(--line-deep) 0 50%) 0 0/8px 8px;
-  mix-blend-mode: screen;
-  -webkit-mask-image: linear-gradient(135deg, var(--ink-0), transparent 80%);
-  mask-image: linear-gradient(135deg, var(--ink-0), transparent 80%);
-}
-
-.bn-title { animation: titleUp 520ms var(--ease) both; }
-.bn-title .L { display: inline-block; animation: letterIn 520ms var(--ease) both; }
-@keyframes letterIn { from { opacity: 0; transform: translateY(.4em); } }
-@keyframes titleUp { from { opacity: 0; transform: translateY(.35em); } }
-
 .banner .side {
   position: absolute;
   right: 0; top: 0; bottom: 0;
@@ -731,20 +714,6 @@ h2 { font: 700 18px var(--serif-cn); letter-spacing: .08em; color: var(--fg-hi);
 .halo-ring .orb::before { content: ""; position: absolute; left: 50%; top: -3px; width: 6px; height: 6px; margin-left: -4px; border-radius: 50%; background: var(--theme); }
 
 .banner .bn-main { position: relative; max-width: 62%; }
-
-.spark {
-  position: absolute;
-  color: var(--warn);
-  font-size: 14px;
-  opacity: .24;
-  pointer-events: none;
-}
-
-.spark.o { color: var(--orange); }
-.spark.c { color: var(--theme); }
-
-.bn-eyebrow { font: 400 11.5px var(--mono); letter-spacing: .18em; color: var(--theme); text-transform: uppercase; }
-.bn-title { font: 700 clamp(30px, 3.6vw, 44px)/1.1 var(--serif-cn); letter-spacing: .16em; color: var(--fg-hi); margin: var(--s2) 0 0; }
 
 .bn-rule {
   width: 180px; height: 3px;
@@ -899,7 +868,7 @@ h3 {
 .mem .mb::before { content: ""; position: absolute; inset: 0; background-image: var(--grain); background-size: 5px 5px; opacity: .4; }
 .mem .meta { position: relative; display: flex; flex-wrap: wrap; gap: var(--s4); font: 400 11.5px var(--sans); color: var(--fg-dim); }
 .mem .meta b { color: var(--theme); font-weight: 500; }
-.mem .meta .imp { color: var(--orange); }
+.mem .meta .imp { color: var(--human); }
 .mem .body { position: relative; margin-top: var(--s2); font-size: 14px; line-height: 1.8; color: var(--text); white-space: pre-wrap; word-break: break-word; }
 .mem .del { all: unset; cursor: pointer; position: absolute; right: var(--s3); top: 50%; transform: translateY(-50%);
   font: 400 11.5px var(--sans); color: var(--muted); transition: color var(--t-fast) var(--ease); }
@@ -907,8 +876,9 @@ h3 {
 .mem .del:hover { color: var(--danger); }
 .mem .meta .mem-act { all: unset; cursor: pointer; font: inherit; color: var(--theme); }
 .mem .meta .mem-act:hover { color: var(--danger); text-decoration: underline; }
-.cat { display: inline-block; width: 20px; height: 20px; margin-right: var(--s2); vertical-align: -4px;
-  background: var(--pink); -webkit-mask: var(--cat-mask) center / contain no-repeat; mask: var(--cat-mask) center / contain no-repeat; }
+.svc-detail { margin-top: var(--s1); font-size: 11.5px; color: var(--muted); }
+.svc-detail summary { cursor: pointer; user-select: none; }
+.svc-detail code { display: block; margin-top: 2px; font-family: var(--mono); font-size: 11px; color: var(--fg-dim); overflow-wrap: anywhere; }
 /* 记忆空态：卡片里的一块居中提示区（样式走 .screen-empty）
    记忆卡本身贴着内容高度，给空态一个下限，让两行提示落在结果区中间而不是贴在顶部 */
 #memEmpty.screen-empty { min-height: clamp(180px, 26vh, 300px); padding: var(--s7) var(--s5); }
@@ -1809,8 +1779,6 @@ button.channel-name { background: none; border: 0; padding: 0; text-align: left;
 @media (max-height: 760px) {
   .banner { margin: var(--s4) 0 var(--s3); }
   .banner .plate { padding: var(--s5) var(--s6) var(--s4); }
-  .bn-eyebrow { font-size: 10.5px; }
-  .bn-title { font-size: clamp(24px, 3vw, 30px); margin-top: var(--s1); }
   .bn-rule { width: 120px; margin: var(--s2) 0 var(--s3); }
   .sh-state { font-size: 22px; }
   .sh-line { margin-top: var(--s1); font-size: 13px; }

@@ -637,8 +637,15 @@ const QUICK_ACTS = {
 
 /* 抽屉：宽屏默认展开。鼠标移入自动打开；关闭只由点击/Escape 触发，不按右滑或移出切换。 */
 let drawerPinned = window.innerWidth >= 1100;
+let drawerUserClosed = false;
 let drawerOpenState = null;
 let drawerHoverSuppressed = false;
+window.addEventListener("resize", () => {
+  if (window.innerWidth >= 1100 && !drawerUserClosed && !drawerPinned) {
+    drawerPinned = true;
+    syncDrawer();
+  }
+}, { passive: true });
 function drawerParts() {
   const bar = $("#subbar");
   const tab = bar ? bar.querySelector(".drawer-tab") : null;
@@ -658,6 +665,7 @@ function syncDrawer() {
 }
 function closeDrawer(returnFocus) {
   drawerHoverSuppressed = true;
+  drawerUserClosed = true;
   drawerPinned = false;
   syncDrawer();
   const { tab } = drawerParts();
@@ -894,26 +902,30 @@ async function loadStatus() {
     {
       name: "大模型",
       state: s.llm?.mock ? "bad" : "ok",
-      stat: (s.llm && s.llm.model) || "-",
-      foot: (s.llm && s.llm.mock ? "演示模式（mock）" : "真实调用") + " · " + ((s.llm && s.llm.base_url) || "-"),
+      stat: s.llm?.mock ? "未接入" : ((s.llm && s.llm.model) || "已连接"),
+      foot: s.llm?.mock ? "当前为演示回复，请在设置中配置模型" : "真实模型调用中",
+      detail: ((s.llm && s.llm.model) || "-") + " · " + ((s.llm && s.llm.base_url) || "-"),
     },
     {
       name: "QQ 接入",
       state: s.napcat?.connected ? "ok" : "bad",
       stat: s.napcat && s.napcat.connected ? "在线" : "离线",
-      foot: "NapCat · " + ((s.napcat && s.napcat.ws_url) || "-"),
+      foot: s.napcat && s.napcat.connected ? "QQ 消息通道已连接" : "QQ 消息通道未连接",
+      detail: (s.napcat && s.napcat.ws_url) || "-",
     },
     {
       name: "向量记忆",
       state: s.qdrant?.available ? "ok" : "bad",
       stat: s.qdrant && s.qdrant.available ? "可用" : "降级",
-      foot: s.qdrant && s.qdrant.available ? "Qdrant 已连接" : "纯 SQLite 兜底",
+      foot: s.qdrant && s.qdrant.available ? "语义记忆检索已就绪" : "基础检索模式（向量服务未连接）",
+      detail: s.qdrant && s.qdrant.available ? "Qdrant" : "SQLite",
     },
     {
       name: "代码沙箱",
       state: s.sandbox?.enabled === false ? "off" : s.sandbox?.available ? "ok" : "bad",
       stat: s.sandbox?.enabled === false ? "关闭" : s.sandbox?.available ? "就绪" : "不可用",
-      foot: "开关 " + (s.sandbox?.enabled == null ? "—" : s.sandbox.enabled ? "ON" : "OFF") + " · 隔离执行",
+      foot: s.sandbox?.enabled === false ? "未开启 · 需要时可在沙盒页配置" : "隔离执行环境",
+      detail: "",
     },
   ];
   const stateLabels = { ok: "● 正常", off: "○ 未启用", bad: "○ 异常" };
@@ -932,6 +944,7 @@ async function loadStatus() {
       "<div class='name'>" + esc(c.name) + "</div>" +
       "<div class='stat'>" + esc(c.stat) + "</div>" +
       "<div class='foot'>" + esc(c.foot) + "</div>" +
+      (c.detail ? "<details class='svc-detail'><summary>技术详情</summary><code>" + esc(c.detail) + "</code></details>" : "") +
       "</div>";
     grid.appendChild(card);
   });
@@ -960,14 +973,18 @@ async function loadStatus() {
     "<div class='" + className + "'>" + statusCountHtml(value) + "<span>" + label + "</span></div>";
   $("#shKpis").innerHTML = counts.slice(0, 2).map((item) => renderCount(item, "kpi")).join("") +
     "<div class='kpi'><b>" + esc(st.version || "-") + "</b><span>版本</span></div>" + renderCount(counts[2], "kpi");
-  $("#statusUsage").innerHTML = counts.map((item) => renderCount(item, "u rv")).join("");
+  const usageEl = $("#statusUsage");
+  if (usageEl) {
+    usageEl.innerHTML = "";
+    usageEl.classList?.add?.("hidden");
+  }
+  const personaDisplay = st.persona_name || "心";
   $("#statusExtra").innerHTML =
-    "<h3>概览</h3><p>版本 <code>" + esc(st.version || "-") +
-    "</code> ｜ 当前人设：" + esc(st.persona_name || "（未设置）") + "</p>" +
-    "<p>数据库 <code>" + (statusCount(d.db_size_mb) ?? "—") + " MB</code> ｜ 记忆 <code>" +
-    (memories ?? "—") + "</code> 条 ｜ 已归档消息 <code>" + (statusCount(d.archived_messages) ?? "—") + "</code> 条</p>";
+    "<h3>当前伙伴</h3><p>当前人设：<b>" + esc(st.persona_name || "（未设置）") + "</b> ｜ 数据来自当前服务端实例。</p>";
   $("#resPersona").textContent = st.persona_name || "-";
   $("#resMemories").textContent = memories ?? "—";
+  const chatInput = $("#chatText");
+  if (chatInput && st.persona_name) chatInput.placeholder = "和" + personaDisplay + "说一句话…";
   countUp();
   revealSeen($("#page-status"));
 
@@ -2534,7 +2551,7 @@ async function loadGrowth({ reset = false } = {}) {
     renderGrowthList();
   } catch (e) {
     list.innerHTML = e && e.status === 503
-      ? "<p class='empty-state error-state' role='status'>成长服务未启用（HTTP 503）：先在「设置 → 人格成长」开启并保存，然后重启服务（启动时未装配，重新开启需重启），再点「刷新成长」。只刷新不会让服务装配。</p>"
+      ? "<p class='empty-state error-state' role='status'>成长服务未启用：请先在「设置 → 人格成长」开启并保存，重启服务后再点「刷新成长」。</p>"
       : readErrorHtml(reasonOf(e));
     $("#btnGrowthMore").classList.add("hidden");
   }
@@ -3046,8 +3063,8 @@ function setReadingServiceState(state, text) {
   const map = {
     probing: ["badge-unknown", "检测中…"],
     ready: ["badge-ok", "阅读服务可用"],
-    off: ["badge-unknown", "未装配 · HTTP 503"],
-    denied: ["badge-err", "未授权 · HTTP 401"],
+    off: ["badge-unknown", "未启用"],
+    denied: ["badge-err", "未授权"],
     error: ["badge-err", "读取失败"],
   };
   const hit = map[state] || map.error;
@@ -3056,13 +3073,13 @@ function setReadingServiceState(state, text) {
   const hint = $("#readingServiceHint");
   if (!hint) return;
   if (state === "off") {
-    hint.textContent = "阅读服务未启用（HTTP 503）：这里的每一块都不会显示书目、候选或事件，也不会把失败画成空列表。先在「设置 → 阅读塑造」开启并保存，再重启服务（启动时未装配，重新开启需重启），然后点「刷新全部」。";
+    hint.textContent = "阅读服务未启用：请先在「设置 → 阅读塑造」开启并保存，重启服务后再点「刷新全部」。";
   } else if (state === "denied") {
-    hint.textContent = "未授权（HTTP 401）：请先用管理 token 登录。页面不会把未授权的读取显示成空数据。";
+    hint.textContent = "需要管理员权限：请先登录后再查看阅读内容。";
   } else if (state === "error") {
     hint.textContent = "本次读取失败，页面保留失败原因，不改成空列表或“已完成”。";
   } else if (state === "ready") {
-    hint.textContent = "只读浏览与人工审阅在同一屏完成：书目/计划/抽取/生成都产出真实库记录。模型评审与人工状态分开展示；模型 allow 仍需人工采纳，review 也可由人工决定，采纳与撤回只由人操作。";
+    hint.textContent = "只读浏览与人工审阅在同一屏完成：书目、计划、抽取与生成均来自真实库记录。模型评审与人工决定分开展示，采纳与撤回仅由人操作。";
   } else {
     hint.textContent = "阅读模块未启用时，这一页只说明不可用；不会显示空书目、空候选或任何“已采纳”。";
   }
@@ -3070,8 +3087,7 @@ function setReadingServiceState(state, text) {
 
 function readingFailHtml(e) {
   if (e && e.status === 503) {
-    return "<p class='empty-state error-state' role='status'>阅读服务未启用（HTTP 503）：" + esc(reasonOf(e)) +
-      "。先在「设置 → 阅读塑造」开启并保存，然后重启服务（启动时未装配，重新开启需重启），再点「刷新全部」；只刷新不会让服务装配。</p>";
+    return "<p class='empty-state error-state' role='status'>阅读服务未启用（可在「设置 → 阅读塑造」开启并重启后刷新）。</p>";
   }
   return readErrorHtml(reasonOf(e));
 }

@@ -75,18 +75,11 @@
     <section class="panel" id="page-status"><div class="panel-in">
       <div class="banner rv" id="banner">
         <div class="plate">
-          <div class="glitch" aria-hidden="true"></div>
-          <div class="sweep" aria-hidden="true"></div>
           <span class="br2" aria-hidden="true"></span>
           <div class="halo-ring" id="haloRing" aria-hidden="true"><i class="r1"></i><i class="r2"></i></div>
-          <span class="spark" style="left:38%;top:16%;animation-delay:.2s" aria-hidden="true">✦</span>
-          <span class="spark o" style="left:54%;top:58%;animation-delay:1.2s" aria-hidden="true">✦</span>
-          <span class="spark c" style="left:30%;top:66%;animation-delay:2.1s" aria-hidden="true">✦</span>
           <div class="bn-main">
-            <div class="bn-eyebrow">Runtime status</div>
-            <h1 class="bn-title">运行状态</h1>
-            <div class="bn-rule" aria-hidden="true"></div>
             <div class="sh-state"><i class="dot" aria-hidden="true"></i><span id="shState">检查中</span></div>
+            <div class="bn-rule" aria-hidden="true"></div>
             <p class="sh-line" id="shLine">正在读取服务状态。</p>
             <p class="sh-sub" id="shSub"></p>
           </div>
@@ -102,7 +95,7 @@
       </div>
       <div class="services" id="statusGrid"></div>
       <div class="diag rv" id="statusDiag" aria-hidden="true"></div>
-      <div class="usage" id="statusUsage"></div>
+      <div class="usage hidden" id="statusUsage"></div>
       <div class="card" id="statusExtra"></div>
 
       <!-- D7 模块化扩展卡片：自我演进 / 伴侣设备 / 运维备份与中继健康 -->
@@ -169,7 +162,7 @@
           </label>
           <label>联网任务超时（秒）<input type="number" id="setSandboxExecTimeout" min="1" max="1800" required disabled></label>
         </div>
-        <p class="hint">通过 BOTHEART_SANDBOX_ENABLED 启用。上方运行后端来自当前进程，配置后端切换需重启。Python 在无网沙箱中运行；联网 Shell 需要主人审批。每次执行后环境销毁，执行服务不可用时拒绝运行。</p>
+        <p class="hint">在「设置 → 沙盒」中启用。上方运行后端来自当前进程，配置后端切换需重启。代码计算在无网沙箱中运行；联网任务需要主人审批。每次执行后环境自动销毁，服务不可用时拒绝运行。</p>
       </div>
     </div></section>
 
@@ -424,7 +417,7 @@
             <input type="number" id="setSandboxRetry" min="0" max="5">
           </label>
         </div>
-        <p class="hint">沙箱需在设置中启用（BOTHEART_SANDBOX_ENABLED）且 Docker 可用；失败重试次数指超时/容器异常后自动重跑。</p>
+        <p class="hint">沙箱需在此处启用且运行环境可用；失败重试次数指超时或环境异常后自动重跑。</p>
       </div>
       </div><!-- /settings-grid -->
     </div></section>
@@ -1058,7 +1051,7 @@
           </div>
         </div>
         <div class="chat-input">
-          <input type="text" id="chatText" placeholder="输入一句话，测试 bot 如何回应…" autocomplete="off">
+          <input type="text" id="chatText" placeholder="和心说一句话…" autocomplete="off">
           <button id="btnChatSend" class="btn btn-primary" type="button">发送</button>
         </div>
       </div>

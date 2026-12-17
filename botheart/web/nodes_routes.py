@@ -216,8 +216,8 @@ def register_node_routes(
             "reachable": True,
             "active_running": False,
             "summary_lines": [
-                f"已注册 {len(items)} 台分支节点（在线 {online} 台｜反向 WS {ws_cnt} · 直连/Socket {direct_cnt}）。",
-                "支持 Go 单二进制 botheart-node 主动反向连接，或 Tailscale/内网直连；换机仅需一份 node.json + 独立令牌。",
+                f"已注册 {len(items)} 台分支节点（在线 {online} 台｜主动连接 {ws_cnt} · 内网直连 {direct_cnt}）。",
+                "支持 Windows / Linux 分支节点主动连接或内网直连；换机仅需一份节点配置与独立令牌。",
             ],
             "metrics": [
                 {"label": "已注册节点", "value": str(len(items)), "tone": "neutral"},
