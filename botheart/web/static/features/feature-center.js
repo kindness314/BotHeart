@@ -27,8 +27,8 @@ const CATEGORY_LABELS = {
 const RUNTIME_BADGE = {
   healthy: { text: "在线", color: "var(--ok, #2e9e6f)" },
   degraded: { text: "告警", color: "var(--warn, #e0a800)" },
-  unavailable: { text: "离线", color: "var(--err, #d9534f)" },
-  error: { text: "异常", color: "var(--err, #d9534f)" },
+  unavailable: { text: "离线", color: "var(--danger)" },
+  error: { text: "异常", color: "var(--danger)" },
   disabled: { text: "未启用", color: "var(--muted, #888)" },
   unknown: { text: "已加载", color: "var(--muted, #888)" },
 };

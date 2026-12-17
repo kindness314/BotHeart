@@ -1097,9 +1097,10 @@ function renderGuardrails(snapshot) {
 
 async function loadGuardrailPro(epoch) {
   guardrailProValue = null;
-  $("#guardrailProState").textContent = "未知";
+  $("#guardrailProState").textContent = "读取中…";
   $("#guardrailBlockPro").indeterminate = true;
   $("#guardrailBlockPro").disabled = true;
+  $("#guardrailBlockPro").setAttribute("aria-busy", "true");
   $("#guardrailProError").classList.add("hidden");
   try {
     const settings = await api("/api/settings");
@@ -1110,11 +1111,14 @@ async function loadGuardrailPro(epoch) {
     $("#guardrailBlockPro").checked = guardrailProValue;
     $("#guardrailBlockPro").indeterminate = false;
     $("#guardrailBlockPro").disabled = false;
+    $("#guardrailBlockPro").removeAttribute("aria-busy");
     if (guardrailSnapshot) guardrailSnapshot.block_pro = guardrailProValue;
     if (settingsSnapshot) settingsSnapshot.llm_block_pro = guardrailProValue;
     renderModelList();
   } catch (error) {
     if (epoch !== guardrailReadEpoch) return;
+    $("#guardrailBlockPro").removeAttribute("aria-busy");
+    $("#guardrailProState").textContent = "读取失败";
     $("#guardrailProError").textContent = "读取失败：" + reasonOf(error);
     $("#guardrailProError").classList.remove("hidden");
   }
@@ -1125,6 +1129,7 @@ async function loadGuardrailCost(epoch) {
   $("#guardrailState").textContent = "读取中…";
   $("#guardrailCostEnabled").disabled = true;
   $("#guardrailCostEnabled").indeterminate = true;
+  $("#guardrailCostEnabled").setAttribute("aria-busy", "true");
   $("#guardrailReadError").classList.add("hidden");
   $("#guardrailIncident").classList.add("hidden");
   $("#guardrailRecovery").classList.add("hidden");
@@ -1132,9 +1137,13 @@ async function loadGuardrailCost(epoch) {
   $("#guardrailAudit").textContent = "读取中…";
   try {
     const snapshot = await api("/api/guardrails");
-    if (epoch === guardrailReadEpoch) renderGuardrails(snapshot);
+    if (epoch === guardrailReadEpoch) {
+      $("#guardrailCostEnabled").removeAttribute("aria-busy");
+      renderGuardrails(snapshot);
+    }
   } catch (error) {
     if (epoch !== guardrailReadEpoch) return;
+    $("#guardrailCostEnabled").removeAttribute("aria-busy");
     $("#guardrailState").textContent = "读取失败";
     $("#guardrailReadError").textContent = guardrailReadReason(error);
     $("#guardrailReadError").classList.remove("hidden");
@@ -1282,12 +1291,15 @@ function applySandboxSettings(settings) {
 
 async function loadSandboxSettings() {
   sandboxSettingsLoaded = false;
+  $("#sandboxSettingsFields")?.setAttribute("aria-busy", "true");
   sandboxFeedback("sandboxSettingsFeedback", "正在读取沙盒设置…");
   try {
     applySandboxSettings(await api("/api/settings"));
     sandboxFeedback("sandboxSettingsFeedback", "沙盒设置已读取；配置后端与当前运行后端可能不同，切换需重启。");
   } catch (error) {
     sandboxFeedback("sandboxSettingsFeedback", "沙盒设置" + readFailed(reasonOf(error)) + " 点击刷新重试，读取成功前不可保存。", true);
+  } finally {
+    $("#sandboxSettingsFields")?.removeAttribute("aria-busy");
   }
 }
 
@@ -2080,7 +2092,7 @@ function renderQrcode(src) {
     async fn(signal) {
       const st = await api("/api/napcat/login_status", { signal }, { background: true });
       if (signal.aborted || document.hidden || !st?.isLogin) return;
-      container.innerHTML = '<span class="hint" style="color: var(--ok, #2ecc71)">已登录</span>';
+      container.innerHTML = '<span class="hint" style="color: var(--ok)">已登录</span>';
       setQrcodeMessage("");
       loadQQ(true);
       toast("QQ 登录成功");

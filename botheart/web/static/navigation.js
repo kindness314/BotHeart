@@ -224,9 +224,10 @@
     function buildDots() {
       if (!dots) return;
       dots.innerHTML = pages
-        .map(function (page) {
-          return "<i role='button' tabindex='0' data-page='" + page.key +
-            "' data-tab='" + page.key + "' aria-label='" + labelOf(page, page.index) + "'></i>";
+        .map(function (page, idx) {
+          var label = "第 " + (idx + 1) + " 页 · " + labelOf(page, page.index);
+          return "<button type='button' class='dot-btn' data-page='" + page.key +
+            "' data-tab='" + page.key + "' aria-label='" + label + "'></button>";
         })
         .join("");
     }
@@ -527,16 +528,26 @@
     }
 
 
-    function nestedScrollCanConsume(target, panel, deltaY) {
+    function nestedScrollCanConsume(target, panel, deltaX, deltaY) {
       var el = target;
+      var horiz = Math.abs(deltaX) >= Math.abs(deltaY);
       while (el && el !== panel) {
         if (el.nodeType === 1) {
           var st = window.getComputedStyle(el);
-          var scrollable = /(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 2;
-          if (scrollable) {
-            var atTop = el.scrollTop <= 0;
-            var atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
-            if ((deltaY > 0 && !atBottom) || (deltaY < 0 && !atTop)) return true;
+          if (horiz) {
+            var scrollableX = /(auto|scroll)/.test(st.overflowX) && el.scrollWidth > el.clientWidth + 2;
+            if (scrollableX) {
+              var atLeft = el.scrollLeft <= 0;
+              var atRight = el.scrollLeft + el.clientWidth >= el.scrollWidth - 2;
+              if ((deltaX > 0 && !atRight) || (deltaX < 0 && !atLeft)) return true;
+            }
+          } else {
+            var scrollableY = /(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 2;
+            if (scrollableY) {
+              var atTop = el.scrollTop <= 0;
+              var atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+              if ((deltaY > 0 && !atBottom) || (deltaY < 0 && !atTop)) return true;
+            }
           }
         }
         el = el.parentElement;
@@ -547,6 +558,8 @@
       if (options.isBlocked && options.isBlocked()) return;
       /* 仅保留显式横向触控板轻扫切页；彻底取消纵向滚轮到顶/到底自动跳页，避免误触丢阅读上下文 */
       if (Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.5 && Math.abs(event.deltaX) >= 12) {
+        var cur = pages[index];
+        if (cur && nestedScrollCanConsume(event.target, cur.el, event.deltaX, event.deltaY)) return;
         event.preventDefault();
         if (Date.now() < wheelLockUntil) return;
         wheelLockUntil = Date.now() + WHEEL_LOCK_HORIZONTAL;

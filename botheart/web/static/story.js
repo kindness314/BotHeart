@@ -214,9 +214,12 @@
       changed = true;
     }
 
-    if (changed && !running) {
-      if (world.active || pageTransition.active) start();
-      else draw(now, 0);
+    if (changed) {
+      if (!reduced() && !document.hidden && (world.active || pageTransition.active || edge.active)) {
+        wake(now, IDLE_TAIL_MS);
+      } else {
+        draw(now, 0);
+      }
     }
     return getState();
   }
@@ -284,16 +287,26 @@
       view.companion = targetCompanion;
       view.love = targetLove;
       view.heart = targetHeart;
+      viewSettling = false;
     } else {
       view.warm += (targetWarm - view.warm) * clear(dt, 1.1);
       view.rings += (targetRings - view.rings) * clear(dt, 2.4);
       view.companion += (targetCompanion - view.companion) * clear(dt, 1.8);
       view.love += (targetLove - view.love) * clear(dt, 1.5);
       view.heart += (targetHeart - view.heart) * clear(dt, 1.3);
+      viewSettling =
+        Math.abs(targetWarm - view.warm) > 0.002 ||
+        Math.abs(targetRings - view.rings) > 0.002 ||
+        Math.abs(targetCompanion - view.companion) > 0.002 ||
+        Math.abs(targetLove - view.love) > 0.002 ||
+        Math.abs(targetHeart - view.heart) > 0.002;
     }
     advanceWorld(now, snap);
     advanceEdge(now, snap);
     advancePageTransition(now, snap);
+    if (shot.active || world.active || pageTransition.active || edge.active) {
+      idleUntil = Math.max(idleUntil, now + IDLE_TAIL_MS);
+    }
 
     ctx.clearRect(0, 0, W, H);
     ctx.save();
@@ -327,14 +340,45 @@
     ctx.restore();
   }
 
-  /* ---------------------------------------------------------------- 主循环 */
+  /* ---------------------------------------------------------------- 主循环（按需运行，空闲停帧） */
+
+  var IDLE_TAIL_MS = 600;
+  var idleUntil = 0;
+  var viewSettling = false;
+
+  function hasActiveMotion(now) {
+    return Boolean(
+      shot.active ||
+      world.active ||
+      pageTransition.active ||
+      edge.active ||
+      viewSettling ||
+      now < idleUntil
+    );
+  }
+
+  function wake(now, tailMs) {
+    var ts = typeof now === "number" ? now : performance.now();
+    if (reduced() || document.hidden) {
+      draw(ts, 0);
+      return;
+    }
+    idleUntil = Math.max(idleUntil, ts + (typeof tailMs === "number" ? tailMs : IDLE_TAIL_MS));
+    start();
+  }
 
   function tick(now) {
     if (!running) return;
     var dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
     last = now;
     draw(now, dt);
-    raf = requestAnimationFrame(tick);
+    if (hasActiveMotion(now)) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      /* 过渡与收尾完成后落到终态并彻底停帧，前台空闲零 rAF 空转 */
+      draw(now, 0);
+      stop();
+    }
   }
   var last = performance.now();
   document.addEventListener("bh:shot", function (event) {
@@ -342,7 +386,9 @@
     shot.active = Boolean(detail.active);
     shot.progress = clamp01(Number(detail.progress) || 0);
     shot.direction = Number(detail.direction) || 1;
-    if (!running) draw(performance.now(), 0);
+    var now = performance.now();
+    if (shot.active) wake(now, IDLE_TAIL_MS);
+    else if (!running) draw(now, 0);
   });
 
   function start() {
@@ -364,19 +410,23 @@
     if (document.hidden) {
       stop();
     } else if (!reduced()) {
-      start();
+      var now = performance.now();
+      if (hasActiveMotion(now)) start();
+      else draw(now, 0);
     }
   });
 
   function onMotionChange() {
+    var now = performance.now();
     if (reduced()) {
       stop();
       /* 减少动态：直接落到该页边缘终态，不留中间帧。 */
       edge.active = false;
       edge.progress = 1;
-      draw(performance.now(), 0);
+      idleUntil = 0;
+      draw(now, 0);
     } else {
-      start();
+      wake(now, IDLE_TAIL_MS);
     }
   }
 
@@ -396,7 +446,6 @@
   if (cv) {
     resize();
     draw(performance.now(), 0);
-    start();
   }
 
   window.BHStory = Object.freeze({ update: update, getState: getState });

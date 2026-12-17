@@ -1257,7 +1257,7 @@ async () => {
     await loadGuardrails();
     const beforeUnknownPro = calls.length;
     el('guardrailBlockPro').click();
-    const independentCost = el('guardrailProState').textContent === '未知'
+    const independentCost = el('guardrailProState').textContent === '读取失败'
       && el('guardrailProError').textContent.includes('配置读取失败')
       && !el('guardrailProError').classList.contains('hidden')
       && el('guardrailBlockPro').indeterminate && el('guardrailBlockPro').disabled
@@ -6413,25 +6413,39 @@ async def suite_narrative(env: CheckEnv) -> None:
         f"事实先={facts_first} 状态先={status_first}",
     )
 
-    # ---- 运行时 reduced-motion：停止/启动画布循环，而不是只读一次常量 ----
+    # ---- 运行时 reduced-motion 与前台空闲停帧（B2）：过渡期正常绘制，减少动态立刻冻结，空闲零 rAF ----
     initial_reduced = bool(await page.evaluate(_JS_REDUCED))
     try:
         await page.set_reduced_motion(False)
-        await asyncio.sleep(0.2)
+        await page.evaluate("window.BHStory && window.BHStory.update({ page: 'logs', scene: 'logs' })")
+        await asyncio.sleep(0.08)
         moving_a = await page.canvas_signature()
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(0.25)
         moving_b = await page.canvas_signature()
         env.reporter.add(
             "narrative",
-            "动态偏好开启时画布持续绘制",
+            "动态偏好开启时过渡期画布持续绘制",
             moving_a is not None and moving_a != moving_b,
             f"签名 {moving_a} → {moving_b}（期望不同）",
         )
 
-        await page.set_reduced_motion(True)
-        await asyncio.sleep(0.2)
-        frozen_a = await page.canvas_signature()
+        # 等待过渡与 600ms 收尾结束后，确认空闲自动停帧
+        await asyncio.sleep(1.5)
+        idle_a = await page.canvas_signature()
         await asyncio.sleep(0.5)
+        idle_b = await page.canvas_signature()
+        env.reporter.add(
+            "narrative",
+            "前台空闲时画布自动停帧（零空转）",
+            idle_a is not None and idle_a == idle_b,
+            f"签名 {idle_a} → {idle_b}（期望相同）",
+        )
+
+        await page.set_reduced_motion(True)
+        await page.evaluate("window.BHStory && window.BHStory.update({ page: 'status', scene: 'status' })")
+        await asyncio.sleep(0.15)
+        frozen_a = await page.canvas_signature()
+        await asyncio.sleep(0.4)
         frozen_b = await page.canvas_signature()
         env.reporter.add(
             "narrative",
@@ -6441,9 +6455,10 @@ async def suite_narrative(env: CheckEnv) -> None:
         )
 
         await page.set_reduced_motion(False)
-        await asyncio.sleep(0.2)
+        await page.evaluate("window.BHStory && window.BHStory.update({ page: 'chat', scene: 'chat' })")
+        await asyncio.sleep(0.08)
         resumed_a = await page.canvas_signature()
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(0.25)
         resumed_b = await page.canvas_signature()
         env.reporter.add(
             "narrative",

@@ -99,7 +99,7 @@
         return;
       }
       box.innerHTML = list.map((d) =>
-        "<div class='row' style='justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line);gap:10px;flex-wrap:wrap;'>" +
+        "<div class='row' style='justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);gap:10px;flex-wrap:wrap;'>" +
         "<div><b>" + P().esc(d.label || d.id || "伴侣设备") + "</b>" +
         " <span class='hint'>(" + P().esc(d.platform || "") + ":" + P().esc(d.account || "") + ")</span>" +
         "<div class='hint'>配对：" + P().esc(P().fmtTime(d.created_at)) + " · 最近活跃：" + P().esc(P().fmtTime(d.last_seen_at)) + "</div></div>" +
@@ -245,7 +245,7 @@
             "<button type='button' class='btn btn-sm' data-rev-act='rejected' data-rev-id='" + P().esc(item.id) + "' data-rev-exp='" + (hasRev ? P().esc(revNum) : "") + "'" + (hasRev ? "" : " disabled") + ">驳回</button>" +
             "</div>"
           : "";
-        return "<div style='padding:10px 0;border-bottom:1px solid var(--line);'>" +
+        return "<div style='padding:10px 0;border-bottom:1px solid var(--border);'>" +
           "<div class='row' style='justify-content:space-between;gap:8px;flex-wrap:wrap;'>" +
           "<div><span class='badge'>" + P().esc(statusText[item.status] || item.status) + "</span> " +
           "<b>" + P().esc(item.author || "unknown") + "</b>" +
