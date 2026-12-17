@@ -538,6 +538,7 @@ class ComposeActivity : ComponentActivity() {
             autoListenOnWake = AssistantStatusHelper.isAutoListenEnabled(this),
             wakeWordEnabled = WakeWordService.isEnabled(this),
             wakeWordLive = WakeWordService.isLive(),
+            wakeWordSensitivity = WakeWordService.getSensitivity(this),
             notificationListenerGranted = HeartNotificationListener.isPermissionGranted(this),
             accessibilityConnected = HeartAccessibilityService.isConnected(),
         )
@@ -583,6 +584,13 @@ class ComposeActivity : ComponentActivity() {
         } else {
             WakeWordService.setEnabled(this, false)
         }
+        readPermissions()
+        window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
+    }
+
+    private fun cycleWakeWordSensitivity() {
+        val next = WakeWordService.cycleSensitivity(this)
+        attachmentNotice("唤醒灵敏度已切换为：${WakeWordService.sensitivityLabel(next)}")
         readPermissions()
         window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
     }
@@ -804,6 +812,7 @@ class ComposeActivity : ComponentActivity() {
                                             launchAssistantOverlay = ::launchAssistantOverlay,
                                             toggleAutoListen = ::toggleAutoListen,
                                             toggleWakeWord = ::toggleWakeWord,
+                                            cycleWakeWordSensitivity = ::cycleWakeWordSensitivity,
                                             openNotificationListenerSettings = ::openNotificationListenerSettings,
                                             openAccessibilitySettings = ::openAccessibilitySettings,
                                             revoke = { confirmation = DestructiveAction.Revoke },

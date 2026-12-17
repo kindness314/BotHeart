@@ -13,6 +13,7 @@
 -keep class org.botheart.companion.AssistantOverlayView { *; }
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep class org.botheart.companion.WakeWordService { *; }
+-keep class org.botheart.companion.LocalStreamingAsr { *; }
 -keep class org.botheart.companion.HeartNotificationListener { *; }
 -keep class org.botheart.companion.HeartAccessibilityService { *; }
 -keep class org.botheart.companion.AssistantStatusHelper { *; }

@@ -11,6 +11,7 @@ public final class AssistantStatusHelper {
     private static final String PREFS = "heart_assistant_prefs";
     private static final String KEY_TTS_MUTED = "tts_muted";
     private static final String KEY_AUTO_LISTEN = "auto_listen";
+    private static final String KEY_AUTO_CONTINUE = "auto_continue";
 
     private AssistantStatusHelper() {}
 
@@ -82,5 +83,13 @@ public final class AssistantStatusHelper {
 
     public static void setAutoListenEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_AUTO_LISTEN, enabled).apply();
+    }
+
+    public static boolean isAutoContinueEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_AUTO_CONTINUE, true);
+    }
+
+    public static void setAutoContinueEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_AUTO_CONTINUE, enabled).apply();
     }
 }

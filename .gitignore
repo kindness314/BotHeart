@@ -49,6 +49,7 @@ docs/ui-mockup/_ref/
 desktop/*.bat
 desktop/*.lnk
 
-# Android 离线语音唤醒大体积二进制依赖与 ONNX 模型（通过 scripts/fetch_kws_assets.ps1 拉取）
+# Android 离线语音唤醒/识别大体积二进制依赖与 ONNX 模型（通过 scripts/fetch_kws_assets.ps1 拉取）
 client/libs/*.aar
 client/assets/kws/*.onnx
+client/assets/asr/*.onnx

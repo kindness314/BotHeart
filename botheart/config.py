@@ -156,6 +156,17 @@ class Settings(BaseSettings):
     asr_api_key: str = Field("", repr=False)
     # ASR 模型名（如 whisper-1、FunAudioLLM/SenseVoiceSmall）
     asr_model: str = ""
+    # ---- 语音合成（TTS：默认自然神经语音，可随时切换自建定制 CV 模型服务）----
+    tts_enabled: bool = True
+    # 留空则使用 edge-tts；填入地址后走 OpenAI 兼容 /audio/speech（适配 GPT-SoVITS / CosyVoice / Fish-Speech）
+    tts_base_url: str = ""
+    tts_api_key: str = Field("", repr=False)
+    tts_model: str = "tts-1"
+    # 默认贴合「心」自述声线：中低偏清亮、不甜腻、中等偏慢
+    tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    tts_rate: str = "-6%"
+    tts_pitch: str = "-6Hz"
+    tts_speed: float = Field(0.95, ge=0.5, le=2.0)
     # ---- GitHub 提醒与项目发现 ----
     # 监控仓库：逗号分隔的 owner/repo，例如 "NapNeko/NapCatQQ,owner/repo"（可留空，配合 github_owner_username 自动同步全部仓库）
     github_repos: str = ""

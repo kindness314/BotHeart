@@ -9,6 +9,7 @@ import android.content.pm.ResolveInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,34 +19,62 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.util.Base64;
+import android.util.Log;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONObject;
 
 /**
- * 语音交互控制器：
- * - ASR：优先使用系统内置流式语音识别（HyperOS 自带 com.xiaomi.mibrain.speech），实时吐出中间识别字。
- * - TTS：使用系统默认语音引擎（小米 TTS），按句流式播报，带 AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK 音频焦点与一键打断。
+ * 语音交互控制器（v0.7.0 升级）：
+ * - ASR：主路径为本机高敏 Sherpa-ONNX 流式中文识别（LocalStreamingAsr，含硬件 AGC/降噪 + 实时声波 RMS），
+ *   彻底摆脱小米 MiBrain AsrService 的 40010008/50010004 报错与误截断；仅在本机模型不可用时回退系统识别。
+ * - TTS：主路径走云端自然神经语音（POST /companion/v1/tts，兼容未来自建定制 CV 模型），
+ *   离线或云端暂不可用时自动降级到本机 TTS（pitch=0.92, rate=0.96 贴合「心」声线）。
+ * - 播报完毕触发 onPlaybackAllDone()，支撑免按键连续多轮对话（Auto-Continue）。
  */
 public final class AssistantVoiceController {
     public interface Listener {
         void onListeningStateChanged(boolean listening, String statusHint);
+        void onRmsLevel(float level);
         void onPartialTranscript(String text);
         void onFinalTranscript(String text);
         void onRecognitionError(String message);
         void onSpeakingChanged(boolean speaking);
+        void onPlaybackAllDone();
     }
+
+    private static final String TAG = "BotHeartVoice";
 
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Listener listener;
     private final AudioManager audioManager;
-    private SpeechRecognizer recognizer;
-    private TextToSpeech tts;
+    private final ExecutorService ttsExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicInteger speechGen = new AtomicInteger(0);
+    private final AtomicInteger pendingSentences = new AtomicInteger(0);
+    private final AtomicBoolean replyFinalized = new AtomicBoolean(false);
+    private final AtomicReference<MediaPlayer> activePlayer = new AtomicReference<>(null);
+    private volatile ChatConnection connection;
+    private volatile boolean cloudTtsDisabledThisSession = false;
+
+    private SpeechRecognizer fallbackRecognizer;
+    private TextToSpeech localTts;
     private AudioFocusRequest focusRequest;
-    private boolean ttsReady;
+    private boolean localTtsReady;
     private boolean listening;
+    private boolean usingLocalAsr;
     private boolean muted;
     private boolean destroyed;
     private String lastPartial = "";
@@ -56,21 +85,28 @@ public final class AssistantVoiceController {
         this.listener = listener;
         this.audioManager = (AudioManager) this.context.getSystemService(Context.AUDIO_SERVICE);
         this.muted = AssistantStatusHelper.isTtsMuted(this.context);
-        initTts();
+        LocalStreamingAsr.warmupAsync(this.context);
+        initLocalTts();
     }
 
-    private void initTts() {
+    public void setConnection(ChatConnection conn) {
+        this.connection = conn;
+    }
+
+    private void initLocalTts() {
         try {
-            tts = new TextToSpeech(context, status -> {
+            localTts = new TextToSpeech(context, status -> {
                 if (destroyed) return;
-                ttsReady = (status == TextToSpeech.SUCCESS);
-                if (ttsReady && tts != null) {
-                    int lang = tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
+                localTtsReady = (status == TextToSpeech.SUCCESS);
+                if (localTtsReady && localTts != null) {
+                    int lang = localTts.setLanguage(Locale.SIMPLIFIED_CHINESE);
                     if (lang == TextToSpeech.LANG_MISSING_DATA || lang == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts.setLanguage(Locale.CHINESE);
+                        localTts.setLanguage(Locale.CHINESE);
                     }
-                    tts.setSpeechRate(1.06f);
-                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    // 贴合「心」自述声线：中低清亮、语速略慢不急促
+                    localTts.setPitch(0.92f);
+                    localTts.setSpeechRate(0.96f);
+                    localTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override
                         public void onStart(String utteranceId) {
                             main.post(() -> listener.onSpeakingChanged(true));
@@ -78,26 +114,18 @@ public final class AssistantVoiceController {
 
                         @Override
                         public void onDone(String utteranceId) {
-                            main.post(() -> {
-                                if (tts == null || !tts.isSpeaking()) {
-                                    abandonAudioFocus();
-                                    listener.onSpeakingChanged(false);
-                                }
-                            });
+                            onOneSentenceFinished(speechGen.get());
                         }
 
                         @Override
                         public void onError(String utteranceId) {
-                            main.post(() -> {
-                                abandonAudioFocus();
-                                listener.onSpeakingChanged(false);
-                            });
+                            onOneSentenceFinished(speechGen.get());
                         }
                     });
                 }
             });
         } catch (Exception ignored) {
-            ttsReady = false;
+            localTtsReady = false;
         }
     }
 
@@ -122,125 +150,180 @@ public final class AssistantVoiceController {
                 listener.onRecognitionError("请先在系统设置或 BotHeart 聊天页授予麦克风权限。");
                 return;
             }
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                listener.onRecognitionError("当前系统语音识别服务不可用，请直接打字提问。");
-                return;
-            }
             stopSpeaking();
-            stopListeningInternal();
+            stopListeningInternal(true);
             lastPartial = "";
-            try {
-                ComponentName externalRecognizer = findExternalRecognitionService(context);
-                recognizer = externalRecognizer != null
-                        ? SpeechRecognizer.createSpeechRecognizer(context, externalRecognizer)
-                        : SpeechRecognizer.createSpeechRecognizer(context);
-                recognizer.setRecognitionListener(new RecognitionListener() {
-                    @Override
-                    public void onReadyForSpeech(Bundle params) {
-                        listening = true;
-                        listener.onListeningStateChanged(true, "正在聆听…");
-                    }
 
-                    @Override
-                    public void onBeginningOfSpeech() {
-                        listener.onListeningStateChanged(true, "识别中…");
-                    }
-
-                    @Override
-                    public void onRmsChanged(float rmsdB) {}
-
-                    @Override
-                    public void onBufferReceived(byte[] buffer) {}
-
-                    @Override
-                    public void onEndOfSpeech() {
-                        listener.onListeningStateChanged(true, "正在整理语音…");
-                    }
-
-                    @Override
-                    public void onError(int error) {
-                        listening = false;
-                        listener.onListeningStateChanged(false, "");
-                        if (!lastPartial.isBlank() && (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                                || error == SpeechRecognizer.ERROR_NO_MATCH)) {
-                            String fallback = lastPartial.trim();
-                            lastPartial = "";
-                            listener.onFinalTranscript(fallback);
-                            return;
-                        }
-                        if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_NO_MATCH) {
-                            listener.onRecognitionError("没听清，点一下麦克风再说一遍吧。");
-                        } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                            listener.onRecognitionError("缺少麦克风权限，请先允许录音。");
-                        } else if (error == SpeechRecognizer.ERROR_AUDIO) {
-                            listener.onRecognitionError("麦克风当前被占用，请稍后再试或直接输入。");
-                        } else {
-                            listener.onRecognitionError("语音识别暂不可用（错误码 " + error + "），可直接打字。");
-                        }
-                    }
-
-                    @Override
-                    public void onResults(Bundle results) {
-                        listening = false;
-                        listener.onListeningStateChanged(false, "");
-                        String text = extractBestResult(results);
-                        if (text.isBlank()) text = lastPartial.trim();
-                        lastPartial = "";
-                        if (!text.isBlank()) {
-                            listener.onFinalTranscript(text);
-                        } else {
-                            listener.onRecognitionError("没识别到内容，请再试一次。");
-                        }
-                    }
-
-                    @Override
-                    public void onPartialResults(Bundle partialResults) {
-                        String text = extractBestResult(partialResults);
-                        if (!text.isBlank()) {
-                            lastPartial = text;
-                            listener.onPartialTranscript(text);
-                        }
-                    }
-
-                    @Override
-                    public void onEvent(int eventType, Bundle params) {}
-                });
-                var intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
-                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-                intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.getPackageName());
+            if (LocalStreamingAsr.isAvailable(context)) {
+                usingLocalAsr = true;
                 listening = true;
                 listener.onListeningStateChanged(true, "准备聆听…");
-                recognizer.startListening(intent);
-            } catch (Exception e) {
-                listening = false;
-                listener.onListeningStateChanged(false, "");
-                listener.onRecognitionError("启动系统语音识别失败，请直接打字提问。");
+                LocalStreamingAsr.start(context, new LocalStreamingAsr.Callback() {
+                    @Override
+                    public void onReady() {
+                        if (destroyed || !listening) return;
+                        listener.onListeningStateChanged(true, "正在聆听… 直接说话就好");
+                    }
+
+                    @Override
+                    public void onRmsLevel(float level) {
+                        if (!destroyed) listener.onRmsLevel(level);
+                    }
+
+                    @Override
+                    public void onPartial(String text) {
+                        if (destroyed) return;
+                        lastPartial = text;
+                        listener.onListeningStateChanged(true, "识别中…");
+                        listener.onPartialTranscript(text);
+                    }
+
+                    @Override
+                    public void onFinal(String text) {
+                        listening = false;
+                        usingLocalAsr = false;
+                        lastPartial = "";
+                        listener.onRmsLevel(0f);
+                        listener.onListeningStateChanged(false, "");
+                        listener.onFinalTranscript(text);
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        listening = false;
+                        usingLocalAsr = false;
+                        listener.onRmsLevel(0f);
+                        listener.onListeningStateChanged(false, "");
+                        listener.onRecognitionError(message);
+                    }
+                });
+                return;
             }
+
+            // 降级路径：系统外部语音识别
+            startFallbackSystemAsr();
         });
+    }
+
+    private void startFallbackSystemAsr() {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            listener.onRecognitionError("当前语音识别服务不可用，请直接打字提问。");
+            return;
+        }
+        usingLocalAsr = false;
+        try {
+            ComponentName external = findExternalRecognitionService(context);
+            fallbackRecognizer = external != null
+                    ? SpeechRecognizer.createSpeechRecognizer(context, external)
+                    : SpeechRecognizer.createSpeechRecognizer(context);
+            fallbackRecognizer.setRecognitionListener(new RecognitionListener() {
+                @Override
+                public void onReadyForSpeech(Bundle params) {
+                    listening = true;
+                    listener.onListeningStateChanged(true, "正在聆听…");
+                }
+
+                @Override
+                public void onBeginningOfSpeech() {
+                    listener.onListeningStateChanged(true, "识别中…");
+                }
+
+                @Override
+                public void onRmsChanged(float rmsdB) {
+                    float norm = Math.max(0f, Math.min(1f, (rmsdB + 2f) / 12f));
+                    listener.onRmsLevel(norm);
+                }
+
+                @Override
+                public void onBufferReceived(byte[] buffer) {}
+
+                @Override
+                public void onEndOfSpeech() {
+                    listener.onListeningStateChanged(true, "正在整理语音…");
+                }
+
+                @Override
+                public void onError(int error) {
+                    listening = false;
+                    listener.onRmsLevel(0f);
+                    listener.onListeningStateChanged(false, "");
+                    if (!lastPartial.isBlank() && (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            || error == SpeechRecognizer.ERROR_NO_MATCH)) {
+                        String fb = lastPartial.trim();
+                        lastPartial = "";
+                        listener.onFinalTranscript(fb);
+                        return;
+                    }
+                    listener.onRecognitionError("没听清，点一下麦克风再说一遍吧。");
+                }
+
+                @Override
+                public void onResults(Bundle results) {
+                    listening = false;
+                    listener.onRmsLevel(0f);
+                    listener.onListeningStateChanged(false, "");
+                    String text = extractBestResult(results);
+                    if (text.isBlank()) text = lastPartial.trim();
+                    lastPartial = "";
+                    if (!text.isBlank()) listener.onFinalTranscript(text);
+                    else listener.onRecognitionError("没识别到内容，请再试一次。");
+                }
+
+                @Override
+                public void onPartialResults(Bundle partialResults) {
+                    String text = extractBestResult(partialResults);
+                    if (!text.isBlank()) {
+                        lastPartial = text;
+                        listener.onPartialTranscript(text);
+                    }
+                }
+
+                @Override
+                public void onEvent(int eventType, Bundle params) {}
+            });
+            var intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+            intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.getPackageName());
+            listening = true;
+            listener.onListeningStateChanged(true, "准备聆听…");
+            fallbackRecognizer.startListening(intent);
+        } catch (Exception e) {
+            listening = false;
+            listener.onListeningStateChanged(false, "");
+            listener.onRecognitionError("启动语音识别失败，请直接打字提问。");
+        }
     }
 
     public void stopListening() {
         main.post(() -> {
-            if (recognizer != null && listening) {
+            if (!listening) return;
+            if (usingLocalAsr) {
+                LocalStreamingAsr.stop(false);
+            } else if (fallbackRecognizer != null) {
                 try {
-                    recognizer.stopListening();
+                    fallbackRecognizer.stopListening();
                 } catch (Exception ignored) {
-                    stopListeningInternal();
+                    stopListeningInternal(true);
                 }
             }
         });
     }
 
-    private void stopListeningInternal() {
+    private void stopListeningInternal(boolean cancel) {
         listening = false;
-        if (recognizer != null) {
-            try { recognizer.cancel(); } catch (Exception ignored) {}
-            try { recognizer.destroy(); } catch (Exception ignored) {}
-            recognizer = null;
+        if (usingLocalAsr) {
+            usingLocalAsr = false;
+            LocalStreamingAsr.stop(cancel);
         }
+        if (fallbackRecognizer != null) {
+            try { fallbackRecognizer.cancel(); } catch (Exception ignored) {}
+            try { fallbackRecognizer.destroy(); } catch (Exception ignored) {}
+            fallbackRecognizer = null;
+        }
+        listener.onRmsLevel(0f);
     }
 
     private static ComponentName findExternalRecognitionService(Context ctx) {
@@ -255,9 +338,7 @@ public final class AssistantVoiceController {
                 String pkg = ri.serviceInfo.packageName;
                 if (pkg == null || pkg.equals(selfPkg)) continue;
                 var cn = new ComponentName(pkg, ri.serviceInfo.name);
-                if (pkg.contains("mibrain") || pkg.contains("xiaomi") || pkg.contains("google")) {
-                    return cn;
-                }
+                if (pkg.contains("mibrain") || pkg.contains("xiaomi") || pkg.contains("google")) return cn;
                 if (fallback == null) fallback = cn;
             }
             return fallback;
@@ -276,29 +357,150 @@ public final class AssistantVoiceController {
 
     public void resetStreamingSpeech() {
         spokenCursor = 0;
+        replyFinalized.set(false);
+        pendingSentences.set(0);
         stopSpeaking();
     }
 
-    /** 流式回复增量播报：遇到句末标点即送入 TTS 队列，降低首字延迟。 */
+    /** 流式回复增量播报：按句送入云端自然神经语音（失败自动回退本机 TTS）。 */
     public void feedStreamingReply(String fullText, boolean isFinal) {
-        if (destroyed || muted || !ttsReady || tts == null || fullText == null) return;
+        if (destroyed || fullText == null) return;
+        if (muted) {
+            if (isFinal) main.post(listener::onPlaybackAllDone);
+            return;
+        }
         if (fullText.length() < spokenCursor) {
-            // replace 事件重写了正文
             spokenCursor = 0;
             stopSpeaking();
         }
+        int gen = speechGen.get();
         String remaining = fullText.substring(spokenCursor);
-        if (remaining.isBlank()) return;
         if (isFinal) {
+            replyFinalized.set(true);
+            String cleaned = cleanForSpeech(remaining);
             spokenCursor = fullText.length();
-            enqueueSpeak(cleanForSpeech(remaining));
+            if (!cleaned.isEmpty()) {
+                enqueueSentence(cleaned, gen);
+            } else if (pendingSentences.get() <= 0) {
+                main.post(listener::onPlaybackAllDone);
+            }
             return;
         }
+        if (remaining.isBlank()) return;
         int cut = findLastSentenceBreak(remaining);
         if (cut > 0) {
-            String segment = remaining.substring(0, cut);
+            String segment = cleanForSpeech(remaining.substring(0, cut));
             spokenCursor += cut;
-            enqueueSpeak(cleanForSpeech(segment));
+            if (!segment.isEmpty()) {
+                enqueueSentence(segment, gen);
+            }
+        }
+    }
+
+    private void enqueueSentence(String sentence, int gen) {
+        if (sentence.isEmpty() || destroyed || muted) return;
+        pendingSentences.incrementAndGet();
+        ttsExecutor.execute(() -> {
+            if (destroyed || muted || gen != speechGen.get()) {
+                pendingSentences.decrementAndGet();
+                return;
+            }
+            ChatConnection conn = this.connection;
+            if (conn != null && !cloudTtsDisabledThisSession) {
+                try {
+                    JSONObject resp = conn.call("POST", "tts", new JSONObject().put("text", sentence));
+                    String b64 = resp.optString("data", "");
+                    if (!b64.isEmpty() && gen == speechGen.get() && !destroyed && !muted) {
+                        byte[] audioBytes = Base64.decode(b64, Base64.DEFAULT);
+                        if (playAudioBytesSync(audioBytes, gen)) {
+                            onOneSentenceFinished(gen);
+                            return;
+                        }
+                    }
+                } catch (ChatConnection.Failure f) {
+                    if (f.code == 404 || f.code == 503) {
+                        cloudTtsDisabledThisSession = true;
+                    }
+                    Log.w(TAG, "Cloud TTS failed (HTTP " + f.code + "), falling back to local TTS");
+                } catch (Throwable t) {
+                    Log.w(TAG, "Cloud TTS error, falling back to local TTS: " + t.getMessage());
+                }
+            }
+            if (gen != speechGen.get() || destroyed || muted) {
+                pendingSentences.decrementAndGet();
+                return;
+            }
+            speakLocalFallback(sentence, gen);
+        });
+    }
+
+    private boolean playAudioBytesSync(byte[] audioBytes, int gen) {
+        File tmp = null;
+        MediaPlayer mp = null;
+        try {
+            tmp = File.createTempFile("heart_tts_", ".mp3", context.getCacheDir());
+            try (var fos = new FileOutputStream(tmp)) {
+                fos.write(audioBytes);
+            }
+            if (gen != speechGen.get() || destroyed || muted) return false;
+            requestAudioFocus();
+            mp = new MediaPlayer();
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build());
+            mp.setDataSource(tmp.getAbsolutePath());
+            mp.prepare();
+            if (gen != speechGen.get() || destroyed || muted) return false;
+            var latch = new CountDownLatch(1);
+            mp.setOnCompletionListener(p -> latch.countDown());
+            mp.setOnErrorListener((p, what, extra) -> {
+                latch.countDown();
+                return true;
+            });
+            activePlayer.set(mp);
+            main.post(() -> listener.onSpeakingChanged(true));
+            mp.start();
+            latch.await(25, TimeUnit.SECONDS);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "MediaPlayer playback failed: " + t.getMessage());
+            return false;
+        } finally {
+            activePlayer.compareAndSet(mp, null);
+            if (mp != null) {
+                try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
+                try { mp.release(); } catch (Exception ignored) {}
+            }
+            if (tmp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        }
+    }
+
+    private void speakLocalFallback(String text, int gen) {
+        if (!localTtsReady || localTts == null || gen != speechGen.get() || muted) {
+            onOneSentenceFinished(gen);
+            return;
+        }
+        requestAudioFocus();
+        var params = new Bundle();
+        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+        localTts.speak(text, TextToSpeech.QUEUE_ADD, params, "heart-" + UUID.randomUUID());
+    }
+
+    private void onOneSentenceFinished(int gen) {
+        int remain = pendingSentences.decrementAndGet();
+        if (remain < 0) pendingSentences.set(0);
+        if (gen == speechGen.get() && remain <= 0 && replyFinalized.get()) {
+            main.post(() -> {
+                if (gen == speechGen.get() && !destroyed) {
+                    abandonAudioFocus();
+                    listener.onSpeakingChanged(false);
+                    listener.onPlaybackAllDone();
+                }
+            });
         }
     }
 
@@ -321,17 +523,16 @@ public final class AssistantVoiceController {
                 .trim();
     }
 
-    private void enqueueSpeak(String text) {
-        if (text.isEmpty() || tts == null || !ttsReady || muted) return;
-        requestAudioFocus();
-        var params = new Bundle();
-        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
-        tts.speak(text, TextToSpeech.QUEUE_ADD, params, "heart-" + UUID.randomUUID());
-    }
-
     public void stopSpeaking() {
-        if (tts != null) {
-            try { tts.stop(); } catch (Exception ignored) {}
+        speechGen.incrementAndGet();
+        pendingSentences.set(0);
+        MediaPlayer mp = activePlayer.getAndSet(null);
+        if (mp != null) {
+            try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
+            try { mp.release(); } catch (Exception ignored) {}
+        }
+        if (localTts != null) {
+            try { localTts.stop(); } catch (Exception ignored) {}
         }
         abandonAudioFocus();
         main.post(() -> listener.onSpeakingChanged(false));
@@ -348,7 +549,7 @@ public final class AssistantVoiceController {
                     .setOnAudioFocusChangeListener(change -> {
                         if (change == AudioManager.AUDIOFOCUS_LOSS
                                 || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                            if (tts != null) tts.stop();
+                            stopSpeaking();
                         }
                     })
                     .build();
@@ -367,11 +568,12 @@ public final class AssistantVoiceController {
 
     public void destroy() {
         destroyed = true;
-        stopListeningInternal();
+        stopListeningInternal(true);
         stopSpeaking();
-        if (tts != null) {
-            try { tts.shutdown(); } catch (Exception ignored) {}
-            tts = null;
+        ttsExecutor.shutdownNow();
+        if (localTts != null) {
+            try { localTts.shutdown(); } catch (Exception ignored) {}
+            localTts = null;
         }
     }
 }

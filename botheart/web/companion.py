@@ -119,6 +119,11 @@ class DeviceActionResultInput(BaseModel):
     details: dict[str, str | int | float | bool | None] | None = None
 
 
+class TtsInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    text: str = Field(min_length=1, max_length=300)
+
+
 def _max_chat_text_chars() -> int:
     return min(settings.max_message_chars, MAX_CHAT_TEXT_CHARS)
 
@@ -413,9 +418,11 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         token, device = auth
         channel_key = channel_of(device).key()
         from botheart.core.chat_attachments import voice_transcription_configured
+        from botheart.core.tts import tts_configured
 
         result = {'supports_attachments': True, 'supports_attachment_storage': True, 'supports_streaming': True,
                   'supports_phone_actions': True,
+                  'supports_cloud_tts': tts_configured(),
                   'chat_identity': _chat_identity(device),
                   'max_text_chars': _max_chat_text_chars(),
                   'supports_voice_transcription': voice_transcription_configured()}
@@ -782,6 +789,27 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             raise HTTPException(409, reason, headers=no_store)
         response.headers.update(no_store)
         return {'accepted': True}
+
+    @router.post('/tts')
+    async def synthesize_companion_tts(body: TtsInput, response: Response, auth=Depends(current_device)):
+        from botheart.core.tts import synthesize_speech
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        try:
+            audio_bytes, mime = await synthesize_speech(body.text)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc), headers=no_store) from None
+        except Exception as exc:
+            log.warning('Companion TTS synthesis failed: %s', exc)
+            raise HTTPException(503, '云端语音合成暂时不可用。', headers=no_store) from None
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        response.headers.update(no_store)
+        return {'mime': mime, 'data': b64encode(audio_bytes).decode('ascii')}
 
     def agenda_channel(device) -> str:
         return ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,

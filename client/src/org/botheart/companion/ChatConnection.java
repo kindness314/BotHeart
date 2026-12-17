@@ -102,7 +102,8 @@ public record ChatConnection(String origin, String token, String identity) {
         boolean douyinRecovery = route.equals("douyin/recovery") || route.startsWith("douyin/recovery/");
         boolean anyrouterRecovery = route.equals("anyrouter/recovery") || route.startsWith("anyrouter/recovery/");
         boolean extRoute = route.equals("extensions/cards") || route.startsWith("extensions/");
-        boolean phoneActionRoute = route.equals("device-capabilities") || route.startsWith("device-actions/");
+        boolean phoneActionRoute = route.equals("device-capabilities") || route.startsWith("device-actions/")
+                || route.equals("tts");
         connection.setReadTimeout(douyinRecovery || phoneActionRoute ? 15_000 : (anyrouterRecovery || extRoute) ? 30_000
                 : method.equals("DELETE") && route.startsWith("attachments/") ? 10_000 : switch (route) {
             case "study" -> 10_000;

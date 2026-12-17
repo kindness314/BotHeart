@@ -16,6 +16,8 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.VibrationEffect
@@ -34,24 +36,32 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * 纯离线本地中文唤醒词服务（默认唤醒词：「小心小心」）。
  *
- * 隐私与续航约束：
- * 1. 基于 Sherpa-ONNX WenetSpeech 3.3M int8 模型 100% 在本机 CPU 推理，绝不上传任何环境音频。
- * 2. 仅亮屏监听：监听 ACTION_SCREEN_OFF / ACTION_SCREEN_ON，息屏立刻释放 AudioRecord 省电。
- * 3. 麦克风礼让：助理浮层收音或通话期间自动暂停并释放 AudioRecord，不抢占系统语音识别或微信语音。
+ * 升级点（v0.7.0）：
+ * 1. 使用 AudioSource.MIC + 硬件 AGC / 降噪，显著改善小米机型远场与轻声唤醒灵敏度。
+ * 2. 支持三档灵敏度（高 / 中 / 低，默认高敏：score=2.0, threshold=0.16），即时重启生效。
+ * 3. 缓存 AudioManager.mode（1.5s 刷新一次），消除每 100ms 一次的 Binder IPC 开销。
+ * 4. 暴露 waitUntilMicReleased(timeoutMs) 与 LocalStreamingAsr 协同交接麦克风，彻底消除抢麦。
  */
 class WakeWordService : Service() {
     companion object {
         const val WAKE_WORD_LABEL = "小心小心"
+        const val SENSITIVITY_HIGH = "high"
+        const val SENSITIVITY_MEDIUM = "medium"
+        const val SENSITIVITY_LOW = "low"
+
         private const val TAG = "BotHeartWake"
         private const val PREFS = "heart_assistant_prefs"
         private const val KEY_ENABLED = "wake_word_enabled"
+        private const val KEY_SENSITIVITY = "wake_word_sensitivity"
         private const val CHANNEL_ID = "botheart_wake_word"
         private const val NOTIFICATION_ID = 4208
         private const val SAMPLE_RATE = 16000
-        private const val COOLDOWN_MS = 2800L
+        private const val COOLDOWN_MS = 2600L
 
         private val running = AtomicBoolean(false)
         private val micYielded = AtomicBoolean(false)
+        private val micActive = AtomicBoolean(false)
+        private val micLock = Object()
         private val lastTriggerMs = AtomicLong(0L)
 
         @JvmStatic
@@ -60,11 +70,57 @@ class WakeWordService : Service() {
                 .getBoolean(KEY_ENABLED, false)
 
         @JvmStatic
+        fun getSensitivity(context: Context): String =
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_SENSITIVITY, SENSITIVITY_HIGH) ?: SENSITIVITY_HIGH
+
+        @JvmStatic
+        fun sensitivityLabel(value: String): String = when (value) {
+            SENSITIVITY_LOW -> "低（更防误触）"
+            SENSITIVITY_MEDIUM -> "中（均衡）"
+            else -> "高（推荐 · 轻声易唤醒）"
+        }
+
+        @JvmStatic
+        fun cycleSensitivity(context: Context): String {
+            val next = when (getSensitivity(context)) {
+                SENSITIVITY_HIGH -> SENSITIVITY_MEDIUM
+                SENSITIVITY_MEDIUM -> SENSITIVITY_LOW
+                else -> SENSITIVITY_HIGH
+            }
+            val app = context.applicationContext
+            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_SENSITIVITY, next).apply()
+            if (isEnabled(app)) {
+                stop(app)
+                startIfReady(app)
+            }
+            return next
+        }
+
+        @JvmStatic
         fun isLive(): Boolean = running.get()
 
         @JvmStatic
         fun setMicYielded(yielded: Boolean) {
             micYielded.set(yielded)
+        }
+
+        @JvmStatic
+        fun waitUntilMicReleased(timeoutMs: Long) {
+            if (!micActive.get()) return
+            val deadline = System.currentTimeMillis() + timeoutMs
+            synchronized(micLock) {
+                while (micActive.get()) {
+                    val left = deadline - System.currentTimeMillis()
+                    if (left <= 0L) break
+                    try {
+                        micLock.wait(left)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
         }
 
         @JvmStatic
@@ -108,6 +164,8 @@ class WakeWordService : Service() {
     private val stopRequested = AtomicBoolean(false)
     private var workerThread: Thread? = null
     private var spotter: KeywordSpotter? = null
+    private var cachedInCall = false
+    private var lastModeCheckMs = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -130,6 +188,8 @@ class WakeWordService : Service() {
             addAction(Intent.ACTION_USER_PRESENT)
         }
         registerReceiver(screenReceiver, filter, RECEIVER_NOT_EXPORTED)
+        // 顺带后台预热本机流式中文 ASR，保证唤醒后零延迟收音
+        LocalStreamingAsr.warmupAsync(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -175,6 +235,11 @@ class WakeWordService : Service() {
 
     private fun initSpotter(): KeywordSpotter? {
         spotter?.let { return it }
+        val (score, threshold) = when (getSensitivity(this)) {
+            SENSITIVITY_LOW -> 1.4f to 0.30f
+            SENSITIVITY_MEDIUM -> 1.7f to 0.22f
+            else -> 2.0f to 0.16f
+        }
         return try {
             val config = KeywordSpotterConfig(
                 featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
@@ -191,13 +256,13 @@ class WakeWordService : Service() {
                 ),
                 maxActivePaths = 4,
                 keywordsFile = "kws/keywords.txt",
-                keywordsScore = 1.5f,
-                keywordsThreshold = 0.25f,
+                keywordsScore = score,
+                keywordsThreshold = threshold,
                 numTrailingBlanks = 1,
             )
             KeywordSpotter(assets, config).also {
                 spotter = it
-                Log.i(TAG, "Sherpa-ONNX KWS ready for 「$WAKE_WORD_LABEL」")
+                Log.i(TAG, "Sherpa-ONNX KWS ready for 「$WAKE_WORD_LABEL」 (score=$score, threshold=$threshold)")
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Init KeywordSpotter failed: ${t.message}", t)
@@ -216,12 +281,23 @@ class WakeWordService : Service() {
     private fun shouldCaptureAudio(): Boolean {
         if (stopRequested.get() || !isEnabled(this)) return false
         if (!screenOn.get() || micYielded.get()) return false
-        val am = getSystemService(AudioManager::class.java)
-        val mode = am?.mode ?: AudioManager.MODE_NORMAL
-        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_RINGTONE) {
-            return false
+        val now = System.currentTimeMillis()
+        if (now - lastModeCheckMs >= 1500L) {
+            lastModeCheckMs = now
+            val am = getSystemService(AudioManager::class.java)
+            val mode = am?.mode ?: AudioManager.MODE_NORMAL
+            cachedInCall = (mode == AudioManager.MODE_IN_CALL
+                    || mode == AudioManager.MODE_IN_COMMUNICATION
+                    || mode == AudioManager.MODE_RINGTONE)
         }
-        return true
+        return !cachedInCall
+    }
+
+    private fun markMicReleased() {
+        micActive.set(false)
+        synchronized(micLock) {
+            micLock.notifyAll()
+        }
     }
 
     private fun listenLoop() {
@@ -236,14 +312,14 @@ class WakeWordService : Service() {
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(3200)
-        val chunkSamples = 1600 // 100ms at 16kHz
+        val chunkSamples = 960 // 60ms chunks for faster mic release handoff
         val pcmBuffer = ShortArray(chunkSamples)
         val floatBuffer = FloatArray(chunkSamples)
 
         while (!stopRequested.get()) {
             if (!shouldCaptureAudio()) {
                 try {
-                    Thread.sleep(250L)
+                    Thread.sleep(200L)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -251,13 +327,16 @@ class WakeWordService : Service() {
             }
 
             var recorder: AudioRecord? = null
+            var agc: AutomaticGainControl? = null
+            var ns: NoiseSuppressor? = null
             var stream: OnlineStream? = null
+            var triggered = false
             try {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     break
                 }
                 recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.MIC,
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -269,7 +348,20 @@ class WakeWordService : Service() {
                     Thread.sleep(600L)
                     continue
                 }
+                val sessionId = recorder.audioSessionId
+                runCatching {
+                    if (AutomaticGainControl.isAvailable()) {
+                        agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                    }
+                }
+                runCatching {
+                    if (NoiseSuppressor.isAvailable()) {
+                        ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                    }
+                }
+
                 stream = kws.createStream("")
+                micActive.set(true)
                 recorder.startRecording()
 
                 while (shouldCaptureAudio()) {
@@ -293,9 +385,8 @@ class WakeWordService : Service() {
                         if (now - lastTriggerMs.get() >= COOLDOWN_MS) {
                             lastTriggerMs.set(now)
                             Log.i(TAG, "Wake word detected: ${res.keyword}")
-                            // 立刻礼让麦克风，避免与随后弹出的语音识别浮层抢麦
                             micYielded.set(true)
-                            onWakeWordTriggered()
+                            triggered = true
                             break
                         }
                     }
@@ -310,18 +401,16 @@ class WakeWordService : Service() {
                     break
                 }
             } finally {
-                try {
-                    recorder?.stop()
-                } catch (_: Exception) {
-                }
-                try {
-                    recorder?.release()
-                } catch (_: Exception) {
-                }
-                try {
-                    stream?.release()
-                } catch (_: Exception) {
-                }
+                runCatching { recorder?.stop() }
+                runCatching { agc?.release() }
+                runCatching { ns?.release() }
+                runCatching { recorder?.release() }
+                runCatching { stream?.release() }
+                markMicReleased()
+            }
+            if (triggered) {
+                // 先确保 AudioRecord 已彻底释放，再立即唤起「心」浮层，零抢麦延迟
+                onWakeWordTriggered()
             }
         }
         running.set(false)

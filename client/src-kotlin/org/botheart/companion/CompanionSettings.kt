@@ -52,6 +52,7 @@ internal data class CompanionPermissions(
     val autoListenOnWake: Boolean = true,
     val wakeWordEnabled: Boolean = false,
     val wakeWordLive: Boolean = false,
+    val wakeWordSensitivity: String = WakeWordService.SENSITIVITY_HIGH,
     val notificationListenerGranted: Boolean = false,
     val accessibilityConnected: Boolean = false,
 )
@@ -71,6 +72,7 @@ internal fun CompanionSettingsPage(
     launchAssistantOverlay: () -> Unit,
     toggleAutoListen: (Boolean) -> Unit,
     toggleWakeWord: (Boolean) -> Unit,
+    cycleWakeWordSensitivity: () -> Unit,
     openNotificationListenerSettings: () -> Unit,
     openAccessibilitySettings: () -> Unit,
     revoke: () -> Unit,
@@ -163,6 +165,14 @@ internal fun CompanionSettingsPage(
                 symbol = CompanionSymbol.Pulse,
                 actionLabel = if (permissions.wakeWordEnabled) "关闭" else "开启",
                 action = { toggleWakeWord(!permissions.wakeWordEnabled) },
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "唤醒灵敏度",
+                detail = "当前：${WakeWordService.sensitivityLabel(permissions.wakeWordSensitivity)} · 觉得喊不醒调高，易误触调低",
+                symbol = CompanionSymbol.Settings,
+                actionLabel = "切换",
+                action = cycleWakeWordSensitivity,
             )
             HorizontalDivider(color = colors.outlineVariant)
             SettingsRow(

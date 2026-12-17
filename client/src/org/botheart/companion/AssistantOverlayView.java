@@ -61,6 +61,9 @@ public final class AssistantOverlayView extends FrameLayout {
 
     private final LinearLayout sheet;
     private final TextView statusView;
+    private final LinearLayout waveRow;
+    private final View[] waveBars = new View[5];
+    private final TextView autoContinueBtn;
     private final TextView muteBtn;
     private final TextView screenChip;
     private final TextView userTranscriptView;
@@ -79,6 +82,8 @@ public final class AssistantOverlayView extends FrameLayout {
     private ScreenContextExtractor.ExtractedScreen capturedScreen;
     private byte[] capturedScreenshotJpeg;
     private boolean includeScreen = false;
+    private boolean autoContinue;
+    private boolean sessionVisible = false;
     private boolean busy = false;
     private String pendingConfirmRequestId;
     private JSONObject pendingConfirmAction;
@@ -137,17 +142,46 @@ public final class AssistantOverlayView extends FrameLayout {
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleCol.addView(titleView);
 
+        var statusLine = new LinearLayout(context);
+        statusLine.setOrientation(LinearLayout.HORIZONTAL);
+        statusLine.setGravity(Gravity.CENTER_VERTICAL);
+        titleCol.addView(statusLine);
+
         statusView = new TextView(context);
         statusView.setText("随时听你说");
         statusView.setTextColor(COLOR_TEXT_MUTED);
         statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         statusView.setSingleLine(true);
         statusView.setEllipsize(TextUtils.TruncateAt.END);
-        titleCol.addView(statusView);
+        statusLine.addView(statusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 实时 5 柱收音声波条（收音时可见跳动，直观看清麦克风是否已捕获声音）
+        waveRow = new LinearLayout(context);
+        waveRow.setOrientation(LinearLayout.HORIZONTAL);
+        waveRow.setGravity(Gravity.CENTER_VERTICAL);
+        waveRow.setVisibility(GONE);
+        var waveLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(16));
+        waveLp.leftMargin = dp(8);
+        statusLine.addView(waveRow, waveLp);
+        for (int i = 0; i < waveBars.length; i++) {
+            var bar = new View(context);
+            bar.setBackground(roundRect(COLOR_ACCENT, dp(2), dp(2), dp(2), dp(2), 0));
+            var blp = new LinearLayout.LayoutParams(dp(3), dp(4));
+            if (i > 0) blp.leftMargin = dp(2);
+            waveRow.addView(bar, blp);
+            waveBars[i] = bar;
+        }
+
+        autoContinue = AssistantStatusHelper.isAutoContinueEnabled(appContext);
+        autoContinueBtn = makePillButton(context, autoContinue ? "连聊开" : "连聊关", COLOR_SURFACE,
+                autoContinue ? COLOR_TEXT_PRIMARY : COLOR_TEXT_MUTED);
+        autoContinueBtn.setOnClickListener(v -> toggleAutoContinue());
+        header.addView(autoContinueBtn, lpWrap(dp(6), 0, 0, 0));
 
         muteBtn = makePillButton(context, "播报开", COLOR_SURFACE, COLOR_TEXT_PRIMARY);
         muteBtn.setOnClickListener(v -> toggleMute());
-        header.addView(muteBtn, lpWrap(dp(8), 0, 0, 0));
+        header.addView(muteBtn, lpWrap(dp(6), 0, 0, 0));
 
         var openAppBtn = makePillButton(context, "进对话", COLOR_SURFACE, COLOR_TEXT_PRIMARY);
         openAppBtn.setOnClickListener(v -> openFullChat());
@@ -283,15 +317,22 @@ public final class AssistantOverlayView extends FrameLayout {
         voice = new AssistantVoiceController(appContext, new AssistantVoiceController.Listener() {
             @Override
             public void onListeningStateChanged(boolean listening, String statusHint) {
+                waveRow.setVisibility(listening ? VISIBLE : GONE);
                 if (listening) {
                     micBtn.setText("停听");
                     micBtn.setBackground(roundRect(Color.rgb(214, 62, 92), dp(22), dp(22), dp(22), dp(22), 0));
                     if (!statusHint.isEmpty()) statusView.setText(statusHint);
                 } else {
+                    updateWaveBars(0f);
                     micBtn.setText("说话");
                     micBtn.setBackground(roundRect(COLOR_ACCENT, dp(22), dp(22), dp(22), dp(22), 0));
                     if (!busy && !statusHint.isEmpty()) statusView.setText(statusHint);
                 }
+            }
+
+            @Override
+            public void onRmsLevel(float level) {
+                updateWaveBars(level);
             }
 
             @Override
@@ -315,9 +356,22 @@ public final class AssistantOverlayView extends FrameLayout {
             @Override
             public void onSpeakingChanged(boolean speaking) {
                 if (speaking && !busy) {
-                    statusView.setText("心正在朗读… 点「说话」可打断");
+                    statusView.setText("心正在说话… 点「说话」可打断");
                 } else if (!busy && !voice.isListening()) {
                     statusView.setText("随时听你说");
+                }
+            }
+
+            @Override
+            public void onPlaybackAllDone() {
+                if (sessionVisible && autoContinue && !busy && !voice.isListening()
+                        && pendingConfirmRequestId == null) {
+                    main.postDelayed(() -> {
+                        if (sessionVisible && autoContinue && !busy && !voice.isListening()
+                                && pendingConfirmRequestId == null) {
+                            voice.startListening();
+                        }
+                    }, 360L);
                 }
             }
         });
@@ -325,14 +379,15 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     public void onSessionShown(boolean autoListen) {
+        sessionVisible = true;
         WakeWordService.setMicYielded(true);
         loadConnectionAsync();
         if (autoListen && !busy && AssistantStatusHelper.isAutoListenEnabled(appContext)) {
             main.postDelayed(() -> {
-                if (!busy && !voice.isListening()) {
+                if (sessionVisible && !busy && !voice.isListening()) {
                     voice.startListening();
                 }
-            }, 220L);
+            }, 90L);
         }
     }
 
@@ -357,6 +412,7 @@ public final class AssistantOverlayView extends FrameLayout {
     }
 
     public void onSessionHidden() {
+        sessionVisible = false;
         cancelActiveRequest();
         voice.stopListening();
         voice.stopSpeaking();
@@ -379,6 +435,7 @@ public final class AssistantOverlayView extends FrameLayout {
             try {
                 ChatConnection loaded = ChatConnection.load(appContext);
                 this.connection = loaded;
+                voice.setConnection(loaded);
                 if (loaded != null) {
                     InstalledAppIndex.syncCapabilitiesAsync(appContext, loaded, false);
                 } else {
@@ -425,6 +482,7 @@ public final class AssistantOverlayView extends FrameLayout {
             try {
                 conn = ChatConnection.load(appContext);
                 this.connection = conn;
+                voice.setConnection(conn);
             } catch (Exception ignored) {
             }
         }
@@ -599,6 +657,26 @@ public final class AssistantOverlayView extends FrameLayout {
             t.start();
         }
         busy = false;
+    }
+
+    private void toggleAutoContinue() {
+        autoContinue = !autoContinue;
+        AssistantStatusHelper.setAutoContinueEnabled(appContext, autoContinue);
+        autoContinueBtn.setText(autoContinue ? "连聊开" : "连聊关");
+        autoContinueBtn.setTextColor(autoContinue ? COLOR_TEXT_PRIMARY : COLOR_TEXT_MUTED);
+    }
+
+    private void updateWaveBars(float level) {
+        float clamped = Math.max(0f, Math.min(1f, level));
+        float[] weights = new float[]{0.55f, 0.85f, 1.0f, 0.80f, 0.50f};
+        for (int i = 0; i < waveBars.length; i++) {
+            int h = dp(4) + Math.round(dp(12) * clamped * weights[i]);
+            var lp = waveBars[i].getLayoutParams();
+            if (lp != null && lp.height != h) {
+                lp.height = h;
+                waveBars[i].setLayoutParams(lp);
+            }
+        }
     }
 
     private void toggleMute() {

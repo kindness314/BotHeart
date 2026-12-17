@@ -281,3 +281,11 @@ async def test_companion_phone_action_routes_owner_only_and_stream_roundtrip(tmp
 def test_phone_tool_schemas_well_formed():
     names = {item["function"]["name"] for item in PHONE_TOOL_SCHEMAS}
     assert names == PHONE_TOOL_NAMES
+
+
+def test_tts_text_cleaning():
+    from botheart.core.tts import clean_tts_text
+
+    assert clean_tts_text("你好 **世界** https://example.com/a\x00") == "你好 世界 链接"
+    assert clean_tts_text("   ") == ""
+
