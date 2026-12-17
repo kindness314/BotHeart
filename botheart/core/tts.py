@@ -103,8 +103,8 @@ async def _synthesize_edge_tts(text: str) -> tuple[bytes, str]:
         raise RuntimeError("服务端未安装 edge-tts，且未配置定制 TTS 服务。") from exc
 
     voice = (settings.tts_voice or "zh-CN-XiaoxiaoNeural").strip()
-    rate = (settings.tts_rate or "-6%").strip()
-    pitch = (settings.tts_pitch or "-6Hz").strip()
+    rate = (settings.tts_rate or "+8%").strip()
+    pitch = (settings.tts_pitch or "-4Hz").strip()
     comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
     buf = bytearray()
     async with asyncio.timeout(15):
