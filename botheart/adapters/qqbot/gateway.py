@@ -113,6 +113,8 @@ class QQBotGateway:
         self.last_error = ""
         self.session_id = ""
         self.last_seq: int | None = None
+        self._lane_drop_count = 0
+        self._lane_drop_last_log = 0.0
         self._stop = False
         self._ws: Any = None
         self._run_task: asyncio.Task | None = None
@@ -350,7 +352,17 @@ class QQBotGateway:
         lane = self._event_lanes.get(key)
         if lane is None:
             if len(self._event_lanes) >= 512:
-                log.warning("QQ 网关活跃会话通道达到上限（512），丢弃过载事件: %s", event_type)
+                self._lane_drop_count += 1
+                now = time.monotonic()
+                if now - self._lane_drop_last_log >= 10.0:
+                    dropped = self._lane_drop_count
+                    self._lane_drop_count = 0
+                    self._lane_drop_last_log = now
+                    log.warning(
+                        "QQ 网关活跃会话通道达到上限（512），近 10s 已丢弃 %d 条过载事件（最新：%s）",
+                        dropped,
+                        event_type,
+                    )
                 return
             lane = self._event_lanes[key] = _EventLane()
         lane.events.append((event_type, data, control.worker if control is not None else None))

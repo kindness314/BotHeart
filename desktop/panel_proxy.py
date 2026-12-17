@@ -919,6 +919,9 @@ class PanelProxy:
             # 204/304/1xx 无响应体，长度头不可透传；分组编码由本层重新决定。
             if low == "content-length" and (status < 200 or status in (204, 304)):
                 continue
+            # 避免透传上游 date / server 与代理层 Uvicorn 自动附加的头重复
+            if low in ("date", "server"):
+                continue
             raw.append((low.encode("latin-1"), value.encode("latin-1")))
         return raw
 

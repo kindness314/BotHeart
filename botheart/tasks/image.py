@@ -1,7 +1,9 @@
 """Synchronous, bounded task board PNG rendering (call via asyncio.to_thread)."""
 from __future__ import annotations
 
+from functools import lru_cache
 import re
+import threading
 from io import BytesIO
 from pathlib import Path
 from typing import Iterator
@@ -11,17 +13,28 @@ from PIL import Image, ImageDraw, ImageFont
 from .models import label_priority, label_status
 
 MAX_TASKS_PER_IMAGE = 40
-MAX_HEIGHT = 12000
+MAX_HEIGHT = 15000
 
-
+# 限制同时执行的 Pillow 任务板栅格化线程数，避免突发并发造成数百 MB 画布尖峰与 GIL 饥饿
+_RENDER_CONCURRENCY = threading.BoundedSemaphore(2)
 _WIDTH = 1000
 _MARGIN = 40
-_PADDING = 26
+_PADDING = 22
 _BACKGROUND = "#eef2f6"
 _INK = "#18283e"
 _MUTED = "#52647b"
 _ACCENT = "#2463a5"
 _SECTION_COLORS = ("#2463a5", "#28776a", "#7855a1", "#98651d", "#a14f65", "#526b83")
+
+
+@lru_cache(maxsize=16)
+def _load_font_cached(resolved_path: str, mtime_ns: int, file_size: int, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(resolved_path, size)
+
+
+@lru_cache(maxsize=4096)
+def _char_advance(font: ImageFont.FreeTypeFont, char: str) -> float:
+    return float(font.getlength(char))
 
 
 def _section_order(value: str) -> list[tuple[int, int | str]]:
@@ -52,21 +65,25 @@ def _task_sections(tasks: list[dict], project: str) -> dict[str, dict[str, list[
 
 
 def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> Iterator[str]:
-    """Wrap by measured glyph bounds, retaining characters and explicit lines."""
+    """O(L) cached-advance glyph wrapping, retaining characters and explicit lines."""
     line = ""
+    line_width = 0.0
     for char in text:
         if char == "\n":
             yield line
             line = ""
+            line_width = 0.0
             continue
-        candidate = line + char
-        if line:
-            left, _, right, _ = font.getbbox(candidate)
-            # Bound the measurement cost even for long runs of zero-width characters.
-            if len(candidate) > 256 or max(right, font.getlength(candidate)) - min(left, 0) > width:
+        adv = _char_advance(font, char)
+        if line and (len(line) >= 256 or line_width + adv > width):
+            # 仅在接近换行边界时对整行做一次精确度量，兼顾 kerning 精度与 O(L) 性能
+            if len(line) >= 256 or font.getlength(line + char) > width:
                 yield line
-                candidate = char
-        line = candidate
+                line = char
+                line_width = adv
+                continue
+        line += char
+        line_width += adv
     yield line
 
 
@@ -91,10 +108,27 @@ def render_task_group(
         raise FileNotFoundError(
             f"任务板中文字体不存在：{path}；请配置 BOTHEART_TASK_BOARD_FONT"
         )
+    with _RENDER_CONCURRENCY:
+        return _render_task_group_locked(
+            stats, tasks, project=project, title=title, path=path, page_label=page_label
+        )
+
+
+def _render_task_group_locked(
+    stats: dict,
+    tasks: list[dict],
+    *,
+    project: str,
+    title: str,
+    path: Path,
+    page_label: str = "",
+) -> bytes:
     try:
-        heading_font = ImageFont.truetype(str(path), 38)
-        body_font = ImageFont.truetype(str(path), 28)
-        meta_font = ImageFont.truetype(str(path), 23)
+        st = path.stat()
+        resolved = str(path.resolve())
+        heading_font = _load_font_cached(resolved, st.st_mtime_ns, st.st_size, 38)
+        body_font = _load_font_cached(resolved, st.st_mtime_ns, st.st_size, 28)
+        meta_font = _load_font_cached(resolved, st.st_mtime_ns, st.st_size, 23)
     except OSError as exc:
         raise OSError(
             f"无法加载任务板中文字体：{path}；请检查 BOTHEART_TASK_BOARD_FONT"

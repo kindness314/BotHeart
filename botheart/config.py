@@ -187,7 +187,7 @@ class Settings(BaseSettings):
     web_host: str = "127.0.0.1"
     # 入站消息文本最大长度（防超长消息打爆上下文/消耗额度）
     max_message_chars: int = Field(3000, ge=100)
-    agent_max_concurrent_turns: int = Field(4, ge=1, le=16)
+    agent_max_concurrent_turns: int = Field(6, ge=1, le=16)
     agent_channel_queue_max: int = Field(200, ge=1)
     # 私聊连续纯文本消息聚合窗口（秒）：同一人 1 秒内连发两三句短消息时合并为一轮理解；0=关闭
     inbound_coalesce_s: float = Field(1.0, ge=0.0, le=10.0)

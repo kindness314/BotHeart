@@ -518,6 +518,8 @@ class DB:
                 await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
                 await _enable_wal(conn)
                 await conn.execute('PRAGMA synchronous=NORMAL')
+                await conn.execute('PRAGMA temp_store=MEMORY')
+                await conn.execute('PRAGMA cache_size=-16000')
                 await self._run_migrations(conn, current)
                 async with _immediate_transaction(conn):
                     await self._ensure_usage_report_requests(conn)
@@ -980,31 +982,34 @@ class DB:
             yield self
             return
         async with self._tx_lock:
-            _ = self.conn
-            if self._tx_conn is None:
-                conn = await aiosqlite.connect(self.path)
-                try:
-                    conn.row_factory = aiosqlite.Row
-                    await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
-                    await conn.execute('PRAGMA synchronous=NORMAL')
-                    await self._attach_reading_corpus(conn)
-                except BaseException:
-                    await conn.close()
-                    raise
-                self._tx_conn = conn
-            conn = self._tx_conn
-            try:
-                async with _immediate_transaction(conn):
-                    self._tx_owner = asyncio.current_task()
+            async with self._write_lock:
+                _ = self.conn
+                if self._tx_conn is None:
+                    conn = await aiosqlite.connect(self.path)
                     try:
-                        yield self
-                    finally:
-                        self._tx_owner = None
-            except BaseException:
-                if conn.in_transaction:
-                    self._tx_conn = None
-                    await conn.close()
-                raise
+                        conn.row_factory = aiosqlite.Row
+                        await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
+                        await conn.execute('PRAGMA synchronous=NORMAL')
+                        await conn.execute('PRAGMA temp_store=MEMORY')
+                        await conn.execute('PRAGMA cache_size=-16000')
+                        await self._attach_reading_corpus(conn)
+                    except BaseException:
+                        await conn.close()
+                        raise
+                    self._tx_conn = conn
+                conn = self._tx_conn
+                try:
+                    async with _immediate_transaction(conn):
+                        self._tx_owner = asyncio.current_task()
+                        try:
+                            yield self
+                        finally:
+                            self._tx_owner = None
+                except BaseException:
+                    if conn.in_transaction:
+                        self._tx_conn = None
+                        await conn.close()
+                    raise
 
     @property
     def in_transaction(self) -> bool:

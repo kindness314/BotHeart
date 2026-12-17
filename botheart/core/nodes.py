@@ -251,6 +251,8 @@ class _ReverseWsSession:
         self.service_statuses: dict[str, str] = {sid: "unknown" for sid in declared_services}
         self._pending: dict[str, tuple[asyncio.Future[NodeHttpResponse], RouteSemantics, str]] = {}
         self._send_lock = asyncio.Lock()
+        self._slot_sem = asyncio.Semaphore(self.max_concurrency)
+        self._slot_waiters = 0
         self._closed = False
 
     @property
@@ -280,37 +282,56 @@ class _ReverseWsSession:
     ) -> NodeHttpResponse:
         if self._closed:
             raise NodeCallError("NODE_OFFLINE", f"节点 {self.node_id} 反向隧道未连接")
-        if len(self._pending) >= self.max_concurrency:
+
+        acquired = False
+        if not self._slot_sem.locked():
+            await self._slot_sem.acquire()
+            acquired = True
+        elif route.semantics == "read_only" and self._slot_waiters < self.max_concurrency * 2:
+            self._slot_waiters += 1
+            try:
+                wait_budget = min(1.5, max(0.2, float(timeout_s) * 0.3))
+                await asyncio.wait_for(self._slot_sem.acquire(), timeout=wait_budget)
+                acquired = True
+            except asyncio.TimeoutError:
+                raise NodeCallError("OVERLOADED", f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）") from None
+            finally:
+                self._slot_waiters -= 1
+        else:
             raise NodeCallError("OVERLOADED", f"节点 {self.node_id} 并发请求已达上限（{self.max_concurrency}）")
 
-        req_id = "req-" + uuid.uuid4().hex[:12]
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[NodeHttpResponse] = loop.create_future()
-        self._pending[req_id] = (fut, route.semantics, route.id)
-
-        timeout_ms = max(500, min(int(_MAX_TIMEOUT_S * 1000), int(timeout_s * 1000)))
-        msg = {
-            "v": 1,
-            "type": "http_request",
-            "request_id": req_id,
-            "service": service,
-            "route_id": route.id,
-            "method": method,
-            "path": path,
-            "query": query,
-            "headers": headers,
-            "body_b64": base64.b64encode(body).decode("ascii") if body else "",
-            "timeout_ms": timeout_ms,
-        }
-
+        req_id = ""
         dispatched = False
         try:
+            if self._closed:
+                raise NodeCallError("NODE_OFFLINE", f"节点 {self.node_id} 反向隧道未连接")
+            req_id = "req-" + uuid.uuid4().hex[:12]
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[NodeHttpResponse] = loop.create_future()
+            self._pending[req_id] = (fut, route.semantics, route.id)
+
+            timeout_ms = max(500, min(int(_MAX_TIMEOUT_S * 1000), int(timeout_s * 1000)))
+            msg = {
+                "v": 1,
+                "type": "http_request",
+                "request_id": req_id,
+                "service": service,
+                "route_id": route.id,
+                "method": method,
+                "path": path,
+                "query": query,
+                "headers": headers,
+                "body_b64": base64.b64encode(body).decode("ascii") if body else "",
+                "timeout_ms": timeout_ms,
+            }
+
             dispatched = True
             await self.send_json(msg)
             return await asyncio.wait_for(fut, timeout=timeout_ms / 1000.0 + 0.5)
         except asyncio.TimeoutError:
-            with contextlib.suppress(Exception):
-                await self.send_json({"v": 1, "type": "cancel", "request_id": req_id, "reason": "timeout"})
+            if req_id:
+                with contextlib.suppress(Exception):
+                    await self.send_json({"v": 1, "type": "cancel", "request_id": req_id, "reason": "timeout"})
             if dispatched and route.semantics == "non_idempotent":
                 raise NodeCallError(
                     "OUTCOME_UNKNOWN",
@@ -329,7 +350,10 @@ class _ReverseWsSession:
                 ) from None
             raise NodeCallError("UPSTREAM_ERROR", f"节点通信异常：{exc}") from None
         finally:
-            self._pending.pop(req_id, None)
+            if req_id:
+                self._pending.pop(req_id, None)
+            if acquired:
+                self._slot_sem.release()
 
     def handle_incoming(self, data: dict[str, Any]) -> None:
         mtype = str(data.get("type") or "")

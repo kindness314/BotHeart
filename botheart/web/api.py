@@ -1412,6 +1412,8 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         return await get_guardrails_status()
     # ------------------------------------------------------------ 状态
 
+    _status_data_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+
     @api.get("/status")
     async def get_status() -> dict:
         """运行状态总览。"""
@@ -1440,19 +1442,27 @@ def create_api_router(deps: WebDeps) -> APIRouter:
         from botheart.core.model_probe import LAST_REPORT as _models_report
 
         status["models"] = _models_report
-        # 数据体积（防膨胀告警）
+        # 数据体积（防膨胀告警，2 秒短缓存避免面板并发轮询重复全表 COUNT(*)）
         try:
-            db_path = Path(deps.settings.data_dir) / "botheart.db"
-            db_size_mb = round(db_path.stat().st_size / 1048576, 2) if db_path.exists() else 0.0
-            archived = await deps.db.query_one(
-                "SELECT COUNT(*) AS c FROM messages WHERE archived=1"
-            )
-            memory_count = await deps.db.query_one("SELECT COUNT(*) AS c FROM memories")
-            status["data"] = {
-                "db_size_mb": db_size_mb,
-                "archived_messages": int(archived["c"]) if archived else 0,
-                "memories": int(memory_count["c"]) if memory_count else 0,
-            }
+            now_mono = time.monotonic()
+            cached_data = _status_data_cache["data"]
+            if cached_data is not None and (now_mono - _status_data_cache["ts"]) < 2.0:
+                status["data"] = dict(cached_data)
+            else:
+                db_path = Path(deps.settings.data_dir) / "botheart.db"
+                db_size_mb = round(db_path.stat().st_size / 1048576, 2) if db_path.exists() else 0.0
+                archived = await deps.db.query_one(
+                    "SELECT COUNT(*) AS c FROM messages WHERE archived=1"
+                )
+                memory_count = await deps.db.query_one("SELECT COUNT(*) AS c FROM memories")
+                fresh_data = {
+                    "db_size_mb": db_size_mb,
+                    "archived_messages": int(archived["c"]) if archived else 0,
+                    "memories": int(memory_count["c"]) if memory_count else 0,
+                }
+                _status_data_cache["ts"] = now_mono
+                _status_data_cache["data"] = fresh_data
+                status["data"] = dict(fresh_data)
         except Exception:
             log.exception("读取数据统计失败")
         if deps.persona is not None:
