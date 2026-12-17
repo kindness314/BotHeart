@@ -10,7 +10,7 @@ from botheart import config
 from botheart.guardrails import GuardrailBlocked
 from botheart.agent.reading.archive_sources import archive_work_ids
 from botheart.core.json_reply import parse_json_object
-from botheart.plugins.builtin.autonomous_reading import _run_reading_action
+from botheart.agent.reading.actions import run_reading_action
 
 _LAST_RUN_KEY = "reading:autonomous:last_attempt"
 _DAY_SECONDS = 24 * 60 * 60
@@ -220,9 +220,9 @@ async def run_autonomous_reading(ctx) -> None:
     await ctx.db.kv_set("reading:autonomous:fail_state", "")
     position = int(positions.get(work_id, "0")) if positions.get(work_id, "0").isdigit() else 0
     source = "archive" if work_id in available else "viewpoints"
-    result = json.loads(await _run_reading_action(ctx, action="reflect", work_id=work_id,
-                                                  source=source, offset=position, question=question,
-                                                  trusted_internal=True))
+    result = json.loads(await run_reading_action(ctx, action="reflect", work_id=work_id,
+                                                 source=source, offset=position, question=question,
+                                                 trusted_internal=True))
     if "error" in result:
         await service.store.add_event(kind="autonomous_failed", work_id=work_id, detail=result["error"][:200])
     else:

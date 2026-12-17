@@ -72,67 +72,15 @@ class AttachmentUpload(BaseModel):
     data: str = Field(min_length=1, max_length=_MAX_B64_CHARS)
 
 
-def _attachment_blob_dir(db) -> Path:
-    db_path = getattr(db, 'path', '') or ''
-    if db_path and str(db_path) != ':memory:':
-        return Path(db_path).parent / 'companion_attachments'
-    return Path(settings.data_dir) / 'companion_attachments'
-
-
-def _attachment_blob_path(db, attachment_id: str) -> Path:
-    if not re.fullmatch(r'[0-9a-f]{32}', attachment_id):
-        raise ValueError('Invalid attachment id')
-    return _attachment_blob_dir(db) / f'{attachment_id}.bin'
-
-
-def _write_attachment_blob(db, attachment_id: str, data: bytes) -> None:
-    target = _attachment_blob_path(db, attachment_id)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix('.tmp')
-    tmp.write_bytes(data)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, target)
-
-
-def _read_attachment_blob(db, attachment_id: str, db_body: bytes | None) -> bytes | None:
-    if db_body:
-        return bytes(db_body)
-    target = _attachment_blob_path(db, attachment_id)
-    if not target.is_file():
-        return None
-    try:
-        return target.read_bytes()
-    except OSError:
-        return None
-
-
-def _unlink_attachment_blobs(db, attachment_ids: list[str]) -> None:
-    for attachment_id in attachment_ids:
-        try:
-            _attachment_blob_path(db, attachment_id).unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
-
-
-async def sweep_orphan_attachment_blobs(db) -> int:
-    """回收数据库已被触发器/撤回/遗忘清理、但磁盘仍残留的 companion_attachments/*.bin 文件。"""
-    blob_dir = _attachment_blob_dir(db)
-    if not blob_dir.is_dir():
-        return 0
-    disk_files = await asyncio.to_thread(
-        lambda: [p for p in blob_dir.iterdir() if p.is_file() and p.suffix == '.bin' and re.fullmatch(r'[0-9a-f]{32}', p.stem)]
-    )
-    if not disk_files:
-        return 0
-    rows = await db.query('SELECT id FROM companion_attachments')
-    live_ids = {str(r['id']) for r in rows}
-    orphans = [p.stem for p in disk_files if p.stem not in live_ids]
-    if orphans:
-        await asyncio.to_thread(_unlink_attachment_blobs, db, orphans)
-    return len(orphans)
+from botheart.core.companion_blobs import (
+    attachment_blob_dir as _attachment_blob_dir,
+    attachment_blob_path as _attachment_blob_path,
+    make_thumbnail as _thumbnail,
+    read_attachment_blob as _read_attachment_blob,
+    sweep_orphan_attachment_blobs,
+    unlink_attachment_blobs as _unlink_attachment_blobs,
+    write_attachment_blob as _write_attachment_blob,
+)
 
 
 def _attachment_metadata(data: dict[str, str]) -> dict[str, str]:
@@ -140,19 +88,6 @@ def _attachment_metadata(data: dict[str, str]) -> dict[str, str]:
     if data.get('thumbnail'):
         item['thumbnail'] = data['thumbnail']
     return item
-
-
-def _thumbnail(data: bytes) -> str:
-    try:
-        with Image.open(BytesIO(data), formats=['PNG', 'JPEG', 'WEBP', 'GIF', 'BMP']) as source:
-            if source.width * source.height > 20_000_000:
-                return ''
-            source.thumbnail((128, 128))
-            output = BytesIO()
-            ImageOps.exif_transpose(source).convert('RGB').save(output, format='JPEG', quality=72)
-        return b64encode(output.getvalue()).decode('ascii')
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return ''
 
 
 class ChatInput(BaseModel):

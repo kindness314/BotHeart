@@ -2266,7 +2266,7 @@ class AgentOrchestrator:
         """自动提取本轮伴侣端上传的附件（最多 4 个、单个 ≤1 MiB），供无网沙箱按 /workspace/inputs/1..4 读取。"""
         if msg is None or not getattr(msg, "segments", None):
             return [], []
-        from botheart.web.companion import _read_attachment_blob
+        from botheart.core.companion_blobs import read_attachment_blob as _read_attachment_blob
 
         inputs: list[bytes] = []
         manifest: list[str] = []
@@ -2294,7 +2294,11 @@ class AgentOrchestrator:
     async def _deliver_companion_sandbox_file(self, channel: ChatChannel, name: str, mime: str, payload: bytes) -> bool:
         """把沙盒生成的图表/文档原生写入伴侣端附件库与消息气泡，Android App 无需升级即可预览与下载。"""
         from uuid import uuid4
-        from botheart.web.companion import _thumbnail, _unlink_attachment_blobs, _write_attachment_blob
+        from botheart.core.companion_blobs import (
+            make_thumbnail as _thumbnail,
+            unlink_attachment_blobs as _unlink_attachment_blobs,
+            write_attachment_blob as _write_attachment_blob,
+        )
 
         aid = uuid4().hex
         msg_id = uuid4().hex
@@ -3395,7 +3399,7 @@ class AgentOrchestrator:
                         log.warning("成长证据失效联动失败: %s", platform_id, exc_info=True)
             if any(ck.startswith("companion:") for ck in recalled_channels):
                 try:
-                    from botheart.web.companion import sweep_orphan_attachment_blobs
+                    from botheart.core.companion_blobs import sweep_orphan_attachment_blobs
                     await sweep_orphan_attachment_blobs(self.db)
                 except Exception:
                     log.debug("撤回后清理伴侣附件原件失败", exc_info=True)

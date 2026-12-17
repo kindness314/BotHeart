@@ -36,6 +36,7 @@ from botheart.config import settings
 from botheart.core import clock
 from botheart.core.outbound_history import record_safe_plugin_event
 from botheart.guardrails import GuardrailBlocked
+from botheart.identity.authorization import bg_private_channel_allowed
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext
 from botheart.schemas.message import ChannelType, ChatChannel, Platform
@@ -543,31 +544,7 @@ async def _bg_channel_enabled(ctx: PluginContext, channel: ChatChannel) -> bool:
     if channel.channel_type != ChannelType.PRIVATE:
         return False
     db = getattr(ctx, "db", None)
-    if db is None:
-        return False
-    if channel.platform.value != "console":
-        binding = await db.query_one(
-            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
-            (channel.platform.value, channel.channel_id),
-        )
-        is_bound_owner = binding is not None and bool(binding.get("is_owner"))
-        if not (is_bound_owner or settings.matches_owner(channel.platform.value, channel.channel_id)):
-            return False
-    val = await db.kv_get(channel.key())
-    # 显式关闭（非空且非 "0"）时拒绝后台推送；未登记过开关的测试/旧环境兼容放行
-    if val is not None and val != "0":
-        return False
-    perm = getattr(ctx, "send_permission", None)
-    if callable(perm):
-        try:
-            allowed = perm(channel)
-            if inspect.isawaitable(allowed):
-                allowed = await allowed
-            if not allowed:
-                return False
-        except Exception:
-            return False
-    return True
+    return await bg_private_channel_allowed(ctx, db, channel)
 
 
 async def _is_owner_private_msg(ctx: PluginContext, msg: Any) -> bool:

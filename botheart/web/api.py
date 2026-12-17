@@ -35,7 +35,7 @@ from botheart.web.body_limits import panel_authorized
 
 from botheart.core.approval import invalidate_approvals_for_messages
 from botheart.core.bus import EVENT_PERSONA_CHANGED
-from botheart.web.companion import _unlink_attachment_blobs
+from botheart.core.companion_blobs import unlink_attachment_blobs as _unlink_attachment_blobs
 from botheart.core.db import loads_json
 from botheart.agent.growth import GrowthItemNotFound, GrowthRevisionConflict
 from botheart.agent.growth import MAX_PAGE_ITEMS, PAGE_DEFAULT

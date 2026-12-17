@@ -35,6 +35,7 @@ from botheart.core.extensions import (
     SurfaceSpec,
 )
 from botheart.core.sync_bus import sync_bus
+from botheart.identity.authorization import bg_private_channel_allowed
 from botheart.logging import get_logger
 from botheart.plugins.base import BotPlugin, PluginContext, StopProcessing
 from botheart.schemas.message import ChannelType, ChatChannel, ChatMessage, Platform
@@ -476,30 +477,7 @@ def unregister_extensions(registry: ExtensionRegistry) -> None:
 
 async def _bg_channel_allowed(ctx: PluginContext, db: Any, ch: ChatChannel) -> bool:
     """后台主动推送前 fail-closed 复核私聊约束、拥有者归属、通道开关与发送权限。"""
-    if db is None or ch.channel_type != ChannelType.PRIVATE:
-        return False
-    if ch.platform != Platform.CONSOLE:
-        binding = await db.query_one(
-            "SELECT is_owner FROM bindings WHERE platform=? AND external_id=? LIMIT 1",
-            (ch.platform.value, ch.channel_id),
-        )
-        is_bound_owner = binding is not None and bool(binding.get("is_owner"))
-        if not (is_bound_owner or settings.matches_owner(ch.platform.value, ch.channel_id)):
-            return False
-    ch_flag = await db.kv_get(ch.key())
-    if ch_flag is not None and ch_flag != "0":
-        return False
-    perm = getattr(ctx, "send_permission", None)
-    if callable(perm):
-        try:
-            allowed = perm(ch)
-            if inspect.isawaitable(allowed):
-                allowed = await allowed
-            if not allowed:
-                return False
-        except Exception:
-            return False
-    return True
+    return await bg_private_channel_allowed(ctx, db, ch)
 
 
 async def poll_once(ctx: PluginContext) -> None:
