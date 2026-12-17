@@ -142,22 +142,22 @@
 
   async function handleQqRequest(req, approve, buttons) {
     if (qqRequestWrites.has(req.flag)) return;
-    let remark = "";
-    let reason = "";
-    if (approve && req.kind === "friend") {
-      const value = await uiPrompt("备注（可留空）：", { title: "同意好友申请", placeholder: "可选备注" });
-      if (value === null) return;
-      remark = value.trim();
-    }
-    if (!approve && req.kind === "group") {
-      const value = await uiPrompt("拒绝理由（可留空）：", { title: "拒绝入群/邀请", placeholder: "可选拒绝理由" });
-      if (value === null) return;
-      reason = value.trim();
-    }
     const pending = new Set(buttons);
     qqRequestWrites.set(req.flag, pending);
     for (const button of pending) button.disabled = true;
+    let remark = "";
+    let reason = "";
     try {
+      if (approve && req.kind === "friend") {
+        const value = await uiPrompt("备注（可留空）：", { title: "同意好友申请", placeholder: "可选备注" });
+        if (value === null) return;
+        remark = value.trim();
+      }
+      if (!approve && req.kind === "group") {
+        const value = await uiPrompt("拒绝理由（可留空）：", { title: "拒绝入群/邀请", placeholder: "可选拒绝理由" });
+        if (value === null) return;
+        reason = value.trim();
+      }
       await api("/api/qq/requests/handle", {
         method: "POST",
         body: { kind: req.kind, flag: req.flag, sub_type: req.sub_type || "", approve, remark, reason },
@@ -384,11 +384,13 @@
       qqSending = false;
       btn.disabled = false;
     }
-    if (draftVer === qqDraftVersion && qqCurrent === target) {
+    if (draftVer === qqDraftVersion) {
       if (input.value === draft) input.value = "";
       qqPendingImages.splice(0, body.images.length);
       qqPendingFaces.splice(0, body.faces.length);
       updateQqPendingHint();
+    }
+    if (qqCurrent === target) {
       await loadQqHistory(false);
     }
   }

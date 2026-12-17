@@ -2220,8 +2220,8 @@ async function loadPersona(p) {
 }
 
 async function loadPersonaPage() {
-  if (personaLoading || dirtyPages.has("persona") || savingPages.has("persona")) return;
   loadGrowth({ reset: true });
+  if (personaLoading || dirtyPages.has("persona") || savingPages.has("persona")) return;
   personaLoading = true;
   const status = $("#personaLoadStatus");
   personaLoaded = false;

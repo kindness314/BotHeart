@@ -500,7 +500,12 @@ public final class ChatSession {
             String updatedStatus = readyStatus;
             if (result.identified() != null) {
                 if (current != connection) return;
-                result.identified().save(context);
+                try {
+                    result.identified().save(context);
+                } catch (Exception saveFailure) {
+                    status = pendingStatus("对话身份升级保存失败，已保留当前连接。");
+                    return;
+                }
                 updatedStatus = installChat(result.identified(), result.saved(), readyStatus);
                 if (pending != null) {
                     refresh(updatedStatus);

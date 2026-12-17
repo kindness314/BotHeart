@@ -4,16 +4,35 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 const source = readFileSync('botheart/web/static/app.js', 'utf8');
+const qqSource = readFileSync('botheart/web/static/panel-qq.js', 'utf8');
+const allSources = [source, qqSource];
+
 function panelFunction(name) {
-  const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
-  assert.ok(start >= 0, name);
-  return source.slice(start, source.indexOf('\n}', start) + 2);
+  for (const src of allSources) {
+    const match = src.match(new RegExp(`^([ ]*)(?:async )?function ${name}\\(`, 'm'));
+    if (match) {
+      const indent = match[1];
+      const start = match.index;
+      const end = src.indexOf(`\n${indent}}`, start);
+      assert.ok(end >= 0, `${name} end`);
+      return src.slice(start, end + indent.length + 2);
+    }
+  }
+  assert.fail(name);
 }
 
 function panelListener(id, type) {
-  const start = source.indexOf(`$("#${id}").addEventListener("${type}",`);
-  assert.ok(start >= 0, id);
-  return source.slice(start, source.indexOf('\n});', start) + 4);
+  for (const src of allSources) {
+    const match = src.match(new RegExp(`^([ ]*)\\$\\("#${id}"\\)\\??\\.addEventListener\\("${type}",`, 'm'));
+    if (match) {
+      const indent = match[1];
+      const start = match.index;
+      const end = src.indexOf(`\n${indent}});`, start);
+      assert.ok(end >= 0, `${id} end`);
+      return src.slice(start, end + indent.length + 4);
+    }
+  }
+  assert.fail(id);
 }
 
 test('loading the persona restores saved examples for editing', async () => {
@@ -33,7 +52,7 @@ test('cancelling either optional QQ request note leaves the request untouched', 
   const notices = [];
   const buttons = [{ disabled: false }, { disabled: false }];
   const context = vm.createContext({
-    buttons, qqRequestWrites: new Map(), prompt: () => null,
+    buttons, qqRequestWrites: new Map(), prompt: () => null, uiPrompt: async () => null,
     api: async (...request) => sent.push(request), toast: (...args) => notices.push(args),
   });
   await vm.runInContext(`${panelFunction('handleQqRequest')}
@@ -60,7 +79,7 @@ test('a QQ request row locks both decisions through a list refresh and unlocks o
       if (tag === 'button') buttons.push(node);
       return node;
     } },
-    prompt: () => '', api: (path, options) => { calls.push({ path, options }); return pending; },
+    prompt: () => '', uiPrompt: async () => '', api: (path, options) => { calls.push({ path, options }); return pending; },
     toast: (message) => notices.push(message),
   });
   vm.runInContext(`${panelFunction('renderQqRequest')}
@@ -88,7 +107,7 @@ function qqSender(api) {
   const refreshed = [];
   const context = vm.createContext({
     $: id => id === '#btnQqChatSend' ? button : input,
-    api, qqCurrent: { type: 'private', id: '42' }, qqSending: false,
+    api, qqCurrent: { type: 'private', id: '42' }, qqSending: false, qqDraftVersion: 0,
     qqPendingImages: ['first'], qqPendingFaces: [4], updateQqPendingHint() {},
     loadQqHistory: (...args) => refreshed.push(args), toast: (...args) => notices.push(args),
   });
@@ -276,6 +295,7 @@ test('NapCat status failure replaces the previous online state', async () => {
     'napcatProcessError', 'napcatProcessControls', 'qrLoginCard'].map(id => [id, { style: {} }]));
   const badge = { text: '已登录', kind: 'ok' };
   const context = vm.createContext({
+    napcatStatusSeq: 0,
     $: selector => elements.get(selector.slice(1)),
     api: async () => { throw new Error('fixture offline'); },
     reasonOf: error => error.message,
@@ -526,7 +546,7 @@ test('a successful forget discloses the chat log retention', async () => {
   const feedback = { textContent: '' };
   const notices = [];
   const context = vm.createContext({
-    window: { confirm: () => true }, $: () => feedback,
+    window: { confirm: () => true }, uiConfirm: async () => true, $: () => feedback,
     api: async () => ({ messages: 1, memories: 1, experiences: 1, growth_items: 0 }),
     toast: (message) => notices.push(message), loadMemories() {},
   });

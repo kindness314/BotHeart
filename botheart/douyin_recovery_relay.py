@@ -206,6 +206,22 @@ def build_configured_app(environ: dict[str, str] | None = None) -> web.Applicati
     return create_app(token, session, streak_service=streak_service)
 
 
+_PRECHECK_HEAL_OK_STATES = frozenset({'already_renewed', 'due'})
+_PRECHECK_HEALTH_OK_STATES = frozenset({
+    'already_renewed',
+    'due',
+    'broken_to_recover',
+    'renewed_confirmed',
+    'sent_confirmed',
+    'scheduled_future',
+})
+
+
+def _precheck_exit_code(op: str, status: str) -> int:
+    ok_states = _PRECHECK_HEALTH_OK_STATES if op == 'health' else _PRECHECK_HEAL_OK_STATES
+    return 0 if status in ok_states else 1
+
+
 async def _run_local_precheck(op: str = 'heal_reload') -> int:
     """Trigger safe local browser heal/reload via the running relay (shares service lock)."""
     token = os.environ.get('BOTHEART_DOUYIN_RECOVERY_TOKEN', '').strip()
@@ -245,7 +261,7 @@ async def _run_local_precheck(op: str = 'heal_reload') -> int:
             data = json.loads(body)
             st = str(data.get('status') or '')
             _log.warning('douyin precheck op=%s status=%s message=%s', op, st, data.get('message'))
-            return 0 if st in ('ok', 'ready', 'healthy', 'healed') else 1
+            return _precheck_exit_code(op, st)
 
 
 def main() -> None:
