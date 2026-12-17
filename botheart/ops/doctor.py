@@ -273,8 +273,21 @@ def _check_nodes_registry(ctx: DoctorContext) -> list[CheckResult]:
                 )
             )
         else:
-            online = sum(1 for n in nodes if n.get("online"))
-            bad_gen = [n.get("node_id") for n in nodes if int(n.get("generation") or 0) < 0]
+            def _node_online(n: dict[str, Any]) -> bool:
+                rt = n.get("runtime") if isinstance(n.get("runtime"), dict) else {}
+                return bool(
+                    rt.get("transport_status") == "connected"
+                    or rt.get("node_status") == "ready"
+                    or n.get("online")
+                )
+
+            def _node_gen(n: dict[str, Any]) -> int:
+                rt = n.get("runtime") if isinstance(n.get("runtime"), dict) else {}
+                raw = rt.get("generation") if "generation" in rt else n.get("generation")
+                return int(raw or 0)
+
+            online = sum(1 for n in nodes if _node_online(n))
+            bad_gen = [n.get("node_id") for n in nodes if _node_gen(n) < 0]
             if bad_gen:
                 lvl: Level = "FAIL"
                 msg = f"存在异常节点代次（generation < 0）：{bad_gen}"

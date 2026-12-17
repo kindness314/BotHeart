@@ -46,6 +46,10 @@ def test_doctor_new_domains_negative_controls(tmp_path, monkeypatch):
         extensions.unregister("doc_broken_test")
 
     # 3. 节点 generation 异常 -> FAIL
-    monkeypatch.setattr(node_hub, "list_nodes_with_status", lambda: [{"node_id": "n-bad", "online": True, "generation": -1}])
+    monkeypatch.setattr(
+        node_hub,
+        "list_nodes_with_status",
+        lambda: [{"node_id": "n-bad", "runtime": {"transport_status": "connected", "generation": -1}}],
+    )
     by = _by_code(doctor.run_doctor(repo_root=Path.cwd(), data_dir=tmp_path))
     assert by["NODES_RUNTIME_HEALTH"].level == "FAIL"
