@@ -14,6 +14,7 @@
   const qqRequestWrites = new Map();
   let qqSending = false;
   let qqDraftVersion = 0;
+  const qqTextDrafts = new Map();
   const qqPendingImages = []; // base64（不含 data: 前缀）
   const qqPendingFaces = []; // QQ 小黄脸 id
 
@@ -251,7 +252,17 @@
   $("#qqChatFilter")?.addEventListener("input", renderQqChatList);
 
   async function selectQqChat(chat) {
-    const switching = !qqCurrent || qqCurrent.type !== chat.type || qqCurrent.id !== chat.id;
+    const prev = qqCurrent;
+    const switching = !prev || prev.type !== chat.type || prev.id !== chat.id;
+    const input = $("#qqChatText");
+    if (switching && input) {
+      if (prev) {
+        const prevKey = `${prev.type}:${prev.id}`;
+        if (input.value) qqTextDrafts.set(prevKey, input.value);
+        else qqTextDrafts.delete(prevKey);
+      }
+      input.value = qqTextDrafts.get(`${chat.type}:${chat.id}`) || "";
+    }
     qqCurrent = chat;
     if (switching) {
       qqDraftVersion += 1;
@@ -386,6 +397,7 @@
     }
     if (draftVer === qqDraftVersion) {
       if (input.value === draft) input.value = "";
+      if (typeof qqTextDrafts !== "undefined") qqTextDrafts.delete(`${target.type}:${target.id}`);
       qqPendingImages.splice(0, body.images.length);
       qqPendingFaces.splice(0, body.faces.length);
       updateQqPendingHint();

@@ -322,8 +322,13 @@ def _ensure_admin_token() -> None:
         except OSError:
             pass
         os.replace(tmp, token_file)
-    except OSError:
-        pass
+    except OSError as exc:
+        log.error(
+            "未配置 BOTHEART_ADMIN_TOKEN，自动生成了临时令牌但写入 %s 失败（%s）；请检查目录权限或显式配置环境变量",
+            token_file,
+            exc,
+        )
+        return
     log.warning(
         "未配置 BOTHEART_ADMIN_TOKEN，已自动生成并写入 %s（请妥善保管）",
         token_file,
@@ -634,6 +639,8 @@ async def _teardown(ctx: AppContext) -> None:
             await finish('NapCat', ctx.napcat_manager.stop)
         from botheart.core.nodes import node_hub
         await finish('节点中枢连接池', node_hub.close)
+        if getattr(ctx, 'llm', None) is not None and hasattr(ctx.llm, 'aclose'):
+            await finish('LLM 客户端', ctx.llm.aclose)
         if ctx._usage_restored:
             await finish('使用记录', ctx._persist_usage)
     finally:

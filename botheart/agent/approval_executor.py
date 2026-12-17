@@ -155,13 +155,14 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
     try:
         if tool_name in ("sandbox_exec", "sandbox_shell", "sandbox_download"):
             if tool_name == "sandbox_shell":
-                plan = parse_public_shell(args.get("commands", ""))
+                allow_network = args.get("network") is not False
+                plan = parse_public_shell(args.get("commands", "")) if allow_network else None
                 if plan is not None:
                     result, files = await orch._run_readonly_shell(plan), []
                 else:
                     result, files = await orch.sandbox.run_shell_with_files(
                         args.get("commands", ""),
-                        network=(args.get("network") is not False),
+                        network=allow_network,
                     )
             elif tool_name == "sandbox_download":
                 result, files = await orch._run_sandbox_download(args)
@@ -215,6 +216,7 @@ async def on_approval_decided(orch: Any, payload: dict) -> None:
             outcome=outcome,
             detail=result,
             channel_key=channel_key,
+            source_message_ids=source_msg_ids,
         )
         text = f"主人批准了，操作已执行：\n{result}" if outcome == "succeeded" else f"主人批准了，但执行未成功：\n{result}"
     except GuardrailBlocked as exc:

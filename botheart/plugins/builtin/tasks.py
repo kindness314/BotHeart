@@ -749,17 +749,17 @@ async def tool_create(
     msg = _tool_actor(ctx)
     pid, name = await _actor(ctx, msg) if msg is not None else ("", "")
     if not pid:
-        return "无法识别请求人，不能登记任务"
+        return _mutation_reply(False, "无法识别请求人，不能登记任务", for_tool=True)
     is_owner = await _owner(ctx, msg)
     assignee_key = assignee.strip().lower()
     if assignee and assignee_key not in ("me", "我", (name or "").strip().lower()):
         if not is_owner:
-            return "只有主人能把任务指派给别人；你可以先登记为待认领"
+            return _mutation_reply(False, "只有主人能把任务指派给别人；你可以先登记为待认领", for_tool=True)
     if assignee and assignee_key in ("me", "我", (name or "").strip().lower()):
         assignee = pid
     due_ts, due_err = parse_due(due)
     if due_err:
-        return due_err
+        return _mutation_reply(False, due_err, for_tool=True)
     try:
         task = await store.create(
             title,
@@ -776,7 +776,7 @@ async def tool_create(
             open_task_limit=None if is_owner else MAX_OPEN_TASKS_PER_MEMBER,
         )
     except ValueError as exc:
-        return f"登记失败：{exc}"
+        return _mutation_reply(False, f"登记失败：{exc}", for_tool=True)
     return f"已登记任务 {task['id']}：{task['title']}（{label_status(task['status'])}）"
 
 

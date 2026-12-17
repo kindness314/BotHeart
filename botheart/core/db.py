@@ -483,14 +483,15 @@ async def _immediate_transaction(conn: aiosqlite.Connection) -> AsyncIterator[No
         raise
 
 
-async def _enable_wal(conn: aiosqlite.Connection) -> None:
+async def _enable_wal(conn: aiosqlite.Connection) -> bool:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _BUSY_TIMEOUT_MS / 1000
     while True:
         try:
-            async with conn.execute('PRAGMA journal_mode=WAL'):
-                pass
-            return
+            async with conn.execute('PRAGMA journal_mode=WAL') as cursor:
+                row = await cursor.fetchone()
+            mode = str(row[0]).lower() if row and row[0] else ""
+            return mode == "wal"
         except sqlite3.OperationalError as exc:
             # SQLite can skip the busy handler when concurrent openers upgrade journal mode.
             if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or loop.time() >= deadline:
@@ -522,7 +523,7 @@ class DB:
                     conn.row_factory = aiosqlite.Row
                     current = await _schema_version(conn)
                     await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
-                    await _enable_wal(conn)
+                    wal_enabled = await _enable_wal(conn)
                     await conn.execute('PRAGMA synchronous=NORMAL')
                     await conn.execute('PRAGMA temp_store=MEMORY')
                     await conn.execute('PRAGMA cache_size=-16000')
@@ -531,7 +532,7 @@ class DB:
                         await self._ensure_usage_report_requests(conn)
                         await self._ensure_self_evolution(conn)
                     await self._attach_reading_corpus(conn)
-                    if self.path and self.path != ':memory:':
+                    if self.path and self.path != ':memory:' and wal_enabled:
                         read_conn = await aiosqlite.connect(self.path)
                         read_conn.row_factory = aiosqlite.Row
                         await read_conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
@@ -1005,21 +1006,24 @@ class DB:
             return
         async with self._tx_lock:
             async with self._write_lock:
-                _ = self.conn
-                if self._tx_conn is None:
-                    conn = await aiosqlite.connect(self.path)
-                    try:
-                        conn.row_factory = aiosqlite.Row
-                        await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
-                        await conn.execute('PRAGMA synchronous=NORMAL')
-                        await conn.execute('PRAGMA temp_store=MEMORY')
-                        await conn.execute('PRAGMA cache_size=-16000')
-                        await self._attach_reading_corpus(conn)
-                    except BaseException:
-                        await conn.close()
-                        raise
-                    self._tx_conn = conn
-                conn = self._tx_conn
+                base_conn = self.conn
+                if self.path == ':memory:':
+                    conn = base_conn
+                else:
+                    if self._tx_conn is None:
+                        conn = await aiosqlite.connect(self.path)
+                        try:
+                            conn.row_factory = aiosqlite.Row
+                            await conn.execute(f'PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}')
+                            await conn.execute('PRAGMA synchronous=NORMAL')
+                            await conn.execute('PRAGMA temp_store=MEMORY')
+                            await conn.execute('PRAGMA cache_size=-16000')
+                            await self._attach_reading_corpus(conn)
+                        except BaseException:
+                            await conn.close()
+                            raise
+                        self._tx_conn = conn
+                    conn = self._tx_conn
                 try:
                     async with _immediate_transaction(conn):
                         self._tx_owner = asyncio.current_task()
@@ -1028,7 +1032,7 @@ class DB:
                         finally:
                             self._tx_owner = None
                 except BaseException:
-                    if conn.in_transaction:
+                    if conn.in_transaction and conn is not base_conn:
                         self._tx_conn = None
                         await _finish_sqlite_operation(conn.close())
                     raise
@@ -1038,7 +1042,9 @@ class DB:
         return self._tx_owner is not None and self._tx_owner is asyncio.current_task()
 
     def _transaction_connection(self) -> aiosqlite.Connection | None:
-        return self._tx_conn if self.in_transaction else None
+        if not self.in_transaction:
+            return None
+        return self._conn if self.path == ':memory:' else self._tx_conn
 
     @staticmethod
     def _is_locked_error(exc: BaseException) -> bool:

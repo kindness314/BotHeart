@@ -564,7 +564,11 @@ async def agenda(ctx: PluginContext, action: str, title: str = '', starts_at: st
                             'instruction': f'尚未登记。请展示事项、时间、提醒设置，并请本人发送「确认日程 {event_id}」（如仅此一条也可直接发「确认日程」）。'}
                 events[event_id] = event
             elif action in ('update', 'cancel'):
-                if not _WRITE_REQUESTS[action].search(text) or _TENTATIVE.search(text):
+                if (
+                    not _WRITE_REQUESTS[action].search(text)
+                    or _TENTATIVE.search(text)
+                    or re.search(r'别取消|不要取消|不用取消|不取消|别删|不要删|不用删|别改|不要改|不用改', text)
+                ):
                     raise ValueError('请先确认本人明确要求修改或取消该日程。')
                 event = events.get(event_id)
                 if not event or event.get('cancelled') or event.get('completed_at'):

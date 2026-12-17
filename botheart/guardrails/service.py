@@ -112,9 +112,9 @@ def _prices(rows: list[dict]) -> list[dict]:
             if any(rates.values()):
                 raise ValueError("per_request 固定价不能与 token 计价混用")
         else:
-            if operation == "chat":
+            if operation in ("chat", "vision"):
                 if "input_per_million" not in row or "output_per_million" not in row:
-                    raise ValueError("chat token 计价必须明确填写 input_per_million 与 output_per_million")
+                    raise ValueError(f"{operation} token 计价必须明确填写 input_per_million 与 output_per_million")
             elif operation == "embed":
                 if "input_per_million" not in row:
                     raise ValueError("embed token 计价必须明确填写 input_per_million")
@@ -449,8 +449,8 @@ class GuardrailService:
             if cost_enabled and billable and (matched is None or (operation in ("search", "asr") and matched["per_request"] is None)):
                 raise GuardrailBlocked(f"尚未明确配置供应商 {provider} / {model} / {operation} 的计费价格，请先在禁令管理页配置")
             call = UsageCall(provider, model, operation, billable, copy.deepcopy(matched), self._epoch, asyncio.current_task())
+            self._active[call.id] = call
             if cost_enabled:
-                self._active[call.id] = call
                 try:
                     with self._store.transaction() as conn:
                         self._store.put_call(conn, call.audit("in_flight"))
@@ -458,7 +458,15 @@ class GuardrailService:
                     self._active.pop(call.id, None)
                     raise self._storage_error(exc) from exc
         if not cost_enabled:
-            yield call
+            try:
+                yield call
+            except asyncio.CancelledError as exc:
+                if call.cancel_requested:
+                    raise GuardrailBlocked('请求因全局禁令被取消，需人工核实恢复', request_started=True) from exc
+                raise
+            finally:
+                with self._mutex:
+                    self._active.pop(call.id, None)
             return
         try:
             yield call

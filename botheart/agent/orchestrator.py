@@ -227,7 +227,7 @@ class AgentOrchestrator:
             settings.agent_channel_queue_max,
             coalesce_s=lambda: settings.inbound_coalesce_s,
         )
-        self._pending_recalls: dict[str, None] = {}
+        self._pending_recalls: dict[tuple[str | None, str], float] = {}
         self._compact_tasks: dict[str, asyncio.Task] = {}
         self._poke_history: dict[str, deque[tuple[float, str]]] = {}
 
@@ -445,7 +445,7 @@ class AgentOrchestrator:
                             if item_phase not in ('pending', 'reply_pending'):
                                 continue
                             item_saved = raw_item.model_copy(update={'id': item_id})
-                            if item_saved.platform == Platform.QQ and item_saved.msg_id in self._pending_recalls:
+                            if item_saved.platform == Platform.QQ and self._is_pending_recalled(item_saved.channel.key(), item_saved.msg_id):
                                 await self.db.execute(
                                     "UPDATE messages SET archived=1, recalled_at=?, inbound_phase='done' WHERE id=?",
                                     (time.time(), item_saved.id),
@@ -533,7 +533,7 @@ class AgentOrchestrator:
                     return
                 msg = msg.model_copy(update={'id': row['id']})
                 phase = row['inbound_phase']
-                if msg.platform == Platform.QQ and msg.msg_id in self._pending_recalls:
+                if msg.platform == Platform.QQ and self._is_pending_recalled(msg.channel.key(), msg.msg_id):
                     await self.db.execute("UPDATE messages SET archived=1, recalled_at=?, inbound_phase='done' WHERE id=?",
                                           (time.time(), msg.id))
                     await self.db.execute("DELETE FROM kv WHERE key=?", (f"burst_members:{msg.id}",))
@@ -2054,6 +2054,7 @@ class AgentOrchestrator:
         detail: str,
         msg: ChatMessage | None = None,
         channel_key: str = "",
+        source_message_ids: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         """把真实发生的行动结局写入经历账本；登记失败只记日志，绝不打断回复。"""
         channel_key = channel_key or (msg.channel.key() if msg is not None else "")
@@ -2071,6 +2072,10 @@ class AgentOrchestrator:
                         src_msg_ids.append(m.id)
                 if msg.id and msg.id not in src_msg_ids:
                     src_msg_ids.append(msg.id)
+            for mid in source_message_ids or ():
+                mid_s = str(mid)
+                if mid_s and mid_s not in src_msg_ids:
+                    src_msg_ids.append(mid_s)
             await self.experience.record_action(
                 source_key=source_key,
                 context=GrowthContext(person_id="", channel_key=channel_key),
@@ -3054,6 +3059,18 @@ class AgentOrchestrator:
         )
         return inserted > 0
 
+    def _is_pending_recalled(self, channel_key: str, platform_id: str) -> bool:
+        if not platform_id:
+            return False
+        now = time.monotonic()
+        for key in ((channel_key, platform_id), (None, platform_id)):
+            ts = self._pending_recalls.get(key)
+            if ts is not None:
+                if now - ts <= 600.0:
+                    return True
+                self._pending_recalls.pop(key, None)
+        return False
+
     async def _on_message_recalled(self, payload) -> None:
         """消息撤回：同时记录 recalled_at 与原有 archived 行为，并让关联经历立即失效。
 
@@ -3066,13 +3083,13 @@ class AgentOrchestrator:
         platform_id = str(msg_id).strip()
         if not platform_id or "," in platform_id:
             return
-        self._pending_recalls[platform_id] = None
+        scope = payload.get('channel_key') or None
+        self._pending_recalls[(scope, platform_id)] = time.monotonic()
         if len(self._pending_recalls) > 2048:
             del self._pending_recalls[next(iter(self._pending_recalls))]
         try:
             # 一行可能带多个平台 id（拆条回复逗号分隔），撤回任一条都要命中该行
             match = PLATFORM_ID_MATCH.format(column="platform_msg_id")
-            scope = payload.get('channel_key')
             condition = f'{match} AND channel_key=?' if scope else match
             args = (platform_id, scope) if scope else (platform_id,)
             recalled_att_ids: list[str] = []
