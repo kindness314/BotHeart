@@ -4,14 +4,22 @@ import android.app.role.RoleManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.media.MediaRecorder;
 import android.provider.Settings;
 
 /** 系统默认数字助理状态检测、引导跳转与语音偏好持久化。 */
 public final class AssistantStatusHelper {
+    public static final String AUDIO_SOURCE_MIC = "mic";
+    public static final String AUDIO_SOURCE_VOICE_REC = "voice_recognition";
+
     private static final String PREFS = "heart_assistant_prefs";
     private static final String KEY_TTS_MUTED = "tts_muted";
     private static final String KEY_AUTO_LISTEN = "auto_listen";
     private static final String KEY_AUTO_CONTINUE = "auto_continue";
+    private static final String KEY_AUDIO_SOURCE = "voice_audio_source";
+    private static final String KEY_WAKE_VERIFY = "wake_secondary_verify";
+    private static final String KEY_BARGE_IN = "voice_barge_in";
+    private static final String KEY_CHARGING_SCREEN_OFF_WAKE = "wake_charging_screen_off";
 
     private AssistantStatusHelper() {}
 
@@ -99,5 +107,55 @@ public final class AssistantStatusHelper {
 
     public static void setAutoContinueEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_AUTO_CONTINUE, enabled).apply();
+    }
+
+    public static String getAudioSourceMode(Context context) {
+        if (context == null) return AUDIO_SOURCE_MIC;
+        String val = prefs(context).getString(KEY_AUDIO_SOURCE, AUDIO_SOURCE_MIC);
+        return AUDIO_SOURCE_VOICE_REC.equals(val) ? AUDIO_SOURCE_VOICE_REC : AUDIO_SOURCE_MIC;
+    }
+
+    public static String cycleAudioSourceMode(Context context) {
+        String next = AUDIO_SOURCE_VOICE_REC.equals(getAudioSourceMode(context))
+                ? AUDIO_SOURCE_MIC
+                : AUDIO_SOURCE_VOICE_REC;
+        prefs(context).edit().putString(KEY_AUDIO_SOURCE, next).apply();
+        return next;
+    }
+
+    public static int resolveAndroidAudioSource(Context context) {
+        return AUDIO_SOURCE_VOICE_REC.equals(getAudioSourceMode(context))
+                ? MediaRecorder.AudioSource.VOICE_RECOGNITION
+                : MediaRecorder.AudioSource.MIC;
+    }
+
+    public static String audioSourceLabel(String mode) {
+        return AUDIO_SOURCE_VOICE_REC.equals(mode)
+                ? "语音识别音源（远场/低降噪 A/B）"
+                : "标准麦克风（默认 · 带硬件增益）";
+    }
+
+    public static boolean isWakeVerifyEnabled(Context context) {
+        return context == null || prefs(context).getBoolean(KEY_WAKE_VERIFY, true);
+    }
+
+    public static void setWakeVerifyEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_WAKE_VERIFY, enabled).apply();
+    }
+
+    public static boolean isBargeInEnabled(Context context) {
+        return context == null || prefs(context).getBoolean(KEY_BARGE_IN, true);
+    }
+
+    public static void setBargeInEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_BARGE_IN, enabled).apply();
+    }
+
+    public static boolean isChargingScreenOffWakeEnabled(Context context) {
+        return context != null && prefs(context).getBoolean(KEY_CHARGING_SCREEN_OFF_WAKE, false);
+    }
+
+    public static void setChargingScreenOffWakeEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_CHARGING_SCREEN_OFF_WAKE, enabled).apply();
     }
 }

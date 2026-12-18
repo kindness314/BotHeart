@@ -391,3 +391,60 @@ def test_control_target_action_combination_and_json_clip():
     assert isinstance(parsed, list) and len(parsed) >= 1 and len(clipped) <= 450
 
 
+@pytest.mark.asyncio
+async def test_capabilities_ui_protocol_metrics_and_tts_stream(tmp_path, monkeypatch):
+    import botheart.core.tts as tts_mod
+
+    db = DB(tmp_path / "voice_v2.db")
+    await db.init()
+    try:
+        await db.execute("INSERT INTO persons(id,name) VALUES('p-owner','主人')")
+        await db.execute("INSERT INTO bindings(platform,external_id,person_id,is_owner) VALUES('qq','10001','p-owner',1)")
+        devices = CompanionDevices(db)
+        code = await devices.issue("qq", "10001")
+        token = await devices.redeem(code, label="Xiaomi16")
+        dev = await devices.authenticate(token)
+        ch_key = ChatChannel(platform=Platform.COMPANION, channel_type=ChannelType.PRIVATE, channel_id=dev["channel_id"]).key()
+
+        async def fake_stream(text: str, *, device_id: str = ""):
+            yield b"ID3-chunk-1-", "audio/mpeg"
+            yield b"chunk-2", "audio/mpeg"
+
+        monkeypatch.setattr(tts_mod, "synthesize_speech_stream", fake_stream)
+
+        class DummyOrch:
+            async def handle_companion(self, *a, **kw):
+                return "ok"
+
+        app = FastAPI()
+        app.include_router(companion_router(db, DummyOrch()))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_cap = await client.post(
+                "/companion/v1/device-capabilities",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "supports_phone_actions": True,
+                    "assistant_active": True,
+                    "ui_protocol": 2,
+                    "voice_metrics": {"wake_confirmed": 5, "wake_rejected": 2, "tts_first_audio_avg_ms": 820},
+                },
+            )
+            assert r_cap.status_code == 200, r_cap.text
+            assert r_cap.json()["ui_protocol"] == 2
+            assert phone_actions.get_ui_protocol(ch_key, dev["id"]) == 2
+            assert phone_actions.get_voice_metrics(ch_key, dev["id"])["wake_rejected"] == 2
+
+            r_stream = await client.post(
+                "/companion/v1/tts/stream",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"text": "你好呀"},
+            )
+            assert r_stream.status_code == 200
+            assert r_stream.headers["content-type"].startswith("audio/mpeg")
+            assert r_stream.content == b"ID3-chunk-1-chunk-2"
+    finally:
+        phone_actions.revoke_device_by_id(dev["id"])
+        await db.close()
+
+
+

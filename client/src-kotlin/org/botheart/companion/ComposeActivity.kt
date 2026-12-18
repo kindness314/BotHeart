@@ -543,6 +543,11 @@ class ComposeActivity : ComponentActivity() {
             wakeWordEnabled = WakeWordService.isEnabled(this),
             wakeWordLive = WakeWordService.isLive(),
             wakeWordSensitivity = WakeWordService.getSensitivity(this),
+            audioSourceMode = AssistantStatusHelper.getAudioSourceMode(this),
+            wakeVerifyEnabled = AssistantStatusHelper.isWakeVerifyEnabled(this),
+            bargeInEnabled = AssistantStatusHelper.isBargeInEnabled(this),
+            chargingScreenOffWake = AssistantStatusHelper.isChargingScreenOffWakeEnabled(this),
+            voiceMetricsSummary = VoiceMetrics.formatCompactSummary(this),
             notificationListenerGranted = HeartNotificationListener.isPermissionGranted(this),
             accessibilityConnected = HeartAccessibilityService.isConnected(),
             contactsGranted = checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED,
@@ -598,6 +603,34 @@ class ComposeActivity : ComponentActivity() {
         attachmentNotice("唤醒灵敏度已切换为：${WakeWordService.sensitivityLabel(next)}")
         readPermissions()
         window.decorView.postDelayed({ if (!isDestroyed && !isFinishing) readPermissions() }, 350L)
+    }
+
+    private fun cycleAudioSourceMode() {
+        val next = AssistantStatusHelper.cycleAudioSourceMode(this)
+        WakeWordService.reloadIfRunning(this)
+        attachmentNotice("收音模式已切换为：${AssistantStatusHelper.audioSourceLabel(next)}")
+        readPermissions()
+    }
+
+    private fun toggleWakeVerify(enabled: Boolean) {
+        AssistantStatusHelper.setWakeVerifyEnabled(this, enabled)
+        readPermissions()
+    }
+
+    private fun toggleBargeIn(enabled: Boolean) {
+        AssistantStatusHelper.setBargeInEnabled(this, enabled)
+        readPermissions()
+    }
+
+    private fun toggleChargingScreenOffWake(enabled: Boolean) {
+        AssistantStatusHelper.setChargingScreenOffWakeEnabled(this, enabled)
+        readPermissions()
+    }
+
+    private fun resetVoiceMetrics() {
+        VoiceMetrics.reset(this)
+        attachmentNotice("已清零本机语音统计指标。")
+        readPermissions()
     }
 
     private fun openNotificationListenerSettings() {
@@ -826,6 +859,11 @@ class ComposeActivity : ComponentActivity() {
                                             toggleAutoListen = ::toggleAutoListen,
                                             toggleWakeWord = ::toggleWakeWord,
                                             cycleWakeWordSensitivity = ::cycleWakeWordSensitivity,
+                                            cycleAudioSourceMode = ::cycleAudioSourceMode,
+                                            toggleWakeVerify = ::toggleWakeVerify,
+                                            toggleBargeIn = ::toggleBargeIn,
+                                            toggleChargingScreenOffWake = ::toggleChargingScreenOffWake,
+                                            resetVoiceMetrics = ::resetVoiceMetrics,
                                             openNotificationListenerSettings = ::openNotificationListenerSettings,
                                             openAccessibilitySettings = ::openAccessibilitySettings,
                                             requestContactsPermission = ::requestContactsPermission,

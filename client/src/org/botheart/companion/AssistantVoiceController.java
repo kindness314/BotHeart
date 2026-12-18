@@ -73,11 +73,15 @@ public final class AssistantVoiceController {
     private final AtomicReference<String> activeLocalUtteranceId = new AtomicReference<>(null);
     private volatile ChatConnection connection;
     private volatile boolean cloudTtsNotSupported = false;
+    private volatile boolean cloudTtsStreamNotSupported = false;
     private volatile long cloudTtsCooldownUntilMs = 0L;
 
     private SpeechRecognizer fallbackRecognizer;
     private TextToSpeech localTts;
     private AudioFocusRequest focusRequest;
+    private AudioFocusRequest listenFocusRequest;
+    private volatile long turnStartedElapsedMs = 0L;
+    private final AtomicBoolean firstAudioRecorded = new AtomicBoolean(false);
     private boolean localTtsReady;
     private boolean listening;
     private boolean usingLocalAsr;
@@ -116,6 +120,20 @@ public final class AssistantVoiceController {
         this.connection = conn;
     }
 
+    /** 标记本轮对话发出时间，供首次出声时计算端到端首音延迟（仅记数值）。 */
+    public void markTurnStarted() {
+        turnStartedElapsedMs = android.os.SystemClock.elapsedRealtime();
+        firstAudioRecorded.set(false);
+    }
+
+    private void recordFirstAudioIfNeeded() {
+        long start = turnStartedElapsedMs;
+        if (start > 0L && firstAudioRecorded.compareAndSet(false, true)) {
+            long latency = android.os.SystemClock.elapsedRealtime() - start;
+            VoiceMetrics.recordFirstAudioLatency(context, latency);
+        }
+    }
+
     private void initLocalTts() {
         try {
             localTts = new TextToSpeech(context, status -> {
@@ -133,6 +151,7 @@ public final class AssistantVoiceController {
                         @Override
                         public void onStart(String utteranceId) {
                             if (parseUtteranceGen(utteranceId) == speechGen.get()) {
+                                recordFirstAudioIfNeeded();
                                 main.post(() -> listener.onSpeakingChanged(true));
                             }
                         }
@@ -181,6 +200,7 @@ public final class AssistantVoiceController {
             }
             stopSpeaking();
             stopListeningInternal(true);
+            requestListenAudioFocus();
             lastPartial = "";
 
             if (LocalStreamingAsr.isAvailableNonBlocking()) {
@@ -211,6 +231,7 @@ public final class AssistantVoiceController {
                     public void onFinal(String text) {
                         listening = false;
                         usingLocalAsr = false;
+                        abandonListenAudioFocus();
                         lastPartial = "";
                         listener.onRmsLevel(0f);
                         listener.onListeningStateChanged(false, "");
@@ -221,6 +242,7 @@ public final class AssistantVoiceController {
                     public void onError(String message) {
                         listening = false;
                         usingLocalAsr = false;
+                        abandonListenAudioFocus();
                         listener.onRmsLevel(0f);
                         listener.onListeningStateChanged(false, "");
                         listener.onRecognitionError(message);
@@ -274,6 +296,7 @@ public final class AssistantVoiceController {
                 @Override
                 public void onError(int error) {
                     listening = false;
+                    abandonListenAudioFocus();
                     listener.onRmsLevel(0f);
                     listener.onListeningStateChanged(false, "");
                     if (!lastPartial.isBlank() && (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
@@ -289,6 +312,7 @@ public final class AssistantVoiceController {
                 @Override
                 public void onResults(Bundle results) {
                     listening = false;
+                    abandonListenAudioFocus();
                     listener.onRmsLevel(0f);
                     listener.onListeningStateChanged(false, "");
                     String text = extractBestResult(results);
@@ -352,6 +376,7 @@ public final class AssistantVoiceController {
             try { fallbackRecognizer.destroy(); } catch (Exception ignored) {}
             fallbackRecognizer = null;
         }
+        abandonListenAudioFocus();
         listener.onRmsLevel(0f);
     }
 
@@ -424,7 +449,7 @@ public final class AssistantVoiceController {
             return;
         }
         if (remaining.isBlank()) return;
-        int cut = findLastSentenceBreak(remaining);
+        int cut = findLastSentenceBreak(remaining, spokenCursor == 0);
         if (cut > 0) {
             String segment = cleanForSpeech(remaining.substring(0, cut));
             spokenCursor += cut;
@@ -508,14 +533,38 @@ public final class AssistantVoiceController {
         }
         File tmp = null;
         try {
-            JSONObject resp = conn.call("POST", "tts", new JSONObject().put("text", sentence));
-            if (destroyed || muted || gen != speechGen.get() || Thread.currentThread().isInterrupted()) return null;
-            String b64 = resp.optString("data", "");
-            if (b64.isEmpty()) return null;
-            byte[] audioBytes = Base64.decode(b64, Base64.DEFAULT);
             tmp = File.createTempFile("heart_tts_", ".mp3", context.getCacheDir());
-            try (var fos = new FileOutputStream(tmp)) {
-                fos.write(audioBytes);
+            boolean streamed = false;
+            if (!cloudTtsStreamNotSupported) {
+                try {
+                    long written = conn.downloadBinaryPost(
+                            "tts/stream", new JSONObject().put("text", sentence), tmp, 2 * 1024 * 1024);
+                    streamed = written > 0L;
+                } catch (ChatConnection.Failure f) {
+                    if (f.code == 404) {
+                        cloudTtsStreamNotSupported = true;
+                    } else {
+                        throw f;
+                    }
+                }
+            }
+            if (!streamed) {
+                JSONObject resp = conn.call("POST", "tts", new JSONObject().put("text", sentence));
+                if (destroyed || muted || gen != speechGen.get() || Thread.currentThread().isInterrupted()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    return null;
+                }
+                String b64 = resp.optString("data", "");
+                if (b64.isEmpty()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    return null;
+                }
+                byte[] audioBytes = Base64.decode(b64, Base64.DEFAULT);
+                try (var fos = new FileOutputStream(tmp)) {
+                    fos.write(audioBytes);
+                }
             }
             if (destroyed || muted || gen != speechGen.get() || Thread.currentThread().isInterrupted()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -573,6 +622,7 @@ public final class AssistantVoiceController {
             if (gen != speechGen.get() || destroyed || muted) {
                 return false;
             }
+            recordFirstAudioIfNeeded();
             main.post(() -> {
                 if (gen == speechGen.get() && !destroyed) listener.onSpeakingChanged(true);
             });
@@ -649,7 +699,7 @@ public final class AssistantVoiceController {
         }
     }
 
-    private static int findLastSentenceBreak(String text) {
+    private static int findLastSentenceBreak(String text, boolean isFirstSegment) {
         int last = -1;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
@@ -657,7 +707,17 @@ public final class AssistantVoiceController {
                 last = i + 1;
             }
         }
-        return last >= 6 ? last : -1;
+        if (last >= (isFirstSegment ? 4 : 6)) return last;
+        // 首句加速：当首句超过 14 字且出现逗号/分号停顿时先切出第一小句送入合成，降低首音等待
+        if (isFirstSegment && text.length() >= 14) {
+            for (int i = 6; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (c == '，' || c == ',' || c == '；' || c == ';') {
+                    return i + 1;
+                }
+            }
+        }
+        return -1;
     }
 
     private static String cleanForSpeech(String raw) {
@@ -684,6 +744,29 @@ public final class AssistantVoiceController {
         }
         abandonAudioFocus();
         main.post(() -> listener.onSpeakingChanged(false));
+    }
+
+    private void requestListenAudioFocus() {
+        if (audioManager == null) return;
+        if (listenFocusRequest == null) {
+            listenFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build())
+                    .setOnAudioFocusChangeListener(change -> {})
+                    .build();
+        }
+        try {
+            audioManager.requestAudioFocus(listenFocusRequest);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void abandonListenAudioFocus() {
+        if (audioManager != null && listenFocusRequest != null) {
+            try { audioManager.abandonAudioFocusRequest(listenFocusRequest); } catch (Exception ignored) {}
+        }
     }
 
     private void requestAudioFocus() {

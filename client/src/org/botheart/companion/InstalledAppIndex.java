@@ -183,6 +183,8 @@ public final class InstalledAppIndex {
         return new JSONObject()
                 .put("supports_phone_actions", true)
                 .put("assistant_active", assistantActive)
+                .put("ui_protocol", 2)
+                .put("voice_metrics", VoiceMetrics.toJson(context))
                 .put("installed_apps", arr);
     }
 

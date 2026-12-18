@@ -109,6 +109,8 @@ class DeviceCapabilitiesInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     supports_phone_actions: bool = Field(default=True, strict=True)
     assistant_active: bool = Field(default=False, strict=True)
+    ui_protocol: int = Field(default=1, ge=1, le=10)
+    voice_metrics: dict[str, int | float] | None = None
     installed_apps: list[InstalledAppEntry] | None = Field(default=None, max_length=MAX_INSTALLED_APPS)
 
 
@@ -753,6 +755,8 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             device.get('id', ''),
             supports_phone_actions=body.supports_phone_actions,
             assistant_active=body.assistant_active,
+            ui_protocol=body.ui_protocol,
+            voice_metrics=body.voice_metrics,
             installed_apps=apps_raw,
         )
         response.headers.update(no_store)
@@ -813,6 +817,39 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
             raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
         response.headers.update(no_store)
         return {'mime': mime, 'data': b64encode(audio_bytes).decode('ascii')}
+
+    @router.post('/tts/stream')
+    async def stream_companion_tts(body: TtsInput, auth=Depends(current_device)):
+        from botheart.core.tts import TtsRateLimited, synthesize_speech_stream
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+
+        gen = synthesize_speech_stream(body.text, device_id=device.get('id', ''))
+        try:
+            first_chunk, mime = await anext(gen)
+        except StopAsyncIteration:
+            raise HTTPException(503, '云端语音合成未返回音频数据。', headers=no_store) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc), headers=no_store) from None
+        except TtsRateLimited as exc:
+            raise HTTPException(429, str(exc), headers=no_store) from None
+        except Exception as exc:
+            log.warning('Companion streaming TTS failed: %s', exc)
+            raise HTTPException(503, '云端语音合成暂时不可用。', headers=no_store) from None
+
+        async def audio_iter():
+            try:
+                yield first_chunk
+                async for chunk, _ in gen:
+                    yield chunk
+            finally:
+                await gen.aclose()
+
+        return StreamingResponse(audio_iter(), media_type=mime, headers=no_store)
 
     def agenda_channel(device) -> str:
         return ChatChannel(platform=Platform(device['platform']), channel_type=ChannelType.PRIVATE,

@@ -2,7 +2,6 @@ package org.botheart.companion
 
 import android.Manifest
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -14,12 +13,15 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.BatteryManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -37,19 +39,20 @@ import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import java.util.ArrayDeque
 import java.util.ArrayList
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 纯离线本地中文唤醒词服务（默认唤醒词：「小心小心」）。
- *
- * 升级点（v0.7.0）：
- * 1. 使用 AudioSource.MIC + 硬件 AGC / 降噪，显著改善小米机型远场与轻声唤醒灵敏度。
- * 2. 支持三档灵敏度（高 / 中 / 低，默认高敏：score=2.0, threshold=0.16），即时重启生效。
- * 3. 缓存 AudioManager.mode（1.5s 刷新一次），消除每 100ms 一次的 Binder IPC 开销。
- * 4. 暴露 waitUntilMicReleased(timeoutMs) 与 LocalStreamingAsr 协同交接麦克风，彻底消除抢麦。
+ * 纯离线本地中文唤醒词服务（默认唤醒词：「小心小心」 · v2）：
+ * 1. KWS numThreads=1 降低后台常驻 CPU/功耗；ASR 改为按需懒加载 + 5 分钟空闲释放。
+ * 2. 支持可配置音源（MIC / VOICE_RECOGNITION A/B）+ 硬件 AGC/降噪。
+ * 3. 维护 1.2s 滚动环形音频缓冲，命中 KWS 后调用已驻留 ASR 执行二级复核，静默过滤电视/背景人声误触。
+ * 4. 播报期间支持语音打断（barge-in）：切换 VOICE_COMMUNICATION + 硬件 AEC（或耳机态）监听唤醒词，命中即刻停播转聆听。
+ * 5. 可选「充电时息屏监听」：仅在插电充电且息屏时保持唤醒，锁屏态仍严格禁止控机。
  */
 class WakeWordService : Service() {
     companion object {
@@ -71,6 +74,7 @@ class WakeWordService : Service() {
         private const val ONE_SHOT_TTL_MS = 2200L
         private const val MIC_YIELD_SELF_HEAL_MS = 1500L
         private const val LAUNCH_VERIFY_DELAY_MS = 650L
+        private const val PRE_ROLL_CHUNKS = 20 // ~1.2s rolling window for secondary ASR verification
 
         private data class OneShotChunk(val samples: FloatArray, val capturedAtMs: Long)
 
@@ -82,6 +86,8 @@ class WakeWordService : Service() {
         private val micActive = AtomicBoolean(false)
         private val micLock = Object()
         private val lastTriggerMs = AtomicLong(0L)
+        private val lastWakeElapsedMs = AtomicLong(0L)
+        private val bargeInCallbackRef = AtomicReference<Runnable?>(null)
         private val oneShotBuffer = ConcurrentLinkedQueue<OneShotChunk>()
         private const val MAX_ONE_SHOT_CHUNKS = 24 // ~1.44s bridge across Activity startup
 
@@ -103,6 +109,54 @@ class WakeWordService : Service() {
             return out
         }
 
+        /** 由 AssistantOverlayView.onSessionShown 消费唤醒→浮层首显延迟（毫秒），未命中返回 -1。 */
+        @JvmStatic
+        fun consumeWakeOverlayLatencyMs(): Long {
+            val t = lastWakeElapsedMs.getAndSet(0L)
+            if (t <= 0L) return -1L
+            val diff = SystemClock.elapsedRealtime() - t
+            return if (diff in 0L..10_000L) diff else -1L
+        }
+
+        /**
+         * 播报期间注册语音打断回调：仅在开启打断开关、且具备硬件回声消除或已连耳机时激活。
+         * 传入 null 退出打断监听。
+         */
+        @JvmStatic
+        fun setBargeInCallback(context: Context?, callback: Runnable?) {
+            if (callback == null) {
+                bargeInCallbackRef.set(null)
+                return
+            }
+            if (context == null || !AssistantStatusHelper.isBargeInEnabled(context) || !running.get()) {
+                bargeInCallbackRef.set(null)
+                return
+            }
+            if (!canSafelyBargeIn(context)) {
+                bargeInCallbackRef.set(null)
+                return
+            }
+            bargeInCallbackRef.set(callback)
+            setMicYielded(false)
+        }
+
+        private fun canSafelyBargeIn(context: Context): Boolean {
+            if (AcousticEchoCanceler.isAvailable()) return true
+            val am = context.applicationContext.getSystemService(AudioManager::class.java) ?: return false
+            return try {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { d ->
+                    d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                        || d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                        || d.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        || d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                        || d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        || d.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
         @JvmStatic
         fun isEnabled(context: Context): Boolean =
             context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -121,6 +175,18 @@ class WakeWordService : Service() {
         }
 
         @JvmStatic
+        fun reloadIfRunning(context: Context) {
+            val app = context.applicationContext
+            if (!isEnabled(app)) return
+            try {
+                val reload = Intent(app, WakeWordService::class.java).setAction(ACTION_RELOAD)
+                app.startForegroundService(reload)
+            } catch (_: Exception) {
+                startIfReady(app)
+            }
+        }
+
+        @JvmStatic
         fun cycleSensitivity(context: Context): String {
             val next = when (getSensitivity(context)) {
                 SENSITIVITY_HIGH -> SENSITIVITY_MEDIUM
@@ -130,14 +196,7 @@ class WakeWordService : Service() {
             val app = context.applicationContext
             app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_SENSITIVITY, next).apply()
-            if (isEnabled(app)) {
-                try {
-                    val reload = Intent(app, WakeWordService::class.java).setAction(ACTION_RELOAD)
-                    app.startForegroundService(reload)
-                } catch (_: Exception) {
-                    startIfReady(app)
-                }
-            }
+            reloadIfRunning(app)
             return next
         }
 
@@ -247,6 +306,7 @@ class WakeWordService : Service() {
     private var workerThread: Thread? = null
     private var cachedInCall = false
     private var cachedLandscape = false
+    private var cachedCharging = false
     private var lastModeCheckMs = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -270,8 +330,7 @@ class WakeWordService : Service() {
             addAction(Intent.ACTION_USER_PRESENT)
         }
         registerReceiver(screenReceiver, filter, RECEIVER_NOT_EXPORTED)
-        // 顺带后台预热本机流式中文 ASR，保证唤醒后零延迟收音
-        LocalStreamingAsr.warmupAsync(this)
+        // P1-11：不在 WakeWordService 冷启时预热 26MB ASR 模型，改为首次唤起懒加载 + 5 分钟空闲释放
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -315,6 +374,7 @@ class WakeWordService : Service() {
     override fun onDestroy() {
         stopRequested.set(true)
         running.set(false)
+        bargeInCallbackRef.set(null)
         clearOneShotAudio()
         workerThread?.interrupt()
         workerThread = null
@@ -348,7 +408,7 @@ class WakeWordService : Service() {
                         joiner = "kws/joiner.int8.onnx",
                     ),
                     tokens = "kws/tokens.txt",
-                    numThreads = 2,
+                    numThreads = 1,
                     provider = "cpu",
                     modelType = "zipformer2",
                 ),
@@ -359,11 +419,21 @@ class WakeWordService : Service() {
                 numTrailingBlanks = 1,
             )
             KeywordSpotter(assets, config).also {
-                Log.i(TAG, "Sherpa-ONNX KWS ready for 「$WAKE_WORD_LABEL」 (score=$score, threshold=$threshold)")
+                Log.i(TAG, "Sherpa-ONNX KWS ready for 「$WAKE_WORD_LABEL」 (score=$score, threshold=$threshold, threads=1)")
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Init KeywordSpotter failed: ${t.message}", t)
             null
+        }
+    }
+
+    private fun isDevicePluggedIn(): Boolean {
+        return try {
+            val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val plugged = battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            plugged != 0
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -376,6 +446,11 @@ class WakeWordService : Service() {
             val pm = getSystemService(PowerManager::class.java)
             if (pm != null) {
                 screenOn.set(pm.isInteractive)
+            }
+            if (!screenOn.get() && AssistantStatusHelper.isChargingScreenOffWakeEnabled(this)) {
+                cachedCharging = isDevicePluggedIn()
+            } else {
+                cachedCharging = false
             }
             // 自愈残留 micYielded 死锁：浮层与本机 ASR 均不活跃超过 1.5s 自动收回麦克风监听
             if (micYielded.get()
@@ -401,7 +476,8 @@ class WakeWordService : Service() {
             }
             cachedLandscape = isLand
         }
-        if (!screenOn.get() || micYielded.get()) return false
+        val allowScreen = screenOn.get() || (AssistantStatusHelper.isChargingScreenOffWakeEnabled(this) && cachedCharging)
+        if (!allowScreen || micYielded.get()) return false
         return !cachedInCall && !cachedLandscape
     }
 
@@ -450,14 +526,23 @@ class WakeWordService : Service() {
                 var recorder: AudioRecord? = null
                 var agc: AutomaticGainControl? = null
                 var ns: NoiseSuppressor? = null
+                var aec: AcousticEchoCanceler? = null
                 var stream: OnlineStream? = null
                 var triggered = false
+                val rollingRing = ArrayDeque<FloatArray>(PRE_ROLL_CHUNKS + 2)
+                val bargeInAtStart = bargeInCallbackRef.get() != null
                 try {
                     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                         break
                     }
+                    // 播报打断模式改用 VOICE_COMMUNICATION + 硬件 AEC 抑制外放自身回声
+                    val audioSource = if (bargeInAtStart) {
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                    } else {
+                        AssistantStatusHelper.resolveAndroidAudioSource(this)
+                    }
                     recorder = AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
+                        audioSource,
                         SAMPLE_RATE,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
@@ -480,6 +565,13 @@ class WakeWordService : Service() {
                             ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
                         }
                     }
+                    if (bargeInAtStart) {
+                        runCatching {
+                            if (AcousticEchoCanceler.isAvailable()) {
+                                aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                            }
+                        }
+                    }
 
                     val activeKws = kws ?: break
                     stream = activeKws.createStream("")
@@ -489,6 +581,10 @@ class WakeWordService : Service() {
                     var zeroReadStreak = 0
                     var digitalSilenceStreak = 0
                     while (shouldCaptureAudio()) {
+                        // 若打断模式状态切换，重建 AudioRecord 以切换 AEC / 音源
+                        if ((bargeInCallbackRef.get() != null) != bargeInAtStart) {
+                            break
+                        }
                         if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                             Log.w(TAG, "AudioRecord no longer recording, recreating")
                             break
@@ -520,6 +616,12 @@ class WakeWordService : Service() {
                         } else {
                             digitalSilenceStreak = 0
                         }
+                        // 维护最近 1.2s 滚动缓冲，用于命中后的二级 ASR 误触核验
+                        rollingRing.addLast(samples.copyOf(read))
+                        while (rollingRing.size > PRE_ROLL_CHUNKS) {
+                            rollingRing.removeFirst()
+                        }
+
                         stream.acceptWaveform(samples, SAMPLE_RATE)
                         while (activeKws.isReady(stream)) {
                             activeKws.decode(stream)
@@ -529,13 +631,37 @@ class WakeWordService : Service() {
                             activeKws.reset(stream)
                             val now = System.currentTimeMillis()
                             if (now - lastTriggerMs.get() >= COOLDOWN_MS) {
+                                VoiceMetrics.recordWakeTriggered(this)
+                                // 二级唤醒复核：仅在 ASR 已加载且开启复核时执行，静默过滤明显误触
+                                if (AssistantStatusHelper.isWakeVerifyEnabled(this)
+                                    && LocalStreamingAsr.isLoaded()
+                                    && !LocalStreamingAsr.verifyWakeAudio(this, ArrayList(rollingRing))
+                                ) {
+                                    VoiceMetrics.recordWakeRejected(this)
+                                    rollingRing.clear()
+                                    continue
+                                }
                                 lastTriggerMs.set(now)
-                                Log.i(TAG, "Wake word detected")
+                                rollingRing.clear()
+
+                                val bargeIn = bargeInCallbackRef.getAndSet(null)
+                                if (bargeIn != null) {
+                                    VoiceMetrics.recordBargeIn(this)
+                                    Log.i(TAG, "Voice barge-in detected during TTS playback")
+                                    setMicYielded(true)
+                                    mainHandler.post(bargeIn)
+                                    triggered = true
+                                    break
+                                }
+
+                                VoiceMetrics.recordWakeConfirmed(this)
+                                lastWakeElapsedMs.set(SystemClock.elapsedRealtime())
+                                Log.i(TAG, "Wake word detected (confirmed)")
                                 oneShotBuffer.clear()
                                 // 立刻拉起浮层；在 LocalStreamingAsr 真正接管麦克风前继续桥接最多 480ms 音频，实现一句话连说不断字
                                 onWakeWordTriggered()
                                 val bridgeDeadline = SystemClock.elapsedRealtime() + 480L
-                                while (!stopRequested.get() && !micYielded.get() && screenOn.get()
+                                while (!stopRequested.get() && !micYielded.get()
                                     && SystemClock.elapsedRealtime() < bridgeDeadline
                                 ) {
                                     val r2 = recorder.read(pcmBuffer, 0, pcmBuffer.size)
@@ -565,6 +691,7 @@ class WakeWordService : Service() {
                     runCatching { recorder?.stop() }
                     runCatching { agc?.release() }
                     runCatching { ns?.release() }
+                    runCatching { aec?.release() }
                     runCatching { recorder?.release() }
                     runCatching { stream?.release() }
                     markMicReleased()

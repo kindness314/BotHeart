@@ -579,6 +579,8 @@ def validate_phone_action(action_type: str, params: dict[str, Any]) -> tuple[dic
 class DeviceCapabilities:
     supports_phone_actions: bool = False
     assistant_active: bool = False
+    ui_protocol: int = 1
+    voice_metrics: dict[str, int | float] = field(default_factory=dict)
     installed_apps: list[dict[str, str]] = field(default_factory=list)
     updated_at: float = field(default_factory=time.monotonic)
 
@@ -644,6 +646,8 @@ class PhoneActionBroker:
         *,
         supports_phone_actions: bool = True,
         assistant_active: bool = False,
+        ui_protocol: int | None = None,
+        voice_metrics: dict[str, int | float] | None = None,
         installed_apps: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not channel_key or not device_id:
@@ -669,9 +673,32 @@ class PhoneActionBroker:
         else:
             sanitized_apps = []
 
+        if ui_protocol is not None:
+            resolved_ui_proto = max(1, min(10, int(ui_protocol)))
+        elif existing is not None:
+            resolved_ui_proto = existing.ui_protocol
+        else:
+            resolved_ui_proto = 1
+
+        if voice_metrics is not None:
+            sanitized_metrics: dict[str, int | float] = {}
+            for k, v in list(voice_metrics.items())[:24]:
+                clean_k = _clean_text(str(k), 40)
+                if not clean_k or isinstance(v, bool) or not isinstance(v, (int, float)):
+                    continue
+                if v < 0 or v > 1_000_000_000:
+                    continue
+                sanitized_metrics[clean_k] = v
+        elif existing is not None:
+            sanitized_metrics = existing.voice_metrics
+        else:
+            sanitized_metrics = {}
+
         cap = DeviceCapabilities(
             supports_phone_actions=bool(supports_phone_actions),
             assistant_active=bool(assistant_active),
+            ui_protocol=resolved_ui_proto,
+            voice_metrics=sanitized_metrics,
             installed_apps=sanitized_apps,
             updated_at=time.monotonic(),
         )
@@ -679,8 +706,21 @@ class PhoneActionBroker:
         return {
             "supports_phone_actions": cap.supports_phone_actions,
             "assistant_active": cap.assistant_active,
+            "ui_protocol": cap.ui_protocol,
             "apps_count": len(cap.installed_apps),
         }
+
+    def get_ui_protocol(self, channel_key: str, device_id: str) -> int:
+        if not channel_key or not device_id:
+            return 1
+        self._prune()
+        cap = self._capabilities.get((channel_key, device_id))
+        return cap.ui_protocol if cap is not None else 1
+
+    def get_voice_metrics(self, channel_key: str, device_id: str) -> dict[str, int | float]:
+        self._prune()
+        cap = self._capabilities.get((channel_key, device_id))
+        return dict(cap.voice_metrics) if cap is not None else {}
 
     def has_phone_actions(self, channel_key: str, device_id: str) -> bool:
         if not channel_key or not device_id:

@@ -53,6 +53,11 @@ internal data class CompanionPermissions(
     val wakeWordEnabled: Boolean = false,
     val wakeWordLive: Boolean = false,
     val wakeWordSensitivity: String = WakeWordService.SENSITIVITY_HIGH,
+    val audioSourceMode: String = AssistantStatusHelper.AUDIO_SOURCE_MIC,
+    val wakeVerifyEnabled: Boolean = true,
+    val bargeInEnabled: Boolean = true,
+    val chargingScreenOffWake: Boolean = false,
+    val voiceMetricsSummary: String = "",
     val notificationListenerGranted: Boolean = false,
     val accessibilityConnected: Boolean = false,
     val contactsGranted: Boolean = false,
@@ -74,6 +79,11 @@ internal fun CompanionSettingsPage(
     toggleAutoListen: (Boolean) -> Unit,
     toggleWakeWord: (Boolean) -> Unit,
     cycleWakeWordSensitivity: () -> Unit,
+    cycleAudioSourceMode: () -> Unit,
+    toggleWakeVerify: (Boolean) -> Unit,
+    toggleBargeIn: (Boolean) -> Unit,
+    toggleChargingScreenOffWake: (Boolean) -> Unit,
+    resetVoiceMetrics: () -> Unit,
     openNotificationListenerSettings: () -> Unit,
     openAccessibilitySettings: () -> Unit,
     requestContactsPermission: () -> Unit,
@@ -175,6 +185,58 @@ internal fun CompanionSettingsPage(
                 symbol = CompanionSymbol.Settings,
                 actionLabel = "切换",
                 action = cycleWakeWordSensitivity,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "收音模式（A/B 调优）",
+                detail = "当前：${AssistantStatusHelper.audioSourceLabel(permissions.audioSourceMode)}",
+                symbol = CompanionSymbol.Settings,
+                actionLabel = "切换",
+                action = cycleAudioSourceMode,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "误唤醒二级复核",
+                detail = if (permissions.wakeVerifyEnabled) {
+                    "已开启 · 命中唤醒词后快速复核发音，静默过滤电视/旁白误触"
+                } else {
+                    "已关闭 · 仅使用一级唤醒模型直接弹层"
+                },
+                symbol = CompanionSymbol.Lock,
+                actionLabel = if (permissions.wakeVerifyEnabled) "关闭" else "开启",
+                action = { toggleWakeVerify(!permissions.wakeVerifyEnabled) },
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "播报时语音打断",
+                detail = if (permissions.bargeInEnabled) {
+                    "已开启 · 回复播报期间喊「${WakeWordService.WAKE_WORD_LABEL}」即刻打断转听写（需硬件 AEC 或耳机）"
+                } else {
+                    "已关闭 · 播报期间仅支持点击屏幕打断"
+                },
+                symbol = CompanionSymbol.Pulse,
+                actionLabel = if (permissions.bargeInEnabled) "关闭" else "开启",
+                action = { toggleBargeIn(!permissions.bargeInEnabled) },
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "充电时息屏唤醒（可选）",
+                detail = if (permissions.chargingScreenOffWake) {
+                    "已开启 · 仅插电息屏时保持监听，锁屏态仍禁止执行控机操作"
+                } else {
+                    "已关闭 · 息屏自动休眠最省电"
+                },
+                symbol = CompanionSymbol.Pulse,
+                actionLabel = if (permissions.chargingScreenOffWake) "关闭" else "开启",
+                action = { toggleChargingScreenOffWake(!permissions.chargingScreenOffWake) },
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            SettingsRow(
+                title = "语音链路指标（仅数值）",
+                detail = permissions.voiceMetricsSummary.ifBlank { "暂无语音统计数据" },
+                symbol = CompanionSymbol.Settings,
+                actionLabel = "清零",
+                action = resetVoiceMetrics,
             )
             HorizontalDivider(color = colors.outlineVariant)
             SettingsRow(

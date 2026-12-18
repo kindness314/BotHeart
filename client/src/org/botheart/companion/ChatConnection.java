@@ -149,6 +149,50 @@ public record ChatConnection(String origin, String token, String identity) {
         } finally { connection.disconnect(); }
     }
 
+    /** 流式下载二进制响应（用于 /tts/stream 直接接收 audio/mpeg，消除 Base64 膨胀与整句缓冲等待）。 */
+    long downloadBinaryPost(String route, JSONObject body, java.io.File target, int maxBytes) throws Exception {
+        var connection = (HttpsURLConnection) URI.create(origin + "/companion/v1/" + route).toURL().openConnection();
+        connection.setInstanceFollowRedirects(false);
+        connection.setConnectTimeout(10_000);
+        connection.setReadTimeout(18_000);
+        connection.setRequestMethod("POST");
+        if (!token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);
+        connection.setRequestProperty("Accept", "audio/mpeg, application/octet-stream");
+        try {
+            if (body != null) {
+                byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+                connection.setRequestProperty("Content-Type", "application/json");
+                connection.setFixedLengthStreamingMode(data.length);
+                connection.setDoOutput(true);
+                try (var out = connection.getOutputStream()) {
+                    out.write(data);
+                }
+            }
+            int code = connection.getResponseCode();
+            if (code != 200) {
+                throw new Failure(code, connection.getHeaderField("X-BotHeart-Error"));
+            }
+            long total = 0L;
+            byte[] buf = new byte[8192];
+            try (var in = connection.getInputStream(); var out = new java.io.FileOutputStream(target)) {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new IOException("Download interrupted");
+                    }
+                    total += n;
+                    if (total > maxBytes) {
+                        throw new IOException("Binary response too large");
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            return total;
+        } finally {
+            connection.disconnect();
+        }
+    }
+
     JSONObject callStream(String route, JSONObject body, Consumer<JSONObject> onEvent,
             AtomicBoolean cancelled, Consumer<HttpsURLConnection> activeConnection) throws Exception {
         if (cancelled != null && cancelled.get()) throw new StreamCancelledBeforeSend();

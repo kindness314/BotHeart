@@ -609,10 +609,20 @@ public final class AssistantOverlayView extends FrameLayout {
             @Override
             public void onSpeakingChanged(boolean speaking) {
                 if (!sessionVisible || destroyed) return;
-                if (speaking && !busy) {
-                    setVisualState(VoiceAuraView.Mode.SPEAKING, "回复中 · 点此可打断");
-                } else if (!busy && !voice.isListening()) {
-                    setVisualState(VoiceAuraView.Mode.IDLE, "随时听你说");
+                if (speaking) {
+                    WakeWordService.setBargeInCallback(appContext, () -> {
+                        if (!sessionVisible || destroyed) return;
+                        voice.stopSpeaking();
+                        voice.startListening(false);
+                    });
+                    if (!busy) {
+                        setVisualState(VoiceAuraView.Mode.SPEAKING, "回复中 · 点此或喊「小心小心」打断");
+                    }
+                } else {
+                    WakeWordService.setBargeInCallback(appContext, null);
+                    if (!busy && !voice.isListening()) {
+                        setVisualState(VoiceAuraView.Mode.IDLE, "随时听你说");
+                    }
                 }
                 refreshPrimaryOrb();
             }
@@ -666,6 +676,12 @@ public final class AssistantOverlayView extends FrameLayout {
             ACTIVE_SESSIONS.incrementAndGet();
         }
         WakeWordService.cancelWakeFallbackNotification(appContext);
+        if (fromWakeWord) {
+            long wakeLatencyMs = WakeWordService.consumeWakeOverlayLatencyMs();
+            if (wakeLatencyMs >= 0L) {
+                VoiceMetrics.recordWakeOverlayLatency(appContext, wakeLatencyMs);
+            }
+        }
         sessionVisible = true;
         resetVisualConversationState();
         voiceAuraView.setActiveVisible(true);
@@ -796,6 +812,7 @@ public final class AssistantOverlayView extends FrameLayout {
         actionBadgeView.setText("");
         inputField.setText("");
         replyView.setText("");
+        WakeWordService.setBargeInCallback(appContext, null);
         WakeWordService.clearOneShotAudio();
         WakeWordService.setMicYielded(false);
     }
@@ -1001,10 +1018,12 @@ public final class AssistantOverlayView extends FrameLayout {
         if (busy) cancelActiveRequest();
         resolveConfirm(false);
 
-        // 毫秒级本机直通快路径（纯硬件/媒体/电量短指令，锁屏/断网/电梯内安全秒响应）
+        // 毫秒级本机直通快路径（纯硬件/媒体/电量/闹钟/开应用短指令，锁屏/断网/电梯内安全秒响应）
         if (capturedPhotoJpeg == null && !includeScreen) {
-            LocalFastCommandRouter.Match fast = LocalFastCommandRouter.tryMatch(queryText);
+            LocalFastCommandRouter.Match fast = LocalFastCommandRouter.tryMatch(appContext, queryText);
             if (fast != null) {
+                VoiceMetrics.recordFastPathHit(appContext);
+                voice.markTurnStarted();
                 PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, fast.actionPayload(), false);
                 actionBadgeView.setVisibility(VISIBLE);
                 actionBadgeView.setText((res.ok() ? "⚡ " : "✕ ") + res.message());
@@ -1071,6 +1090,7 @@ public final class AssistantOverlayView extends FrameLayout {
         busy = true;
         actionBadgeView.setVisibility(GONE);
         voice.resetStreamingSpeech();
+        voice.markTurnStarted();
         setVisualState(VoiceAuraView.Mode.THINKING,
                 photoBytes != null ? "正在看照片并思考…"
                         : screenshotBytes != null ? "正在看屏幕并思考…" : "正在思考…");
