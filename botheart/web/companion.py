@@ -794,6 +794,57 @@ def companion_router(db, orchestrator, scheduler=None) -> APIRouter:
         response.headers.update(no_store)
         return {'accepted': True}
 
+    @router.post('/phone-task/{task_id}/resume')
+    async def resume_phone_task(task_id: AttachmentID, response: Response, auth=Depends(current_device)):
+        from botheart.core.phone_task_runner import phone_task_manager
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        ok, msg = phone_task_manager.resume_task(
+            task_id, channel_key=channel_of(device).key(), device_id=device.get('id', ''),
+        )
+        if not ok:
+            raise HTTPException(409, msg, headers=no_store)
+        response.headers.update(no_store)
+        return {'ok': True, 'message': msg}
+
+    @router.post('/phone-task/{task_id}/abort')
+    async def abort_phone_task(task_id: AttachmentID, response: Response, auth=Depends(current_device)):
+        from botheart.core.phone_task_runner import phone_task_manager
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        ok, msg = phone_task_manager.abort_task(
+            task_id, channel_key=channel_of(device).key(), device_id=device.get('id', ''),
+        )
+        if not ok:
+            raise HTTPException(409, msg, headers=no_store)
+        response.headers.update(no_store)
+        return {'ok': True, 'message': msg}
+
+    @router.post('/phone-task/{task_id}/save-recipe')
+    async def save_phone_task_recipe(task_id: AttachmentID, response: Response, auth=Depends(current_device)):
+        from botheart.core.phone_task_runner import phone_task_manager
+
+        token, device = auth
+        no_store = {'Cache-Control': 'no-store'}
+        await require_device_owner(device)
+        if await devices.authenticate(token) != device:
+            raise HTTPException(401, '设备授权已撤销或变更。', headers=no_store)
+        ok, msg, recipe = await phone_task_manager.save_completed_recipe(
+            task_id, channel_key=channel_of(device).key(), device_id=device.get('id', ''), db=db,
+        )
+        if not ok:
+            raise HTTPException(409, msg, headers=no_store)
+        response.headers.update(no_store)
+        return {'ok': True, 'message': msg, 'recipe': recipe}
+
     @router.post('/tts')
     async def synthesize_companion_tts(body: TtsInput, response: Response, auth=Depends(current_device)):
         from botheart.core.tts import TtsRateLimited, synthesize_speech

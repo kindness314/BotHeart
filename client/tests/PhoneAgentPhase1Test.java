@@ -46,4 +46,14 @@ public class PhoneAgentPhase1Test {
         assertEquals("c,e,f", UiSnapshotMath.buildCompactFlags(true, false, true, false, false, false, true, true));
         assertEquals("s,d", UiSnapshotMath.buildCompactFlags(false, false, false, true, false, false, false, false));
     }
+
+    @Test
+    public void deepLinkRegistryParsesAndEncodesSafelyAndLocksOnLockscreen() {
+        String sample = "[{\"id\":\"meituan_search\",\"app_name\":\"美团\",\"package\":\"com.sankuai.meituan\",\"uri_template\":\"imeituan://www.meituan.com/search?q={query}\"}]";
+        var entries = DeepLinkRegistry.parseEntries(sample);
+        assertEquals(1, entries.size());
+        var e = entries.get("meituan_search");
+        assertEquals("imeituan://www.meituan.com/search?q=%E9%9C%B8%E7%8E%8B%E8%8C%B6%E5%A7%AC", DeepLinkRegistry.buildUri(e, "霸王茶姬"));
+        assertTrue(PhoneActionExecutor.requiresUnlockedDevice("open_deeplink"));
+    }
 }

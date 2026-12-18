@@ -77,6 +77,9 @@ PHONE_TOOL_TO_ACTION: dict[str, str] = {
     "phone_device_status": "device_status",
     "phone_find_contact": "find_contact",
     "phone_run_scene": "run_scene",
+    "phone_open_deeplink": "open_deeplink",
+    "phone_run_complex_task": "run_complex_task",
+    "phone_save_task_recipe": "save_task_recipe",
 }
 PHONE_TOOL_NAMES = frozenset(PHONE_TOOL_TO_ACTION)
 
@@ -360,6 +363,58 @@ PHONE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_open_deeplink",
+            "description": "1步直达常用国产 App 的安全搜索/功能页（严格白名单，不含任何支付/付款码/转账入口）：taobao_search / jd_search / meituan_search / amap_search / bilibili_search / netease_music_search / xiaohongshu_search / zhihu_search / baidu_search。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entry_id": {
+                        "type": "string",
+                        "enum": [
+                            "taobao_search", "jd_search", "meituan_search", "amap_search",
+                            "bilibili_search", "netease_music_search", "xiaohongshu_search",
+                            "zhihu_search", "baidu_search",
+                        ],
+                        "description": "白名单直达入口 ID",
+                    },
+                    "query": {"type": "string", "description": "搜索关键词"},
+                },
+                "required": ["entry_id", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_run_complex_task",
+            "description": "启动专用多步手机操控循环（Phone Agent），在手机上自动完成跨 App 多步复杂任务（如美团搜奶茶加购、淘宝查快递、网易云搜歌播放等）。全程顶部显示急停胶囊，遇高危动作弹窗确认、遇登录/验证码暂停由主人接管。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "清晰的多步操作目标，例如「在美团搜索霸王茶姬并加购，停在支付前」"},
+                    "budget": {"type": "integer", "minimum": 4, "maximum": 20, "description": "最大步数预算（默认 12，上限 20）"},
+                },
+                "required": ["goal"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "phone_save_task_recipe",
+            "description": "当主人明确要求「记住这个做法」时，保存刚刚成功完成的复杂手机任务的脱敏操作骨架（绝不保存输入原文与隐私信息）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "来自 phone_run_complex_task 返回的 task_id"},
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
 ]
 
 
@@ -406,6 +461,9 @@ def get_phone_tool_schemas(ui_protocol: int = 1) -> list[dict[str, Any]]:
                     },
                 },
             })
+        elif name in {"phone_open_deeplink", "phone_run_complex_task", "phone_save_task_recipe"}:
+            # v1 旧客户端不暴露 Phase 2/3 工具
+            continue
         else:
             schemas.append(item)
     return schemas
@@ -683,6 +741,23 @@ def validate_phone_action(action_type: str, params: dict[str, Any]) -> tuple[dic
             norm["destination"] = dest
         scene_labels = {"sleep": "执行睡前场景", "morning": "执行早安场景", "commute": "执行出门场景"}
         return norm, False, scene_labels[scene]
+
+    if action_type == "open_deeplink":
+        from botheart.core.phone_recipes import resolve_deeplink
+
+        entry_id = _clean_text(params.get("entry_id", ""), 40).lower()
+        query = _clean_text(params.get("query", ""), 80)
+        resolved = resolve_deeplink(entry_id, query)
+        return (
+            {
+                "entry_id": resolved["entry_id"],
+                "package": resolved["package"],
+                "uri": resolved["uri"],
+                "query": resolved["query"],
+            },
+            False,
+            f"直达「{resolved['app_name']}」搜索：{resolved['query'][:20]}",
+        )
 
     raise ValueError(f"不支持的手机动作类型：{action_type}")
 

@@ -46,6 +46,15 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="baidumap" />
         </intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="taobao" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="openapp.jdmobile" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="imeituan" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="androidamap" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="bilibili" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="orpheus" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="xhsdiscover" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="zhihu" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="baiduboxapp" /></intent>
         <intent>
             <action android:name="android.intent.action.SENDTO" />
             <data android:scheme="smsto" />

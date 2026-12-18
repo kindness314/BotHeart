@@ -110,6 +110,10 @@ _EDITABLE_KEYS: dict[str, str] = {
     "vision_model": "BOTHEART_VISION_MODEL",
     "vision_base_url": "BOTHEART_VISION_BASE_URL",
     "vision_api_key": "BOTHEART_VISION_API_KEY",
+    "phone_gui_model": "BOTHEART_PHONE_GUI_MODEL",
+    "phone_gui_base_url": "BOTHEART_PHONE_GUI_BASE_URL",
+    "phone_gui_api_key": "BOTHEART_PHONE_GUI_API_KEY",
+    "phone_task_default_budget": "BOTHEART_PHONE_TASK_DEFAULT_BUDGET",
     "search_provider": "BOTHEART_SEARCH_PROVIDER",
     "search_api_key": "BOTHEART_SEARCH_API_KEY",
     "github_invite_token": "BOTHEART_GITHUB_INVITE_TOKEN",
@@ -174,7 +178,9 @@ _KEY_EFFECT = {
     **dict.fromkeys((
         "llm_base_url", "llm_api_key", "llm_chat_model", "llm_think_model", "llm_embed_model",
         "llm_temperature", "llm_mock", "llm_block_pro", "asr_enabled", "asr_base_url", "asr_api_key",
-        "asr_model", "vision_model", "vision_base_url", "vision_api_key", "search_provider", "search_api_key",
+        "asr_model", "vision_model", "vision_base_url", "vision_api_key",
+        "phone_gui_model", "phone_gui_base_url", "phone_gui_api_key", "phone_task_default_budget",
+        "search_provider", "search_api_key",
         "github_invite_token", "napcat_ws_url", "napcat_token", "qqbot_enabled", "qqbot_app_id",
         "qqbot_app_secret", "qqbot_api_base", "qqbot_passive_window_s", "qqbot_passive_max_c2c",
         "qqbot_passive_max_group", "qqbot_text_chunk_limit", "qqbot_media_inline_max", "owner_binding",
@@ -197,7 +203,7 @@ _KEY_EFFECT = {
 _MASK_API_KEY = "sk-***"
 _MASK_TOKEN = "***"
 _MASKED_KEYS = {
-    "llm_api_key", "napcat_token", "admin_token", "asr_api_key", "vision_api_key", "search_api_key",
+    "llm_api_key", "napcat_token", "admin_token", "asr_api_key", "vision_api_key", "phone_gui_api_key", "search_api_key",
     "qqbot_app_secret",
     "github_invite_token",
 }
@@ -979,6 +985,10 @@ class SettingsUpdate(BaseModel):
     vision_model: str | None = None
     vision_base_url: str | None = None
     vision_api_key: str | None = None
+    phone_gui_model: str | None = None
+    phone_gui_base_url: str | None = None
+    phone_gui_api_key: str | None = None
+    phone_task_default_budget: int | None = None
     search_provider: str | None = None
     search_api_key: str | None = None
     github_invite_token: str | None = None

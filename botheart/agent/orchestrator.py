@@ -2170,6 +2170,9 @@ class AgentOrchestrator:
         "phone_calendar_add",
         "phone_navigate",
         "phone_run_scene",
+        "phone_open_deeplink",
+        "phone_run_complex_task",
+        "phone_save_task_recipe",
     })
 
     async def _exec_tool(
@@ -2231,6 +2234,41 @@ class AgentOrchestrator:
                 detail = "执行失败：仅主人身份可以控制手机。"
                 await record("denied", detail)
                 return detail
+            if name == "phone_run_complex_task":
+                from botheart.core.phone_task_runner import phone_task_manager
+
+                goal = str(args.get("goal") or "").strip()
+                raw_budget = args.get("budget")
+                budget = int(raw_budget) if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) else None
+                outcome = await phone_task_manager.run_task(
+                    msg.channel.key(),
+                    msg.companion_device_id,
+                    goal,
+                    llm=self.llm,
+                    db=self.db,
+                    budget=budget,
+                )
+                encoded = json.dumps(outcome, ensure_ascii=False)
+                await record("succeeded" if outcome.get("ok") else "failed", outcome.get("summary", encoded[:200]))
+                return encoded
+
+            if name == "phone_save_task_recipe":
+                from botheart.core.phone_task_runner import phone_task_manager
+
+                tid = str(args.get("task_id") or "").strip()
+                ok_save, save_msg, recipe_dict = await phone_task_manager.save_completed_recipe(
+                    tid,
+                    channel_key=msg.channel.key(),
+                    device_id=msg.companion_device_id,
+                    db=self.db,
+                )
+                outcome = {"ok": ok_save, "message": save_msg}
+                if recipe_dict:
+                    outcome["recipe_id"] = recipe_dict["recipe_id"]
+                encoded = json.dumps(outcome, ensure_ascii=False)
+                await record("succeeded" if ok_save else "failed", save_msg)
+                return encoded
+
             action_type = PHONE_TOOL_TO_ACTION[name]
             try:
                 outcome = await phone_actions.dispatch_and_wait(

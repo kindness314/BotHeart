@@ -144,6 +144,12 @@ class Settings(BaseSettings):
     # 视觉接口地址/Key：留空则复用 LLM 的 base_url 与 api_key
     vision_base_url: str = ""
     vision_api_key: str = Field("", repr=False)
+    # ---- 手机多步操控 GUI 视觉模型（可选 OpenAI 兼容接口，如 AutoGLM-Phone / UI-TARS / Qwen-VL）----
+    # 留空时自动复用 vision_model（视觉帧）或 llm_think_model（纯无障碍树帧）
+    phone_gui_model: str = ""
+    phone_gui_base_url: str = ""
+    phone_gui_api_key: str = Field("", repr=False)
+    phone_task_default_budget: int = Field(12, ge=4, le=20)
     # ---- 联网搜索 ----
     # 搜索引擎：bing（免 key，HTML 抓取）/ bocha / tavily（后两者需 search_api_key）
     search_provider: str = "bing"

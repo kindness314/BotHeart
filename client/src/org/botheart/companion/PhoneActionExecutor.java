@@ -111,6 +111,7 @@ public final class PhoneActionExecutor {
                 case "device_status" -> readDeviceStatus(app);
                 case "find_contact" -> findContact(app, params);
                 case "run_scene" -> runScene(app, params);
+                case "open_deeplink" -> DeepLinkRegistry.open(app, params);
                 default -> Result.fail("手机端不支持该动作：" + action);
             };
         } catch (Exception err) {
@@ -136,7 +137,7 @@ public final class PhoneActionExecutor {
     static boolean requiresUnlockedDevice(String action, JSONObject params) {
         if (action == null) return true;
         return switch (action) {
-            case "open_app", "read_notifications", "reply_notification",
+            case "open_app", "open_deeplink", "read_notifications", "reply_notification",
                     "find_contact", "communicate", "ui_inspect", "ui_act",
                     "navigate", "calendar_add", "run_scene", "show_alarms" -> true;
             case "control" -> {
