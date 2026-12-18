@@ -12,6 +12,10 @@ import android.graphics.Matrix;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -37,10 +41,23 @@ public final class HeartAssistantActivity extends Activity {
         return t;
     });
 
+    private static final long TRANSIENT_STOP_GRACE_MS = 750L;
+    private static final long DEFERRED_FINISH_DELAY_MS = 380L;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
     private AssistantOverlayView overlayView;
     private File pendingCameraFile;
     private int pendingPhotoSessionGen = -1;
     private boolean awaitingCameraResult;
+    private boolean activityResumed;
+    private long shownAtElapsedMs;
+    private final Runnable deferredStopCleanup = () -> {
+        if (!activityResumed && overlayView != null && !awaitingCameraResult
+                && !isChangingConfigurations() && !isFinishing()) {
+            overlayView.onSessionHidden();
+            finish();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,12 +85,34 @@ public final class HeartAssistantActivity extends Activity {
         });
         setContentView(overlayView);
         configureWindowAppearance();
+        shownAtElapsedMs = SystemClock.elapsedRealtime();
         handleLaunchIntent(getIntent());
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        main.removeCallbacks(deferredStopCleanup);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        main.removeCallbacks(deferredStopCleanup);
+    }
+
+    @Override
+    protected void onPause() {
+        activityResumed = false;
+        super.onPause();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        main.removeCallbacks(deferredStopCleanup);
+        shownAtElapsedMs = SystemClock.elapsedRealtime();
         setIntent(intent);
         configureWindowAppearance();
         if (overlayView != null) {
@@ -264,11 +303,23 @@ public final class HeartAssistantActivity extends Activity {
 
     @Override
     protected void onStop() {
+        activityResumed = false;
         if (overlayView != null && !awaitingCameraResult) {
-            overlayView.onSessionHidden();
-            // P1-B：退到后台或锁屏息屏直接结束瞬态助理 Activity，避免再次亮屏遗留空白僵死浮层
-            if (!isChangingConfigurations() && !isFinishing()) {
-                finish();
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            boolean screenInteractive = pm == null || pm.isInteractive();
+            long aliveMs = SystemClock.elapsedRealtime() - shownAtElapsedMs;
+            // HyperOS 控制中心收起或切换过渡期内可能闪现一次瞬态 onStop：750ms 内且屏幕仍亮时延时 380ms 复核，避免刚唤起就自杀
+            if (screenInteractive && aliveMs < TRANSIENT_STOP_GRACE_MS
+                    && !isChangingConfigurations() && !isFinishing()) {
+                main.removeCallbacks(deferredStopCleanup);
+                main.postDelayed(deferredStopCleanup, DEFERRED_FINISH_DELAY_MS);
+            } else {
+                main.removeCallbacks(deferredStopCleanup);
+                overlayView.onSessionHidden();
+                // P1-B：退到后台或锁屏息屏直接结束瞬态助理 Activity，避免再次亮屏遗留空白僵死浮层
+                if (!isChangingConfigurations() && !isFinishing()) {
+                    finish();
+                }
             }
         }
         super.onStop();
@@ -276,6 +327,7 @@ public final class HeartAssistantActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        main.removeCallbacks(deferredStopCleanup);
         if (overlayView != null) {
             overlayView.destroy();
             overlayView = null;

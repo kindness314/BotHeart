@@ -50,6 +50,9 @@ public final class MonitorWatchdogJob extends JobService {
     @Override public boolean onStartJob(JobParameters params) {
         if (!unlocked(this)) return false;
         FocusService.restoreAll(this, false);
+        if (WakeWordService.isEnabled(this) && !WakeWordService.isLive()) {
+            WakeWordService.startIfReady(this);
+        }
         var store = new FocusStore(this);
         if (!store.bedtimeEnabled() && !studyInProgress(store) && !store.keepAliveEnabled()) {
             update(this);

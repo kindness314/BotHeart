@@ -58,6 +58,17 @@ import org.json.JSONObject;
  * 4. 明暗双极性、48dp 触控热区、≥4.5:1 确认键对比度、四边安全区与 680dp 宽上限、TalkBack 语义播报。
  */
 public final class AssistantOverlayView extends FrameLayout {
+    private static final AtomicInteger ACTIVE_SESSIONS = new AtomicInteger(0);
+    private static final AtomicInteger SHOWN_SEQ = new AtomicInteger(0);
+
+    public static boolean isAnySessionVisible() {
+        return ACTIVE_SESSIONS.get() > 0;
+    }
+
+    public static int lastShownSeq() {
+        return SHOWN_SEQ.get();
+    }
+
     public interface HostCallbacks {
         void onDismissRequested();
         default void onRequestOpenChat() {}
@@ -193,6 +204,7 @@ public final class AssistantOverlayView extends FrameLayout {
     private boolean autoContinue;
     private boolean sessionVisible = false;
     private boolean destroyed = false;
+    private boolean countedVisible = false;
     private boolean busy = false;
     private boolean hasUserInteracted = false;
     private String pendingConfirmRequestId;
@@ -648,6 +660,12 @@ public final class AssistantOverlayView extends FrameLayout {
         refreshScreenChip();
 
         sessionGen.incrementAndGet();
+        SHOWN_SEQ.incrementAndGet();
+        if (!countedVisible) {
+            countedVisible = true;
+            ACTIVE_SESSIONS.incrementAndGet();
+        }
+        WakeWordService.cancelWakeFallbackNotification(appContext);
         sessionVisible = true;
         resetVisualConversationState();
         voiceAuraView.setActiveVisible(true);
@@ -746,6 +764,12 @@ public final class AssistantOverlayView extends FrameLayout {
     public void onSessionHidden() {
         sessionGen.incrementAndGet();
         requestGen.incrementAndGet();
+        if (countedVisible) {
+            countedVisible = false;
+            if (ACTIVE_SESSIONS.decrementAndGet() < 0) {
+                ACTIVE_SESSIONS.set(0);
+            }
+        }
         sessionVisible = false;
         voiceAuraView.setActiveVisible(false);
         ambientGlowView.animate().cancel();

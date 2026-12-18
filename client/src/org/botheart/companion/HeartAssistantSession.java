@@ -107,7 +107,8 @@ public final class HeartAssistantSession extends VoiceInteractionSession {
             }
         }
         if (overlayView != null) {
-            overlayView.onSessionShown(true, false);
+            boolean fromWakeWord = args != null && args.getBoolean(HeartAssistantActivity.EXTRA_FROM_WAKE_WORD, false);
+            overlayView.onSessionShown(true, fromWakeWord);
         }
     }
 

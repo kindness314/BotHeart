@@ -20,7 +20,9 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -61,17 +63,22 @@ class WakeWordService : Service() {
         private const val KEY_ENABLED = "wake_word_enabled"
         private const val KEY_SENSITIVITY = "wake_word_sensitivity"
         private const val LEGACY_NOTIFICATION_ID = 4208
+        private const val WAKE_FALLBACK_NOTIFICATION_ID = 4209
         private const val SAMPLE_RATE = 16000
         private const val COOLDOWN_MS = 2600L
 
         private const val ACTION_RELOAD = "org.botheart.companion.WAKE_RELOAD"
         private const val ONE_SHOT_TTL_MS = 2200L
+        private const val MIC_YIELD_SELF_HEAL_MS = 1500L
+        private const val LAUNCH_VERIFY_DELAY_MS = 650L
 
         private data class OneShotChunk(val samples: FloatArray, val capturedAtMs: Long)
 
+        private val mainHandler = Handler(Looper.getMainLooper())
         private val running = AtomicBoolean(false)
         private val workerSeq = AtomicLong(0L)
         private val micYielded = AtomicBoolean(false)
+        private val micYieldedAtMs = AtomicLong(0L)
         private val micActive = AtomicBoolean(false)
         private val micLock = Object()
         private val lastTriggerMs = AtomicLong(0L)
@@ -168,6 +175,15 @@ class WakeWordService : Service() {
         @JvmStatic
         fun setMicYielded(yielded: Boolean) {
             micYielded.set(yielded)
+            micYieldedAtMs.set(if (yielded) SystemClock.elapsedRealtime() else 0L)
+        }
+
+        @JvmStatic
+        fun cancelWakeFallbackNotification(context: Context) {
+            runCatching {
+                context.applicationContext.getSystemService(NotificationManager::class.java)
+                    ?.cancel(WAKE_FALLBACK_NOTIFICATION_ID)
+            }
         }
 
         @JvmStatic
@@ -353,10 +369,25 @@ class WakeWordService : Service() {
 
     private fun shouldCaptureAudio(): Boolean {
         if (stopRequested.get() || reloadRequested.get() || !isEnabled(this)) return false
-        if (!screenOn.get() || micYielded.get()) return false
         val now = System.currentTimeMillis()
         if (now - lastModeCheckMs >= 1000L) {
             lastModeCheckMs = now
+            // 定期同步硬件亮屏状态，防止系统广播延迟或丢包导致唤醒词永久休眠
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm != null) {
+                screenOn.set(pm.isInteractive)
+            }
+            // 自愈残留 micYielded 死锁：浮层与本机 ASR 均不活跃超过 1.5s 自动收回麦克风监听
+            if (micYielded.get()
+                && !AssistantOverlayView.isAnySessionVisible()
+                && !LocalStreamingAsr.isRunning()
+            ) {
+                val yieldedAt = micYieldedAtMs.get()
+                if (yieldedAt > 0L && SystemClock.elapsedRealtime() - yieldedAt >= MIC_YIELD_SELF_HEAL_MS) {
+                    Log.w(TAG, "Auto-healing stale micYielded flag")
+                    setMicYielded(false)
+                }
+            }
             val am = getSystemService(AudioManager::class.java)
             val mode = am?.mode ?: AudioManager.MODE_NORMAL
             cachedInCall = (mode == AudioManager.MODE_IN_CALL
@@ -370,6 +401,7 @@ class WakeWordService : Service() {
             }
             cachedLandscape = isLand
         }
+        if (!screenOn.get() || micYielded.get()) return false
         return !cachedInCall && !cachedLandscape
     }
 
@@ -454,15 +486,39 @@ class WakeWordService : Service() {
                     micActive.set(true)
                     recorder.startRecording()
 
+                    var zeroReadStreak = 0
+                    var digitalSilenceStreak = 0
                     while (shouldCaptureAudio()) {
+                        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                            Log.w(TAG, "AudioRecord no longer recording, recreating")
+                            break
+                        }
                         val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
                         if (read <= 0) {
                             if (read < 0) break
+                            if (++zeroReadStreak >= 20) {
+                                Log.w(TAG, "AudioRecord stalled (20 zero reads), recreating")
+                                break
+                            }
                             continue
                         }
+                        zeroReadStreak = 0
+                        var allZero = true
                         val samples = if (read == floatBuffer.size) floatBuffer else FloatArray(read)
                         for (i in 0 until read) {
-                            samples[i] = pcmBuffer[i] / 32768.0f
+                            val s = pcmBuffer[i]
+                            if (s.toInt() != 0) allZero = false
+                            samples[i] = s / 32768.0f
+                        }
+                        if (allZero) {
+                            // Android 10+ 被其他应用抢麦静音后会持续输出全 0 PCM；持续 ~3.9s 自动重建 AudioRecord 恢复收音
+                            if (++digitalSilenceStreak >= 65) {
+                                Log.w(TAG, "AudioRecord silenced (all-zero PCM), re-acquiring mic")
+                                Thread.sleep(600L)
+                                break
+                            }
+                        } else {
+                            digitalSilenceStreak = 0
                         }
                         stream.acceptWaveform(samples, SAMPLE_RATE)
                         while (activeKws.isReady(stream)) {
@@ -536,15 +592,86 @@ class WakeWordService : Service() {
             vibrator?.vibrate(VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE))
         } catch (_: Exception) {
         }
-        try {
-            val launch = Intent(this, HeartAssistantActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(HeartAssistantActivity.EXTRA_FROM_WAKE_WORD, true)
+        val beforeSeq = AssistantOverlayView.lastShownSeq()
+        // 主路径：若 BotHeart 已设为默认数字助理，直接通过系统特权 VoiceInteractionService.showSession 拉起，
+        // 100% 绕过 Android 14/15 后台弹出 Activity 拦截（BAL）与 HyperOS 后台弹窗限制。
+        val launchedViaVis = HeartAssistantService.tryShowSession(true)
+        if (!launchedViaVis) {
+            try {
+                val launch = Intent(this, HeartAssistantActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                            or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                    putExtra(HeartAssistantActivity.EXTRA_FROM_WAKE_WORD, true)
+                }
+                startActivity(launch)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to launch HeartAssistantActivity on wake: ${e.message}")
+                setMicYielded(false)
             }
-            startActivity(launch)
+        }
+        // 拉起闭环确认：650ms 内若浮层未真正展现（如 HyperOS 静默吞掉后台 Activity），
+        // 自动重试系统会话并给出高优横幅兜底，同时释放 micYielded 避免后续失聪。
+        val app = applicationContext
+        mainHandler.postDelayed({
+            if (AssistantOverlayView.lastShownSeq() != beforeSeq || AssistantOverlayView.isAnySessionVisible()) {
+                return@postDelayed
+            }
+            if (!launchedViaVis && HeartAssistantService.tryShowSession(true)) {
+                return@postDelayed
+            }
+            if (launchedViaVis) {
+                runCatching {
+                    val fallback = Intent(app, HeartAssistantActivity::class.java).apply {
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK
+                                or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        )
+                        putExtra(HeartAssistantActivity.EXTRA_FROM_WAKE_WORD, false)
+                    }
+                    app.startActivity(fallback)
+                }
+            }
+            Log.w(TAG, "Assistant overlay did not appear within ${LAUNCH_VERIFY_DELAY_MS}ms; posting heads-up fallback")
+            clearOneShotAudio()
+            setMicYielded(false)
+            postWakeFallbackNotification(app)
+        }, LAUNCH_VERIFY_DELAY_MS)
+    }
+
+    private fun postWakeFallbackNotification(context: Context) {
+        try {
+            FocusService.channels(context)
+            val open = Intent(context, HeartAssistantActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                        or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                putExtra(HeartAssistantActivity.EXTRA_FROM_WAKE_WORD, false)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                WAKE_FALLBACK_NOTIFICATION_ID,
+                open,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notice = Notification.Builder(context, FocusService.ALERT)
+                .setSmallIcon(R.drawable.heartbeat)
+                .setContentTitle("听到「$WAKE_WORD_LABEL」啦")
+                .setContentText("系统暂缓了自动弹窗，轻点立刻打开「心」")
+                .setCategory(Notification.CATEGORY_CALL)
+                .setAutoCancel(true)
+                .setTimeoutAfter(8000L)
+                .setContentIntent(pi)
+                .build()
+            context.getSystemService(NotificationManager::class.java)
+                ?.notify(WAKE_FALLBACK_NOTIFICATION_ID, notice)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to launch HeartAssistantActivity on wake: ${e.message}")
-            micYielded.set(false)
+            Log.w(TAG, "Failed to post wake fallback notification: ${e.message}")
         }
     }
 }

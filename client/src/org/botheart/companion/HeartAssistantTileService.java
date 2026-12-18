@@ -24,7 +24,9 @@ public final class HeartAssistantTileService extends TileService {
         super.onClick();
         Runnable openOverlay = () -> {
             var intent = new Intent(this, HeartAssistantActivity.class)
-                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             var pending = PendingIntent.getActivity(
                     this, 822, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             startActivityAndCollapse(pending);

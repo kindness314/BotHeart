@@ -65,6 +65,9 @@ object LocalStreamingAsr {
     private val currentSession = AtomicReference<SessionState?>(null)
 
     @JvmStatic
+    fun isRunning(): Boolean = currentSession.get()?.active?.get() == true
+
+    @JvmStatic
     fun warmupAsync(context: Context) {
         val app = context.applicationContext
         Thread({ ensureRecognizer(app) }, "heart-asr-warmup").apply {
