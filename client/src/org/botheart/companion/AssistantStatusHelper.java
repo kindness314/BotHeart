@@ -63,6 +63,9 @@ public final class AssistantStatusHelper {
         if (HeartAssistantService.tryShowSession(false)) {
             return;
         }
+        if (AssistantWindowHost.tryShow(context, false)) {
+            return;
+        }
         var intent = new Intent(context, HeartAssistantActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP

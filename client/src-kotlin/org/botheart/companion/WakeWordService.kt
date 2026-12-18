@@ -593,10 +593,12 @@ class WakeWordService : Service() {
         } catch (_: Exception) {
         }
         val beforeSeq = AssistantOverlayView.lastShownSeq()
-        // 主路径：若 BotHeart 已设为默认数字助理，直接通过系统特权 VoiceInteractionService.showSession 拉起，
-        // 100% 绕过 Android 14/15 后台弹出 Activity 拦截（BAL）与 HyperOS 后台弹窗限制。
+        // 主路径 1：系统特权 VoiceInteractionService.showSession（若默认助理已被系统绑定）
+        // 主路径 2：已授权 SYSTEM_ALERT_WINDOW 的 TYPE_APPLICATION_OVERLAY 直接悬浮窗（100% 绕过 HyperOS MIUIOP 10021 后台弹窗拦截）
+        // 兜底路径 3：HeartAssistantActivity（锁屏态或未授悬浮窗权限）
         val launchedViaVis = HeartAssistantService.tryShowSession(true)
-        if (!launchedViaVis) {
+        val launchedViaOverlay = !launchedViaVis && AssistantWindowHost.tryShow(this, true)
+        if (!launchedViaVis && !launchedViaOverlay) {
             try {
                 val launch = Intent(this, HeartAssistantActivity::class.java).apply {
                     addFlags(
@@ -613,16 +615,19 @@ class WakeWordService : Service() {
             }
         }
         // 拉起闭环确认：650ms 内若浮层未真正展现（如 HyperOS 静默吞掉后台 Activity），
-        // 自动重试系统会话并给出高优横幅兜底，同时释放 micYielded 避免后续失聪。
+        // 自动回退其它通道并给出高优横幅兜底，同时释放 micYielded 避免后续失聪。
         val app = applicationContext
         mainHandler.postDelayed({
             if (AssistantOverlayView.lastShownSeq() != beforeSeq || AssistantOverlayView.isAnySessionVisible()) {
                 return@postDelayed
             }
+            if (!launchedViaOverlay && AssistantWindowHost.tryShow(app, false)) {
+                return@postDelayed
+            }
             if (!launchedViaVis && HeartAssistantService.tryShowSession(true)) {
                 return@postDelayed
             }
-            if (launchedViaVis) {
+            if (launchedViaVis || launchedViaOverlay) {
                 runCatching {
                     val fallback = Intent(app, HeartAssistantActivity::class.java).apply {
                         addFlags(

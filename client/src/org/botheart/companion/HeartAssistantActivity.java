@@ -85,6 +85,8 @@ public final class HeartAssistantActivity extends Activity {
         });
         setContentView(overlayView);
         configureWindowAppearance();
+        AssistantWindowHost.dismiss();
+        WakeWordService.startIfReady(this);
         shownAtElapsedMs = SystemClock.elapsedRealtime();
         handleLaunchIntent(getIntent());
     }
