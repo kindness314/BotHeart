@@ -50,6 +50,7 @@ from botheart.core.phone_actions import (
     PHONE_TOOL_NAMES,
     PHONE_TOOL_SCHEMAS,
     PHONE_TOOL_TO_ACTION,
+    get_phone_tool_schemas,
     phone_actions,
 )
 from botheart.core.bus import (
@@ -1322,7 +1323,8 @@ class AgentOrchestrator:
                 and bool(is_owner)
                 and phone_actions.has_phone_actions(msg.channel.key(), msg.companion_device_id)
             ):
-                tools.extend(PHONE_TOOL_SCHEMAS)
+                ui_proto = phone_actions.get_ui_protocol(msg.channel.key(), msg.companion_device_id)
+                tools.extend(get_phone_tool_schemas(ui_proto))
                 phone_control_ready = True
         if turn is not None:
             turn["tools"] = [tool.get("function", {}).get("name", "") for tool in tools]

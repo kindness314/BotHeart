@@ -103,12 +103,10 @@ public final class PhoneActionExecutor {
                         params.optString("reply_text", ""),
                         params.optString("recipient_label", ""),
                         boundNotice);
-                case "ui_inspect" -> HeartAccessibilityService.inspectScreen(params.optInt("max_nodes", 40));
-                case "ui_act" -> HeartAccessibilityService.performUiAct(
-                        params.optString("op", ""),
-                        params.optString("target", ""),
-                        params.optString("text", ""),
-                        confirmedByUser);
+                case "ui_inspect" -> HeartAccessibilityService.inspectScreen(
+                        params.optInt("max_nodes", 60),
+                        params.optBoolean("include_vision", false));
+                case "ui_act" -> HeartAccessibilityService.performUiAct(params, confirmedByUser);
                 case "media_control" -> controlMedia(app, params);
                 case "device_status" -> readDeviceStatus(app);
                 case "find_contact" -> findContact(app, params);

@@ -5,18 +5,25 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 /**
  * 基于已授权 SYSTEM_ALERT_WINDOW（悬浮窗权限）的直接窗口宿主。
@@ -35,6 +42,11 @@ public final class AssistantWindowHost {
     private static AssistantOverlayView activeOverlay;
     private static BroadcastReceiver activeScreenOffReceiver;
     private static Context activeAppContext;
+    private static WindowManager.LayoutParams activeFullLp;
+    private static LinearLayout activePillView;
+    private static TextView activePillLabel;
+    private static boolean miniPillMode;
+    private static Runnable activeEmergencyCallback;
 
     private AssistantWindowHost() {}
 
@@ -63,6 +75,145 @@ public final class AssistantWindowHost {
         } else {
             MAIN.post(AssistantWindowHost::dismissOnMain);
         }
+    }
+
+    /** 切换为顶部迷你执行胶囊（FLAG_NOT_FOCUSABLE，不遮挡目标应用也不拦截底层无障碍窗口），带红色一键急停。 */
+    public static void enterMiniPillMode(String statusText, Runnable onEmergencyStop) {
+        MAIN.post(() -> {
+            synchronized (LOCK) {
+                if (activeWm == null || activeRoot == null || activeOverlay == null || !activeRoot.isAttachedToWindow()) {
+                    return;
+                }
+                activeEmergencyCallback = onEmergencyStop;
+                float density = activeRoot.getResources().getDisplayMetrics().density;
+                if (activePillView == null) {
+                    activePillView = buildMiniPillView(activeRoot.getContext(), density);
+                }
+                if (activePillLabel != null) {
+                    activePillLabel.setText(statusText == null || statusText.isBlank() ? "心正在执行操作…" : statusText);
+                }
+                activeOverlay.setVisibility(View.GONE);
+                if (activePillView.getParent() == null) {
+                    activeRoot.addView(activePillView, new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+                }
+                activePillView.setVisibility(View.VISIBLE);
+                int topMargin = Math.round(44 * density);
+                WindowManager.LayoutParams pillLp = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT);
+                pillLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                pillLp.y = topMargin;
+                pillLp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                pillLp.setTitle("BotHeartTaskPill");
+                try {
+                    activeWm.updateViewLayout(activeRoot, pillLp);
+                    miniPillMode = true;
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed to enter mini pill mode: " + t.getMessage());
+                }
+            }
+        });
+    }
+
+    public static void updateMiniPillStatus(String statusText) {
+        MAIN.post(() -> {
+            synchronized (LOCK) {
+                if (miniPillMode && activePillLabel != null && statusText != null && !statusText.isBlank()) {
+                    activePillLabel.setText(statusText);
+                }
+            }
+        });
+    }
+
+    /** 退出迷你执行胶囊，恢复半屏交互卡片（用于高危确认卡、人工接管 Takeover 或任务完成）。 */
+    public static void exitMiniPillMode() {
+        MAIN.post(() -> {
+            synchronized (LOCK) {
+                if (!miniPillMode) return;
+                miniPillMode = false;
+                if (activePillView != null) {
+                    activePillView.setVisibility(View.GONE);
+                }
+                if (activeOverlay != null) {
+                    activeOverlay.setVisibility(View.VISIBLE);
+                }
+                if (activeWm != null && activeRoot != null && activeFullLp != null && activeRoot.isAttachedToWindow()) {
+                    try {
+                        activeWm.updateViewLayout(activeRoot, activeFullLp);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Failed to exit mini pill mode: " + t.getMessage());
+                    }
+                }
+            }
+        });
+    }
+
+    private static LinearLayout buildMiniPillView(Context ctx, float density) {
+        int dp8 = Math.round(8 * density);
+        int dp12 = Math.round(12 * density);
+        int dp16 = Math.round(16 * density);
+        int dp48 = Math.round(48 * density);
+
+        var pill = new LinearLayout(ctx);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp16, dp8, dp8, dp8);
+        pill.setElevation(10 * density);
+        var bg = new GradientDrawable();
+        bg.setColor(Color.argb(235, 22, 24, 30));
+        bg.setCornerRadius(28 * density);
+        bg.setStroke(Math.max(1, Math.round(density)), Color.argb(72, 255, 255, 255));
+        pill.setBackground(bg);
+
+        var label = new TextView(ctx);
+        label.setTextColor(Color.WHITE);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        label.setMaxWidth(Math.round(210 * density));
+        label.setText("心正在执行操作…");
+        label.setOnClickListener(v -> exitMiniPillMode());
+        pill.addView(label, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        activePillLabel = label;
+
+        var stopBtn = new TextView(ctx);
+        stopBtn.setText("急停");
+        stopBtn.setTextColor(Color.WHITE);
+        stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        stopBtn.setGravity(Gravity.CENTER);
+        stopBtn.setMinWidth(dp48);
+        stopBtn.setMinHeight(Math.round(36 * density));
+        stopBtn.setPadding(dp12, dp8 / 2, dp12, dp8 / 2);
+        var stopBg = new GradientDrawable();
+        stopBg.setColor(Color.rgb(220, 38, 38));
+        stopBg.setCornerRadius(20 * density);
+        stopBtn.setBackground(stopBg);
+        var stopLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stopLp.setMarginStart(dp12);
+        stopBtn.setOnClickListener(v -> {
+            // 本地立即生效，绝不等待云端网络响应
+            HeartAccessibilityService.triggerEmergencyStop();
+            Runnable cb;
+            synchronized (LOCK) {
+                cb = activeEmergencyCallback;
+            }
+            exitMiniPillMode();
+            if (cb != null) {
+                try { cb.run(); } catch (Throwable ignored) {}
+            }
+        });
+        pill.addView(stopBtn, stopLp);
+        return pill;
     }
 
     private static void showOnMain(Context app, boolean fromWakeWord) {
@@ -172,6 +323,8 @@ public final class AssistantWindowHost {
                 @Override
                 public void onReceive(Context c, Intent intent) {
                     if (intent != null && Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                        // 息屏/锁屏等同急停：立即中止所有执行中的无障碍与多步任务
+                        HeartAccessibilityService.triggerEmergencyStop();
                         dismissOnMain();
                     }
                 }
@@ -192,6 +345,11 @@ public final class AssistantWindowHost {
                 activeOverlay = overlay;
                 activeScreenOffReceiver = screenOffReceiver;
                 activeAppContext = app;
+                activeFullLp = lp;
+                activePillView = null;
+                activePillLabel = null;
+                miniPillMode = false;
+                activeEmergencyCallback = null;
             }
 
             overlay.onSessionShown(true, fromWakeWord);
@@ -219,6 +377,11 @@ public final class AssistantWindowHost {
             activeOverlay = null;
             activeScreenOffReceiver = null;
             activeAppContext = null;
+            activeFullLp = null;
+            activePillView = null;
+            activePillLabel = null;
+            miniPillMode = false;
+            activeEmergencyCallback = null;
         }
         if (receiver != null && app != null) {
             try {

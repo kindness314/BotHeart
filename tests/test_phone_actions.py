@@ -447,4 +447,44 @@ async def test_capabilities_ui_protocol_metrics_and_tts_stream(tmp_path, monkeyp
         await db.close()
 
 
+def test_phone_agent_phase1_v2_primitives_and_protocol_negotiation():
+    from botheart.core.phone_actions import get_phone_tool_schemas
+
+    p_idx, confirm_idx, _ = validate_phone_action("ui_act", {"op": "click_index", "snapshot_id": 123456, "index": 3})
+    assert p_idx == {"op": "click_index", "snapshot_id": 123456, "index": 3}
+    assert confirm_idx is False
+
+    p_tap, _, _ = validate_phone_action("ui_act", {"op": "tap_xy", "x": 500, "y": 820})
+    assert p_tap == {"op": "tap_xy", "x": 500, "y": 820}
+
+    p_swipe, _, _ = validate_phone_action("ui_act", {"op": "swipe", "x1": 500, "y1": 800, "x2": 500, "y2": 200, "duration_ms": 400})
+    assert p_swipe["duration_ms"] == 400
+
+    p_in, confirm_in, _ = validate_phone_action("ui_act", {"op": "input_and_submit", "snapshot_id": 99, "index": 2, "text": "霸王茶姬"})
+    assert p_in["text"] == "霸王茶姬" and confirm_in is False
+
+    p_wait, _, _ = validate_phone_action("ui_act", {"op": "wait_ms", "ms": 800})
+    assert p_wait == {"op": "wait_ms", "ms": 800}
+
+    p_rec, _, _ = validate_phone_action("ui_act", {"op": "recents"})
+    assert p_rec == {"op": "recents"}
+
+    # Bounds rejection
+    with pytest.raises(ValueError):
+        validate_phone_action("ui_act", {"op": "tap_xy", "x": 1001, "y": 100})
+    with pytest.raises(ValueError):
+        validate_phone_action("ui_act", {"op": "click_index", "snapshot_id": 0, "index": 1})
+    with pytest.raises(ValueError):
+        validate_phone_action("ui_act", {"op": "wait_ms", "ms": 9999})
+
+    # Protocol negotiation: v1 hides v2 ops, v2 exposes them
+    s_v1 = {t["function"]["name"]: t["function"] for t in get_phone_tool_schemas(1)}
+    s_v2 = {t["function"]["name"]: t["function"] for t in get_phone_tool_schemas(2)}
+    assert "click_index" not in s_v1["phone_ui_act"]["parameters"]["properties"]["op"]["enum"]
+    assert "click_index" in s_v2["phone_ui_act"]["parameters"]["properties"]["op"]["enum"]
+    assert "include_vision" not in s_v1["phone_ui_inspect"]["parameters"]["properties"]
+    assert "include_vision" in s_v2["phone_ui_inspect"]["parameters"]["properties"]
+
+
+
 

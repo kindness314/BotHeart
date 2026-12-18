@@ -40,7 +40,16 @@ _NAVIGATE_MODES = frozenset({"driving", "walking", "transit", "riding"})
 _COMMUNICATE_KINDS = frozenset({"dial", "sms"})
 _MEDIA_OPS = frozenset({"play_pause", "play", "pause", "next", "previous", "stop"})
 _SCENE_NAMES = frozenset({"sleep", "morning", "commute"})
-_UI_ACT_OPS = frozenset({"click_text", "click_id", "input_text", "scroll_down", "scroll_up", "back", "home"})
+_UI_ACT_OPS_V1 = frozenset({"click_text", "click_id", "input_text", "scroll_down", "scroll_up", "back", "home"})
+_UI_ACT_OPS = _UI_ACT_OPS_V1 | frozenset({
+    "click_index",
+    "tap_xy",
+    "long_press",
+    "swipe",
+    "input_and_submit",
+    "wait_ms",
+    "recents",
+})
 _HIGH_RISK_UI_KEYWORDS = (
     "支付", "付款", "转账", "确认支付", "立即支付", "发红包", "下单", "提交订单", "立即购买",
     "购买", "结账", "结算", "买单", "打款", "汇款", "提现", "充值",
@@ -250,11 +259,12 @@ PHONE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "phone_ui_inspect",
-            "description": "通过按需开启的无障碍服务查看当前手机屏幕的可点击控件与可见文本（自动跳过密码/验证码框）。用于跨 App 精准操作前的页面探查。",
+            "description": "通过按需开启的无障碍服务查看当前手机屏幕的可点击控件与可见文本（自动跳过密码/验证码框）。v2 协议返回带编号 #i、归一化坐标 b:[x1,y1,x2,y2]（0-1000）、flags 与 snapshot_id 的精简控件树。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "max_nodes": {"type": "integer", "minimum": 1, "maximum": 80, "description": "最多返回的控件节点数（默认 40）"},
+                    "max_nodes": {"type": "integer", "minimum": 1, "maximum": 80, "description": "最多返回的控件节点数（默认 60）"},
+                    "include_vision": {"type": "boolean", "description": "是否按需附带 Set-of-Mark 编号截图（仅在无障碍节点极少或操作无变化时使用，敏感页自动拒绝）"},
                 },
             },
         },
@@ -263,17 +273,27 @@ PHONE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "phone_ui_act",
-            "description": "通过按需开启的无障碍服务在当前手机界面执行受控操作（点击文字/控件、输入文字、上下滚动、返回、回桌面）。涉及支付/转账/删除/提交订单/发送等高风险动作会强制暂停请主人确认。",
+            "description": "通过按需开启的无障碍服务在当前手机界面执行受控操作。v2 优先使用 click_index（传 snapshot_id 与 index），节点缺失时才用 tap_xy（0-1000 归一化坐标）。涉及支付/转账/删除/提交订单/发送等高风险动作由手机端权威核验并弹窗请主人确认。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "op": {
                         "type": "string",
                         "enum": sorted(_UI_ACT_OPS),
-                        "description": "操作类型：click_text / click_id / input_text / scroll_down / scroll_up / back / home",
+                        "description": "操作类型：click_index / tap_xy / long_press / swipe / input_and_submit / wait_ms / recents / click_text / click_id / input_text / scroll_down / scroll_up / back / home",
                     },
-                    "target": {"type": "string", "description": "目标按钮文字或控件 ID（click_text / click_id / input_text 时需要）"},
-                    "text": {"type": "string", "description": "要输入的文本（仅 input_text 时使用）"},
+                    "snapshot_id": {"type": "integer", "description": "来自最近一次 phone_ui_inspect 的 snapshot_id（click_index 必填，input_and_submit/long_press 可选）"},
+                    "index": {"type": "integer", "minimum": 1, "maximum": 80, "description": "控件编号 #i（click_index 必填）"},
+                    "x": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "归一化横坐标（0-1000，tap_xy / 坐标 long_press）"},
+                    "y": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "归一化纵坐标（0-1000，tap_xy / 坐标 long_press）"},
+                    "x1": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "滑动起点横坐标（0-1000）"},
+                    "y1": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "滑动起点纵坐标（0-1000）"},
+                    "x2": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "滑动终点横坐标（0-1000）"},
+                    "y2": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "滑动终点纵坐标（0-1000）"},
+                    "duration_ms": {"type": "integer", "minimum": 100, "maximum": 1500, "description": "滑动时长毫秒（默认 320）"},
+                    "ms": {"type": "integer", "minimum": 100, "maximum": 3000, "description": "等待毫秒（仅 wait_ms 使用）"},
+                    "target": {"type": "string", "description": "目标按钮文字或控件 ID（click_text / click_id / input_text 时使用）"},
+                    "text": {"type": "string", "description": "要输入的文本（input_text / input_and_submit 使用）"},
                 },
                 "required": ["op"],
             },
@@ -341,6 +361,54 @@ PHONE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def get_phone_tool_schemas(ui_protocol: int = 1) -> list[dict[str, Any]]:
+    """按设备上报的 ui_protocol 协商下发工具定义：旧版（<2）仅暴露 v1 无障碍原语，新版（>=2）暴露全部 v2 原语。"""
+    if ui_protocol >= 2:
+        return list(PHONE_TOOL_SCHEMAS)
+    schemas: list[dict[str, Any]] = []
+    for item in PHONE_TOOL_SCHEMAS:
+        fn = item.get("function", {})
+        name = fn.get("name")
+        if name == "phone_ui_inspect":
+            schemas.append({
+                "type": "function",
+                "function": {
+                    "name": "phone_ui_inspect",
+                    "description": "通过按需开启的无障碍服务查看当前手机屏幕的可点击控件与可见文本（自动跳过密码/验证码框）。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "max_nodes": {"type": "integer", "minimum": 1, "maximum": 80, "description": "最多返回的控件节点数（默认 40）"},
+                        },
+                    },
+                },
+            })
+        elif name == "phone_ui_act":
+            schemas.append({
+                "type": "function",
+                "function": {
+                    "name": "phone_ui_act",
+                    "description": "通过按需开启的无障碍服务在当前手机界面执行受控操作（点击文字/控件、输入文字、上下滚动、返回、回桌面）。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "op": {
+                                "type": "string",
+                                "enum": sorted(_UI_ACT_OPS_V1),
+                                "description": "操作类型：click_text / click_id / input_text / scroll_down / scroll_up / back / home",
+                            },
+                            "target": {"type": "string", "description": "目标按钮文字或控件 ID"},
+                            "text": {"type": "string", "description": "要输入的文本（仅 input_text 时使用）"},
+                        },
+                        "required": ["op"],
+                    },
+                },
+            })
+        else:
+            schemas.append(item)
+    return schemas
 
 
 def _clean_text(value: Any, max_len: int) -> str:
@@ -503,34 +571,78 @@ def validate_phone_action(action_type: str, params: dict[str, Any]) -> tuple[dic
         )
 
     if action_type == "ui_inspect":
-        max_nodes = _require_int(params.get("max_nodes", 40), "max_nodes", 1, 80)
-        return {"max_nodes": max_nodes}, False, "读取当前页面控件结构"
+        max_nodes = _require_int(params.get("max_nodes", 60), "max_nodes", 1, 80)
+        include_vision = bool(params.get("include_vision", False))
+        norm_inspect: dict[str, Any] = {"max_nodes": max_nodes}
+        if include_vision:
+            norm_inspect["include_vision"] = True
+        return norm_inspect, False, "读取当前页面控件结构"
 
     if action_type == "ui_act":
-        op = _clean_text(params.get("op", ""), 20).lower()
+        op = _clean_text(params.get("op", ""), 24).lower()
         if op not in _UI_ACT_OPS:
             raise ValueError(f"不支持的界面操作：{op}")
         target = _clean_text(params.get("target", ""), 120)
         text = _clean_text(params.get("text", ""), 300)
+        norm_act: dict[str, Any] = {"op": op}
+        if target:
+            norm_act["target"] = target
+        if text:
+            norm_act["text"] = text
+
         if op in {"click_text", "click_id"} and not target:
             raise ValueError(f"{op} 必须提供 target")
-        if op == "input_text" and not text:
-            raise ValueError("input_text 必须提供 text")
+        if op in {"input_text", "input_and_submit"} and not text:
+            raise ValueError(f"{op} 必须提供 text")
+
+        if op == "click_index":
+            norm_act["snapshot_id"] = _require_int(params.get("snapshot_id"), "snapshot_id", 1, 9_999_999_999_999_999)
+            norm_act["index"] = _require_int(params.get("index"), "index", 1, 80)
+        elif op == "tap_xy":
+            norm_act["x"] = _require_int(params.get("x"), "x", 0, 1000)
+            norm_act["y"] = _require_int(params.get("y"), "y", 0, 1000)
+        elif op == "long_press":
+            if params.get("index") is not None:
+                norm_act["snapshot_id"] = _require_int(params.get("snapshot_id"), "snapshot_id", 1, 9_999_999_999_999_999)
+                norm_act["index"] = _require_int(params.get("index"), "index", 1, 80)
+            else:
+                norm_act["x"] = _require_int(params.get("x"), "x", 0, 1000)
+                norm_act["y"] = _require_int(params.get("y"), "y", 0, 1000)
+        elif op == "swipe":
+            norm_act["x1"] = _require_int(params.get("x1"), "x1", 0, 1000)
+            norm_act["y1"] = _require_int(params.get("y1"), "y1", 0, 1000)
+            norm_act["x2"] = _require_int(params.get("x2"), "x2", 0, 1000)
+            norm_act["y2"] = _require_int(params.get("y2"), "y2", 0, 1000)
+            norm_act["duration_ms"] = _require_int(params.get("duration_ms", 320), "duration_ms", 100, 1500)
+        elif op == "input_and_submit":
+            if params.get("index") is not None:
+                norm_act["snapshot_id"] = _require_int(params.get("snapshot_id"), "snapshot_id", 1, 9_999_999_999_999_999)
+                norm_act["index"] = _require_int(params.get("index"), "index", 1, 80)
+        elif op == "wait_ms":
+            norm_act["ms"] = _require_int(params.get("ms", 600), "ms", 100, 3000)
+
         combined_lower = f"{target} {text}".lower()
-        is_high_risk = op in {"click_text", "click_id", "input_text"} and any(
+        is_high_risk = op in {"click_text", "click_id", "input_text", "input_and_submit"} and any(
             kw in combined_lower for kw in _HIGH_RISK_UI_KEYWORDS
         )
         summary_map = {
             "click_text": f"点击界面按钮「{target}」",
             "click_id": f"点击控件 {target}",
+            "click_index": f"点击界面控件 #{norm_act.get('index', '')}",
+            "tap_xy": f"点击屏幕坐标 ({norm_act.get('x', 0)}, {norm_act.get('y', 0)})",
+            "long_press": f"长按控件 #{norm_act['index']}" if "index" in norm_act else f"长按坐标 ({norm_act.get('x', 0)}, {norm_act.get('y', 0)})",
+            "swipe": "滑动当前页面",
             "input_text": f"在「{target or '当前输入框'}」输入：{text[:32]}",
+            "input_and_submit": f"输入并搜索：{text[:32]}",
+            "wait_ms": f"等待页面加载 {norm_act.get('ms', 600)}ms",
             "scroll_down": "向下滚动当前页面",
             "scroll_up": "向上滚动当前页面",
             "back": "返回上一页",
             "home": "回到手机桌面",
+            "recents": "打开最近任务",
         }
         return (
-            {"op": op, "target": target, "text": text},
+            norm_act,
             is_high_risk,
             summary_map[op],
         )
@@ -761,6 +873,18 @@ class PhoneActionBroker:
                 if not cur:
                     self._sinks.pop(key, None)
 
+    async def push_event(self, channel_key: str, device_id: str, event_payload: dict[str, Any]) -> bool:
+        """向当前活跃的伴侣流式连接推送状态事件（如 Phone Agent task_state 迷你胶囊/接管切换）。"""
+        stack = self._sinks.get((channel_key, device_id))
+        sink = stack[-1] if stack else None
+        if sink is None:
+            return False
+        try:
+            await asyncio.wait_for(sink(event_payload), timeout=3.0)
+            return True
+        except Exception:
+            return False
+
     async def dispatch_and_wait(
         self,
         channel_key: str,
@@ -789,8 +913,9 @@ class PhoneActionBroker:
 
         loop = asyncio.get_running_loop()
         now = time.monotonic()
+        # ui_act 可能由手机端权威门禁动态升级为确认卡，统一给予 CONFIRM_WAIT_TIMEOUT_SEC 等待窗口
         wait_sec = timeout if timeout is not None else (
-            CONFIRM_WAIT_TIMEOUT_SEC if requires_confirm else DEFAULT_WAIT_TIMEOUT_SEC
+            CONFIRM_WAIT_TIMEOUT_SEC if (requires_confirm or action_type == "ui_act") else DEFAULT_WAIT_TIMEOUT_SEC
         )
         # P0-4：统一服务端等待超时与动作 TTL，避免 45s 超时后 60s TTL 产生客户端过期误执行窗口
         ttl_sec = wait_sec
@@ -871,10 +996,16 @@ class PhoneActionBroker:
         if isinstance(details, dict) and details:
             safe_details: dict[str, Any] = {}
             total_str_chars = 0
-            for k, v in list(details.items())[:12]:
+            str_limit = 9000 if entry.action_type == "ui_inspect" else 2800
+            for k, v in list(details.items())[:16]:
                 if isinstance(k, str) and len(k) <= 40:
+                    if k == "som_image_b64":
+                        # 仅 ui_inspect 允许内存态 SoM 截图回传（≤380KB Base64），绝不落盘
+                        if entry.action_type == "ui_inspect" and isinstance(v, str) and 0 < len(v) <= 380_000:
+                            safe_details[k] = v
+                        continue
                     if isinstance(v, str):
-                        budget = max(0, 2800 - total_str_chars)
+                        budget = max(0, str_limit - total_str_chars)
                         if budget <= 0:
                             continue
                         clipped = _clip_detail_string(k, v, budget)

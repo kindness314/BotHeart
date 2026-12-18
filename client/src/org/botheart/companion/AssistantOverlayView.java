@@ -169,7 +169,10 @@ public final class AssistantOverlayView extends FrameLayout {
     private final float density;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService actionExecutor = Executors.newSingleThreadExecutor();
     private final AssistantVoiceController voice;
+    private volatile String activePhoneTaskId = null;
+    private volatile String pendingTakeoverTaskId = null;
     private final AtomicReference<AtomicBoolean> activeCancel = new AtomicReference<>(null);
     private final AtomicReference<HttpsURLConnection> activeConn = new AtomicReference<>(null);
     private final AtomicInteger sessionGen = new AtomicInteger(0);
@@ -794,6 +797,7 @@ public final class AssistantOverlayView extends FrameLayout {
         sheet.setTranslationY(0f);
         sheet.setAlpha(1f);
         cancelActiveRequest();
+        AssistantWindowHost.exitMiniPillMode();
         // P0-7：关闭浮层一律取消并丢弃当前未完成语音，绝不后台静默发送
         voice.cancelListening();
         voice.stopSpeaking();
@@ -823,6 +827,7 @@ public final class AssistantOverlayView extends FrameLayout {
         onSessionHidden();
         voice.destroy();
         netExecutor.shutdownNow();
+        actionExecutor.shutdownNow();
     }
 
     private void animateSheetEntrance() {
@@ -1014,6 +1019,9 @@ public final class AssistantOverlayView extends FrameLayout {
 
     private void sendQuery(String queryText) {
         if (destroyed || !sessionVisible || queryText == null || queryText.isBlank()) return;
+        HeartAccessibilityService.clearEmergencyStop();
+        activePhoneTaskId = null;
+        pendingTakeoverTaskId = null;
         hideQuickChipsOnceUsed();
         if (busy) cancelActiveRequest();
         resolveConfirm(false);
@@ -1171,6 +1179,8 @@ public final class AssistantOverlayView extends FrameLayout {
                         if (actionObj != null) {
                             handleIncomingDeviceAction(activeConnection, actionObj, reqSessionGen, reqIdGen);
                         }
+                    } else if ("task_state".equals(type)) {
+                        handleIncomingTaskState(activeConnection, event, reqSessionGen, reqIdGen);
                     }
                 }, cancelFlag, activeConn::set);
 
@@ -1181,6 +1191,9 @@ public final class AssistantOverlayView extends FrameLayout {
                 main.post(() -> {
                     if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                     busy = false;
+                    activePhoneTaskId = null;
+                    pendingTakeoverTaskId = null;
+                    AssistantWindowHost.exitMiniPillMode();
                     // 流结束时自动清理未处理的过期确认卡
                     resolveConfirm(false);
                     refreshPrimaryOrb();
@@ -1205,6 +1218,9 @@ public final class AssistantOverlayView extends FrameLayout {
                 main.post(() -> {
                     if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                     busy = false;
+                    activePhoneTaskId = null;
+                    pendingTakeoverTaskId = null;
+                    AssistantWindowHost.exitMiniPillMode();
                     resolveConfirm(false);
                     setVisualState(VoiceAuraView.Mode.IDLE, "已取消");
                     refreshPrimaryOrb();
@@ -1216,6 +1232,9 @@ public final class AssistantOverlayView extends FrameLayout {
                 main.post(() -> {
                     if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed) return;
                     busy = false;
+                    activePhoneTaskId = null;
+                    pendingTakeoverTaskId = null;
+                    AssistantWindowHost.exitMiniPillMode();
                     resolveConfirm(false);
                     setVisualState(VoiceAuraView.Mode.IDLE, "请求失败");
                     replyView.setText(msg);
@@ -1228,9 +1247,66 @@ public final class AssistantOverlayView extends FrameLayout {
         });
     }
 
+    private void handleIncomingTaskState(
+            ChatConnection conn, JSONObject event, int reqSessionGen, int reqIdGen) {
+        String taskId = event.optString("task_id", "").trim();
+        String state = event.optString("state", "").trim().toLowerCase();
+        String label = event.optString("summary", "").trim();
+        int step = event.optInt("step", 0);
+        int budget = event.optInt("budget", 0);
+        main.post(() -> {
+            if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed || !sessionVisible) return;
+            if (!taskId.isEmpty()) {
+                activePhoneTaskId = taskId;
+            }
+            if ("running".equals(state) || "planning".equals(state) || "reflecting".equals(state)) {
+                String stepPrefix = (step > 0 && budget > 0) ? ("第 " + step + "/" + budget + " 步 · ") : "";
+                String pillText = stepPrefix + (label.isEmpty() ? "心正在操作手机…" : label);
+                AssistantWindowHost.enterMiniPillMode(pillText, () -> onEmergencyStopTriggered(conn));
+            } else if ("takeover".equals(state)) {
+                AssistantWindowHost.exitMiniPillMode();
+                if (pendingConfirmRequestId != null) {
+                    resolveConfirm(false);
+                }
+                pendingTakeoverTaskId = taskId;
+                pendingConfirmRequestId = "takeover:" + taskId;
+                pendingConfirmAction = null;
+                pendingConfirmBoundNotice = null;
+                pendingConfirmDeadlineMs = SystemClock.elapsedRealtime() + 300_000L;
+                confirmSummaryView.setText("需要你接管：" + (label.isEmpty() ? "请手动完成当前验证或登录" : label)
+                        + "\n完成后点「确认」继续，或点「取消」结束任务。");
+                confirmCard.setVisibility(VISIBLE);
+                statusView.setText("人工接管中（完成后点确认继续）");
+                scheduleConfirmTimeout(pendingConfirmRequestId, 300_000L);
+            } else {
+                AssistantWindowHost.exitMiniPillMode();
+            }
+        });
+    }
+
+    private void onEmergencyStopTriggered(ChatConnection conn) {
+        HeartAccessibilityService.triggerEmergencyStop();
+        String tid = activePhoneTaskId;
+        activePhoneTaskId = null;
+        pendingTakeoverTaskId = null;
+        if (conn != null && tid != null && !tid.isEmpty()) {
+            var t = new Thread(() -> {
+                try { conn.call("POST", "phone-task/" + tid + "/abort", new JSONObject()); } catch (Throwable ignored) {}
+            }, "phone-task-abort");
+            t.setDaemon(true);
+            t.start();
+        }
+        cancelActiveRequest();
+        actionBadgeView.setVisibility(VISIBLE);
+        actionBadgeView.setText("⛔ 已急停并中止手机操控");
+        setVisualState(VoiceAuraView.Mode.IDLE, "已急停");
+        refreshPrimaryOrb();
+    }
+
     private void handleIncomingDeviceAction(
             ChatConnection conn, JSONObject actionObj, int reqSessionGen, int reqIdGen) {
         String requestId = actionObj.optString("request_id", "");
+        String actionName = actionObj.optString("action", "");
         boolean requiresConfirm = actionObj.optBoolean("requires_confirm", false);
         int expiresInSec = Math.max(1, Math.min(120, actionObj.optInt("expires_in_sec", 45)));
 
@@ -1242,6 +1318,7 @@ public final class AssistantOverlayView extends FrameLayout {
                     return;
                 }
                 if (isActionTerminal(requestId)) return;
+                AssistantWindowHost.exitMiniPillMode();
                 // R2-P0-4：使用本机实时核验快照构造确认卡片，通知消失或属敏感通知时直接拒绝弹出确认按钮
                 PhoneActionExecutor.ConfirmBrief brief = PhoneActionExecutor.prepareConfirm(appContext, actionObj);
                 if (!brief.valid()) {
@@ -1252,36 +1329,75 @@ public final class AssistantOverlayView extends FrameLayout {
                             new PhoneActionExecutor.Result(false, brief.rejectReason(), null));
                     return;
                 }
-                // 若存在未处理的旧确认卡，先显式回执取消再展示新确认卡
-                if (pendingConfirmRequestId != null && !pendingConfirmRequestId.equals(requestId)) {
-                    resolveConfirm(false);
-                }
-                pendingConfirmRequestId = requestId;
-                pendingConfirmAction = actionObj;
-                pendingConfirmBoundNotice = brief.boundNotice();
-                pendingConfirmDeadlineMs = SystemClock.elapsedRealtime() + expiresInSec * 1000L;
-                confirmSummaryView.setText(brief.summary());
-                confirmCard.setVisibility(VISIBLE);
-                statusView.setText("等待你的确认（" + expiresInSec + "s 内有效）");
-                scheduleConfirmTimeout(requestId, expiresInSec * 1000L);
+                showConfirmCardOnMain(requestId, actionObj, brief.summary(), brief.boundNotice(), expiresInSec);
             });
             return;
         }
 
         String summary = actionObj.optString("summary", "执行手机操作");
-        main.post(() -> {
-            // R2-P0-5：严格复验 requestGen，取消后已入队主线程的动作零执行
+        boolean isUiAction = "ui_inspect".equals(actionName) || "ui_act".equals(actionName);
+        if (isUiAction) {
+            AssistantWindowHost.enterMiniPillMode(summary, () -> onEmergencyStopTriggered(conn));
+        }
+        if (actionExecutor.isShutdown()) return;
+        actionExecutor.execute(() -> {
             if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed || !sessionVisible) {
                 return;
             }
-            if (!markActionTerminal(requestId)) return;
-            actionBadgeView.setVisibility(VISIBLE);
-            actionBadgeView.setText("正在执行：" + summary + "…");
+            main.post(() -> {
+                if (reqSessionGen == sessionGen.get() && reqIdGen == requestGen.get() && !destroyed) {
+                    actionBadgeView.setVisibility(VISIBLE);
+                    actionBadgeView.setText("正在执行：" + summary + "…");
+                }
+            });
             PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, false, null);
-            actionBadgeView.setVisibility(VISIBLE);
-            actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
-            PhoneActionExecutor.postResultAsync(conn, requestId, res);
+            String code = res.details() != null ? res.details().optString("code", "") : "";
+            // 手机端权威安全门禁：click_index / tap_xy 命中高危或子树超限时，立即切回半屏弹真实确认卡，不直接回传失败
+            if (!res.ok() && "needs_confirm".equals(code)) {
+                String realSummary = res.details().optString("confirm_summary", summary);
+                if (realSummary.isBlank()) realSummary = summary;
+                final String finalSummary = realSummary;
+                main.post(() -> {
+                    if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed || !sessionVisible) {
+                        PhoneActionExecutor.postResultAsync(conn, requestId, res);
+                        return;
+                    }
+                    if (isActionTerminal(requestId)) return;
+                    AssistantWindowHost.exitMiniPillMode();
+                    showConfirmCardOnMain(requestId, actionObj, finalSummary, null, Math.min(45, expiresInSec));
+                });
+                return;
+            }
+            main.post(() -> {
+                if (reqSessionGen != sessionGen.get() || reqIdGen != requestGen.get() || destroyed || !sessionVisible) {
+                    return;
+                }
+                if (!markActionTerminal(requestId)) return;
+                actionBadgeView.setVisibility(VISIBLE);
+                actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
+                PhoneActionExecutor.postResultAsync(conn, requestId, res);
+            });
         });
+    }
+
+    private void showConfirmCardOnMain(
+            String requestId,
+            JSONObject actionObj,
+            String summary,
+            HeartNotificationListener.ReplyTarget boundNotice,
+            int expiresInSec) {
+        if (pendingConfirmRequestId != null && !pendingConfirmRequestId.equals(requestId)) {
+            resolveConfirm(false);
+        }
+        pendingTakeoverTaskId = null;
+        pendingConfirmRequestId = requestId;
+        pendingConfirmAction = actionObj;
+        pendingConfirmBoundNotice = boundNotice;
+        pendingConfirmDeadlineMs = SystemClock.elapsedRealtime() + expiresInSec * 1000L;
+        confirmSummaryView.setText(summary);
+        confirmCard.setVisibility(VISIBLE);
+        statusView.setText("等待你的确认（" + expiresInSec + "s 内有效）");
+        scheduleConfirmTimeout(requestId, expiresInSec * 1000L);
     }
 
     private void scheduleConfirmTimeout(String requestId, long delayMs) {
@@ -1324,16 +1440,33 @@ public final class AssistantOverlayView extends FrameLayout {
             confirmTimeoutRunnable = null;
         }
         String rid = pendingConfirmRequestId;
+        String takeoverId = pendingTakeoverTaskId;
         JSONObject actionObj = pendingConfirmAction;
         HeartNotificationListener.ReplyTarget boundNotice = pendingConfirmBoundNotice;
         long deadline = pendingConfirmDeadlineMs;
         pendingConfirmRequestId = null;
+        pendingTakeoverTaskId = null;
         pendingConfirmAction = null;
         pendingConfirmBoundNotice = null;
         pendingConfirmDeadlineMs = 0L;
         confirmCard.setVisibility(GONE);
-        if (rid == null || rid.isEmpty() || actionObj == null) return;
         ChatConnection conn = this.connection;
+        if (takeoverId != null && !takeoverId.isEmpty()) {
+            String route = "phone-task/" + takeoverId + (approved ? "/resume" : "/abort");
+            if (sessionVisible && !destroyed) {
+                actionBadgeView.setVisibility(VISIBLE);
+                actionBadgeView.setText(approved ? "▶ 已继续多步任务" : "✕ 已结束多步任务");
+            }
+            if (conn != null) {
+                var t = new Thread(() -> {
+                    try { conn.call("POST", route, new JSONObject()); } catch (Throwable ignored) {}
+                }, "phone-task-takeover");
+                t.setDaemon(true);
+                t.start();
+            }
+            return;
+        }
+        if (rid == null || rid.isEmpty() || actionObj == null) return;
         if (!approved) {
             markActionTerminal(rid);
             String note = customCancelNote != null ? customCancelNote : "已取消操作";
@@ -1352,10 +1485,17 @@ public final class AssistantOverlayView extends FrameLayout {
             return;
         }
         if (!markActionTerminal(rid)) return;
-        PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, true, boundNotice);
-        actionBadgeView.setVisibility(VISIBLE);
-        actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
-        PhoneActionExecutor.postResultAsync(conn, rid, res);
+        if (actionExecutor.isShutdown()) return;
+        actionExecutor.execute(() -> {
+            PhoneActionExecutor.Result res = PhoneActionExecutor.execute(appContext, actionObj, true, boundNotice);
+            main.post(() -> {
+                if (sessionVisible && !destroyed) {
+                    actionBadgeView.setVisibility(VISIBLE);
+                    actionBadgeView.setText((res.ok() ? "✓ " : "✕ ") + res.message());
+                }
+                PhoneActionExecutor.postResultAsync(conn, rid, res);
+            });
+        });
     }
 
     private void cancelActiveRequest() {

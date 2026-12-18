@@ -179,7 +179,10 @@ class BodyLimit:
             # The authenticated upload handler bounds the stream before decoding it.
             await self.app(scope, receive, send)
             return
-        if path.startswith('/companion/v1/'):
+        if path.startswith('/companion/v1/device-actions/') and path.endswith('/result'):
+            # 允许 ui_inspect 按需回传压缩 Set-of-Mark 标注图（上限 512 KiB，路由层仍强校验鉴权与归属）
+            limit = 512 * 1024
+        elif path.startswith('/companion/v1/'):
             limit = 64 * 1024
         elif path.startswith('/api/'):
             if not panel_authorized(scope, self.admin_token()):
